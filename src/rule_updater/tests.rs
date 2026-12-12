@@ -3404,10 +3404,10 @@ async fn namespace_preflight_rejects_unresolved_parent_traversal_before_creating
     ] {
         std::fs::write(
             &path,
-            serde_json::json!([
+            blazecore_test_support::config::to_string(&serde_json::json!([
                 {"global_settings": {"rule_cache_dir": cache}}, extra
-            ])
-            .to_string(),
+            ]))
+            .unwrap(),
         )
         .unwrap();
         let error = crate::config::load_configs(&[path.to_string_lossy().into_owned()])
@@ -3471,7 +3471,7 @@ fn cache_namespace_is_reserved_even_without_remote_sources() {
     }
     let mut configs = vec![cache_config(cache.clone())];
     assert!(
-        crate::rule_set::validate_remote_paths(&mut configs, &[cache.join("config.yaml")]).is_err()
+        crate::rule_set::validate_remote_paths(&mut configs, &[cache.join("config.json")]).is_err()
     );
     let alias = cache.join("outside.json");
     symlink(dir.path().join("outside.json"), &alias).unwrap();
@@ -3648,7 +3648,11 @@ async fn caches_cannot_overwrite_config_pem_state_or_other_source_files() {
             .contains("overlap")
     );
     // Declaring-file protection runs before any rule decoding or networking.
-    std::fs::write(&path, serde_json::to_vec(&configs(&source)).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&configs(&source)).unwrap(),
+    )
+    .unwrap();
     assert!(
         crate::config::load_configs(&[path.to_str().unwrap().into()])
             .await

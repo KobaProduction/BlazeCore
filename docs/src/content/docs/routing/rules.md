@@ -7,7 +7,7 @@ Rules determine how incoming connections are routed.
 
 ### Anti-DPI for Direct routes
 
-Define a named profile in `global_settings.anti_dpi_profiles` and select it
+Define a named profile in `settings.anti_dpi_profiles` and select it
 with `anti_dpi` on an allow rule. Every alternative of that rule must be a
 single Direct hop. Inbound listeners use the shared routing path. Initial
 traffic inspection can identify a protocol or a hostname before the rule is
@@ -26,28 +26,66 @@ Configuration validation rejects an allow rule whose conditions restrict it to
 the transport opposite its scalar profile. If a rule can match both transports,
 a transport mismatch ends the connection attempt at the selected rule.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-split: {strategy: tls_record_split}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions:
-        all:
-          - protocol: tls
-          - domain_suffix: [example.org]
-      anti_dpi: tls-split
-    - conditions: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "protocol": "tls"
+              },
+              {
+                "domain_suffix": [
+                  "example.org"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi": "tls-split"
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-split": {
+        "strategy": "tls_record_split"
+      }
+    }
+  }
+}
 ```
 
-To share a profile across allow rules, define a named Direct outbound with
-`client_group`, `anti_dpi`, and `client_chain`. The latter accepts `direct` or
-one inline Direct client with socket settings. Reference the name as the
-sole hop in the rule's sole route alternative. Put `anti_dpi` on the named
-outbound when using this form. These names are available to allow rules,
-including rules shared through `rule_group`.
+Define a named Direct entry in `outbounds` and set `anti_dpi` on the entry.
+Rules share the profile when their route action selects the same `target`.
 
 A named Direct outbound can bind one profile name or a mapping with both
 `tcp` and `udp`. The entries select profiles for their respective transports.
@@ -98,23 +136,77 @@ buffered bytes for forwarding if the policy allows the stream. For deferred
 SOCKS inspection, the wait starts after the success reply. When routing itself
 needs the prefix, the default routing limits apply.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-split: {strategy: tls_record_split}
-      quic-repeat: {strategy: quic_initial_repeat}
-- client_group: protected-direct
-  anti_dpi: {tcp: tls-split, udp: quic-repeat}
-  client_chain: direct
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {domain_suffix: [one.example]}
-      client_chain: protected-direct
-    - conditions: {domain_suffix: [two.example]}
-      client_chain: protected-direct
-    - conditions: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "protected-direct": {
+      "protocol": {
+        "type": "direct"
+      },
+      "anti_dpi": {
+        "tcp": "tls-split",
+        "udp": "quic-repeat"
+      }
+    },
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "domain_suffix": [
+              "one.example"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "protected-direct"
+          }
+        },
+        {
+          "match": {
+            "domain_suffix": [
+              "two.example"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "protected-direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-split": {
+        "strategy": "tls_record_split"
+      },
+      "quic-repeat": {
+        "strategy": "quic_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 ### Automatic outbound profile selection
@@ -125,21 +217,76 @@ URL on the allowed destination. The URL fixes the host and port. Use an
 endpoint you control that returns a successful response with a body.
 The optional `ca_pem` names a configured CA for a private endpoint.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-small: {strategy: tls_record_split, record_split_offsets: [4]}
-      tls-large: {strategy: tls_record_split, record_split_offsets: [12]}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {all: [{network: tcp}, {domain: [owned.example]}]}
-      client_chain: direct
-      anti_dpi_auto:
-        target: https://owned.example/health
-        profiles: [tls-small, tls-large]
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "network": "tcp"
+              },
+              {
+                "domain": [
+                  "owned.example"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi_auto": {
+            "target": "https://owned.example/health",
+            "profiles": [
+              "tls-small",
+              "tls-large"
+            ]
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-small": {
+        "strategy": "tls_record_split",
+        "record_split_offsets": [
+          4
+        ]
+      },
+      "tls-large": {
+        "strategy": "tls_record_split",
+        "record_split_offsets": [
+          12
+        ]
+      }
+    }
+  }
+}
 ```
 
 BlazeCore tries a bounded HTTPS exchange through each candidate and uses the
@@ -195,18 +342,55 @@ Use either TCP option on its own, combine them, or add a TCP-capable `anti_dpi`
 binding. A rule can supply its own Anti-DPI profile when the named outbound
 sets socket options without binding a profile.
 
-```yaml
-- client_group: direct-small-mss
-  client_chain: direct
-  max_segment_size: 536
-  receive_window_clamp: 8192
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {all: [{network: tcp}, {domain: [example.org]}]}
-      client_chain: direct-small-mss
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct-small-mss": {
+      "protocol": {
+        "type": "direct"
+      },
+      "max_segment_size": 536,
+      "receive_window_clamp": 8192
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "network": "tcp"
+              },
+              {
+                "domain": [
+                  "example.org"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct-small-mss"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 On Windows and Linux, `udp_dont_fragment: true` puts a named Direct
@@ -220,10 +404,18 @@ Direct UDP and to any copies from its selected UDP profile. Omitted or
 `false` preserves the system default. Other platforms reject `true` during
 configuration validation. TCP and inbound sockets keep their existing behavior.
 
-```yaml
-- client_group: direct-udp-no-fragments
-  client_chain: direct
-  udp_dont_fragment: true
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-no-fragments": {
+      "protocol": {
+        "type": "direct"
+      },
+      "udp_dont_fragment": true
+    }
+  }
+}
 ```
 
 On Windows and Linux, `udp_allow_ipv4_fragmentation: true` allows the kernel to
@@ -234,11 +426,19 @@ conflicts with `udp_dont_fragment: true`. Fragment boundaries and reassembly
 follow the OS IP stack. In an otherwise valid Direct configuration, omitting
 the field or setting it to `false` leaves the socket's default MTU mode.
 
-```yaml
-- client_group: direct-udp-fragmentation
-  client_chain: direct
-  ip_family: ipv4_only
-  udp_allow_ipv4_fragmentation: true
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-fragmentation": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv4_only",
+      "udp_allow_ipv4_fragmentation": true
+    }
+  }
+}
 ```
 
 On Windows and Linux, a named Direct outbound can set
@@ -250,11 +450,19 @@ packet's size and reduces the UDP payload space available under the path MTU.
 With fragmentation enabled, the kernel determines the options on later
 fragments. If the socket provider rejects the option, socket setup fails.
 
-```yaml
-- client_group: direct-udp-ipv4-options
-  client_chain: direct
-  ip_family: ipv4_only
-  udp_ipv4_option_padding_bytes: 8
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-ipv4-options": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv4_only",
+      "udp_ipv4_option_padding_bytes": 8
+    }
+  }
+}
 ```
 
 On Windows and Linux, a named Direct outbound can set `udp_hop_limit` to an
@@ -272,11 +480,19 @@ toward the limit. Before the next send, BlazeCore restores the hop limit read
 from the socket when it was opened. An omitted count applies the configured
 limit throughout the lifetime of the socket.
 
-```yaml
-- client_group: direct-udp-hop-limit
-  client_chain: direct
-  udp_hop_limit: 37
-  udp_hop_limit_datagrams: 2
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-hop-limit": {
+      "protocol": {
+        "type": "direct"
+      },
+      "udp_hop_limit": 37,
+      "udp_hop_limit_datagrams": 2
+    }
+  }
+}
 ```
 
 On Windows and Linux, `tcp_hop_limit` accepts an integer from 1 to 255.
@@ -287,10 +503,18 @@ keeps the system default. Use it on its own or with a TCP-capable
 `anti_dpi` binding and other Direct socket options. UDP and inbound
 sockets keep their existing settings.
 
-```yaml
-- client_group: direct-tcp-hop-limit
-  client_chain: direct
-  tcp_hop_limit: 37
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-hop-limit": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_hop_limit": 37
+    }
+  }
+}
 ```
 
 On Linux, set `tcp_user_timeout_ms` on a named Direct outbound to a positive
@@ -302,10 +526,18 @@ TCP timers determine when the error is reported. The application dial
 deadline and keepalive probe intervals remain independently configured.
 Omitting the field keeps the system default.
 
-```yaml
-- client_group: direct-tcp-bounded-stall
-  client_chain: direct
-  tcp_user_timeout_ms: 1500
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-bounded-stall": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_user_timeout_ms": 1500
+    }
+  }
+}
 ```
 
 On Linux, set `tcp_notsent_lowat_bytes` on a named Direct outbound to a
@@ -316,10 +548,18 @@ in batches, so the queue can exceed the threshold. Omission uses the
 network namespace's system value. To bound how long a stalled flow can
 hold queued data, configure `tcp_user_timeout_ms` separately.
 
-```yaml
-- client_group: direct-tcp-backpressure
-  client_chain: direct
-  tcp_notsent_lowat_bytes: 4096
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-backpressure": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_notsent_lowat_bytes": 4096
+    }
+  }
+}
 ```
 
 A named Direct outbound can set `ip_family` to `ipv4_only` or `ipv6_only`
@@ -332,10 +572,18 @@ previously pinned address fails without another lookup or a route fallback.
 IPv4-mapped IPv6 addresses count as IPv4. Omitting `ip_family` preserves
 ordinary address selection.
 
-```yaml
-- client_group: direct-ipv6
-  client_chain: direct
-  ip_family: ipv6_only
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-ipv6": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv6_only"
+    }
+  }
+}
 ```
 
 `tls_record_split` splits the first plaintext TLS ClientHello record and
@@ -412,12 +660,18 @@ without SNI and with `sniff: false`. Continuation records retain their original
 headers. A first record that also contains bytes after the ClientHello is
 forwarded intact. [RFC 8446 §5.1](https://www.rfc-editor.org/rfc/rfc8446#section-5.1)
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-legacy-record-version:
-        strategy: tls_client_hello_record_version
-        record_version: tls12
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-legacy-record-version": {
+        "strategy": "tls_client_hello_record_version",
+        "record_version": "tls12"
+      }
+    }
+  }
+}
 ```
 
 `tls_client_hello_coalesce` combines consecutive TLS Handshake records
@@ -429,11 +683,17 @@ plaintext record limit or cannot be collected within the route's TCP
 inspection budget passes through as received. The profile works without
 SNI and with `sniff: false`.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-coalesce:
-        strategy: tls_client_hello_coalesce
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-coalesce": {
+        "strategy": "tls_client_hello_coalesce"
+      }
+    }
+  }
+}
 ```
 
 `tcp_write_split` limits the initial writes at configured byte boundaries on
@@ -463,14 +723,23 @@ markers and duplicate positions do not take a slot. Missing list entries
 mean zero delay and extra entries have no effect. Use either the list or
 `inter_write_delay_ms` on a write step.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      initial-write:
-        strategy: tcp_write_split
-        first_write_bytes: 32
-        additional_write_boundaries: [64, 128]
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "initial-write": {
+        "strategy": "tcp_write_split",
+        "first_write_bytes": 32,
+        "additional_write_boundaries": [
+          64,
+          128
+        ],
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `tcp_hostname_split` uses a nonempty list of distinct `points`. The
@@ -517,14 +786,28 @@ any TLS record headers. This uses the same `TCP_NODELAY` requirement as
 `tcp_write_split`. Configured `write_offsets` can still trigger a pause when
 no hostname marker resolves.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      by-hostname:
-        strategy: tcp_hostname_split
-        points: [start-1, start+1, middle, end-2]
-        write_offsets: [1, 32]
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "by-hostname": {
+        "strategy": "tcp_hostname_split",
+        "points": [
+          "start-1",
+          "start+1",
+          "middle",
+          "end-2"
+        ],
+        "write_offsets": [
+          1,
+          32
+        ],
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `tcp_client_hello_chunk` caps the initial TCP writes at multiples of
@@ -540,13 +823,19 @@ normally. TCP_NODELAY is required.
 Record preparation and partial writes can produce shorter writes. TCP
 segment sizes depend on the operating system and network.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-chunks:
-        strategy: tcp_client_hello_chunk
-        chunk_bytes: 64
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-chunks": {
+        "strategy": "tcp_client_hello_chunk",
+        "chunk_bytes": 64,
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `http_host_case` formats the `Host` field of the first cleartext HTTP/1.x
@@ -590,17 +879,23 @@ For absolute-form targets, the URI authority must match that field.
 Other input passes through unchanged. The profile uses bounded TCP inspection.
 With `sniff: false`, the Host value does not become a routing hint.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      http-format:
-        strategy: http_host_case
-        host_spelling: hOsT
-        mix_domain_case: true
-        trim_host_ows: true
-        host_trailing_dot: true
-        host_trailing_tab: true
-        host_padding_bytes: 32
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "http-format": {
+        "strategy": "http_host_case",
+        "host_spelling": "hOsT",
+        "mix_domain_case": true,
+        "trim_host_ows": true,
+        "host_trailing_dot": true,
+        "host_trailing_tab": true,
+        "host_padding_bytes": 32
+      }
+    }
+  }
+}
 ```
 
 `tcp_pipeline` applies a `prepare` step (`tls_record_split`,
@@ -614,30 +909,75 @@ If no hostname marker resolves, configured absolute offsets still
 apply. The prepare step runs even if there are no write boundaries. All route
 alternatives must keep TCP_NODELAY enabled.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [2, 4, 14], record_version: tls12}
-        tcp_write_split:
-          first_write_bytes: 5
-          additional_write_boundaries: [9, 64]
-          inter_write_delay_ms: 10
-      tls-hostname-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [2, 4]}
-        tcp_hostname_split:
-          points: [sni_extension_data_start+1, end-2]
-          write_offsets: [7]
-      tls-chunk-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [4]}
-        tcp_client_hello_chunk: {chunk_bytes: 64}
-      tls-version-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_client_hello_record_version, record_version: tls12}
-        tcp_client_hello_chunk: {chunk_bytes: 64}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            2,
+            4,
+            14
+          ],
+          "record_version": "tls12"
+        },
+        "tcp_write_split": {
+          "first_write_bytes": 5,
+          "additional_write_boundaries": [
+            9,
+            64
+          ],
+          "inter_write_delay_ms": 10
+        }
+      },
+      "tls-hostname-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            2,
+            4
+          ]
+        },
+        "tcp_hostname_split": {
+          "points": [
+            "sni_extension_data_start+1",
+            "end-2"
+          ],
+          "write_offsets": [
+            7
+          ]
+        }
+      },
+      "tls-chunk-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            4
+          ]
+        },
+        "tcp_client_hello_chunk": {
+          "chunk_bytes": 64
+        }
+      },
+      "tls-version-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_client_hello_record_version",
+          "record_version": "tls12"
+        },
+        "tcp_client_hello_chunk": {
+          "chunk_bytes": 64
+        }
+      }
+    }
+  }
+}
 ```
 
 `quic_initial_repeat` is a UDP profile for the first QUIC ClientHello. After
@@ -712,10 +1052,17 @@ The first busy or failed copy attempt ends repeats for that original.
 Use `protocol: quic` to scope the rule to QUIC. A busy or failed attempt leaves
 the successful original send accepted on that route.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      quic-repeat: {strategy: quic_initial_repeat}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "quic-repeat": {
+        "strategy": "quic_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 `quic_initial_reorder` is a UDP profile for the first client QUIC flight and
@@ -760,10 +1107,19 @@ continuation, or when the datagram limit is reached with an incomplete
 ClientHello. Later traffic uses ordinary forwarding. A complete ClientHello
 in one datagram and coalesced traffic pass through in arrival order.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      quic-reorder: {strategy: quic_initial_reorder, hold_ms: 20, max_initial_datagrams: 4}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "quic-reorder": {
+        "strategy": "quic_initial_reorder",
+        "hold_ms": 20,
+        "max_initial_datagrams": 4
+      }
+    }
+  }
+}
 ```
 
 `discord_discovery_repeat` is a UDP profile for Discord voice IP Discovery.
@@ -775,17 +1131,52 @@ repeats. Discovery responses and subsequent UDP traffic pass through
 unchanged. A server may respond to the original and each copy. Voice authentication and
 media exchange remain with the Discord client and server.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      voice-discovery: {strategy: discord_discovery_repeat}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {protocol: discord}
-      anti_dpi: voice-discovery
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "protocol": "discord"
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi": "voice-discovery"
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "voice-discovery": {
+        "strategy": "discord_discovery_repeat"
+      }
+    }
+  }
+}
 ```
 
 `stun_binding_repeat` checks the first datagram accepted for sending on a
@@ -873,12 +1264,25 @@ cannot be applied is skipped, including copies to multicast or the IPv4
 limited broadcast address. On Windows, a failed IPv4 TTL restoration closes
 the affected outbound socket. Builds for other platforms reject the setting.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      stun-repeat: {strategy: stun_binding_repeat}
-      wireguard-repeat: {strategy: wireguard_initiation_repeat}
-      dtls-repeat: {strategy: dtls_client_hello_repeat, max_initial_datagrams: 3, repeat_after_cookie: true}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "stun-repeat": {
+        "strategy": "stun_binding_repeat"
+      },
+      "wireguard-repeat": {
+        "strategy": "wireguard_initiation_repeat"
+      },
+      "dtls-repeat": {
+        "strategy": "dtls_client_hello_repeat",
+        "max_initial_datagrams": 3,
+        "repeat_after_cookie": true
+      }
+    }
+  }
+}
 ```
 
 `udp_initial_repeat` combines QUIC Initial and Discord IP Discovery behavior
@@ -895,10 +1299,17 @@ the accepted original.
 The profile can serve as the UDP profile in a named
 Direct outbound's `anti_dpi` map.
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      udp-startup: {strategy: udp_initial_repeat}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "udp-startup": {
+        "strategy": "udp_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 A named Direct outbound can choose profiles on a UDP flow with
@@ -996,15 +1407,39 @@ route. Fixed-target UDP modes inspect the first datagram only. A hostname
 supplied by the client retains its usual precedence. Without a usable SNI,
 matching uses the original destination.
 
-```yaml
-rules:
-  - conditions:
-      all:
-        - network: udp
-        - protocol: [stun, dtls]
-    client_chain: calls
-  - conditions: {any_destination: true}
-    client_chain: main
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "all": [
+          {
+            "network": "udp"
+          },
+          {
+            "protocol": [
+              "stun",
+              "dtls"
+            ]
+          }
+        ]
+      },
+      "action": {
+        "type": "route",
+        "target": "calls"
+      }
+    },
+    {
+      "match": {
+        "any_destination": true
+      },
+      "action": {
+        "type": "route",
+        "target": "main"
+      }
+    }
+  ]
+}
 ```
 
 The named groups must exist. See the complete
@@ -1113,141 +1548,144 @@ or configure rules for the ECH public names.
 
 ### Rule Config
 
-Illustrative schema (choose exactly one matching field):
+Example policy rule with a destination override:
 
-```yaml
-rules:
-  - conditions: Expression   # Or masks: Expression (mask is also accepted)
-    no_resolve: boolean?      # Default false; known IPs still participate
-    action: allow | block     # Default allow
-    # For action: allow
-    override_address: string?  # Optional address override
-    client_chain: ClientChain | [ClientChain]  # Proxy chain(s) for routing
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "masks": [
+          "192.0.2.0/24"
+        ]
+      },
+      "no_resolve": false,
+      "action": {
+        "type": "route",
+        "target": "upstream",
+        "override_address": "example.net:443"
+      }
+    }
+  ]
+}
 ```
 
-`conditions` is the general-purpose matching expression. Top-level `masks` and
-its `mask` alias remain fully supported without deprecation warnings, including
-strings, lists, typed predicates, sources, and boolean expressions. Do not specify
-more than one of these fields in a rule. A flat `path`/`url` rule source is another
-supported shorthand, but cannot be combined with any of them. Omitting all matching
-fields is an error, not a catch-all; use `{any_destination: true}` explicitly.
+`match` accepts address masks, typed predicates, rule sources, or boolean expressions. Use `{"any_destination": true}` to match every destination explicitly.
 
 Inside an expression, `masks` is an address leaf accepting one mask string or a
 nonempty list of mask strings (OR). It supports the same IP/CIDR, hostname, and
 optional port syntax as top-level address masks. For other predicates, use explicit
 `all` (AND), `any` (OR), and `not`; multiple predicate keys in one object are invalid.
 
-```yaml
-rules:
-  - masks: [example.com, "192.0.2.0/24"]
-    action: allow
-  - conditions:
-      all:
-        - masks: [example.net, "198.51.100.0/24"]
-        - destination_port: [443]
-    action: allow
-  - conditions: {any_destination: true}
-    action: block
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": [
+            "example.com",
+            "192.0.2.0/24"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "all": [
+              {
+                "masks": [
+                  "example.net",
+                  "198.51.100.0/24"
+                ]
+              },
+              {
+                "destination_port": [
+                  443
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any_destination": true
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  }
+}
 ```
 
-Both outer forms use the same matcher, including first-match order, DNS behavior,
-and source discovery. `action`, `client_chain`, `override_address`, and `no_resolve`
-remain rule-level options, not predicates. `network` and application `protocol`
-are matching predicates, not rule-level options.
-
-Config serialization emits plain address expressions as top-level `masks`, preserving
-scalar/list shape. Other expressions serialize under `conditions`, with address
-leaves explicitly wrapped in `masks`. Input spelling is not preserved, but matching
-behavior is. Existing configs need no migration. See the complete
-[conditions example](/examples/rule_conditions/).
+The matcher applies first-match order and the configured DNS behavior. Set
+`no_resolve` on a rule to control matching. Set `override_address` inside a route
+action to change its destination. Use `network` and application `protocol`
+inside `match`. See the complete [conditions example](/examples/rule_conditions/).
 
 ### Client Chains
 
-Client chains define how traffic is routed through upstream proxies. Each chain is a sequence of "hops" - proxies that traffic passes through in order.
+Use `chain` under `chains` for ordered hops and `client_chains` under `groups`
+for alternative paths. A route action selects an outbound, chain, or group by
+its `target` name. DNS upstreams and ShadowTLS handshakes can use their own
+`client_chain` settings.
 
-In rules, client groups, and DNS server options, `client_chain` and `client_chains`
-are exact aliases. The value, not the field's plurality, determines the structure:
-`[a, b]` and `{chain: [a, b]}` both mean sequential hops. For alternative paths,
-use `[{chain: [a]}, {chain: [b]}]`. Nested lists (`[[a], [b]]`) also specify
-alternative chains; explicit wrappers are recommended for clarity.
-
-DNS previously treated a bare list as alternatives. It now interprets `[a, b]`
-as a sequence, matching routing, without a compatibility mode or warning.
-DNS alternatives require explicit chain wrappers (or a named group).
-System DNS still rejects client chains; UDP/H3 DNS still requires direct-only paths.
-
-```yaml
-# Single proxy (simplest form)
-client_chain: my-proxy-group           # Reference a named group
-client_chain:                          # Or inline config
-  address: "proxy.example.com:1080"
-  protocol:
-    type: socks
-
-# Multi-hop chain (traffic goes: client -> hop1 -> hop2 -> target)
-client_chain:
-  chain:
-    - first-proxy-group
-    - second-proxy-group
-
-# Multiple chains (round-robin selection)
-client_chains:
-  - chain: [us-proxy-group]            # Chain 1: single hop
-  - chain: [proxy1, proxy2]            # Chain 2: multi-hop
-
-# Load balancing at a hop (pool)
-client_chain:
-  chain:
-    - pool: [us-proxies, eu-proxies]   # Round-robin between pool members
-    - final-proxy
+```json
+{
+  "chains": {
+    "pooled": {
+      "chain": [{ "pool": ["us-proxy", "eu-proxy"] }, "final-proxy"]
+    }
+  },
+  "groups": {
+    "alternatives": {
+      "client_chains": [
+        { "chain": ["us-proxy"] },
+        { "chain": ["eu-proxy", "final-proxy"] }
+      ]
+    }
+  }
+}
 ```
 
 ### Legacy Proxy Fields
 
-`client_proxy` and `client_proxies` still work in rules, client groups, and
-ShadowTLS remote handshakes, with a deprecation warning. Existing behavior is
-preserved: a legacy list contains alternatives, not sequential hops.
-Use `RUST_LOG=warn` or a more verbose log level to display these warnings.
-
-A single `client_proxy: upstream` can become `client_chain: upstream`.
-For a list, changing only the field name changes behavior. The following
-fragments assume groups `a` and `b` are defined elsewhere:
-
-```yaml
-# Old rule: client_proxies: [a, b]
-# Equivalent rule, retaining one-hop round-robin alternatives:
-client_chain:
-  chain:
-    - pool: [a, b]
-
-# Old group: client_proxies: [a, b]
-# Equivalent group, retaining separate policy members:
-client_group: outbound
-client_chains:
-  - chain: [a]
-  - chain: [b]
-```
-
-For ShadowTLS remote handshakes, use `client_chain: [{pool: [a, b]}]` to replace
-a legacy proxy list. Do not specify legacy and new fields together.
+Nested transport configurations can still contain `client_proxy` and
+`client_proxies`. Use `{"client_chain":[{"pool":["a","b"]}]}` to preserve the
+single-hop alternatives represented by an older ShadowTLS proxy list.
 
 ### Mask Syntax
-```yaml
-# IP/CIDR masks
-masks: "0.0.0.0/0"             # Any destination, including hostnames and IPv6
-masks: "::/0"                  # Same legacy universal predicate
-masks: "192.168.0.0/16"        # Subnet
-masks: "10.0.0.1:80"           # Specific IP and port
+IP/CIDR masks
+Hostname masks
+Multiple masks
 
-# Hostname masks
-masks: { subdomains: [google.com] } # Descendants, excluding the apex
-masks: "example.com"           # Name and all descendants
-
-# Multiple masks
-masks:
-  - "192.168.0.0/16"
-  - "10.0.0.0/8"
-  - "internal.com"
+```json
+{
+  "match": [
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "internal.com"
+  ]
+}
 ```
 
 ### Built-in Rule Groups
@@ -1256,7 +1694,7 @@ masks:
 
 ### Typed Predicates
 
-`conditions` and `masks` accept legacy strings, typed predicates, file sources, and action-free
+`match` accepts address-mask strings, typed predicates, file sources, and action-free
 group references. A list combines its entries with OR. Predicate objects contain
 one operator: `all`, `any`, `not`, or a leaf. The same forms work recursively inside
 `all`/`any`/`not`; strings always remain legacy masks, never group names or paths.
@@ -1265,15 +1703,53 @@ Lists inside a typed leaf are alternatives.
 Keep mixed legacy masks and imported groups in one OR list: splitting them into
 separate policies can change ordered DNS evaluation.
 
-```yaml
-rules:
-  - conditions:
-      all:
-        - domain_suffix: [example.com]
-        - destination_port: [443]
-    action: allow
-  - conditions: { any_destination: true }
-    action: block
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "domain_suffix": [
+                  "example.com"
+                ]
+              },
+              {
+                "destination_port": [
+                  443
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any_destination": true
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  }
+}
 ```
 
 Leaves: `masks` (address shorthand), `domain` (exact), `domain_suffix` (apex and descendants), `subdomains`
@@ -1323,44 +1799,136 @@ still reloads, and live server-certificate rotation remains enabled.
 Established connections retain their original rules until they drain. New routing
 caches belong to the new configuration; Fake DNS pools are preserved separately.
 
-```yaml
-- rule_source_group: blocked
-  rules:
-    - lists/domains.srs
-    - path: lists/addresses.json
-      format: singbox_json
-    - domain_suffix: [ads.example, tracking.example]
-    - all:
-        - domain_suffix: [restricted.example]
-        - destination_port: [443]
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  rules:
-    - masks: {rule_source_group: blocked}
-      action: block
-    - masks: {path: lists/extra.srs}
-      action: block
-    - path: lists/another.srs
-      action: block
-    - masks:
-        - "192.168.0.0/16"
-        - "internal.example"
-        - path: lists/direct.txt
-          behavior: domain
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "rule_source_group": "blocked"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "path": "lists/extra.srs"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "path": "lists/another.srs"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": [
+            "192.168.0.0/16",
+            "internal.example",
+            {
+              "path": "lists/direct.txt",
+              "behavior": "domain"
+            }
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "rule_sets": {
+    "blocked": {
+      "type": "sources",
+      "rules": [
+        "lists/domains.srs",
+        {
+          "path": "lists/addresses.json",
+          "format": "singbox_json"
+        },
+        {
+          "domain_suffix": [
+            "ads.example",
+            "tracking.example"
+          ]
+        },
+        {
+          "all": [
+            {
+              "domain_suffix": [
+                "restricted.example"
+              ]
+            },
+            {
+              "destination_port": [
+                443
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 Sources and groups also compose with typed predicates:
 
-```yaml
-rules:
-  - masks:
-      all:
-        - rule_source_group: blocked
-        - destination_port: [443]
-        - not: {path: lists/exceptions.srs}
-    action: block
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "all": [
+          {
+            "rule_source_group": "blocked"
+          },
+          {
+            "destination_port": [
+              443
+            ]
+          },
+          {
+            "not": {
+              "path": "lists/exceptions.srs"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "reject"
+      }
+    }
+  ]
+}
 ```
 
 Source groups OR their entries together, including native predicates, `all`,
@@ -1446,27 +2014,70 @@ selected entries reject unknown fields/enums and unsupported regex syntax.
 DAT has no relation to the MMDB `.db` files in sing-geoip releases.
 
 ### Example Rules
-```yaml
-rules:
-  # Direct connection for local networks
-  - masks: ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
-    action: allow
-    client_chain:
-      protocol:
-        type: direct
+Direct connection for local networks
+Block specific domains
+Route through upstream proxy
 
-  # Block specific domains
-  - masks:
-      any:
-        - subdomains: [ads.example.com]
-        - domain_suffix: [tracking.example.com]
-    action: block
-
-  # Route through upstream proxy
-  - masks: "0.0.0.0/0"
-    action: allow
-    client_chain:
-      address: "proxy.example.com:1080"
-      protocol:
-        type: socks
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any": [
+              {
+                "subdomains": [
+                  "ads.example.com"
+                ]
+              },
+              {
+                "domain_suffix": [
+                  "tracking.example.com"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "egress-3"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "egress-3": {
+      "server": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  }
+}
 ```

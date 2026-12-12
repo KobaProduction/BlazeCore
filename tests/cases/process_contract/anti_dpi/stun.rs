@@ -91,7 +91,7 @@ async fn anti_dpi_stun_binding_repeat_copies_only_the_first_binding_request() {
         ]}
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);

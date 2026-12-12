@@ -3,18 +3,21 @@ title: "Hysteria2"
 description: "blazecore hysteria2 配置。"
 ---
 
-**完整示例：** [hysteria2.yaml](/zh-cn/examples/hysteria2/)。在部署之前调整地址和机密。
+**完整示例：** [hysteria2.json](/zh-cn/examples/hysteria2/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: hysteria2
-  password: string
-  udp_enabled: true            # Default: true
+```json
+{
+  "protocol": {
+    "type": "hysteria2",
+    "password": "string",
+    "udp_enabled": true
+  }
+}
 ```
 
 如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `password`。每条已认证的 QUIC 连接拥有自己的 TCP 流和 UDP 关联。撤销授权会关闭该连接及其流。
@@ -22,17 +25,21 @@ protocol:
 <a id="client"></a>
 ## 客户端
 
-**完整的客户端示例：** [quic_clients.yaml](/zh-cn/examples/quic_clients/)。
+**完整的客户端示例：** [quic_clients.json](/zh-cn/examples/quic_clients/)。
 
-```yaml
-address: proxy.example.com:443
-quic_settings:
-  sni_hostname: proxy.example.com
-  verify: true
-protocol:
-  type: hysteria2 # alias: hy2
-  password: your-password
-  udp_enabled: true
+```json
+{
+  "listen": "proxy.example.com:443",
+  "quic_settings": {
+    "sni_hostname": "proxy.example.com",
+    "verify": true
+  },
+  "protocol": {
+    "type": "hysteria2",
+    "password": "your-password",
+    "udp_enabled": true
+  }
+}
 ```
 
 传输默认为 QUIC，ALPN 默认为 `h3`。 TLS 验证、证书指纹、客户端证书和密钥交换组使用 `quic_settings`。该协议必须位于链跳 0 的最外层。它可以承载后续基于流的代理，但不能遵循另一个代理或在 TLS、WebSocket 或另一个流包装器内部运行。
@@ -45,14 +52,19 @@ TCP 流和 UDP 关联共享经过身份验证的连接。连接替换永远不�
 
 可选端口跳跃使用专用的连接拥有的端点：
 
-```yaml
-protocol:
-  type: hysteria2
-  password: your-password
-  hopping:
-    ports: '443,20000-30000' # Inclusive ranges, nonzero ports
-    interval_secs: 30       # Minimum 5; default 30
-    # Alternatively: min_interval_secs: 5, max_interval_secs: 30
+Alternatively: min_interval_secs: 5, max_interval_secs: 30
+
+```json
+{
+  "protocol": {
+    "type": "hysteria2",
+    "password": "your-password",
+    "hopping": {
+      "ports": "443,20000-30000",
+      "interval_secs": 30
+    }
+  }
+}
 ```
 
 所有列出的端口必须达到相同的服务器连接状态（通常通过服务器端 UDP 端口重定向）。每个连接都会解析一次主机名； hops 保留 IP 并随机选择一个目标端口。每个跃点都会创建一个新的受保护的、接口绑定的套接字，并保留前面的套接字以供后期回复，直到下一跃点为止。跳跃可以与Salamander结合使用。

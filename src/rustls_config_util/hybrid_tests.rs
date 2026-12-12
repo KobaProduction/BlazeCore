@@ -6,7 +6,10 @@ fn configured_groups(names: &str) -> TlsKeyExchangeGroups {
     if names.is_empty() {
         return TlsKeyExchangeGroups::default();
     }
-    serde_yaml::from_str(&format!("[{names}]")).unwrap()
+    serde_json::from_value(serde_json::json!(
+        names.split(',').map(str::trim).collect::<Vec<_>>()
+    ))
+    .unwrap()
 }
 
 fn fingerprint(cert: &rcgen::Certificate) -> String {

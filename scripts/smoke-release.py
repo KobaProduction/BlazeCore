@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def smoke(command):
     check_version(command)
     subprocess.run(
-        [*command, "check", "--threads", "1", "examples/socks_basic.yaml"],
+        [*command, "check", "--threads", "1", "examples/socks_basic.json"],
         cwd=ROOT, check=True, timeout=60,
     )
     # Key generation exercises the target's native crypto implementation, not just CLI parsing.

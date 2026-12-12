@@ -37,7 +37,7 @@ fn source_unions_inline_references_and_policy_order() {
                 {"path": "a.json"}, {"destination_port": [443]}
             ]}})].into()),
         ]),
-        &dir.path().join("config.yaml"),
+        &dir.path().join("config.json"),
     )
     .unwrap();
     assert_eq!(
@@ -88,7 +88,7 @@ fn native_source_groups_compose_and_forward_reference_without_actions() {
             ]}]},
             server(json!([{"masks": {"rule_source_group": "outer"}, "action": "block"}]))
         ]),
-        &dir.path().join("config.yaml"),
+        &dir.path().join("config.json"),
     )
     .unwrap();
     let ResolvedConfig::Server(server) = &validated.configs[0] else {
@@ -111,7 +111,7 @@ fn native_source_groups_compose_and_forward_reference_without_actions() {
         assert!(
             compile(
                 json!([{"rule_source_group": "cycle", "rules": rules}]),
-                &dir.path().join("config.yaml")
+                &dir.path().join("config.json")
             )
             .err()
             .unwrap()
@@ -130,7 +130,7 @@ fn flat_sources_are_policy_shorthand_not_source_groups() {
             {"rule_group": "policy", "rules": [{"path": "list.json", "action": "block"}]},
             server(json!("policy"))
         ]),
-        &dir.path().join("config.yaml"),
+        &dir.path().join("config.json"),
     )
     .unwrap();
     for value in [
@@ -308,7 +308,7 @@ fn inline_and_named_sources_share_the_same_predicate() {
         ])),
     ]))
     .unwrap();
-    anchor(&mut configs, &dir.path().join("config.yaml")).unwrap();
+    anchor(&mut configs, &dir.path().join("config.json")).unwrap();
     let mut compiler = Compiler::default();
     load(&mut configs, &mut compiler).unwrap();
     rule_visit::compile(&mut configs, &mut compiler).unwrap();
@@ -372,7 +372,7 @@ fn group_names_are_unique_and_cross_kind_references_fail() {
             "duplicate or empty rule group name",
         ),
     ] {
-        let error = compile(value, &dir.path().join("config.yaml"))
+        let error = compile(value, &dir.path().join("config.json"))
             .err()
             .unwrap();
         assert!(error.to_string().contains(message), "{error}");
@@ -419,7 +419,7 @@ fn check_rule_locations(field: &str) {
             }}
         }}
     ])).unwrap();
-    configs = serde_yaml::from_str(&serde_yaml::to_string(&configs).unwrap()).unwrap();
+    configs = serde_json::from_str(&serde_json::to_string(&configs).unwrap()).unwrap();
     let names = [
         "default",
         "group",
@@ -431,7 +431,7 @@ fn check_rule_locations(field: &str) {
         "tun",
         "websocket",
     ];
-    anchor(&mut configs, &dir.path().join("config.yaml")).unwrap();
+    anchor(&mut configs, &dir.path().join("config.json")).unwrap();
     let expected: Vec<_> = names
         .iter()
         .map(|name| dir.path().join(format!("{name}.json")))
@@ -484,17 +484,29 @@ async fn each_config_file_anchors_its_own_inline_and_group_sources() {
     let mut files = Vec::new();
     for (index, dir, name) in [(0, &first, "first.example"), (1, &second, "second.example")] {
         write_domains(&dir.path().join("list.json"), name);
-        let config = if index == 0 {
-            json!([
-                {"rule_source_group": "files", "rules": ["list.json"]},
-                server(json!([{"masks": {"rule_source_group": "files"}}]))
-            ])
+        let inbound = format!("inbound-{index}");
+        let policy = format!("policy-{index}");
+        let predicate = if index == 0 {
+            json!({"rule_source_group": "files"})
         } else {
-            let mut config = server(json!([{"masks": {"path": "list.json"}}]));
-            config["address"] = json!("127.0.0.1:1081");
-            json!([config])
+            json!({"path": "list.json"})
         };
-        let path = dir.path().join("config.yaml");
+        let mut config = json!({
+            "version": 1,
+            "inbounds": {(inbound): {
+                "listen": format!("127.0.0.1:{}", 1080 + index),
+                "protocol": {"type": "socks"},
+                "routing": policy
+            }},
+            "routing": {(policy): {
+                "rules": [{"match": predicate, "action": {"type": "route", "target": "direct"}}],
+                "default": {"type": "reject"}
+            }}
+        });
+        if index == 0 {
+            config["rule_sets"] = json!({"files": {"type": "sources", "rules": ["list.json"]}});
+        }
+        let path = dir.path().join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
         files.push(path.to_str().unwrap().to_owned());
     }

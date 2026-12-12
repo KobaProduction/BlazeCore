@@ -129,11 +129,18 @@ fn service_ingress_ports(packet: &[u8]) -> Option<(IpProtocol, u16, u16)> {
 #[ignore = "requires an elevated Windows terminal for Wintun and IP Helper route changes"]
 async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyhow::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    let config = format!(
-        "- device_name: BlazeCore-Managed-{}\n  auto_route: true\n  auto_dns: false\n  addresses: [192.0.2.181/30]\n  route_address: [198.51.100.211/32]\n  bootstrap_dns: ['203.0.113.53:53']\n  rules: block-all\n",
-        std::process::id()
-    );
-    let configs = crate::config::load_config_str(&config)?;
+    let config = serde_json::json!({
+        "version":1,
+        "inbounds":{"test":{
+            "tun":{
+                "device_name":format!("BlazeCore-Managed-{}", std::process::id()),
+                "auto_route":true,"auto_dns":false,"addresses":["192.0.2.181/30"],
+                "route_address":["198.51.100.211/32"],"bootstrap_dns":["203.0.113.53:53"]
+            },"routing":"block"
+        }},
+        "routing":{"block":{"default":{"type":"reject"}}}
+    });
+    let configs = crate::config::load_config_str(&config.to_string())?;
     let clock = Arc::default();
     let factory = standalone_factory(&resources, &clock);
     let mut session = Session::prepare(&configs, &factory).await?.unwrap();
@@ -295,22 +302,20 @@ async fn start_managed_stack(
 }
 
 pub(super) fn service_configs(echo: SocketAddr) -> io::Result<Vec<Config>> {
-    crate::config::load_config_str(&format!(
-        r#"
-- auto_route: true
-  auto_dns: false
-  addresses: [192.0.2.201/30]
-  route_address: [{SERVICE_TARGET}/32]
-  bootstrap_dns: ['203.0.113.53:53']
-  rules:
-    - masks: '{SERVICE_TARGET}/32'
-      action: allow
-      override_address: '{echo}'
-      client_chain:
-        - protocol:
-            type: direct
-"#
-    ))
+    let target = format!("{SERVICE_TARGET}/32");
+    let config = serde_json::json!({
+        "version":1,
+        "inbounds":{"service":{
+            "tun":{"auto_route":true,"auto_dns":false,"addresses":["192.0.2.201/30"],
+                   "route_address":[target],"bootstrap_dns":["203.0.113.53:53"]},
+            "routing":"main"
+        }},
+        "routing":{"main":{
+            "rules":[{"match":target,"action":{"type":"route","target":"direct","override_address":echo}}],
+            "default":{"type":"reject"}
+        }}
+    });
+    crate::config::load_config_str(&config.to_string())
 }
 
 #[test]

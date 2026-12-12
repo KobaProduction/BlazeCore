@@ -82,7 +82,7 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
             let udp_peer = start_udp_echo_server_with_suffix(bind, 0, b"").await.unwrap();
             let protocol = json!({"type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000", "udp_enabled":true});
             let tun = KernelTun::start_with(ipv6, Some(false), 1500, 32768, |config| {
-                let mut config: Value = serde_yaml::from_str(config).unwrap();
+                let mut config: Value = serde_json::from_str(config).unwrap();
                 config[0]["rules"][0]["client_chain"] = json!("outbound");
                 config.as_array_mut().unwrap().extend([
                     json!({"clash_api_address":format!("0.0.0.0:{api_port}"), "secret":"tun-controller-test"}),
@@ -97,7 +97,7 @@ async fn whole_path_selector_pins_kernel_tcp_and_udp_flows() {
                     json!({"address":format!("0.0.0.0:{socks_port}"), "protocol":{"type":"socks"}}),
                     json!({"address":format!("0.0.0.0:{exit_port}"), "protocol":protocol}),
                 ]);
-                start_blazecore_server_with_sudo(&serde_yaml::to_string(&config).unwrap())
+                start_blazecore_server_with_sudo(&serde_json::to_string(&config).unwrap())
             }).await.unwrap();
             let tcp_peer = start_tcp_stream_echo_server(bind, 0).await.unwrap();
             let destination = SocketAddr::new(tun.target, udp_peer.local_addr().port());
@@ -157,10 +157,12 @@ async fn clash_api_tun_counts_payload_and_cancels_destinations_independently() {
     let controller = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     drop(listener);
     let tun = KernelTun::start_with(false, Some(false), 1500, 32768, |config| {
-        start_blazecore_server_with_sudo(&format!(
-            "{config}\n- clash_api_address: '0.0.0.0:{}'\n  secret: tun-controller-test\n",
-            controller.port()
-        ))
+        let mut records: Value = serde_json::from_str(config).map_err(io::Error::other)?;
+        records.as_array_mut().unwrap().push(json!({
+            "clash_api_address": format!("0.0.0.0:{}", controller.port()),
+            "secret": "tun-controller-test",
+        }));
+        start_blazecore_server_with_sudo(&blazecore_test_support::config::to_string(&records)?)
     })
     .await
     .unwrap();

@@ -26,8 +26,13 @@ hybrid-protected tunnel.
 
 To require hybrid exchange without classical fallback:
 
-```yaml
-key_exchange_groups: [X25519MLKEM768, SecP256r1MLKEM768]
+```json
+{
+  "key_exchange_groups": [
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768"
+  ]
+}
 ```
 
 Hybrid-only lists force TLS 1.3 and disable early application data. TLS 1.3

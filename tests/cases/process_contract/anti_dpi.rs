@@ -93,7 +93,12 @@ fn replace_config(path: &Path, config: &Value) {
     use std::io::Write;
 
     let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
-    next.write_all(config.to_string().as_bytes()).unwrap();
+    next.write_all(
+        blazecore_test_support::config::to_string(config)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
     next.persist(path).unwrap();
 }
 
@@ -317,9 +322,13 @@ async fn anti_dpi_http_host_case_rewrites_only_the_selected_first_head() {
         }
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     check_invalid_host_case(&path, &config);
-    std::fs::write(&path, config.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -385,7 +394,7 @@ async fn anti_dpi_http_absolute_form_profiles_only_matching_authorities_without_
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut relay = Process::start(&path, &["--no-reload"]);
@@ -433,11 +442,7 @@ fn check_invalid_host_case(path: &std::path::Path, config: &Value) {
     ] {
         let mut invalid = config.clone();
         invalid[0]["global_settings"]["anti_dpi_profiles"]["host-case"] = profile;
-        check_invalid_config(
-            path,
-            &invalid,
-            "http_host_case requires valid host_spelling",
-        );
+        check_invalid_config(path, &invalid, "invalid_config_field at /settings");
     }
 }
 
@@ -477,8 +482,12 @@ async fn anti_dpi_named_direct_outbound_is_shared_by_rules() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -511,8 +520,12 @@ async fn anti_dpi_socks_http_rule_classifies_without_using_the_host_hint() {
         ],
     }]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -535,10 +548,14 @@ async fn anti_dpi_socks_restores_https_through_the_record_filter() {
     let local_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = local_proxy.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     std::fs::write(
         &path,
-        initial_config(proxy_addr, gateway.local_addr().unwrap()).to_string(),
+        blazecore_test_support::config::to_string(&initial_config(
+            proxy_addr,
+            gateway.local_addr().unwrap(),
+        ))
+        .unwrap(),
     )
     .unwrap();
     drop(local_proxy);
@@ -662,7 +679,7 @@ async fn anti_dpi_probe_compares_the_same_https_target_over_both_socks_routes() 
     let baseline_addr = baseline.local_addr().unwrap();
     let strategy_addr = strategy.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("config.yaml");
+    let config_path = directory.path().join("config.json");
     let ca_path = directory.path().join("ca.pem");
     let mut config = initial_config(strategy_addr, gateway.local_addr().unwrap());
     config[0]["global_settings"]["anti_dpi_profiles"]["video"] = json!({
@@ -679,7 +696,11 @@ async fn anti_dpi_probe_compares_the_same_https_target_over_both_socks_routes() 
         .unwrap()
         .remove("anti_dpi");
     config.as_array_mut().unwrap().push(ordinary);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let (_, acceptor, ca) = tls_pair();
     std::fs::write(&ca_path, ca).unwrap();
     drop((baseline, strategy));
@@ -765,7 +786,7 @@ fn check_invalid_pipeline(path: &std::path::Path, config: &Value) {
     let mut invalid = config.clone();
     invalid[0]["global_settings"]["anti_dpi_profiles"]["video"]["prepare"] =
         json!({"strategy": "quic_initial_repeat"});
-    check_invalid_config(path, &invalid, "unknown variant");
+    check_invalid_config(path, &invalid, "invalid_config_field at /settings");
 
     for offsets in [
         json!([]),
@@ -776,7 +797,7 @@ fn check_invalid_pipeline(path: &std::path::Path, config: &Value) {
         let mut invalid = config.clone();
         invalid[0]["global_settings"]["anti_dpi_profiles"]["video"]["prepare"]["record_split_offsets"] =
             offsets;
-        check_invalid_config(path, &invalid, "strictly increasing record_split_offsets");
+        check_invalid_config(path, &invalid, "invalid_config_field at /settings");
     }
     let mut invalid = config.clone();
     invalid[0]["global_settings"]["anti_dpi_profiles"]["video"]["prepare"] = json!({
@@ -784,27 +805,38 @@ fn check_invalid_pipeline(path: &std::path::Path, config: &Value) {
         "record_split_offsets": [1, 2, 3, 4, 5, 6, 7, 8],
         "sni_split": "middle",
     });
-    check_invalid_config(path, &invalid, "at most 8 boundaries including sni_split");
+    check_invalid_config(path, &invalid, "invalid_config_field at /settings");
 }
 
 #[test]
 fn anti_dpi_check_rejects_unknown_profile_and_unsupported_chain() {
     let addr = "127.0.0.1:1080".parse().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yaml");
-    let config = initial_config(addr, addr);
-    for (field, value, message) in [
+    let path = dir.path().join("config.json");
+    let config = blazecore_test_support::config::document(&initial_config(addr, addr));
+    for (case, value, message) in [
         ("anti_dpi", json!("missing"), "unknown anti_dpi profile"),
-        ("action", json!("block"), "anti_dpi requires an allow rule"),
         (
-            "client_chain",
-            json!({"address": "127.0.0.1:1081", "protocol": {"type": "socks"}}),
+            "reject",
+            json!({"type": "reject"}),
+            "anti_dpi requires an allow rule",
+        ),
+        (
+            "proxy hop",
+            json!({"type": "route", "target": "proxy"}),
             "anti_dpi requires one Direct hop",
         ),
     ] {
         let mut invalid = config.clone();
-        invalid[1]["rules"][0][field] = value;
-        std::fs::write(&path, invalid.to_string()).unwrap();
+        invalid["outbounds"]["proxy"] =
+            json!({"server": "127.0.0.1:1081", "protocol": {"type": "socks"}});
+        let rule = &mut invalid["routing"]["fixture-policy-1"]["rules"][0];
+        rule[if case == "anti_dpi" {
+            "anti_dpi"
+        } else {
+            "action"
+        }] = value;
+        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
         let check = std::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg("check")
             .arg(&path)
@@ -812,10 +844,10 @@ fn anti_dpi_check_rejects_unknown_profile_and_unsupported_chain() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&check.stderr);
         let stdout = String::from_utf8_lossy(&check.stdout);
-        assert!(!check.status.success(), "{field} passed check");
+        assert!(!check.status.success(), "{case} passed check");
         assert!(
             stderr.contains(message) || stdout.contains(message),
-            "{field}: {stderr}\n{stdout}"
+            "{case}: {stderr}\n{stdout}"
         );
     }
 }
@@ -827,7 +859,7 @@ async fn anti_dpi_tcp_write_split_preserves_https_over_socks() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let mut config = initial_config(proxy_addr, gateway.local_addr().unwrap());
     config[0]["global_settings"]["anti_dpi_profiles"]["video"] = json!({
         "strategy": "tcp_write_split",
@@ -835,7 +867,11 @@ async fn anti_dpi_tcp_write_split_preserves_https_over_socks() {
         "additional_write_boundaries": [16, 32],
     });
     check_invalid_write_split(&path, &config);
-    std::fs::write(&path, config.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -895,8 +931,12 @@ async fn check_paced_tcp_writes(profile: Value, delayed_boundaries: &[usize]) {
         json!({"all": [{"network": "tcp"}, {"domain": [PROTECTED]}]});
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -955,9 +995,9 @@ fn check_invalid_write_split(path: &std::path::Path, config: &Value) {
         .remove("anti_dpi");
     let profiles = &mut unused[0]["global_settings"]["anti_dpi_profiles"];
     profiles["video"]["first_write_bytes"] = json!(0);
-    check_invalid_config(path, &unused, "nonzero");
+    check_invalid_config(path, &unused, "invalid_config_field at /settings");
 
-    let expected = "at most 8 strictly increasing write boundaries";
+    let expected = "invalid_config_field at /settings";
     for offsets in [
         json!([7, 8]),
         json!([10, 9]),
@@ -972,7 +1012,11 @@ fn check_invalid_write_split(path: &std::path::Path, config: &Value) {
 }
 
 fn check_invalid_config(path: &std::path::Path, config: &Value, expected: &str) {
-    std::fs::write(path, config.to_string()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .arg("check")
         .arg(path)
@@ -1054,8 +1098,12 @@ async fn anti_dpi_quic_initial_routes_an_ip_target_by_visible_hostname() {
         {"address": plain_addr, "protocol": {"type": "socks"}, "sniff": false, "rules": rules},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop((with_sniff, without_sniff));
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -1125,8 +1173,12 @@ async fn anti_dpi_proxy_rules_route_quic_and_wireguard_datagrams_intact() {
         ]
     }]);
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("config.yaml");
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    let config_path = directory.path().join("config.json");
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&config_path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

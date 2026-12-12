@@ -5,21 +5,27 @@ description: "blazecore 数独 tcp 掩码配置。"
 
 `sudoku_mask` 是 TCP 客户端和服务器的外部协议包装器。它实现 Xray FinalMask Sudoku，而不是独立的 Sudoku 隧道协议。它转换 TCP 承载层字节而不更改内部代理协议。掩码必须形成每个客户端跃点或服务器监听器的连续最外层前缀。在配置验证期间，任何非掩码协议下的掩码都会被拒绝。本机 UDP 和 QUIC 跳拒绝其协议树中任何位置的掩码，包括 XHTTP 内部。在受支持的 TCP 代理流内转发的 UDP/XUDP 仍受支持。
 
-```yaml
-# Outbound example: wire -> Sudoku -> TLS -> VLESS
-address: proxy.example:443
-transport: tcp
-protocol:
-  type: sudoku_mask
-  password: "shared-mask-password"  # Default: empty; exact bytes, not trimmed
-  ascii: prefer_entropy             # Default; also entropy, prefer_ascii, ascii
-  padding_min: 0                    # Default: 0 percent
-  padding_max: 0                    # Default: 0 percent
-  protocol:
-    type: tls
-    protocol:
-      type: vless
-      user_id: "550e8400-e29b-41d4-a716-446655440000"
+Outbound example: wire -> Sudoku -> TLS -> VLESS
+
+```json
+{
+  "server": "proxy.example:443",
+  "transport": "tcp",
+  "protocol": {
+    "type": "sudoku_mask",
+    "password": "shared-mask-password",
+    "ascii": "prefer_entropy",
+    "padding_min": 0,
+    "padding_max": 0,
+    "protocol": {
+      "type": "tls",
+      "protocol": {
+        "type": "vless",
+        "user_id": "550e8400-e29b-41d4-a716-446655440000"
+      }
+    }
+  }
+}
 ```
 
 对于入站，请在常用服务器协议配置中使用相同的掩码选项，例如 `sudoku_mask -> tls` 和包含 VLESS 的 TLS `default_target`。默认TLS/REALITY SNI仍然来自出站地址。客户端写入经典编码，读取打包编码；服务器使用相反的方法。没有协商、标头、对称模式或自动密码/布局不匹配检测。将两个对等点配置在一起。

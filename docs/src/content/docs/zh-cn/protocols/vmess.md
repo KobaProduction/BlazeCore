@@ -3,19 +3,22 @@ title: "VMess"
 description: "blazecore vmess 配置。"
 ---
 
-**完整示例：** [vmess.yaml](/zh-cn/examples/vmess/)。在部署之前调整地址和机密。
+**完整示例：** [vmess.json](/zh-cn/examples/vmess/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: vmess
-  cipher: string               # any, aes-128-gcm, chacha20-poly1305, none
-  user_id: string              # UUID
-  udp_enabled: true            # Default: true (enables XUDP)
+```json
+{
+  "protocol": {
+    "type": "vmess",
+    "cipher": "string",
+    "user_id": "string",
+    "udp_enabled": true
+  }
+}
 ```
 
 若要通过[本地管理 API](/zh-cn/operations/management-api/)实时管理访问权限，使用 `managed_users: true` 代替 `user_id`。客户端在 `user_id` 中使用获发的 VMess 凭据 UUID。一个进程内的所有监听器共享受管 VMess 凭据上限。
@@ -28,16 +31,20 @@ protocol:
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: vmess
-  cipher: string
-  user_id: string
-  h2mux:                         # Optional multiplexing; see H2MUX
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
-    padding: false
+```json
+{
+  "protocol": {
+    "type": "vmess",
+    "cipher": "string",
+    "user_id": "string",
+    "h2mux": {
+      "max_connections": 4,
+      "min_streams": 4,
+      "max_streams": 0,
+      "padding": false
+    }
+  }
+}
 ```
 
 **注意：** VMess AEAD 模式始终启用。旧版 `aead` 字段已弃用。

@@ -13,21 +13,31 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"- address: {}:{}
-  protocol:
-    type: portforward
-    target: 192.0.2.1:80
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: httpbin.org:443
-        protocol:
-          type: tls
-          verify: true
-          protocol:
-            type: portforward
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "portforward",
+      "target": "192.0.2.1:80"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "httpbin.org:443",
+          "protocol": {{
+            "type": "tls",
+            "verify": true,
+            "protocol": {{
+              "type": "portforward"
+            }}
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         ip, port
     );
 
@@ -78,18 +88,27 @@ async fn test_portforward_through_plain_tcp_google() -> Result<(), Box<dyn std::
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"- address: {}:{}
-  protocol:
-    type: portforward
-    target: 192.0.2.1:80
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: google.com:80
-        protocol:
-          type: portforward
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "portforward",
+      "target": "192.0.2.1:80"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "google.com:80",
+          "protocol": {{
+            "type": "portforward"
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         ip, port
     );
 
@@ -130,21 +149,31 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"- address: {}:{}
-  protocol:
-    type: portforward
-    target: 192.0.2.1:80
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: cloudflare.com:443
-        protocol:
-          type: tls
-          verify: true
-          protocol:
-            type: portforward
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "portforward",
+      "target": "192.0.2.1:80"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "cloudflare.com:443",
+          "protocol": {{
+            "type": "tls",
+            "verify": true,
+            "protocol": {{
+              "type": "portforward"
+            }}
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         ip, port
     );
 

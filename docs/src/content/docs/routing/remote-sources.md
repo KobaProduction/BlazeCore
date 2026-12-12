@@ -13,32 +13,79 @@ source object works in `rule_source_group.rules`, under `conditions`/`masks` (in
 `rules`, or supported `override_rules`. A flat source cannot also specify
 `conditions`, `masks`, or `mask`.
 
-```yaml
-- global_settings:
-    rule_cache_dir: ./cache
-
-- rule_source_group: regional
-  rules:
-    - url: https://example.net/geoip-cn.srs
-      update_interval: 7d
-      download:
-        client_chain: direct
-        bootstrap_url: system
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  rules:
-    - masks: {rule_source_group: regional}
-      action: block
-    - url: https://example.net/blocked.json
-      download:
-        client_chain:
-          address: "proxy.example.net:1080"
-          protocol: {type: socks}
-        bootstrap_url: system
-      action: block
-    - masks: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "rule_source_group": "regional"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "url": "https://example.net/blocked.json",
+            "download": {
+              "client_chain": {
+                "address": "proxy.example.net:1080",
+                "protocol": {
+                  "type": "socks"
+                }
+              },
+              "bootstrap_url": "system"
+            }
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "rule_sets": {
+    "regional": {
+      "type": "sources",
+      "rules": [
+        {
+          "url": "https://example.net/geoip-cn.srs",
+          "update_interval": "7d",
+          "download": {
+            "client_chain": "direct",
+            "bootstrap_url": "system"
+          }
+        }
+      ]
+    }
+  },
+  "settings": {
+    "rule_cache_dir": "./cache"
+  }
+}
 ```
 
 Replace `proxy.example.net:1080` with your proxy address. `download.client_chain` accepts
@@ -56,7 +103,7 @@ rules below still apply.
 All runtime remote sources use compiled rules retained in memory, including when
 disk caching is enabled. Reloads reuse sources whose URL and decoding options
 are unchanged; runtime compilation never falls back to cache files.
-Omit `global_settings.rule_cache_dir` to disable persistence. blazecore downloads required sources
+Omit `settings.rule_cache_dir` to disable persistence. blazecore downloads required sources
 before starting listeners. Periodic refresh still applies;
 failed downloads or rejected candidates leave the active rules unchanged. No
 cache, lock, staging, or temporary files are created. Download buffers are released
@@ -65,7 +112,7 @@ A cold start requires network access; a remote outage prevents startup when
 there is no persistent cache. `check` and `--dry-run` remain offline and cannot
 validate memory-only remote sources. Local file sources still require `path`.
 
-`global_settings.rule_cache_dir` enables best-effort persistence in one managed directory
+`settings.rule_cache_dir` enables best-effort persistence in one managed directory
 across all config files. Valid downloads remain usable even when saving fails.
 Cache-save failures are logged; the next successful download retries saving,
 including byte-identical downloads. Until a save succeeds, a restart may restore
@@ -99,7 +146,7 @@ conflicting declarations are rejected. Local-only file sources are unchanged.
 
 `format` remains optional: explicit override, recognized SRS/MRS signature, URL
 pathname extension (ignoring query), then cache-path extension. All local decoders
-are supported; DAT still needs explicit format/code, and Mihomo YAML/text needs
+are supported; DAT still needs explicit format/code, and Mihomo JSON/text needs
 behavior. Invalid decoding never retries a different format.
 
 `update_interval` defaults to `24h`; use a positive integer with `s`, `m`, `h`, or

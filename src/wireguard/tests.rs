@@ -27,10 +27,15 @@ fn pair_config(port: u16) -> String {
     client["client_group"] = json!("client");
     let mut socks = config::socks(0);
     socks["rules"][0]["client_chain"] = json!("client");
-    serde_yaml::to_string(&json!([server, client, socks])).unwrap()
+    serde_json::to_string(&json!([server, client, socks])).unwrap()
 }
 fn validate(yaml: &str) -> stdio::Result<ValidatedConfigs> {
-    crate::config::create_server_configs(serde_yaml::from_str(yaml).map_err(stdio::Error::other)?)
+    crate::config::create_server_configs(serde_json::from_str(yaml).map_err(stdio::Error::other)?)
+}
+
+fn validate_native(records: &serde_json::Value) -> stdio::Result<ValidatedConfigs> {
+    let source = blazecore_test_support::config::to_string(records).map_err(stdio::Error::other)?;
+    crate::config::load_config_str(&source).and_then(crate::config::create_server_configs)
 }
 async fn echo_servers(v6: bool) -> (SocketAddr, SocketAddr, JoinSet<()>) {
     let listener = TcpListener::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" })
@@ -217,26 +222,36 @@ async fn wireguard_fake_dns_restores_tcp_and_udp_in_both_families() {
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let mut documents: Vec<serde_yaml::Value> =
-            serde_yaml::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
-        let inbound: serde_yaml::Value = serde_yaml::from_str(
-            r#"
-dns:
-  servers: udp://127.0.0.1:9
-  fake_ip:
-    ipv6_range: fd18::/64
-rules:
-  - mask: wireguard.example
-    action: allow
-    override_address: '127.0.0.1:0'
-  - masks: ['0.0.0.0/0', '::/0']
-    action: block
-"#,
+        let mut documents: Vec<serde_json::Value> =
+            serde_json::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
+        let inbound: serde_json::Value = serde_json::from_str(
+            r#"{
+  "dns": {
+    "servers": "udp://127.0.0.1:9",
+    "fake_ip": {
+      "ipv6_range": "fd18::/64"
+    }
+  },
+  "rules": [
+    {
+      "mask": "wireguard.example",
+      "action": "allow",
+      "override_address": "127.0.0.1:0"
+    },
+    {
+      "masks": [
+        "0.0.0.0/0",
+        "::/0"
+      ],
+      "action": "block"
+    }
+  ]
+}"#,
         )
         .unwrap();
         documents[0]["dns"] = inbound["dns"].clone();
         documents[0]["rules"] = inbound["rules"].clone();
-        let mut configs = validate(&serde_yaml::to_string(&documents).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&documents).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups.clone(), &resources)
             .await
@@ -314,14 +329,14 @@ async fn wireguard_config_sniffs_literal_and_restored_targets_without_rewriting(
     tokio::time::timeout(Duration::from_secs(15), async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let exit = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let mut documents: Vec<serde_json::Value> = serde_yaml::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
+        let mut documents: Vec<serde_json::Value> = serde_json::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
         documents[0]["sniff"] = json!(true);
         documents[0]["dns"] = json!({"servers":"udp://127.0.0.1:9", "fake_ip":true});
         documents[0]["rules"] = json!([{"mask":"sniff.example", "client_chain":"exit"}]);
         documents.push(json!({"client_group":"exit", "client_chains":[{
             "address":format!("127.0.0.1:{}", exit.local_addr().unwrap().port()), "protocol":{"type":"socks"}
         }]}));
-        let mut configs = validate(&serde_yaml::to_string(&documents).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&documents).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups.clone(), &resources).await.unwrap();
         drop(reservation);
@@ -565,7 +580,7 @@ async fn fake_dns_guards_wireguard_peer_and_outer_proxy_hostnames() {
     ];
     for &tun_address in tun_addresses {
         let tun_endpoint = tun_address.is_some();
-        let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&pair_config(51820)).unwrap();
         raw[1]["client_chains"][0]["address"] = json!("localhost:51820");
         raw.as_array_mut().unwrap().push(json!({
             "dns_group":"fake", "dns_servers":"system",
@@ -676,7 +691,7 @@ async fn fake_dns_guards_wireguard_peer_and_outer_proxy_hostnames() {
 fn fake_dns_rejects_unbracketed_wireguard_literals() {
     use serde_json::json;
     for endpoint in ["::ffff:198.18.0.5:51820", "2001:2::5:51820"] {
-        let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&pair_config(51820)).unwrap();
         raw[1]["client_chains"][0]["address"] = json!(endpoint);
         raw.as_array_mut().unwrap().push(json!({
             "dns_group":"fake", "dns_servers":"system",
@@ -763,14 +778,14 @@ fn wireguard_bind_validates_peer_address_families() {
 async fn wireguard_copied_clients_share_a_connector_only_within_their_generation() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     use serde_json::{Value, json};
-    let mut raw: Value = serde_yaml::from_str(&pair_config(10001)).unwrap();
+    let mut raw: Value = serde_json::from_str(&pair_config(10001)).unwrap();
     let mut duplicate = raw[1].clone();
     duplicate["client_group"] = json!("copy");
     raw[2]["rules"][0]["client_chain"] = json!([{"pool": [
         "client", "copy", raw[1]["client_chains"][0],
     ]}]);
     raw.as_array_mut().unwrap().push(duplicate);
-    let mut configs = validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+    let mut configs = validate(&serde_json::to_string(&raw).unwrap()).unwrap();
     let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
     assert_eq!(prepared.endpoints.len(), 2);
     let expected: Arc<dyn SocketConnector> = prepared.endpoints[CLIENT].connector.clone();
@@ -821,28 +836,28 @@ fn wireguard_validation_rejects_unsafe_or_ambiguous_configs() {
         ("/1/client_chains/0/protocol/addresses", json!([])),
         ("/1/client_chains/0/protocol/allowed_ips", json!([])),
     ] {
-        let mut invalid: Value = serde_yaml::from_str(&base).unwrap();
+        let mut invalid: Value = serde_json::from_str(&base).unwrap();
         if pointer.ends_with("/mtu") {
             invalid[0]["protocol"]["mtu"] = value;
         } else {
             *invalid.pointer_mut(pointer).unwrap() = value;
         }
         assert!(
-            validate(&serde_yaml::to_string(&invalid).unwrap()).is_err(),
+            validate(&serde_json::to_string(&invalid).unwrap()).is_err(),
             "accepted invalid WireGuard config at {pointer}"
         );
     }
-    let mut missing_rules: Value = serde_yaml::from_str(&base).unwrap();
+    let mut missing_rules: Value = serde_json::from_str(&base).unwrap();
     missing_rules[0].as_object_mut().unwrap().remove("rules");
-    assert!(validate(&serde_yaml::to_string(&missing_rules).unwrap()).is_err());
+    assert!(validate(&serde_json::to_string(&missing_rules).unwrap()).is_err());
     let roundtrip =
-        serde_yaml::to_string(&serde_yaml::from_str::<Vec<crate::config::Config>>(&base).unwrap())
+        serde_json::to_string(&serde_json::from_str::<Vec<crate::config::Config>>(&base).unwrap())
             .unwrap();
     validate(&roundtrip).unwrap();
     assert!(
         !format!(
             "{:?}",
-            serde_yaml::from_str::<Vec<crate::config::Config>>(&base).unwrap()
+            serde_json::from_str::<Vec<crate::config::Config>>(&base).unwrap()
         )
         .contains(&key(41))
     );
@@ -870,50 +885,77 @@ fn wireguard_rejects_non_contributory_peer_keys() {
 
 #[test]
 fn wireguard_dns_and_chain_constraints() {
-    let base = pair_config(10001);
-    let dns = |url: &str, extra: &str| {
-        format!(
-            "{base}\n- dns_group: tunnel\n  dns_servers:\n    - url: '{url}'\n      client_chain: client\n      {extra}\n"
-        )
+    use serde_json::{Value, json};
+
+    let base: Value = serde_json::from_str(&pair_config(10001)).unwrap();
+    let dns = |url: &str, extra: Value| {
+        let mut records = base.clone();
+        let mut server = json!({"url": url, "client_chain": "client"});
+        server
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        records.as_array_mut().unwrap().push(json!({
+            "dns_group": "tunnel",
+            "dns_servers": [server]
+        }));
+        records
     };
     for url in [
         "tcp://1.1.1.1",
         "tls://1.1.1.1",
         "https://1.1.1.1/dns-query",
     ] {
-        validate(&dns(url, "server_name: dns.example")).unwrap();
+        validate_native(&dns(url, json!({"server_name": "dns.example"}))).unwrap();
     }
     for url in [
         "udp://1.1.1.1",
         "h3://1.1.1.1/dns-query",
         "https://dns.example/dns-query",
     ] {
-        assert!(validate(&dns(url, "")).is_err(), "accepted {url}");
+        assert!(
+            validate_native(&dns(url, json!({}))).is_err(),
+            "accepted {url}"
+        );
     }
-    assert!(validate(&dns("tcp://1.1.1.1", "bootstrap_url: udp://8.8.8.8")).is_err());
-    assert!(validate(&format!("{}\n- dns_group: dependent\n  dns_servers:\n    - url: https://dns.example/dns-query\n      bootstrap_url: tunnel\n", dns("tcp://1.1.1.1", ""))).is_err());
-    use serde_json::{Value, json};
-    let mut raw: Value = serde_yaml::from_str(&base).unwrap();
+    assert!(
+        validate_native(&dns(
+            "tcp://1.1.1.1",
+            json!({
+                "bootstrap_url": "udp://8.8.8.8"
+            })
+        ))
+        .is_err()
+    );
+    let mut dependent = dns("tcp://1.1.1.1", json!({}));
+    dependent.as_array_mut().unwrap().push(json!({
+        "dns_group": "dependent",
+        "dns_servers": [{"url": "https://dns.example/dns-query", "bootstrap_url": "tunnel"}]
+    }));
+    assert!(validate_native(&dependent).is_err());
+
+    let mut raw = base.clone();
     raw[2]["rules"][0]["client_chain"] = json!([
         {"address": "127.0.0.1:1081", "protocol": {"type": "socks"}}, "client",
     ]);
-    let error = validate(&serde_yaml::to_string(&raw).unwrap())
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("hop 0"));
+    let error = validate_native(&raw).err().unwrap();
+    assert!(error.to_string().contains("hop 0"), "{error}");
     let client_protocol = raw[1]["client_chains"][0]["protocol"].clone();
     raw[2]["rules"][0]["client_chain"] = json!([{
         "address": "127.0.0.1:443", "protocol": {"type": "tls", "protocol": client_protocol},
     }]);
-    assert!(validate(&serde_yaml::to_string(&raw).unwrap()).is_err());
-    assert!(validate(&base.replace("10.77.0.1/32", "invalid CIDR")).is_err());
+    assert!(validate_native(&raw).is_err());
+    let invalid: Value =
+        serde_json::from_str(&base.to_string().replace("10.77.0.1/32", "invalid CIDR")).unwrap();
+    assert!(validate_native(&invalid).is_err());
     for example in [
-        include_str!("../../examples/wireguard_client.yaml"),
-        include_str!("../../examples/wireguard_server.yaml"),
-        include_str!("../../examples/wireguard_outer_chain.yaml"),
-        include_str!("../../examples/wireguard_proxied_server.yaml"),
+        include_str!("../../examples/wireguard_client.json"),
+        include_str!("../../examples/wireguard_server.json"),
+        include_str!("../../examples/wireguard_outer_chain.json"),
+        include_str!("../../examples/wireguard_proxied_server.json"),
     ] {
-        validate(example).unwrap();
+        crate::config::create_server_configs(crate::config::load_config_str(example).unwrap())
+            .unwrap();
     }
 }
 
@@ -923,7 +965,7 @@ fn wireguard_rejects_duplicate_peers_and_cross_peer_route_overlaps() {
     let mut server = configs.wireguard_endpoints[SERVER].clone();
     server.peers.push(server.peers[0].clone());
     assert!(server.validate().is_err());
-    server.peers[1].public_key = serde_yaml::from_str(&public(44)).unwrap();
+    server.peers[1].public_key = serde_json::from_value(serde_json::json!(public(44))).unwrap();
     assert!(server.validate().is_err());
     server.peers[1].allowed_ips = vec!["10.77.0.0/24".into()];
     assert!(server.validate().is_err());
@@ -934,15 +976,15 @@ fn wireguard_rejects_duplicate_peers_and_cross_peer_route_overlaps() {
 #[test]
 fn wireguard_outer_chain_validation_and_roundtrip() {
     use serde_json::json;
-    let base: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
+    let base: serde_json::Value = serde_json::from_str(&pair_config(51820)).unwrap();
     let direct = json!({"protocol": {"type": "direct"}});
-    let check = |value: &serde_json::Value| validate(&serde_yaml::to_string(value).unwrap());
+    let check = |value: &serde_json::Value| validate(&serde_json::to_string(value).unwrap());
     let mut valid = base.clone();
     valid[1]["client_chains"][0]["protocol"]["peer_client_chain"] = json!([direct]);
     check(&valid).unwrap();
     let raw: Vec<crate::config::Config> =
-        serde_yaml::from_str(&serde_yaml::to_string(&valid).unwrap()).unwrap();
-    validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+        serde_json::from_str(&serde_json::to_string(&valid).unwrap()).unwrap();
+    validate(&serde_json::to_string(&raw).unwrap()).unwrap();
     for (field, value) in [
         ("listen", json!("0.0.0.0:0")),
         ("peer_client_chain", json!([])),
@@ -1033,43 +1075,68 @@ fn wireguard_outer_chain_validation_and_roundtrip() {
 
 #[tokio::test]
 async fn wireguard_outer_chain_requires_udp_before_starting() {
+    use serde_json::json;
+
     let resources = crate::resources::test_support::new_scope(Default::default());
     for protocol in [
-        "{type: socks}",
-        "{type: trojan, password: test}",
-        "{type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0, udp_enabled: false}",
+        json!({"type": "socks"}),
+        json!({"type": "trojan", "password": "test"}),
+        json!({
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": false
+        }),
     ] {
-        let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
-        raw[1]["client_chains"][0]["protocol"]["peer_client_chain"] = serde_yaml::from_str(
-            &format!("[{{address: 'unresolvable.invalid:9', protocol: {protocol}}}]"),
-        )
-        .unwrap();
-        let error = validate(&serde_yaml::to_string(&raw).unwrap())
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("does not support UDP"));
+        let mut raw: serde_json::Value = serde_json::from_str(&pair_config(51820)).unwrap();
+        raw[1]["client_chains"][0]["protocol"]["peer_client_chain"] =
+            json!([{"address": "unresolvable.invalid:9", "protocol": protocol}]);
+        let error = validate_native(&raw).err().unwrap();
+        assert!(
+            error.to_string().contains("does not support UDP"),
+            "{error}"
+        );
+
         let mut configs = validate(&pair_config(51820)).unwrap();
         configs.wireguard_endpoints[CLIENT].peer_client_chain = Some(
-            crate::config::test_support::from_yaml(&format!(
-                "[{{address: '127.0.0.1:9', protocol: {protocol}}}]"
-            ))
+            crate::config::test_support::from_json(json!([
+                {"address": "127.0.0.1:9", "protocol": protocol}
+            ]))
             .unwrap(),
         );
         let error = Prepared::new(&mut configs, &resources).await.err().unwrap();
-        assert!(error.to_string().contains("does not support UDP"));
+        assert!(
+            error.to_string().contains("does not support UDP"),
+            "{error}"
+        );
     }
     let mut configs = validate(&pair_config(51820)).unwrap();
     configs.wireguard_endpoints[CLIENT].peer_client_chain = Some(
-        crate::config::test_support::from_yaml(
-            r#"
-      - address: '127.0.0.1:9'
-        protocol: {type: socks}
-      - pool:
-          - address: '127.0.0.1:10'
-            protocol: {type: socks}
-          - address: '127.0.0.1:11'
-            protocol: {type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0}
-    "#,
+        crate::config::test_support::from_json_str(
+            r#"[
+  {
+    "address": "127.0.0.1:9",
+    "protocol": {
+      "type": "socks"
+    }
+  },
+  {
+    "pool": [
+      {
+        "address": "127.0.0.1:10",
+        "protocol": {
+          "type": "socks"
+        }
+      },
+      {
+        "address": "127.0.0.1:11",
+        "protocol": {
+          "type": "vless",
+          "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+        }
+      }
+    ]
+  }
+]"#,
         )
         .unwrap(),
     );
@@ -1093,15 +1160,15 @@ async fn wireguard_nested_outer_chain_and_reload() {
         let carrier_port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let inner_port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut carrier: Vec<Value> =
-            serde_yaml::from_str(&pair_config(carrier_port.local_addr().unwrap().port())).unwrap();
+            serde_json::from_str(&pair_config(carrier_port.local_addr().unwrap().port())).unwrap();
         carrier[1]["client_group"] = json!("carrier-client");
         carrier[2]["rules"][0]["client_chain"] = json!("carrier-client");
         let mut inner: Vec<Value> =
-            serde_yaml::from_str(&pair_config(inner_port.local_addr().unwrap().port())).unwrap();
+            serde_json::from_str(&pair_config(inner_port.local_addr().unwrap().port())).unwrap();
         inner[1]["client_chains"][0]["protocol"]["mtu"] = json!(1280);
         inner[1]["client_chains"][0]["protocol"]["peer_client_chain"] = json!("carrier-client");
         inner.extend(carrier);
-        let mut configs = validate(&serde_yaml::to_string(&inner).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&inner).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let find = |port| {
             prepared
@@ -1145,8 +1212,8 @@ async fn wireguard_detoured_endpoint_keeps_encrypted_peers_separate() {
         other_server.id = "other-server".into();
         other_server.private_key = crate::config::wireguard::WireguardKey([44; 32]);
         other_server.listen = Some(second.local_addr().unwrap());
-        other_server.inbound.as_mut().unwrap().rules = crate::config::test_support::from_yaml(
-            "[{masks: '198.18.0.2/32', action: allow, override_address: '127.0.0.1:0'}]",
+        other_server.inbound.as_mut().unwrap().rules = crate::config::test_support::from_json_str(
+            r#"[{"masks":"198.18.0.2/32","action":"allow","override_address":"127.0.0.1:0"}]"#,
         )
         .unwrap();
         for selection in other_server.inbound.as_mut().unwrap().rules.iter_mut() {
@@ -1158,7 +1225,7 @@ async fn wireguard_detoured_endpoint_keeps_encrypted_peers_separate() {
         client.peer_client_chain = Some(crate::config::ResolvedClientChain::default());
         client.peers[0].allowed_ips = vec!["127.0.0.1/32".into()];
         let mut other_peer = client.peers[0].clone();
-        other_peer.public_key = serde_yaml::from_str(&public(44)).unwrap();
+        other_peer.public_key = serde_json::from_value(serde_json::json!(public(44))).unwrap();
         other_peer.endpoint = Some(format!("127.0.0.1:{}", second.local_addr().unwrap().port()));
         other_peer.allowed_ips = vec!["198.18.0.2/32".into()];
         client.peers.push(other_peer);
@@ -1192,7 +1259,7 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
     std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
-    let mut config: serde_json::Value = serde_yaml::from_str(&pair_config(10001)).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&pair_config(10001)).unwrap();
     let chain = serde_json::json!([{
         "address":"127.0.0.1:443", "protocol": {"type":"tls", "cert":cert_path, "key":key_path, "protocol":{"type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"}}
     }]);
@@ -1202,11 +1269,11 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
         } else {
             config[0]["rules"][0]["client_chain"] = chain.clone();
         }
-        let configs = serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+        let configs = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         let (configs, count) = crate::config::convert_cert_paths(configs).await.unwrap();
         assert_eq!(count, 2);
         crate::config::create_server_configs(configs).unwrap();
-        config = serde_yaml::from_str(&pair_config(10001)).unwrap();
+        config = serde_json::from_str(&pair_config(10001)).unwrap();
     }
     let mut carrier = config[1]["client_chains"][0].clone();
     carrier["address"] = json!("127.0.0.1:10002");
@@ -1229,7 +1296,7 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
         json!([tun]),
     ] {
         let raw: Vec<crate::config::Config> =
-            serde_yaml::from_str(&serde_yaml::to_string(&roots).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&roots).unwrap()).unwrap();
         let (raw, count) = crate::config::convert_cert_paths(raw).await.unwrap();
         assert_eq!(count, 2);
         assert_eq!(
@@ -1240,8 +1307,8 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
             2
         );
     }
-    let raw: Vec<crate::config::Config> = serde_yaml::from_str(
-        &serde_yaml::to_string(&json!([
+    let raw: Vec<crate::config::Config> = serde_json::from_str(
+        &serde_json::to_string(&json!([
             {"rule_group": "tunnel", "rules": [rule]},
             {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "rules": "tunnel"},
         ]))
@@ -1264,7 +1331,7 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
     server["protocol"]["peers"][0]["endpoint"] = json!("127.0.0.1:10003");
     server["protocol"]["peers"][0]["persistent_keepalive"] = json!(1);
     server["protocol"]["peer_client_chain"] = json!([carrier]);
-    let raw = serde_yaml::from_str(&serde_yaml::to_string(&json!([server])).unwrap()).unwrap();
+    let raw = serde_json::from_str(&serde_json::to_string(&json!([server])).unwrap()).unwrap();
     let (raw, count) = crate::config::convert_cert_paths(raw).await.unwrap();
     assert_eq!(count, 2);
     assert_eq!(
@@ -1457,7 +1524,7 @@ async fn wireguard_multiple_peers_share_a_bind_without_cross_delivering_replies(
         let port = reservation.local_addr().unwrap().port();
         let mut configs = validate(&pair_config(port)).unwrap();
         let mut peer = configs.wireguard_endpoints[SERVER].peers[0].clone();
-        peer.public_key = serde_yaml::from_str(&public(44)).unwrap();
+        peer.public_key = serde_json::from_value(serde_json::json!(public(44))).unwrap();
         peer.allowed_ips = vec!["10.77.0.3/32".into(), "fd77::3/128".into()];
         configs.wireguard_endpoints[SERVER].peers.push(peer);
         let mut client = configs.wireguard_endpoints[CLIENT].clone();
@@ -1495,10 +1562,10 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let reservation = std::net::UdpSocket::bind("[::]:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
-        let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(port)).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&pair_config(port)).unwrap();
         raw[0]["address"] = serde_json::json!(format!("[::]:{port}"));
         raw[1]["client_chains"][0]["address"] = serde_json::json!(format!("[::1]:{port}"));
-        let mut configs = validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&raw).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         drop(reservation);
         let mut dns = DnsRegistry::new(&resources);
@@ -1639,7 +1706,7 @@ async fn wireguard_unused_dns_groups_do_not_contact_peers() {
             {"dns_group": "tunnel", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": "wg"}]},
             {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}},
         ]);
-        let mut configs = validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&raw).unwrap()).unwrap();
         assert!(configs.wireguard_endpoints.is_empty());
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups, &resources).await.unwrap();
@@ -1654,7 +1721,7 @@ async fn wireguard_unused_dns_groups_do_not_contact_peers() {
         running.stop().await;
 
         raw[2]["dns"] = json!({"servers": "tunnel"});
-        let mut configs = validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&raw).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups, &resources).await.unwrap();
         prepared.start(&mut dns, &mut running).await.unwrap();
@@ -1680,7 +1747,7 @@ async fn wireguard_dns_registry_prepares_inactive_generation_handles() {
         let port = reservation.local_addr().unwrap().port();
         let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let dns_port = listener.local_addr().unwrap().port();
-        let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(port)).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&pair_config(port)).unwrap();
         raw[2]["dns"] = json!({"servers": "tunnel"});
         raw.as_array_mut().unwrap().push(json!({
             "dns_group": "tunnel",
@@ -1690,7 +1757,7 @@ async fn wireguard_dns_registry_prepares_inactive_generation_handles() {
                 "client_chain": "client",
             }],
         }));
-        let mut configs = validate(&serde_yaml::to_string(&raw).unwrap()).unwrap();
+        let mut configs = validate(&serde_json::to_string(&raw).unwrap()).unwrap();
         let prepared = Prepared::new(&mut configs, &resources).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups.clone(), &resources)
             .await

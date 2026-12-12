@@ -3,23 +3,32 @@ title: "WebSocket"
 description: blazecore websocket configuration.
 ---
 
-**Complete example:** [wss_vmess.yaml](/examples/wss_vmess/). Adapt addresses and secrets before deployment.
+**Complete example:** [wss_vmess.json](/examples/wss_vmess/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
-```yaml
-protocol:
-  type: websocket              # Aliases: ws
-  targets:
-    - matching_path: string?   # Optional path filter (e.g., "/ws")
-      matching_headers:        # Optional header filters
-        X-Custom-Header: "value"
-      max_early_data: 0        # 0: automatic standard-header reception, up to 2048 bytes
-      early_data_header_name: string? # With positive max: empty/omitted selects path suffix
-      protocol: ServerProxyConfig
-      ping_type: ping-frame    # disabled | ping-frame | empty-frame
-      override_rules: [RuleConfig]
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "targets": [
+      {
+        "matching_path": "string?",
+        "matching_headers": {
+          "X-Custom-Header": "value"
+        },
+        "max_early_data": 0,
+        "early_data_header_name": "string?",
+        "protocol": "ServerProxyConfig",
+        "ping_type": "ping-frame",
+        "override_rules": [
+          "RuleConfig"
+        ]
+      }
+    ]
+  }
+}
 ```
 
 WebSocket early data carries an initial byte prefix in the HTTP Upgrade request,
@@ -81,31 +90,40 @@ intermediaries and their logs; use TLS when confidentiality is required.
 
 
 ## Client
-```yaml
-protocol:
-  type: websocket
-  matching_path: string?
-  matching_headers:
-    header_name: string
-  max_early_data: 0            # Decoded-byte limit; 0 keeps eager upgrades
-  early_data_header_name: string? # Empty/omitted: path suffix
-  ping_type: ping-frame        # disabled | ping-frame | empty-frame
-  protocol: ClientProxyConfig
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "matching_path": "string?",
+    "matching_headers": {
+      "header_name": "string"
+    },
+    "max_early_data": 0,
+    "early_data_header_name": "string?",
+    "ping_type": "ping-frame",
+    "protocol": "ClientProxyConfig"
+  }
+}
 ```
 
 Example for Xray or sing-box protocol-header mode:
 
-```yaml
-protocol:
-  type: websocket
-  matching_path: /ws
-  matching_headers:
-    Host: proxy.example.com
-  max_early_data: 2048
-  early_data_header_name: Sec-WebSocket-Protocol
-  protocol:
-    type: vless
-    user_id: "11111111-1111-4111-8111-111111111111"
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "matching_path": "/ws",
+    "matching_headers": {
+      "Host": "proxy.example.com"
+    },
+    "max_early_data": 2048,
+    "early_data_header_name": "Sec-WebSocket-Protocol",
+    "protocol": {
+      "type": "vless",
+      "user_id": "11111111-1111-4111-8111-111111111111"
+    }
+  }
+}
 ```
 
 Early-enabled clients require an explicit `matching_headers.Host` identifying

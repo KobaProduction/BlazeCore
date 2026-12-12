@@ -4,45 +4,64 @@ use std::path::PathBuf;
 
 #[test]
 fn sniff_config_defaults_and_round_trips() {
-    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(base: &str) {
-        let config: T = serde_yaml::from_str(base).unwrap();
-        let value = serde_yaml::to_value(config).unwrap();
-        assert!(value.get("sniff").is_none());
+    use serde_json::{Value, from_value, json, to_value};
+
+    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(base: Value) {
+        let config: T = from_value(base.clone()).unwrap();
+        assert!(to_value(config).unwrap().get("sniff").is_none());
         for enabled in [false, true] {
-            let yaml = format!("{base}\nsniff: {enabled}\n");
-            let config: T = serde_yaml::from_str(&yaml).unwrap();
-            let value = serde_yaml::to_value(config).unwrap();
+            let mut input = base.clone();
+            input["sniff"] = json!(enabled);
+            let config: T = from_value(input).unwrap();
+            let value = to_value(config).unwrap();
             assert_eq!(
-                value.get("sniff").and_then(|v| v.as_bool()),
+                value.get("sniff").and_then(Value::as_bool),
                 enabled.then_some(true)
             );
-            let round_trip: T = serde_yaml::from_value(value).unwrap();
+            let round_trip: T = from_value(value).unwrap();
             assert_eq!(
-                serde_yaml::to_value(round_trip)
+                to_value(round_trip)
                     .unwrap()
                     .get("sniff")
-                    .and_then(|v| v.as_bool()),
+                    .and_then(Value::as_bool),
                 enabled.then_some(true)
             );
         }
-        for value in ["null", "1", "{}", "[tls]", "'true'"] {
-            assert!(serde_yaml::from_str::<T>(&format!("{base}\nsniff: {value}\n")).is_err());
+        for value in [
+            Value::Null,
+            json!(1),
+            json!({}),
+            json!(["tls"]),
+            json!("true"),
+        ] {
+            let mut input = base.clone();
+            input["sniff"] = value;
+            assert!(from_value::<T>(input).is_err());
         }
-        assert!(serde_yaml::from_str::<T>(&format!("{base}\nsnif: true\n")).is_err());
+        let mut input = base;
+        input["snif"] = json!(true);
+        assert!(from_value::<T>(input).is_err());
     }
-    check::<ServerConfig>("address: '127.0.0.1:1080'\nprotocol: {type: socks}");
-    check::<super::super::tun::TunConfig>("mtu: 1500");
-    check::<ServerConfig>(
-        "address: '127.0.0.1:51820'\nprotocol: {type: wireguard, private_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', addresses: [], peers: []}\nrules: []",
-    );
-    crate::config::create_server_configs(
-        serde_yaml::from_str(include_str!("../../../../examples/sni_sniffing.yaml")).unwrap(),
-    )
-    .unwrap();
-    crate::config::create_server_configs(
-        serde_yaml::from_str(include_str!("../../../../examples/http_host_sniffing.yaml")).unwrap(),
-    )
-    .unwrap();
+
+    check::<ServerConfig>(json!({"address": "127.0.0.1:1080", "protocol": {"type": "socks"}}));
+    check::<super::super::tun::TunConfig>(json!({"mtu": 1500}));
+    check::<ServerConfig>(json!({
+        "address": "127.0.0.1:51820",
+        "protocol": {
+            "type": "wireguard",
+            "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "addresses": [],
+            "peers": []
+        },
+        "rules": []
+    }));
+    for example in [
+        include_str!("../../../../examples/sni_sniffing.json"),
+        include_str!("../../../../examples/http_host_sniffing.json"),
+    ] {
+        crate::config::create_server_configs(crate::config::load_config_str(example).unwrap())
+            .unwrap();
+    }
 }
 
 fn create_test_server_config_http() -> ServerConfig {
@@ -351,10 +370,10 @@ fn create_test_server_config_tuic() -> ServerConfig {
 #[test]
 fn test_server_config_http() {
     let original = create_test_server_config_http();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    println!("HTTP config YAML:\n{yaml_str}");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
+    println!("HTTP config JSON:\n{json_str}");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Http { .. }
@@ -364,9 +383,9 @@ fn test_server_config_http() {
 #[test]
 fn test_server_config_socks() {
     let original = create_test_server_config_socks();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Socks { .. }
@@ -376,10 +395,10 @@ fn test_server_config_socks() {
 #[test]
 fn test_server_config_shadowsocks() {
     let original = create_test_server_config_shadowsocks();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    println!("Shadowsocks YAML: {yaml_str}");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
+    println!("Shadowsocks JSON: {json_str}");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Shadowsocks { .. }
@@ -389,9 +408,9 @@ fn test_server_config_shadowsocks() {
 #[test]
 fn test_server_config_vless() {
     let original = create_test_server_config_vless();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Vless { .. }
@@ -401,9 +420,9 @@ fn test_server_config_vless() {
 #[test]
 fn test_server_config_trojan() {
     let original = create_test_server_config_trojan();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Trojan { .. }
@@ -413,9 +432,9 @@ fn test_server_config_trojan() {
 #[test]
 fn test_server_config_tls() {
     let original = create_test_server_config_tls();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Tls { .. }
@@ -425,9 +444,9 @@ fn test_server_config_tls() {
 #[test]
 fn test_server_config_vmess() {
     let original = create_test_server_config_vmess();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Vmess { .. }
@@ -437,9 +456,9 @@ fn test_server_config_vmess() {
 #[test]
 fn test_server_config_websocket() {
     let original = create_test_server_config_websocket();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Websocket { .. }
@@ -449,9 +468,9 @@ fn test_server_config_websocket() {
 #[test]
 fn test_server_config_port_forward() {
     let original = create_test_server_config_port_forward();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::PortForward { .. }
@@ -461,9 +480,9 @@ fn test_server_config_port_forward() {
 #[test]
 fn test_server_config_hysteria2() {
     let original = create_test_server_config_hysteria2();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::Hysteria2 { .. }
@@ -473,9 +492,9 @@ fn test_server_config_hysteria2() {
 #[test]
 fn test_server_config_tuic() {
     let original = create_test_server_config_tuic();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
     let deserialized: ServerConfig =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+        serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.protocol,
         ServerProxyConfig::TuicV5 { .. }
@@ -484,18 +503,21 @@ fn test_server_config_tuic() {
 
 #[test]
 fn test_rejects_invalid_upstream_field() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: http
-upstream:
-  address: "127.0.0.1:443"
-  protocol:
-    type: vless
-    user_id: "test-uuid"
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "upstream": {
+    "address": "127.0.0.1:443",
+    "protocol": {
+      "type": "vless",
+      "user_id": "test-uuid"
+    }
+  }
+}"#;
 
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
         result.is_err(),
         "Should reject config with invalid 'upstream' field"
@@ -509,13 +531,14 @@ upstream:
 
 #[test]
 fn test_rejects_typo_in_field_name() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocl:
-  type: http
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocl": {
+    "type": "http"
+  }
+}"#;
 
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_err(), "Should reject config with typo 'protocl'");
     let err = result.unwrap_err().to_string();
     assert!(
@@ -526,16 +549,20 @@ protocl:
 
 #[test]
 fn test_accepts_valid_server_config() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: http
-rules:
-  - mask: 0.0.0.0/0
-    action: allow
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "rules": [
+    {
+      "mask": "0.0.0.0/0",
+      "action": "allow"
+    }
+  ]
+}"#;
 
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
         result.is_ok(),
         "Should accept valid server config: {:?}",
@@ -545,38 +572,37 @@ rules:
 
 #[test]
 fn test_scalar_bind_address_remains_scalar() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: http
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  }
+}"#;
 
-    let config: ServerConfig = serde_yaml::from_str(yaml).unwrap();
+    let config: ServerConfig = serde_json::from_str(json).unwrap();
     assert!(matches!(
         &config.bind_location,
         BindLocation::Address(OneOrSome::One(_))
     ));
 
-    let value = serde_yaml::to_value(&config).unwrap();
-    let address = value
-        .as_mapping()
-        .unwrap()
-        .get(serde_yaml::Value::String("address".to_string()))
-        .unwrap();
+    let value = serde_json::to_value(&config).unwrap();
+    let address = value.as_object().unwrap().get("address").unwrap();
     assert_eq!(address.as_str(), Some("127.0.0.1:8080"));
 }
 
 #[test]
 fn test_accepts_multiple_bind_addresses() {
-    let yaml = r#"
-address:
-  - "127.0.0.1:22223"
-  - "172.17.0.1:22223-22225"
-protocol:
-  type: http
-"#;
+    let json = r#"{
+  "address": [
+    "127.0.0.1:22223",
+    "172.17.0.1:22223-22225"
+  ],
+  "protocol": {
+    "type": "http"
+  }
+}"#;
 
-    let config: ServerConfig = serde_yaml::from_str(yaml).unwrap();
+    let config: ServerConfig = serde_json::from_str(json).unwrap();
     let BindLocation::Address(addresses) = &config.bind_location else {
         panic!("expected address bind location");
     };
@@ -595,51 +621,59 @@ protocol:
         ]
     );
 
-    let serialized = serde_yaml::to_string(&config).unwrap();
-    let round_tripped: ServerConfig = serde_yaml::from_str(&serialized).unwrap();
+    let serialized = serde_json::to_string(&config).unwrap();
+    let round_tripped: ServerConfig = serde_json::from_str(&serialized).unwrap();
     assert_eq!(round_tripped.bind_location, config.bind_location);
 }
 
 #[test]
 fn test_address_precedes_addresses_alias() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-addresses:
-  - "172.17.0.1:8080"
-protocol:
-  type: http
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "addresses": [
+    "172.17.0.1:8080"
+  ],
+  "protocol": {
+    "type": "http"
+  }
+}"#;
 
-    let config: ServerConfig = serde_yaml::from_str(yaml).unwrap();
+    let config: ServerConfig = serde_json::from_str(json).unwrap();
     assert_eq!(config.bind_location.to_string(), "127.0.0.1:8080");
 }
 
 #[test]
 fn test_rejects_empty_bind_address_list() {
-    let yaml = r#"
-address: []
-protocol:
-  type: http
-"#;
+    let json = r#"{
+  "address": [],
+  "protocol": {
+    "type": "http"
+  }
+}"#;
 
-    assert!(serde_yaml::from_str::<ServerConfig>(yaml).is_err());
+    assert!(serde_json::from_str::<ServerConfig>(json).is_err());
 }
 
 #[test]
 fn test_accepts_valid_server_config_with_all_fields() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: http
-transport: tcp
-tcp_settings:
-  no_delay: true
-rules:
-  - mask: 0.0.0.0/0
-    action: allow
-"#;
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "transport": "tcp",
+  "tcp_settings": {
+    "no_delay": true
+  },
+  "rules": [
+    {
+      "mask": "0.0.0.0/0",
+      "action": "allow"
+    }
+  ]
+}"#;
 
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
         result.is_ok(),
         "Should accept valid server config with all fields: {:?}",
@@ -649,15 +683,16 @@ rules:
 
 #[test]
 fn test_rejects_unknown_field_in_vmess_server() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: vmess
-  cipher: aes-128-gcm
-  user_id: "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4"
-  typo_field: "should fail"
-"#;
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "vmess",
+    "cipher": "aes-128-gcm",
+    "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+    "typo_field": "should fail"
+  }
+}"#;
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -674,15 +709,16 @@ protocol:
 // The test is kept here but modified to verify that the known fields work correctly.
 #[test]
 fn test_shadowsocks_with_udp_enabled() {
-    let yaml = r#"
-address: "127.0.0.1:8080"
-protocol:
-  type: shadowsocks
-  cipher: aes-256-gcm
-  password: "secret"
-  udp_enabled: false
-"#;
-    let result: Result<ServerConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "shadowsocks",
+    "cipher": "aes-256-gcm",
+    "password": "secret",
+    "udp_enabled": false
+  }
+}"#;
+    let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Valid Shadowsocks config should parse");
     let config = result.unwrap();
     if let ServerProxyConfig::Shadowsocks { udp_enabled, .. } = config.protocol {
@@ -703,15 +739,15 @@ fn test_shadowtls_handshake_serialization() {
         client_fingerprints: NoneOrSome::Unspecified,
     };
 
-    let yaml = serde_yaml::to_string(&local).unwrap();
-    println!("Local handshake (minimal):\n{yaml}");
+    let json = serde_json::to_string(&local).unwrap();
+    println!("Local handshake (minimal):\n{json}");
 
     // Should only contain cert and key
-    assert!(yaml.contains("cert:"));
-    assert!(yaml.contains("key:"));
-    assert!(!yaml.contains("alpn_protocols:"));
-    assert!(!yaml.contains("client_ca_certs:"));
-    assert!(!yaml.contains("client_fingerprints:"));
+    assert!(json.contains(r#""cert":"#));
+    assert!(json.contains(r#""key":"#));
+    assert!(!json.contains(r#""alpn_protocols":"#));
+    assert!(!json.contains(r#""client_ca_certs":"#));
+    assert!(!json.contains(r#""client_fingerprints":"#));
 
     // Test remote handshake
     let remote = ShadowTlsRemoteHandshake {
@@ -721,23 +757,21 @@ fn test_shadowtls_handshake_serialization() {
         ))),
     };
 
-    let yaml = serde_yaml::to_string(&remote).unwrap();
-    println!("Remote handshake (minimal):\n{yaml}");
+    let json = serde_json::to_string(&remote).unwrap();
+    println!("Remote handshake (minimal):\n{json}");
 
     // Should contain address and client_chain
-    assert!(yaml.contains("address:"));
-    assert!(yaml.contains("client_chain:"));
+    assert!(json.contains(r#""address":"#));
+    assert!(json.contains(r#""client_chain":"#));
 }
 
 #[test]
 fn test_rejects_shadowtls_local_handshake_without_key() {
     // Test invalid handshake config with cert but missing key
-    let invalid_missing_key = r#"
-cert: "server.crt"
-"#;
+    let invalid_missing_key = r#"{"cert": "server.crt"}"#;
 
     let result: Result<ShadowTlsServerHandshakeConfig, _> =
-        serde_yaml::from_str(invalid_missing_key);
+        serde_json::from_str(invalid_missing_key);
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();
     println!("Error for missing key: {error_msg}");
@@ -749,12 +783,12 @@ cert: "server.crt"
 #[test]
 fn test_rejects_shadowtls_mixed_handshake_fields() {
     // Test invalid handshake config with mixed fields (cert + address)
-    let invalid_mixed = r#"
-cert: "server.crt"
-address: "example.com:443"
-"#;
+    let invalid_mixed = r#"{
+  "cert": "server.crt",
+  "address": "example.com:443"
+}"#;
 
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(invalid_mixed);
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(invalid_mixed);
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();
     println!("Error for mixed handshake fields: {error_msg}");
@@ -766,12 +800,12 @@ address: "example.com:443"
 #[test]
 fn test_rejects_shadowtls_unknown_handshake_fields() {
     // Test invalid handshake with unknown fields only
-    let invalid_unknown = r#"
-unknown_field: "value"
-another_field: 123
-"#;
+    let invalid_unknown = r#"{
+  "unknown_field": "value",
+  "another_field": 123
+}"#;
 
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(invalid_unknown);
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(invalid_unknown);
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();
     println!("Error for unknown handshake fields: {error_msg}");
@@ -784,12 +818,12 @@ another_field: 123
 #[test]
 fn test_parses_shadowtls_local_and_remote_handshakes() {
     // Test valid local handshake
-    let valid_local = r#"
-cert: "server.crt"
-key: "server.key"
-"#;
+    let valid_local = r#"{
+  "cert": "server.crt",
+  "key": "server.key"
+}"#;
 
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(valid_local);
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(valid_local);
     assert!(result.is_ok());
     assert!(matches!(
         result.unwrap(),
@@ -797,11 +831,9 @@ key: "server.key"
     ));
 
     // Test valid remote handshake
-    let valid_remote = r#"
-address: "example.com:443"
-"#;
+    let valid_remote = r#"{"address": "example.com:443"}"#;
 
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(valid_remote);
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(valid_remote);
     assert!(result.is_ok());
     assert!(matches!(
         result.unwrap(),
@@ -812,12 +844,10 @@ address: "example.com:443"
 #[test]
 fn test_rejects_shadowtls_remote_handshake_without_address_value() {
     // Test invalid remote with missing address value
-    let invalid_remote_syntax = r#"
-address:
-"#;
+    let invalid_remote_syntax = r#"{"address": null}"#;
 
     let result: Result<ShadowTlsServerHandshakeConfig, _> =
-        serde_yaml::from_str(invalid_remote_syntax);
+        serde_json::from_str(invalid_remote_syntax);
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();
     println!("Error for invalid remote syntax: {error_msg}");
@@ -828,12 +858,12 @@ address:
 #[test]
 fn test_rejects_unknown_field_in_shadowtls_local_handshake() {
     // Test ShadowTlsServerHandshakeConfig directly
-    let yaml = r#"
-cert: "server.crt"
-key: "server.key"
-bad_option: "value"
-"#;
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "cert": "server.crt",
+  "key": "server.key",
+  "bad_option": "value"
+}"#;
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -845,11 +875,11 @@ bad_option: "value"
 #[test]
 fn test_rejects_unknown_field_in_shadowtls_remote_handshake() {
     // Test ShadowTlsServerHandshakeConfig directly
-    let yaml = r#"
-address: "example.com:443"
-misspelled: true
-"#;
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "example.com:443",
+  "misspelled": true
+}"#;
+    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -861,10 +891,8 @@ misspelled: true
 #[test]
 fn test_shadowtls_remote_handshake_defaults_to_direct() {
     // When no client_chain or client_proxies is specified, should default to direct
-    let yaml = r#"
-address: "example.com:443"
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"address": "example.com:443"}"#;
+    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Should parse: {:?}", result.err());
     let handshake = result.unwrap();
     assert_eq!(handshake.client_chain.len(), 1);
@@ -881,14 +909,18 @@ address: "example.com:443"
 
 #[test]
 fn test_shadowtls_remote_handshake_with_client_chain() {
-    let yaml = r#"
-address: "example.com:443"
-client_chain:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "example.com:443",
+  "client_chain": [
+    {
+      "address": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ]
+}"#;
+    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Should parse: {:?}", result.err());
     let handshake = result.unwrap();
     assert_eq!(handshake.client_chain.len(), 1);
@@ -897,14 +929,18 @@ client_chain:
 #[test]
 fn test_shadowtls_remote_handshake_with_deprecated_client_proxies() {
     // Should still work with deprecated client_proxies field
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "example.com:443",
+  "client_proxies": [
+    {
+      "address": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ]
+}"#;
+    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Should parse: {:?}", result.err());
     let handshake = result.unwrap();
     assert_eq!(handshake.client_chain.len(), 1);
@@ -912,18 +948,26 @@ client_proxies:
 
 #[test]
 fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy1.example.com:1080"
-    protocol:
-      type: socks
-client_chain:
-  - address: "proxy2.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "example.com:443",
+  "client_proxies": [
+    {
+      "address": "proxy1.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ],
+  "client_chain": [
+    {
+      "address": "proxy2.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ]
+}"#;
+    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -934,16 +978,20 @@ client_chain:
 
 #[test]
 fn test_shadowtls_remote_handshake_serialization_roundtrip() {
-    let yaml = r#"
-address: "example.com:443"
-client_chain:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let original: ShadowTlsRemoteHandshake = serde_yaml::from_str(yaml).unwrap();
-    let serialized = serde_yaml::to_string(&original).unwrap();
+    let json = r#"{
+  "address": "example.com:443",
+  "client_chain": [
+    {
+      "address": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ]
+}"#;
+    let original: ShadowTlsRemoteHandshake = serde_json::from_str(json).unwrap();
+    let serialized = serde_json::to_string(&original).unwrap();
     println!("Serialized:\n{serialized}");
-    let deserialized: ShadowTlsRemoteHandshake = serde_yaml::from_str(&serialized).unwrap();
+    let deserialized: ShadowTlsRemoteHandshake = serde_json::from_str(&serialized).unwrap();
     assert_eq!(deserialized.client_chain.len(), original.client_chain.len());
 }

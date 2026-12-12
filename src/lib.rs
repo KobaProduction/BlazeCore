@@ -23,7 +23,7 @@
 //! blazecore_init("info")
 //!
 //! // Start VPN with packet tunnel fd
-//! let handle = blazecore_start(configYaml, protectCallback)
+//! let handle = blazecore_start(configJson, protectCallback)
 //!
 //! // Stop VPN
 //! blazecore_stop(handle)

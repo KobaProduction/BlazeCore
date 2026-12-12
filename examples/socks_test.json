@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:50000",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "direct"
+    },
+    "socks-2": {
+      "listen": "127.0.0.1:50001",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-2"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "socks-2-egress-1": {
+      "server": "127.0.0.1:50000",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks-2": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-2-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

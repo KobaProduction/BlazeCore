@@ -126,7 +126,11 @@ async fn run() {
                 },
             }]},
         ]);
-        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         let log_path = directory.path().join("blazecore.log");
         let log = std::fs::File::create(&log_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))

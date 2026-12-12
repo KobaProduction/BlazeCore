@@ -470,7 +470,7 @@ async fn anti_dpi_quic_initial_reorder_preserves_trusted_http3_and_flushes_a_lon
     let port = |socket: &UdpSocket| socket.local_addr().unwrap().port();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_reorder_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         vec![
             json!({"conditions": udp_ports(&[port(&plain)]), "client_chain": "direct"}),
             json!({"conditions": udp_ports(&[port(&fixed)]), "anti_dpi": "reorder"}),
@@ -572,7 +572,7 @@ async fn anti_dpi_quic_initial_reorder_preserves_server_issued_new_token_and_tru
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_reorder_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         vec![json!({
             "conditions": udp_ports(&[relay.local_addr().unwrap().port()]),
             "client_chain": "reorder-direct"
@@ -617,7 +617,7 @@ async fn anti_dpi_quic_initial_reorder_reverses_real_retry_flight_and_preserves_
     let profiled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_reorder_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         vec![
             json!({
                 "conditions": udp_ports(&[plain.local_addr().unwrap().port()]),
@@ -660,7 +660,7 @@ async fn check_extended_reorder(
     let wide_limit = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_reorder_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         vec![
             json!({
                 "conditions": udp_ports(&[default_limit.local_addr().unwrap().port()]),
@@ -730,7 +730,7 @@ async fn anti_dpi_quic_initial_reorder_paces_custom_order_and_projects_shorter_f
     ];
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_reorder_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         vec![json!({
             "conditions": udp_ports(&target_ports),
             "anti_dpi": "reorder-wide",

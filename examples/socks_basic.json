@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "direct"
+    },
+    "socks-2": {
+      "listen": "0.0.0.0:1081",
+      "protocol": {
+        "type": "socks",
+        "username": "myuser",
+        "password": "mypassword"
+      },
+      "routing": "direct"
+    },
+    "socks-3": {
+      "listen": "0.0.0.0:1082",
+      "protocol": {
+        "type": "socks",
+        "udp_enabled": true
+      },
+      "routing": "direct"
+    },
+    "socks-4": {
+      "listen": "0.0.0.0:1083",
+      "protocol": {
+        "type": "socks",
+        "udp_enabled": false
+      },
+      "routing": "direct"
+    },
+    "socks-5": {
+      "listen": "0.0.0.0:1084",
+      "protocol": {
+        "type": "socks",
+        "username": "admin",
+        "password": "secure123"
+      },
+      "routing": "socks-5"
+    },
+    "socks-6": {
+      "listen": "127.0.0.1:1085",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-6"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "socks-5-egress-2": {
+      "server": "upstream.proxy.com:8080",
+      "protocol": {
+        "type": "http"
+      }
+    },
+    "socks-6-egress-1": {
+      "server": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks-5": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-5-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "socks-6": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-6-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

@@ -361,7 +361,19 @@ mod tests {
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
         let resources = crate::resources::test_support::new_scope(Default::default());
-        let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: blazecore-missing-interface\nprotocol: {type: socks}\n").unwrap();
+        let config: ResolvedClientConfig = crate::config::test_support::from_json_str(
+            r#"
+{
+  "address": "127.0.0.1:443",
+  "transport": "quic",
+  "bind_interface": "blazecore-missing-interface",
+  "protocol": {
+    "type": "socks"
+  }
+}
+"#,
+        )
+        .unwrap();
         let result = try_build_client_proxy_chain(
             OneOrSome::One(ResolvedClientHop::Single(config)),
             mock_resolver(),
@@ -445,41 +457,46 @@ mod tests {
     fn udp_capability_matches_wrappers_pools_and_runtime_handlers() {
         let resources = crate::resources::test_support::new_scope(Default::default());
         for (protocol, expected) in [
-            ("{type: direct}", true),
-            ("{type: socks}", false),
+            (r#"{"type":"direct"}"#, true),
+            (r#"{"type":"socks"}"#, false),
             (
-                "{type: xhttp, mode: stream-one, protocol: {type: socks}}",
+                r#"{"type":"xhttp","mode":"stream-one","protocol":{"type":"socks"}}"#,
                 false,
             ),
             (
-                "{type: xhttp, mode: stream-one, protocol: {type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0}}",
+                r#"{"type":"xhttp","mode":"stream-one","protocol":{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"}}"#,
                 true,
             ),
-            ("{type: trojan, password: test}", false),
-            ("{type: trojan, password: test, h2mux: {}}", true),
-            ("{type: anytls, password: test}", true),
-            ("{type: anytls, password: test, udp_enabled: false}", false),
+            (r#"{"type":"trojan","password":"test"}"#, false),
+            (r#"{"type":"trojan","password":"test","h2mux":{}}"#, true),
+            (r#"{"type":"anytls","password":"test"}"#, true),
             (
-                "{type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0, udp_enabled: false, h2mux: {}}",
+                r#"{"type":"anytls","password":"test","udp_enabled":false}"#,
+                false,
+            ),
+            (
+                r#"{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0","udp_enabled":false,"h2mux":{}}"#,
                 true,
             ),
             (
-                "{type: tls, vision: true, protocol: {type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0, udp_enabled: false, h2mux: {}}}",
+                r#"{"type":"tls","vision":true,"protocol":{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0","udp_enabled":false,"h2mux":{}}}"#,
                 false,
             ),
             (
-                "{type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0, udp_enabled: false}",
+                r#"{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0","udp_enabled":false}"#,
                 false,
             ),
             (
-                "{type: websocket, protocol: {type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0}}",
+                r#"{"type":"websocket","protocol":{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"}}"#,
                 true,
             ),
         ] {
-            let config: ResolvedClientConfig = crate::config::test_support::from_yaml(&format!(
-                "{{address: 'unresolvable.invalid:443', protocol: {protocol}}}"
-            ))
-            .unwrap();
+            let config: ResolvedClientConfig =
+                crate::config::test_support::from_json(serde_json::json!({
+                    "address":"unresolvable.invalid:443",
+                    "protocol":serde_json::from_str::<serde_json::Value>(protocol).unwrap()
+                }))
+                .unwrap();
             let chain = ResolvedClientChain {
                 hops: OneOrSome::One(ResolvedClientHop::Single(config.clone())),
             };
@@ -541,13 +558,15 @@ mod tests {
     fn quic_allowlists_fail_before_ignored_transport_construction() {
         let resources = crate::resources::test_support::new_scope(Default::default());
         for groups in [None, Some("X25519MLKEM768"), Some("X25519")] {
-            let field = groups
-                .map(|g| format!("key_exchange_groups: [{g}]"))
-                .unwrap_or_default();
-            let direct: ResolvedClientConfig = crate::config::test_support::from_yaml(&format!(
-                "protocol: {{type: direct}}\ntransport: quic\nquic_settings: {{{field}}}\n"
-            ))
-            .unwrap();
+            let quic = groups.map_or_else(
+                || serde_json::json!({}),
+                |group| serde_json::json!({"key_exchange_groups":[group]}),
+            );
+            let direct: ResolvedClientConfig =
+                crate::config::test_support::from_json(serde_json::json!({
+                    "protocol":{"type":"direct"},"transport":"quic","quic_settings":quic
+                }))
+                .unwrap();
             assert_eq!(
                 SocketConnectorImpl::from_config(&direct, None, &resources).is_err(),
                 groups.is_some()
@@ -558,9 +577,12 @@ mod tests {
                 groups.is_some()
             );
 
-            let proxy: ResolvedClientConfig = crate::config::test_support::from_yaml(&format!(
-                "address: '127.0.0.1:443'\nprotocol: {{type: socks}}\ntransport: quic\nquic_settings: {{{field}}}\n"
-            )).unwrap();
+            let proxy: ResolvedClientConfig =
+                crate::config::test_support::from_json(serde_json::json!({
+                    "address":"127.0.0.1:443","protocol":{"type":"socks"},
+                    "transport":"quic","quic_settings":quic
+                }))
+                .unwrap();
             for hop in [
                 ResolvedClientHop::Single(proxy.clone()),
                 pool(vec![socks_config(1080), proxy]),
@@ -628,12 +650,25 @@ mod tests {
     #[test]
     fn flat_chain_preflight_validates_later_hops_before_creating_connectors() {
         let resources = crate::resources::test_support::new_scope(Default::default());
-        let invalid_proxy = crate::config::test_support::from_yaml(
-            "address: '127.0.0.1:443'\nprotocol: {type: vless, user_id: invalid}\n",
+        let invalid_proxy = crate::config::test_support::from_json_str(
+            r#"{"address":"127.0.0.1:443","protocol":{"type":"vless","user_id":"invalid"}}"#,
         )
         .unwrap();
-        let invalid_transport = crate::config::test_support::from_yaml(
-            "address: '127.0.0.1:443'\nprotocol: {type: socks}\ntransport: quic\nquic_settings: {key_exchange_groups: [X25519]}\n",
+        let invalid_transport = crate::config::test_support::from_json_str(
+            r#"
+{
+  "address": "127.0.0.1:443",
+  "protocol": {
+    "type": "socks"
+  },
+  "transport": "quic",
+  "quic_settings": {
+    "key_exchange_groups": [
+      "X25519"
+    ]
+  }
+}
+"#,
         )
         .unwrap();
         let error = try_build_client_proxy_chain(

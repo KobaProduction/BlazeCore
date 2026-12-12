@@ -118,7 +118,7 @@ fn config(
         values.push(serde_json::json!({"address":address, "protocol":protocol,
             "rules":[{"mask":"0.0.0.0/0","action":"allow","override_address":destination,"client_chain":"direct"}]}));
     }
-    serde_json::to_string(&values).unwrap()
+    blazecore_test_support::config::to_string(&values).unwrap()
 }
 
 async fn tcp(entry: SocketAddr) -> io::Result<TcpStream> {

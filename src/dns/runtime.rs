@@ -148,7 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_runtime_can_resolve_a_static_hosts_entry() {
-        let hosts = serde_yaml::from_str("proxy.test: 192.0.2.1").unwrap();
+        let hosts = serde_json::from_str(r#"{"proxy.test":"192.0.2.1"}"#).unwrap();
         let resolver =
             super::super::hosts::HostsResolver::wrap(Arc::new(hosts), protected_runtime());
         let host = NetLocation::new(Address::Hostname("proxy.test".into()), 1080);

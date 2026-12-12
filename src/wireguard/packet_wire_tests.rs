@@ -82,7 +82,7 @@ impl RawPeer {
             amnezia: profile(provider).map(|value| serde_json::from_value(value).unwrap()),
         };
         let peer = PeerSettings {
-            public_key: serde_yaml::from_str(&public(remote)).unwrap(),
+            public_key: serde_json::from_value(serde_json::json!(public(remote))).unwrap(),
             preshared_key: Some(WireguardKey([43; 32])),
             allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
             endpoint,
@@ -265,7 +265,7 @@ impl Fixture {
         }
         config.push(server);
         let mut validated = crate::config::create_server_configs(
-            serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap(),
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap(),
         )
         .unwrap();
         let resources = crate::resources::test_support::new_scope(Default::default());
@@ -877,7 +877,7 @@ mod embedded_endpoint_change {
             private_key: WireguardKey([61; 32]),
             addresses: vec!["10.77.9.2/32".to_owned(), "fd77:9::2/128".to_owned()],
             peers: vec![WireguardPeer {
-                public_key: serde_yaml::from_str(&public(62)).unwrap(),
+                public_key: serde_json::from_value(serde_json::json!(public(62))).unwrap(),
                 pre_shared_key: Some(WireguardKey([43; 32])),
                 endpoint: Some(format!("wg-refresh.test.:{port}")),
                 allowed_ips: vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()],

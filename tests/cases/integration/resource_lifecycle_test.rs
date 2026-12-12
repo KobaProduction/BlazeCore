@@ -16,17 +16,19 @@ fn start_process(
     config: &str,
     reload: bool,
 ) -> io::Result<(ProcessGuard, tempfile::NamedTempFile, u32)> {
-    start_process_with_limits(config, reload, "reload_grace_secs: 6")
+    start_process_with_limits(config, reload, serde_json::json!({"reload_grace_secs":6}))
 }
 
 fn start_process_with_limits(
     config: &str,
     reload: bool,
-    limits: &str,
+    limits: serde_json::Value,
 ) -> io::Result<(ProcessGuard, tempfile::NamedTempFile, u32)> {
-    let mut file = tempfile::NamedTempFile::new()?;
-    writeln!(file, "- global_settings: {{{limits}}}")?;
-    file.write_all(config.as_bytes())?;
+    let records = serde_json::from_str(config).map_err(io::Error::other)?;
+    let mut document = blazecore_test_support::config::document(&records);
+    document["settings"] = limits;
+    let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+    file.write_all(document.to_string().as_bytes())?;
     file.flush()?;
     let binary = std::env::var_os("BLAZECORE_TEST_BLAZECORE_BIN")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_blazecore").into());
@@ -63,11 +65,15 @@ async fn default_admission_exceeds_previous_connection_and_stream_caps() -> io::
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let config = format!(
-        r#"- address: '0.0.0.0:{proxy_port}'
-  protocol:
-    type: forward
-    target: '127.0.0.1:{echo_port}'
-"#
+        r#"[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]"#
     );
     let (_process, _config, _) = start_process(&config, false)?;
     ports.wait_for_all_ports().await?;
@@ -83,19 +89,24 @@ async fn default_admission_exceeds_previous_connection_and_stream_caps() -> io::
 }
 
 #[tokio::test]
-async fn yaml_connection_limit_rejects_new_work_without_closing_existing_work() -> io::Result<()> {
+async fn json_connection_limit_rejects_new_work_without_closing_existing_work() -> io::Result<()> {
     let mut ports = PortHelper::new();
     let (_, proxy_port) = ports.get_localhost_listener_port();
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let config = format!(
-        r#"- address: '0.0.0.0:{proxy_port}'
-  protocol:
-    type: forward
-    target: '127.0.0.1:{echo_port}'
-"#
+        r#"[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]"#
     );
-    let (_process, _config, _) = start_process_with_limits(&config, false, "max_connections: 2")?;
+    let (_process, _config, _) =
+        start_process_with_limits(&config, false, serde_json::json!({"max_connections":2}))?;
     ports.wait_for_all_ports().await?;
     // The readiness probe must relinquish its reservation before both real connections open.
     let mut connections = timeout(Duration::from_secs(3), async {
@@ -155,7 +166,15 @@ async fn tcp_reload_drains_existing_connections_within_grace() -> io::Result<()>
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let config = format!(
-        "- address: '0.0.0.0:{proxy_port}'\n  protocol:\n    type: forward\n    target: '127.0.0.1:{echo_port}'\n"
+        r#"[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]"#
     );
     let (_process, file, _) = start_process(&config, true)?;
     ports.wait_for_all_ports().await?;
@@ -164,14 +183,10 @@ async fn tcp_reload_drains_existing_connections_within_grace() -> io::Result<()>
     let reserved = std::net::TcpListener::bind("127.0.0.1:0")?;
     let replacement_port = reserved.local_addr()?.port();
     drop(reserved);
-    let replacement_config = config.replace(
-        &format!("0.0.0.0:{proxy_port}"),
-        &format!("0.0.0.0:{replacement_port}"),
-    );
-    std::fs::write(
-        file.path(),
-        format!("- global_settings: {{reload_grace_secs: 6}}\n{replacement_config}"),
-    )?;
+    let mut replacement: serde_json::Value = serde_json::from_slice(&std::fs::read(file.path())?)?;
+    replacement["inbounds"]["inbound-0000"]["listen"] =
+        format!("0.0.0.0:{replacement_port}").into();
+    std::fs::write(file.path(), replacement.to_string())?;
     round_trip(&mut existing, b"during reload").await?;
     // Allow the five-second debounce before identifying the new generation by its listener.
     let mut replacement = timeout(Duration::from_secs(10), async {
@@ -219,27 +234,37 @@ async fn hysteria2_control_streams_survive_small_application_caps()
         let (_, quic_port) = ports.get_quic_listener_port();
         let (_, readiness_port) = ports.get_localhost_listener_port();
         let config = format!(
-            r#"- address: '0.0.0.0:{quic_port}'
-  transport: quic
-  quic_settings:
-    cert: '{}'
-    key: '{}'
-    num_endpoints: 1
-    alpn_protocols: [h3]
-  protocol:
-    type: hysteria2
-    password: test-password
-- address: '0.0.0.0:{readiness_port}'
-  protocol:
-    type: socks
-"#,
-            cert.display(),
-            key.display(),
+            r#"[
+  {{
+    "address": "0.0.0.0:{quic_port}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "test-password"
+    }}
+  }},
+  {{
+    "address": "0.0.0.0:{readiness_port}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
+            serde_json::json!(*cert),
+            serde_json::json!(*key),
         );
         let (_process, _config, _) = start_process_with_limits(
             &config,
             false,
-            &format!("max_streams_per_connection: {limit}"),
+            serde_json::json!({"max_streams_per_connection":limit}),
         )?;
         ports.wait_for_all_ports().await?;
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
@@ -291,22 +316,31 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let (cert, key) = generate_test_cert_files()?;
     let config = format!(
-        r#"
-- address: "0.0.0.0:{quic_port}"
-  transport: quic
-  quic_settings:
-    cert: {}
-    key: {}
-    num_endpoints: 2
-    alpn_protocols: [reload-test]
-  protocol:
-    type: forward
-    target: "127.0.0.1:{echo_port}"
-- address: "0.0.0.0:{readiness_port}"
-  protocol:
-    type: forward
-    target: "127.0.0.1:{echo_port}"
-"#,
+        r#"[
+  {{
+    "address": "0.0.0.0:{quic_port}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 2,
+      "alpn_protocols": [
+        "reload-test"
+      ]
+    }},
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }},
+  {{
+    "address": "0.0.0.0:{readiness_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]"#,
         serde_json::to_string::<std::path::Path>(cert.as_ref())?,
         serde_json::to_string::<std::path::Path>(key.as_ref())?
     );
@@ -349,7 +383,7 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
         old.push((endpoint, connection, send, recv));
     }
     let mut changed = std::fs::read_to_string(file.path())?;
-    changed.push_str("\n# trigger QUIC reload\n");
+    changed.push('\n');
     std::fs::write(file.path(), changed)?;
     for (_, connection, _, _) in &old {
         let closed = timeout(Duration::from_secs(10), connection.closed()).await?;
@@ -394,7 +428,15 @@ async fn quiet_udp_association_churn_releases_descriptors_and_bounds_rss() -> io
     let mut ports = PortHelper::new();
     let (_, port) = ports.get_localhost_listener_port();
     let config = format!(
-        "- address: '0.0.0.0:{port}'\n  protocol:\n    type: socks\n    udp_enabled: true\n"
+        r#"[
+  {{
+    "address": "0.0.0.0:{port}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#
     );
     let (_process, _config, pid) = start_process(&config, false)?;
     ports.wait_for_all_ports().await?;

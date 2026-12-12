@@ -241,8 +241,8 @@ mod tests {
                 assert_eq!(key_bytes, keys.last().unwrap());
                 assert_eq!(identity_keys, &keys[..keys.len() - 1]);
                 assert_eq!(serde_json::to_value(&client).unwrap(), input);
-                let yaml = serde_yaml::to_string(&client).unwrap();
-                let from_yaml: ClientProxyConfig = serde_yaml::from_str(&yaml).unwrap();
+                let yaml = serde_json::to_string(&client).unwrap();
+                let from_yaml: ClientProxyConfig = serde_json::from_str(&yaml).unwrap();
                 assert_eq!(serde_json::to_value(from_yaml).unwrap(), input);
                 assert_eq!(
                     serde_json::from_value::<ServerProxyConfig>(input).is_ok(),

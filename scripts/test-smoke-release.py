@@ -45,7 +45,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                     for option in ["-V", "--version", "version"]
                 ])
                 self.assertEqual(run.call_args_list, [
-                    mock.call([*command, "check", "--threads", "1", "examples/socks_basic.yaml"],
+                    mock.call([*command, "check", "--threads", "1", "examples/socks_basic.json"],
                               cwd=SMOKE.ROOT, check=True, timeout=60),
                     mock.call([*command, "generate-reality-keypair"],
                               cwd=SMOKE.ROOT, check=True, timeout=60, stdout=subprocess.DEVNULL),

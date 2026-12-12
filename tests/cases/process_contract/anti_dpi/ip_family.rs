@@ -240,7 +240,7 @@ async fn named_direct_ip_family_selects_tcp_and_udp_and_preserves_a_routing_pin(
         ]))
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((ipv4, ipv6, pinned));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -313,7 +313,7 @@ async fn named_direct_ipv4_fragmentation_opt_in_preserves_udp_round_trip() {
                    {"conditions": {"any_destination": true}, "action": "block"}]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);

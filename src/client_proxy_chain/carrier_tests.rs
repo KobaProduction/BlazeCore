@@ -9,35 +9,41 @@ const TRANSPORT_DATA: &[u8] = b"transport";
 #[test]
 fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    for route in ["outer", "[inner, inner]"] {
-        let yaml = format!(
-            "
-- client_group: inner
-  type: url-test
-  url: http://inner.invalid/
-  client_chains:
-    - chain:
-        - name: http
-          address: 127.0.0.1:8000
-          protocol: {{type: http}}
-    - chain:
-        - name: udp
-          address: 127.0.0.1:8001
-          protocol: {{type: vless, user_id: 550e8400-e29b-41d4-a716-446655440000}}
-- client_group: manual
-  type: selector
-  client_chains: [{{chain: [inner]}}, {{chain: [direct]}}]
-- client_group: outer
-  type: url-test
-  url: http://outer.invalid/
-  client_chains: [{{chain: [manual]}}, {{chain: [direct]}}]
-- address: 127.0.0.1:1080
-  protocol: {{type: socks}}
-  rules: [{{mask: 0.0.0.0/0, action: allow, client_chain: {route}}}]
-"
-        );
-        let mut validated =
-            crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+    for route in ["outer", "inner-twice"] {
+        let config = serde_json::json!({
+            "version": 1,
+            "inbounds": {
+                "socks": {"listen": "127.0.0.1:1080", "protocol": {"type": "socks"}, "routing": "main"}
+            },
+            "routing": {"main": {"default": {"type": "route", "target": route}}},
+            "chains": {"inner-twice": {"chain": ["inner", "inner"]}},
+            "groups": {
+                "inner": {
+                    "type": "url-test",
+                    "url": "http://inner.invalid/",
+                    "client_chains": [
+                        {"chain": [{"name": "http", "address": "127.0.0.1:8000", "protocol": {"type": "http"}}]},
+                        {"chain": [{
+                            "name": "udp",
+                            "address": "127.0.0.1:8001",
+                            "protocol": {"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
+                        }]}
+                    ]
+                },
+                "manual": {
+                    "type": "selector",
+                    "client_chains": [{"chain": ["inner"]}, {"chain": ["direct"]}]
+                },
+                "outer": {
+                    "type": "url-test",
+                    "url": "http://outer.invalid/",
+                    "client_chains": [{"chain": ["manual"]}, {"chain": ["direct"]}]
+                }
+            }
+        });
+        let mut validated = crate::config::load_config_str(&config.to_string())
+            .and_then(crate::config::create_server_configs)
+            .unwrap();
         assert!(validated.control.listeners.is_empty());
         let catalog = validated.catalog.take().unwrap();
         let crate::config::ResolvedConfig::Server(server) = validated.configs.remove(0) else {
@@ -226,28 +232,87 @@ fn unselected_large_pools_keep_constant_time_round_robin() {
 #[test]
 fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    let yaml = "
-- client_group: leaves
-  client_chains:
-    - chain:
-        - name: http
-          address: 127.0.0.1:8000
-          protocol: {type: http}
-    - chain:
-        - name: udp
-          address: 127.0.0.1:8001
-          protocol: {type: vless, user_id: 550e8400-e29b-41d4-a716-446655440000}
-- client_group: weighted
-  client_chains: [{chain: [leaves]}, {chain: [leaves]}, {chain: [direct]}]
-- client_group: choose
-  type: selector
-  client_chains: [{chain: [weighted]}, {chain: [direct]}]
-- address: 127.0.0.1:1080
-  protocol: {type: socks}
-  rules: [{mask: 0.0.0.0/0, action: allow, client_chain: choose}]
-";
+    let yaml = r#"[
+  {
+    "client_group": "leaves",
+    "client_chains": [
+      {
+        "chain": [
+          {
+            "name": "http",
+            "address": "127.0.0.1:8000",
+            "protocol": {
+              "type": "http"
+            }
+          }
+        ]
+      },
+      {
+        "chain": [
+          {
+            "name": "udp",
+            "address": "127.0.0.1:8001",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "client_group": "weighted",
+    "client_chains": [
+      {
+        "chain": [
+          "leaves"
+        ]
+      },
+      {
+        "chain": [
+          "leaves"
+        ]
+      },
+      {
+        "chain": [
+          "direct"
+        ]
+      }
+    ]
+  },
+  {
+    "client_group": "choose",
+    "type": "selector",
+    "client_chains": [
+      {
+        "chain": [
+          "weighted"
+        ]
+      },
+      {
+        "chain": [
+          "direct"
+        ]
+      }
+    ]
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": [
+      {
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": "choose"
+      }
+    ]
+  }
+]"#;
     let mut validated =
-        crate::config::create_server_configs(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_str(yaml).unwrap()).unwrap();
     let catalog = validated.catalog.take().unwrap();
     let crate::config::ResolvedConfig::Server(server) = validated.configs.remove(0) else {
         panic!()
@@ -285,30 +350,58 @@ async fn udp_selection_rejects_ineligible_member_without_falling_back() {
     for listener in [&tcp_only, &udp_capable] {
         listener.set_nonblocking(true).unwrap();
     }
-    let yaml = "
-- client_group: leaves
-  type: selector
-  default: http
-  client_chains:
-    - chain:
-        - name: http
-          address: 127.0.0.1:8000
-          protocol: {type: http}
-    - chain:
-        - name: udp
-          address: 127.0.0.1:8001
-          protocol: {type: vless, user_id: 550e8400-e29b-41d4-a716-446655440000}
-- address: 127.0.0.1:1080
-  protocol: {type: socks}
-  rules: [{mask: 0.0.0.0/0, action: allow, client_chain: leaves}]
-";
-    let mut config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    let yaml = r#"[
+  {
+    "client_group": "leaves",
+    "type": "selector",
+    "default": "http",
+    "client_chains": [
+      {
+        "chain": [
+          {
+            "name": "http",
+            "address": "127.0.0.1:8000",
+            "protocol": {
+              "type": "http"
+            }
+          }
+        ]
+      },
+      {
+        "chain": [
+          {
+            "name": "udp",
+            "address": "127.0.0.1:8001",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": [
+      {
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": "leaves"
+      }
+    ]
+  }
+]"#;
+    let mut config: serde_json::Value = serde_json::from_str(yaml).unwrap();
     for (index, listener) in [&tcp_only, &udp_capable].into_iter().enumerate() {
         config[0]["client_chains"][index]["chain"][0]["address"] =
             format!("127.0.0.1:{}", listener.local_addr().unwrap().port()).into();
     }
     let mut validated =
-        crate::config::create_server_configs(serde_yaml::from_value(config).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_value(config).unwrap()).unwrap();
     let catalog = validated.catalog.take().unwrap();
     let crate::config::ResolvedConfig::Server(server) = validated.configs.remove(0) else {
         panic!()

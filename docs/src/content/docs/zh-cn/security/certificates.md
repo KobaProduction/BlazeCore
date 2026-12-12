@@ -5,25 +5,63 @@ description: "blazecore 证书源配置。"
 
 普通 TLS 目标和 QUIC 监听器可以共享命名证书源。使用`certificate_source`代替`cert`和`key`；将它们组合起来是一个错误。仍然支持现有的内联证书、文件路径和命名 PEM。
 
-```yaml
-- certificate_source: public
-  type: files
-  cert: /etc/blazecore/certs/fullchain.pem
-  key: /etc/blazecore/certs/privkey.pem
-
-- address: "0.0.0.0:443"
-  protocol:
-    type: tls
-    tls_targets:
-      proxy.example.com:
-        certificate_source: public
-        protocol: {type: trojan, password: change-me}
-
-- address: "0.0.0.0:443"
-  transport: quic
-  quic_settings:
-    certificate_source: public
-  protocol: {type: hysteria2, password: change-me}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "proxy.example.com": {
+            "certificate_source": "public",
+            "protocol": {
+              "type": "trojan",
+              "password": "change-me"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "hysteria2": {
+      "listen": "0.0.0.0:443",
+      "transport": "quic",
+      "quic_settings": {
+        "certificate_source": "public"
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "change-me"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "certificates": {
+    "public": {
+      "type": "files",
+      "cert": "/etc/blazecore/certs/fullchain.pem",
+      "key": "/etc/blazecore/certs/privkey.pem"
+    }
+  }
+}
 ```
 
 每个源有一个运行时工作线程，而不是每个监听器。文件源使用与配置文件相同的文件系统观察器机制，在最后一个相关事件之后有 250 毫秒的安静期。它们支持原子重命名和符号链接替换。完整的证书链及其匹配的私钥必须在发布前进行验证。单独的文件写入、丢失的文件、格式​​错误的数据、密钥不匹配和无效的有效期都会使最后一个好的对保留在适当的位置。失败的更新每秒重试； 60 秒的内部协调还可恢复错过的事件或不可用的监视。这两个间隔都不是配置设置。错误率是有限的，并且绝不包括私人材料。过期的源会导致新的握手失败，而不是提供替代证书。现有连接将继续不间断。
@@ -40,18 +78,32 @@ description: "blazecore 证书源配置。"
 
 ACME 使用 `instant-acme` 和显式配置的域。从 CA 的暂存目录开始。 `--dry-run`期间不颁发证书。
 
-```yaml
-- certificate_source: public
-  type: acme
-  domains: [proxy.example.com]
-  directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
-  state_dir: /var/lib/blazecore/acme/public
-  contacts: [mailto:operator@example.com]
-  # Read the CA's terms, then set this to its exact meta.termsOfService URL.
-  terms_of_service: https://example.invalid/replace-with-accepted-ca-terms-url
-  challenge:
-    type: http01
-    listen: ["0.0.0.0:8080"]
+Read the CA's terms, then set this to its exact meta.termsOfService URL.
+
+```json
+{
+  "version": 1,
+  "certificates": {
+    "public": {
+      "type": "acme",
+      "domains": [
+        "proxy.example.com"
+      ],
+      "directory_url": "https://acme-staging-v02.api.letsencrypt.org/directory",
+      "state_dir": "/var/lib/blazecore/acme/public",
+      "contacts": [
+        "mailto:operator@example.com"
+      ],
+      "terms_of_service": "https://example.invalid/replace-with-accepted-ca-terms-url",
+      "challenge": {
+        "type": "http01",
+        "listen": [
+          "0.0.0.0:8080"
+        ]
+      }
+    }
+  }
+}
 ```
 
 如文件源示例中所示，从 TLS 或 QUIC 引用 `public`。域必须是唯一的小写 ASCII DNS 名称（使用 punycode 作为国际化名称）。每个使用 ACME 源的命名 TLS 目标都必须被其域覆盖。没有根据传入的SNI进行发行。
@@ -67,8 +119,12 @@ HTTP-01要求：
 
 对于 TLS-ALPN-01，将 `challenge` 映射替换为：
 
-```yaml
-  challenge: {type: tls_alpn01}
+```json
+{
+  "challenge": {
+    "type": "tls_alpn01"
+  }
+}
 ```
 
 CA 必须到达公共 TCP 端口 443，转发到覆盖每个配置域的现有最外层 blazecore TLS 监听器。这不是 QUIC、ShadowTLS 或 REALITY 验证。中间的TLS终结器必须让握手通过，包括SNI和ALPN。 blazecore 仅为待配置的 SNI 应答唯一提供的协议 `acme-tls/1`。短暂的质询响应使用 RFC 8737 关键 `acmeIdentifier` 扩展，并且永远不会进入代理处理程序或替换普通证书。普通 ALPN、客户端身份验证、回退路由和 QUIC 策略保持不变。

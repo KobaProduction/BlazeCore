@@ -92,7 +92,7 @@ impl Fixture {
             },
         ]);
         let config = compile_for_runtime(
-            load_config_str(&source.to_string()).unwrap(),
+            load_config_str(&blazecore_test_support::config::to_string(&source).unwrap()).unwrap(),
             None,
             true,
             WorkerCount::STANDALONE,

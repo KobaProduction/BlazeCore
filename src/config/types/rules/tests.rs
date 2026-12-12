@@ -34,41 +34,12 @@ fn rule_and_standalone_action_share_legacy_chain_conversion() {
                         let value =
                             json!({"action":action, proxy_field:proxies, chain_field:chains});
                         for standalone in [false, true] {
-                            let result = parse(value.clone(), standalone);
-                            if action == "block" {
-                                assert!(matches!(result.unwrap(), RuleActionConfig::Block));
-                            } else if count > 0 && has_chains {
-                                assert_eq!(
-                                    result.unwrap_err(),
-                                    "cannot specify both 'client_proxies' and 'client_chains'/'client_chain' in the same rule. \
-                                     'client_proxies' is deprecated - please use 'client_chains' instead."
-                                );
-                            } else {
-                                let RuleActionConfig::Allow { client_chains, .. } = result.unwrap()
-                                else {
-                                    panic!()
-                                };
-                                if count == 0 && !has_chains {
-                                    assert!(client_chains.is_unspecified());
-                                    continue;
-                                }
-                                let NoneOrSome::One(chain) = client_chains else {
-                                    panic!("expected one chain")
-                                };
-                                let hops: Vec<_> = chain
-                                    .hops
-                                    .iter()
-                                    .map(|hop| serde_json::to_value(hop).unwrap())
-                                    .collect();
-                                let expected = if count == 0 {
-                                    vec![json!("c"), json!("d")]
-                                } else if count == 1 {
-                                    vec![json!("a")]
-                                } else {
-                                    vec![json!({"pool":["a", "b"]})]
-                                };
-                                assert_eq!(hops, expected);
-                            }
+                            assert_legacy_chain_action(
+                                parse(value.clone(), standalone),
+                                action,
+                                count,
+                                has_chains,
+                            );
                         }
                     }
                 }
@@ -83,6 +54,49 @@ fn rule_and_standalone_action_share_legacy_chain_conversion() {
             }
         }
     }
+}
+
+fn assert_legacy_chain_action(
+    result: Result<RuleActionConfig, String>,
+    action: &str,
+    proxy_count: usize,
+    has_chains: bool,
+) {
+    use serde_json::json;
+
+    if action == "block" {
+        assert!(matches!(result.unwrap(), RuleActionConfig::Block));
+        return;
+    }
+    if proxy_count > 0 && has_chains {
+        assert_eq!(
+            result.unwrap_err(),
+            "cannot specify both 'client_proxies' and 'client_chains'/'client_chain' in the same rule. \
+             'client_proxies' is deprecated - please use 'client_chains' instead."
+        );
+        return;
+    }
+    let RuleActionConfig::Allow { client_chains, .. } = result.unwrap() else {
+        panic!("expected allow rule");
+    };
+    if proxy_count == 0 && !has_chains {
+        assert!(client_chains.is_unspecified());
+        return;
+    }
+    let NoneOrSome::One(chain) = client_chains else {
+        panic!("expected one chain");
+    };
+    let hops: Vec<_> = chain
+        .hops
+        .iter()
+        .map(|hop| serde_json::to_value(hop).unwrap())
+        .collect();
+    let expected = match proxy_count {
+        0 => vec![json!("c"), json!("d")],
+        1 => vec![json!("a")],
+        _ => vec![json!({"pool":["a", "b"]})],
+    };
+    assert_eq!(hops, expected);
 }
 
 fn create_test_rule_config() -> RuleConfig {
@@ -112,20 +126,25 @@ fn create_test_rule_config() -> RuleConfig {
 #[test]
 fn legacy_masks_keep_scalar_and_list_serialization() {
     for masks in [
-        "example.com",
-        "[example.com]",
-        "[example.com, '192.0.2.0/24']",
+        r#""example.com""#,
+        r#"["example.com"]"#,
+        r#"["example.com", "192.0.2.0/24"]"#,
     ] {
-        let rule: RuleConfig = serde_yaml::from_str(&format!("masks: {masks}")).unwrap();
-        let encoded = serde_yaml::to_value(&rule).unwrap();
-        let expected: serde_yaml::Value = serde_yaml::from_str(masks).unwrap();
+        let rule: RuleConfig = serde_json::from_str(&format!("{{\"masks\": {masks}}}")).unwrap();
+        let encoded = serde_json::to_value(&rule).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(masks).unwrap();
         assert_eq!(encoded["masks"], expected);
     }
-    let default = serde_yaml::to_value(RuleConfig::default()).unwrap();
+    let default = serde_json::to_value(RuleConfig::default()).unwrap();
     assert_eq!(default["masks"], "0.0.0.0/0");
-    let error = serde_yaml::from_str::<RuleConfig>("masks: []\naction: invalid")
-        .unwrap_err()
-        .to_string();
+    let error = serde_json::from_str::<RuleConfig>(
+        r#"{
+  "masks": [],
+  "action": "invalid"
+}"#,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("rule expression list cannot be empty"),
         "{error}"
@@ -135,14 +154,14 @@ fn legacy_masks_keep_scalar_and_list_serialization() {
 #[test]
 fn mixed_masks_round_trip_without_reinterpreting_strings() {
     for masks in [
-        "blocked",
-        "[blocked, {domain: [exact.example]}, '192.0.2.0/24']",
-        "{all: [blocked, {not: {destination_port: [80]}}]}",
+        r#""blocked""#,
+        r#"["blocked", {"domain":["exact.example"]}, "192.0.2.0/24"]"#,
+        r#"{"all":["blocked", {"not":{"destination_port":[80]}}]}"#,
     ] {
-        let rule: RuleConfig = serde_yaml::from_str(&format!("masks: {masks}")).unwrap();
+        let rule: RuleConfig = serde_json::from_str(&format!("{{\"masks\": {masks}}}")).unwrap();
         assert!(matches!(rule.action, RuleActionConfig::Allow { .. }));
-        let encoded = serde_yaml::to_string(&rule).unwrap();
-        let mut rule: RuleConfig = serde_yaml::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&rule).unwrap();
+        let mut rule: RuleConfig = serde_json::from_str(&encoded).unwrap();
         rule.compile(&mut crate::rules::Compiler::default())
             .unwrap();
         let predicate = rule.criteria.compiled.unwrap();
@@ -159,10 +178,27 @@ fn mixed_masks_round_trip_without_reinterpreting_strings() {
 
 #[test]
 fn typed_rule_round_trip_and_validation() {
-    let input = "masks: {all: [{domain: [Example.com]}, {destination_port: [443]}]}\nno_resolve: true\naction: block";
-    let rule: RuleConfig = serde_yaml::from_str(input).unwrap();
-    let encoded = serde_yaml::to_string(&rule).unwrap();
-    let mut rule: RuleConfig = serde_yaml::from_str(&encoded).unwrap();
+    let input = r#"{
+  "masks": {
+    "all": [
+      {
+        "domain": [
+          "Example.com"
+        ]
+      },
+      {
+        "destination_port": [
+          443
+        ]
+      }
+    ]
+  },
+  "no_resolve": true,
+  "action": "block"
+}"#;
+    let rule: RuleConfig = serde_json::from_str(input).unwrap();
+    let encoded = serde_json::to_string(&rule).unwrap();
+    let mut rule: RuleConfig = serde_json::from_str(&encoded).unwrap();
     rule.compile(&mut crate::rules::Compiler::default())
         .unwrap();
     assert_eq!(
@@ -173,21 +209,26 @@ fn typed_rule_round_trip_and_validation() {
             .evaluate(Some("example.com"), None, 443),
         crate::rules::Outcome::Match
     );
-    assert!(serde_yaml::to_string(&rule).is_err());
+    assert!(serde_json::to_string(&rule).is_err());
     for input in [
-        "match: {any_destination: true}\nmasks: example.com",
-        "rule_sets: [old]",
-        "masks: {unknown: true}",
-        "masks: {domain: [a], ip_cidr: [\"::/0\"]}",
-        "masks: {path: a.srs, rule_group: other}",
-        "masks: {path: a.srs, fromat: srs}",
-        "masks: {path: a.srs, action: block}",
-        "masks: []",
-        "masks: {all: []}",
-        "masks: {any: []}",
+        r#"{
+  "match": {
+    "any_destination": true
+  },
+  "masks": "example.com"
+}"#,
+        "{\"rule_sets\": [\"old\"]}",
+        "{\"masks\": {\"unknown\": true}}",
+        "{\"masks\": {\"domain\": [\"a\"], \"ip_cidr\": [\"::/0\"]}}",
+        "{\"masks\": {\"path\": \"a.srs\", \"rule_group\": \"other\"}}",
+        "{\"masks\": {\"path\": \"a.srs\", \"fromat\": \"srs\"}}",
+        "{\"masks\": {\"path\": \"a.srs\", \"action\": \"block\"}}",
+        "{\"masks\": []}",
+        "{\"masks\": {\"all\": []}}",
+        "{\"masks\": {\"any\": []}}",
     ] {
         assert!(
-            serde_yaml::from_str::<RuleConfig>(input).is_err(),
+            serde_json::from_str::<RuleConfig>(input).is_err(),
             "{input}"
         );
     }
@@ -217,7 +258,7 @@ fn conditions_and_masks_share_grammar_and_round_trip_decisions() {
             let input = json!({field: expression, "no_resolve": true, "action": "allow",
                 "override_address": "127.0.0.1:8080", "client_chain": "outbound"});
             rules.push(serde_json::from_value(input.clone()).unwrap());
-            rules.push(serde_yaml::from_str(&serde_yaml::to_string(&input).unwrap()).unwrap());
+            rules.push(serde_json::from_str(&serde_json::to_string(&input).unwrap()).unwrap());
         }
 
         let encoded = serde_json::to_value(&rules[0]).unwrap();
@@ -229,7 +270,7 @@ fn conditions_and_masks_share_grammar_and_round_trip_decisions() {
         assert_eq!(encoded["override_address"], "127.0.0.1:8080");
         assert_eq!(encoded["client_chains"], json!({"chain": "outbound"}));
         let mut restored: RuleConfig =
-            serde_yaml::from_str(&serde_yaml::to_string(&encoded).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&encoded).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
         restored.compile(&mut Compiler::default()).unwrap();
         let restored_predicate = restored.criteria.compiled.unwrap();
@@ -341,7 +382,7 @@ fn conditions_reject_missing_ambiguous_and_invalid_matchers() {
             "{input}"
         );
         assert!(
-            serde_yaml::from_str::<RuleConfig>(&serde_yaml::to_string(&input).unwrap()).is_err(),
+            serde_json::from_str::<RuleConfig>(&serde_json::to_string(&input).unwrap()).is_err(),
             "{input}"
         );
     }
@@ -362,7 +403,7 @@ fn conditions_field_diagnostics_identify_conflicting_spellings() {
                     serde_json::from_value::<RuleConfig>(input.clone())
                         .unwrap_err()
                         .to_string(),
-                    serde_yaml::from_str::<RuleConfig>(&serde_yaml::to_string(&input).unwrap())
+                    serde_json::from_str::<RuleConfig>(&serde_json::to_string(&input).unwrap())
                         .unwrap_err()
                         .to_string(),
                 ];
@@ -381,9 +422,9 @@ fn conditions_field_diagnostics_identify_conflicting_spellings() {
 #[test]
 fn test_rule_config_serialization() {
     let original = create_test_rule_config();
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    println!("Rule config YAML:\n{yaml_str}");
-    let deserialized: RuleConfig = serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
+    println!("Rule config JSON:\n{json_str}");
+    let deserialized: RuleConfig = serde_json::from_str(&json_str).expect("Failed to deserialize");
     assert!(matches!(
         deserialized.action,
         RuleActionConfig::Allow { .. }
@@ -392,22 +433,22 @@ fn test_rule_config_serialization() {
 
 #[test]
 fn test_rule_config_block() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: block
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "block"
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     assert!(matches!(result.unwrap().action, RuleActionConfig::Block));
 }
 
 #[test]
 fn test_rule_config_allow() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow"
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     assert!(matches!(
         result.unwrap().action,
@@ -417,12 +458,12 @@ action: allow
 
 #[test]
 fn test_rule_config_with_override() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-override_address: "127.0.0.1:8080"
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "override_address": "127.0.0.1:8080"
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let RuleActionConfig::Allow {
         override_address, ..
@@ -441,11 +482,11 @@ override_address: "127.0.0.1:8080"
 #[test]
 fn test_client_chain_from_array_of_hops() {
     // Array syntax: [hop1, hop2, ...]
-    let yaml = r#"
-- my-proxy-group
-- exit-proxy
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#"[
+  "my-proxy-group",
+  "exit-proxy"
+]"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 2);
@@ -454,12 +495,13 @@ fn test_client_chain_from_array_of_hops() {
 #[test]
 fn test_client_chain_from_object_with_chain_key() {
     // Object syntax: { chain: [...] }
-    let yaml = r#"
-chain:
-  - my-proxy-group
-  - exit-proxy
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "chain": [
+    "my-proxy-group",
+    "exit-proxy"
+  ]
+}"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 2);
@@ -468,8 +510,8 @@ chain:
 #[test]
 fn test_client_chain_from_single_string() {
     // Single string: "group-name"
-    let yaml = r#"my-proxy-group"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#""my-proxy-group""#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 1);
@@ -482,12 +524,13 @@ fn test_client_chain_from_single_string() {
 #[test]
 fn test_client_chain_from_inline_config() {
     // Inline config object (without 'chain' key)
-    let yaml = r#"
-address: "127.0.0.1:1080"
-protocol:
-  type: socks
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "127.0.0.1:1080",
+  "protocol": {
+    "type": "socks"
+  }
+}"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 1);
@@ -500,23 +543,25 @@ protocol:
 #[test]
 fn test_client_chain_differentiates_chain_key_from_proxy_config() {
     // Object with 'chain' key should be parsed as chain syntax
-    let yaml_chain = r#"
-chain:
-  - my-proxy
-  - exit-proxy
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml_chain);
+    let json_chain = r#"{
+  "chain": [
+    "my-proxy",
+    "exit-proxy"
+  ]
+}"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json_chain);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 2); // Two hops from the chain array
 
     // Object without 'chain' key should be parsed as inline proxy config
-    let yaml_proxy = r#"
-address: "127.0.0.1:1080"
-protocol:
-  type: socks
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml_proxy);
+    let json_proxy = r#"{
+  "address": "127.0.0.1:1080",
+  "protocol": {
+    "type": "socks"
+  }
+}"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json_proxy);
     assert!(result.is_ok());
     let chain = result.unwrap();
     assert_eq!(chain.hops.len(), 1); // Single hop from inline config
@@ -528,8 +573,8 @@ protocol:
 
 #[test]
 fn test_client_chain_empty_array_rejected() {
-    let yaml = r#"[]"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#"[]"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("empty"), "Error should mention empty: {err}");
@@ -537,10 +582,8 @@ fn test_client_chain_empty_array_rejected() {
 
 #[test]
 fn test_client_chain_empty_chain_key_rejected() {
-    let yaml = r#"
-chain: []
-"#;
-    let result: Result<ClientChain, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"chain": []}"#;
+    let result: Result<ClientChain, _> = serde_json::from_str(json);
     assert!(result.is_err());
 }
 
@@ -551,13 +594,14 @@ chain: []
 #[test]
 fn test_rule_config_with_single_client_chain_backward_compat() {
     // Using singular 'client_chain' should still work
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chain:
-  - my-proxy-group
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chain": [
+    "my-proxy-group"
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 1);
@@ -571,15 +615,31 @@ client_chain:
 #[test]
 fn test_rule_config_with_multiple_chains_object_syntax() {
     // Multiple chains using object syntax { chain: [...] }
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - chain: [direct]
-  - chain: [proxy1, proxy2, proxy3]
-  - chain: [proxy4, proxy5]
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    {
+      "chain": [
+        "direct"
+      ]
+    },
+    {
+      "chain": [
+        "proxy1",
+        "proxy2",
+        "proxy3"
+      ]
+    },
+    {
+      "chain": [
+        "proxy4",
+        "proxy5"
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 3);
@@ -595,15 +655,25 @@ client_chains:
 #[test]
 fn test_rule_config_with_multiple_chains_array_syntax() {
     // Multiple chains using bare array syntax [[...], [...]]
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - [direct]
-  - [proxy1, proxy2, proxy3]
-  - [proxy4, proxy5]
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    [
+      "direct"
+    ],
+    [
+      "proxy1",
+      "proxy2",
+      "proxy3"
+    ],
+    [
+      "proxy4",
+      "proxy5"
+    ]
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 3);
@@ -619,15 +689,23 @@ client_chains:
 #[test]
 fn test_rule_config_with_mixed_chain_syntax() {
     // Mix of object and array syntax
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - [direct]
-  - chain: [proxy1, proxy2]
-  - my-proxy-group
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    [
+      "direct"
+    ],
+    {
+      "chain": [
+        "proxy1",
+        "proxy2"
+      ]
+    },
+    "my-proxy-group"
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 3);
@@ -643,11 +721,11 @@ client_chains:
 #[test]
 fn test_rule_config_defaults_to_unspecified() {
     // When no client_chains is specified, defaults to Unspecified
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow"
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert!(client_chains.is_unspecified());
@@ -659,17 +737,29 @@ action: allow
 #[test]
 fn test_rule_config_chains_with_pools() {
     // Chains that contain pools at various hops
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - chain:
-      - pool: [entry-us, entry-eu]
-      - exit-proxy
-  - chain:
-      - direct
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    {
+      "chain": [
+        {
+          "pool": [
+            "entry-us",
+            "entry-eu"
+          ]
+        },
+        "exit-proxy"
+      ]
+    },
+    {
+      "chain": [
+        "direct"
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 2);
@@ -691,8 +781,8 @@ client_chains:
 
 #[test]
 fn test_client_chain_hop_single_group_ref() {
-    let yaml = r#"my-proxy-group"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#""my-proxy-group""#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     assert!(matches!(
         result.unwrap(),
@@ -702,12 +792,13 @@ fn test_client_chain_hop_single_group_ref() {
 
 #[test]
 fn test_client_chain_hop_single_inline_config() {
-    let yaml = r#"
-address: "127.0.0.1:1080"
-protocol:
-  type: socks
-"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "address": "127.0.0.1:1080",
+  "protocol": {
+    "type": "socks"
+  }
+}"#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     assert!(matches!(
         result.unwrap(),
@@ -717,12 +808,13 @@ protocol:
 
 #[test]
 fn test_client_chain_hop_pool_group_refs() {
-    let yaml = r#"
-pool:
-  - us-proxies
-  - eu-proxies
-"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "pool": [
+    "us-proxies",
+    "eu-proxies"
+  ]
+}"#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let ClientChainHop::Pool(selections) = result.unwrap() {
         let vec: Vec<_> = selections.into_vec();
@@ -736,14 +828,18 @@ pool:
 
 #[test]
 fn test_client_chain_hop_pool_mixed() {
-    let yaml = r#"
-pool:
-  - my-proxy-group
-  - address: "127.0.0.1:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "pool": [
+    "my-proxy-group",
+    {
+      "address": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  ]
+}"#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let ClientChainHop::Pool(selections) = result.unwrap() {
         let vec: Vec<_> = selections.into_vec();
@@ -757,10 +853,8 @@ pool:
 
 #[test]
 fn test_client_chain_hop_pool_cannot_be_empty() {
-    let yaml = r#"
-pool: []
-"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"pool": []}"#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -772,10 +866,8 @@ pool: []
 #[test]
 fn test_client_chain_hop_pool_single_item() {
     // OneOrSome allows a single item without array syntax
-    let yaml = r#"
-pool: my-proxy-group
-"#;
-    let result: Result<ClientChainHop, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"pool": "my-proxy-group"}"#;
+    let result: Result<ClientChainHop, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let ClientChainHop::Pool(selections) = result.unwrap() {
         let vec: Vec<_> = selections.into_vec();
@@ -788,15 +880,21 @@ pool: my-proxy-group
 
 #[test]
 fn test_rejects_both_client_proxies_and_client_chains() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_proxies:
-  - my-group
-client_chains:
-  - chain: [other-group]
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_proxies": [
+    "my-group"
+  ],
+  "client_chains": [
+    {
+      "chain": [
+        "other-group"
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(err.contains("cannot specify both"));
@@ -809,9 +907,9 @@ client_chains:
 #[test]
 fn test_chain_hop_serialization_roundtrip_single_group() {
     let original = ClientChainHop::Single(ConfigSelection::GroupName("my-group".to_string()));
-    let yaml = serde_yaml::to_string(&original).unwrap();
-    println!("Single group YAML: {yaml}");
-    let deserialized: ClientChainHop = serde_yaml::from_str(&yaml).unwrap();
+    let json = serde_json::to_string(&original).unwrap();
+    println!("Single group JSON: {json}");
+    let deserialized: ClientChainHop = serde_json::from_str(&json).unwrap();
     assert!(matches!(
         deserialized,
         ClientChainHop::Single(ConfigSelection::GroupName(_))
@@ -821,9 +919,9 @@ fn test_chain_hop_serialization_roundtrip_single_group() {
 #[test]
 fn test_chain_hop_serialization_roundtrip_single_config() {
     let original = ClientChainHop::Single(ConfigSelection::Config(ClientConfig::default()));
-    let yaml = serde_yaml::to_string(&original).unwrap();
-    println!("Single config YAML: {yaml}");
-    let deserialized: ClientChainHop = serde_yaml::from_str(&yaml).unwrap();
+    let json = serde_json::to_string(&original).unwrap();
+    println!("Single config JSON: {json}");
+    let deserialized: ClientChainHop = serde_json::from_str(&json).unwrap();
     assert!(matches!(
         deserialized,
         ClientChainHop::Single(ConfigSelection::Config(_))
@@ -836,10 +934,10 @@ fn test_chain_hop_serialization_roundtrip_pool() {
         ConfigSelection::GroupName("group-a".to_string()),
         ConfigSelection::Config(ClientConfig::default()),
     ]));
-    let yaml = serde_yaml::to_string(&original).unwrap();
-    println!("Pool YAML: {yaml}");
-    assert!(yaml.contains("pool:"));
-    let deserialized: ClientChainHop = serde_yaml::from_str(&yaml).unwrap();
+    let json = serde_json::to_string(&original).unwrap();
+    println!("Pool JSON: {json}");
+    assert!(json.contains(r#""pool":"#));
+    let deserialized: ClientChainHop = serde_json::from_str(&json).unwrap();
     assert!(matches!(deserialized, ClientChainHop::Pool(_)));
 }
 
@@ -851,25 +949,29 @@ fn test_client_chain_serialization_roundtrip() {
             ClientChainHop::Single(ConfigSelection::GroupName("exit".to_string())),
         ]),
     };
-    let yaml = serde_yaml::to_string(&original).unwrap();
-    println!("ClientChain YAML:\n{yaml}");
-    assert!(yaml.contains("chain:"));
-    let deserialized: ClientChain = serde_yaml::from_str(&yaml).unwrap();
+    let json = serde_json::to_string(&original).unwrap();
+    println!("ClientChain JSON:\n{json}");
+    assert!(json.contains(r#""chain":"#));
+    let deserialized: ClientChain = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.hops.len(), 2);
 }
 
 #[test]
 fn test_multi_hop_chain() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chain:
-  - pool:
-      - entry-proxies-us
-      - entry-proxies-eu
-  - exit-proxies
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chain": [
+    {
+      "pool": [
+        "entry-proxies-us",
+        "entry-proxies-eu"
+      ]
+    },
+    "exit-proxies"
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 1);
@@ -897,17 +999,28 @@ client_chain:
 #[test]
 fn test_direct_with_proxy_fallback() {
     // Round-robin between direct and a proxy chain
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - chain: [direct]
-  - chain:
-      - address: "proxy.example.com:1080"
-        protocol:
-          type: socks
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    {
+      "chain": [
+        "direct"
+      ]
+    },
+    {
+      "chain": [
+        {
+          "address": "proxy.example.com:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 2);
@@ -919,15 +1032,30 @@ client_chains:
 #[test]
 fn test_geographic_load_balancing() {
     // Different paths for different regions
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - chain: [us-entry, asia-exit]
-  - chain: [eu-entry, asia-exit]
-  - chain: [direct]
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    {
+      "chain": [
+        "us-entry",
+        "asia-exit"
+      ]
+    },
+    {
+      "chain": [
+        "eu-entry",
+        "asia-exit"
+      ]
+    },
+    {
+      "chain": [
+        "direct"
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 3);
@@ -943,20 +1071,47 @@ client_chains:
 #[test]
 fn test_complex_multi_hop_with_pools() {
     // Per-hop load balancing within multi-chain selection
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_chains:
-  - chain: [direct]
-  - chain:
-      - pool: [entry-us-1, entry-us-2, entry-eu-1]
-      - pool: [middle-relay-a, middle-relay-b]
-      - pool: [exit-asia, exit-europe]
-  - chain:
-      - fast-entry
-      - fast-exit
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "masks": "0.0.0.0/0",
+  "action": "allow",
+  "client_chains": [
+    {
+      "chain": [
+        "direct"
+      ]
+    },
+    {
+      "chain": [
+        {
+          "pool": [
+            "entry-us-1",
+            "entry-us-2",
+            "entry-eu-1"
+          ]
+        },
+        {
+          "pool": [
+            "middle-relay-a",
+            "middle-relay-b"
+          ]
+        },
+        {
+          "pool": [
+            "exit-asia",
+            "exit-europe"
+          ]
+        }
+      ]
+    },
+    {
+      "chain": [
+        "fast-entry",
+        "fast-exit"
+      ]
+    }
+  ]
+}"#;
+    let result: Result<RuleConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Parse error: {:?}", result.err());
     if let RuleActionConfig::Allow { client_chains, .. } = result.unwrap().action {
         assert_eq!(client_chains.len(), 3);

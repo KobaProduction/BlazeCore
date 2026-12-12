@@ -34,7 +34,7 @@ impl Serialize for WireguardKey {
 impl<'de> Deserialize<'de> for WireguardKey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // Parses through Value to keep rejected key material out of deserialization errors.
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let value = serde_json::Value::deserialize(deserializer)?;
         let bytes = value.as_str().and_then(|text| STANDARD.decode(text).ok());
         bytes
             .and_then(|bytes| bytes.try_into().ok())
@@ -239,11 +239,11 @@ fn deserialize_resource_limits<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<PacketResourceLimits, D::Error> {
     // Preserves WireGuard's buffer default when only other limits are specified.
-    let mut limits = serde_yaml::Mapping::deserialize(deserializer)?;
+    let mut limits = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
     limits
-        .entry("tcp_buffer_size".into())
+        .entry("tcp_buffer_size".to_owned())
         .or_insert_with(|| default_resource_limits().tcp_buffer_size.into());
-    PacketResourceLimits::deserialize(serde_yaml::Value::Mapping(limits))
+    PacketResourceLimits::deserialize(serde_json::Value::Object(limits))
         .map_err(serde::de::Error::custom)
 }
 
@@ -840,10 +840,10 @@ mod tests {
                 if let Some(limits) = limits {
                     value["resource_limits"] = limits;
                 }
-                let yaml = serde_yaml::to_string(&value).unwrap();
+                let yaml = serde_json::to_string(&value).unwrap();
                 let (from_yaml, from_json) = if server {
                     (
-                        serde_yaml::from_str::<WireguardServerRecord<()>>(&yaml)
+                        serde_json::from_str::<WireguardServerRecord<()>>(&yaml)
                             .unwrap()
                             .resource_limits,
                         serde_json::from_value::<WireguardServerRecord<()>>(value)
@@ -852,7 +852,7 @@ mod tests {
                     )
                 } else {
                     (
-                        serde_yaml::from_str::<WireguardClientRecord<()>>(&yaml)
+                        serde_json::from_str::<WireguardClientRecord<()>>(&yaml)
                             .unwrap()
                             .resource_limits,
                         serde_json::from_value::<WireguardClientRecord<()>>(value)
@@ -873,15 +873,15 @@ mod tests {
     #[test]
     fn wireguard_resource_limits_reject_unknown_fields_and_preserve_invalid_buffers() {
         for yaml in [
-            "{unknown: 1}",
-            "{tcp_buffer_size: null}",
-            "{tcp_buffer_size: -1}",
+            r#"{"unknown":1}"#,
+            r#"{"tcp_buffer_size":null}"#,
+            r#"{"tcp_buffer_size":-1}"#,
         ] {
-            let deserializer = serde_yaml::Deserializer::from_str(yaml);
-            assert!(deserialize_resource_limits(deserializer).is_err());
+            let mut deserializer = serde_json::Deserializer::from_str(yaml);
+            assert!(deserialize_resource_limits(&mut deserializer).is_err());
         }
-        let deserializer = serde_yaml::Deserializer::from_str("{tcp_buffer_size: 0}");
-        let limits = deserialize_resource_limits(deserializer).unwrap();
+        let mut deserializer = serde_json::Deserializer::from_str(r#"{"tcp_buffer_size":0}"#);
+        let limits = deserialize_resource_limits(&mut deserializer).unwrap();
         assert_eq!(limits.tcp_buffer_size, 0);
         assert!(device_limits(&limits).validate().is_err());
     }
@@ -889,13 +889,14 @@ mod tests {
     #[test]
     fn keys_roundtrip_without_debug_or_error_disclosure() {
         let secret = STANDARD.encode([7; 32]);
-        let key: WireguardKey = serde_yaml::from_str(&secret).unwrap();
+        let key: WireguardKey =
+            serde_json::from_value(serde_json::Value::String(secret.clone())).unwrap();
         assert!(!format!("{key:?}").contains(&secret));
         let restored: WireguardKey =
-            serde_yaml::from_str(&serde_yaml::to_string(&key).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
         assert_eq!(key.0, restored.0);
-        for value in ["secret-value", "12345", "[secret-value]", "''"] {
-            let error = serde_yaml::from_str::<WireguardKey>(value)
+        for value in [r#""secret-value""#, "12345", r#"["secret-value"]"#, r#""""#] {
+            let error = serde_json::from_str::<WireguardKey>(value)
                 .unwrap_err()
                 .to_string();
             assert!(!error.contains("secret-value"));

@@ -143,17 +143,25 @@ mod tests {
 
     #[test]
     fn wrong_side_settings_are_rejected_without_echoing_values() {
-        for value in ["private-key-must-not-appear", "none", "null", "true", "{}"] {
-            let config = format!(
-                "type: vless\nuser_id: 550e8400-e29b-41d4-a716-446655440000\ndecryption: {value}"
-            );
-            let error = serde_yaml::from_str::<crate::config::ClientProxyConfig>(&config)
+        use serde_json::{from_value, json};
+        for value in [
+            json!("private-key-must-not-appear"),
+            json!("none"),
+            json!(null),
+            json!(true),
+            json!({}),
+        ] {
+            let mut config = json!({
+                "type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000", "decryption":value
+            });
+            let error = from_value::<crate::config::ClientProxyConfig>(config.clone())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("VLESS client uses encryption, not decryption"));
             assert!(!error.contains("private-key-must-not-appear"));
-            let config = config.replace("decryption:", "encryption:");
-            let error = serde_yaml::from_str::<crate::config::ServerProxyConfig>(&config)
+            config.as_object_mut().unwrap().remove("decryption");
+            config["encryption"] = value;
+            let error = from_value::<crate::config::ServerProxyConfig>(config)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("VLESS server uses decryption, not encryption"));
@@ -165,8 +173,8 @@ mod tests {
     fn settings_redact_debug_but_preserve_exports() {
         let setting = VlessEncryptionSetting::from("private configuration".to_owned());
         assert_eq!(format!("{setting:?}"), "[REDACTED]");
-        let exported = serde_yaml::to_string(&setting).unwrap();
-        let parsed: VlessEncryptionSetting = serde_yaml::from_str(&exported).unwrap();
+        let exported = serde_json::to_string(&setting).unwrap();
+        let parsed: VlessEncryptionSetting = serde_json::from_str(&exported).unwrap();
         assert_eq!(parsed.as_str(), setting.as_str());
         assert!(VlessEncryptionSetting::default().is_disabled());
         assert!(VlessEncryptionSetting::from("none".to_owned()).is_disabled());
@@ -174,14 +182,14 @@ mod tests {
 
     #[test]
     fn finite_limits_round_trip_and_reject_zero() {
-        let limits: VlessEncryptionLimits = serde_yaml::from_str("{}").unwrap();
+        let limits: VlessEncryptionLimits = serde_json::from_str("{}").unwrap();
         assert_eq!(limits, VlessEncryptionLimits::default());
         limits.validate().unwrap();
         for field in ["max_sessions", "max_replays", "max_replays_per_session"] {
             let limits: VlessEncryptionLimits =
-                serde_yaml::from_str(&format!("{field}: 0")).unwrap();
+                serde_json::from_value(serde_json::json!({(field):0})).unwrap();
             assert!(limits.validate().is_err());
         }
-        assert!(serde_yaml::from_str::<VlessEncryptionLimits>("unknown: 10").is_err());
+        assert!(serde_json::from_str::<VlessEncryptionLimits>(r#"{"unknown":10}"#).is_err());
     }
 }

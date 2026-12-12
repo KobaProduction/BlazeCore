@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "action": {
+            "type": "route",
+            "target": "vpn"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "groups": {
+    "vpn": {
+      "client_chains": [
+        {
+          "address": "127.0.0.1:51820",
+          "protocol": {
+            "type": "wireguard",
+            "private_key": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+            "public_key": "F9firNML9eGdhhroCYjRf66PZi9dgLAFP2zHPNqx0mQ=",
+            "addresses": [
+              "10.77.0.2/32",
+              "fd77::2/128"
+            ],
+            "allowed_ips": [
+              "0.0.0.0/0",
+              "::/0"
+            ],
+            "persistent_keepalive": 25
+          }
+        }
+      ]
+    }
+  }
+}

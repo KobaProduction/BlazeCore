@@ -3,37 +3,46 @@ title: "全局设置"
 description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC 缓冲区和重新加载宽限期。"
 ---
 
-所有配置文件中最多使用一个 `global_settings` 条目。省略的准入上限不受限制；传输窗口和缓冲区具有有限的默认值。省略、空或空的 `global_settings` 条目使用这些默认值。
+所有配置文件中最多使用一个 `settings` 条目。省略的准入上限不受限制；传输窗口和缓冲区具有有限的默认值。省略、空或空的 `settings` 条目使用这些默认值。
 
 这是一个配置片段，而不是监听器：
 
-```yaml
-- global_settings:
-    max_connections: 1024
-    max_streams_per_connection: 128
-    reload_grace_secs: 300
-    rule_cache_dir: ./rule-cache
+```json
+{
+  "version": 1,
+  "settings": {
+    "max_connections": 1024,
+    "max_streams_per_connection": 128,
+    "reload_grace_secs": 300,
+    "rule_cache_dir": "./rule-cache"
+  }
+}
 ```
 
 `rule_cache_dir` 是可选的。省略它或将其设置为 `null` 以仅在内存中保留远程规则。一个配置的目录为所有远程源提供服务；不接受每个源缓存目录和独立的 `rule_cache_dir` 条目。它的路径是相对于声明配置文件的。有关所有权、权限、引导和重新启动要求，请参阅[远程规则源](/zh-cn/routing/remote-sources/)。
 
-`global_limits` 仍然是兼容性别名，但会记录警告并将被弃用。将其重命名为 `global_settings`。两个名称均计入相同的单条目限制，即使对于空条目也是如此。序列化始终使用 `global_settings`。
+
 
 <a id="default-dns"></a>
 ## 默认 DNS
 
-`default_dns` 接受与监听器的 `dns` 相同的对象：`servers` 可以引用命名组或配置内联上游，还可以指定可选的静态 `hosts` 和 `fake_ip` 设置。
-`default_dns` 对象在省略或清空 `servers` 时，对未命中静态映射的名称使用底层系统解析器，仅配置 `hosts` 或 Fake IP 设置时也是如此。
+`dns.default` 接受与监听器的 `dns` 相同的对象：`servers` 可以引用命名组或配置内联上游，还可以指定可选的静态 `hosts` 和 `fake_ip` 设置。
+`dns.default` 对象在省略或清空 `servers` 时，对未命中静态映射的名称使用底层系统解析器，仅配置 `hosts` 或 Fake IP 设置时也是如此。
 
-```yaml
-- global_settings:
-    default_dns:
-      servers: secure-dns
+```json
+{
+  "version": 1,
+  "dns": {
+    "default": {
+      "servers": "secure-dns"
+    }
+  }
+}
 ```
 
-监听器、TUN 条目和 WireGuard 入站在省略 `dns` 或将其设为 null 时继承此默认值。显式的 `dns` 对象会完全替换默认值，不会按字段合并。在任何显式对象中，省略或清空 `servers` 都会使用底层系统解析器，不会再次继承全局默认值。因此，`dns: {}` 可以退出继承。系统解析器的缓存行为参见[原生 DNS](/zh-cn/dns/native/)。
+监听器、TUN 条目和 WireGuard 入站在省略 `dns` 或将其设为 null 时继承此默认值。显式的 `dns` 对象会完全替换默认值，不会按字段合并。在任何显式对象中，省略或清空 `servers` 都会使用底层系统解析器，不会再次继承全局默认值。因此，`"dns": {}` 可以退出继承。系统解析器的缓存行为参见[原生 DNS](/zh-cn/dns/native/)。
 
-内联默认配置会创建一个共享的解析器组。如果启用 Fake IP，所有继承该配置的入站将共享一个映射池和状态文件，其所有者为 `global_settings`，不依赖监听器身份。
+内联默认配置会创建一个共享的解析器组。如果启用 Fake IP，所有继承该配置的入站将共享一个映射池和状态文件，由共享解析器拥有，与监听器身份无关。
 
 独立的 DNS 引导、NTP、规则下载、ACME、WireGuard 对等端准备和控制器探测不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
 
@@ -41,12 +50,17 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 
 可选的应用内时间校正，适用于 blazecore 无权修改系统时钟的环境。省略 `ntp` 或设为 `null` 即禁用，不会发送 NTP 请求。提供配置对象即启用，没有 `enabled` 字段。
 
-```yaml
-- global_settings:
-    ntp:
-      server: time.cloudflare.com:123
-      interval_secs: 1800
-      timeout_secs: 5
+```json
+{
+  "version": 1,
+  "settings": {
+    "ntp": {
+      "server": "time.cloudflare.com:123",
+      "interval_secs": 1800,
+      "timeout_secs": 5
+    }
+  }
+}
 ```
 
 | 字段 | 默认值 | 有效值 |
@@ -59,7 +73,7 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 
 运行时监听器、WireGuard 和 TUN 启动前，会完成一次有超时限制的同步尝试，超时包含 DNS 解析和 UDP 交换。失败不会阻止启动：首次启动使用零偏移，修改 NTP 配置时保留之前的校正值。刷新失败也保留最近的偏移，并在 `interval_secs` 后重试。作为保守策略，收到 `DENY`、`RSTR` 或 `RATE` Kiss-of-Death 响应后，停止轮询，直到修改 NTP 配置或重启服务。其他 stratum 为零的响应（如 `INIT` 或 `STEP`）会被丢弃，但不会阻止尝试其他地址或定期重试。仅接受普通的 48 字节 NTP 响应，不支持扩展字段或认证尾部。
 
-NTP 通过 blazecore 的受保护、遵循路由策略的 UDP 套接字直接发送，不经过代理链。主机名使用原生 DNS，或受管 TUN 的引导 DNS，不继承 `default_dns`。当前或保留的 Fake IP 地址池、受保护的 TUN 端点和受管 TUN 子网不能用作 NTP 目的地。嵌入式 VPN 环境建议使用 IP 地址，避免依赖经过 VPN 自身的 DNS。
+NTP 通过 blazecore 的受保护、遵循路由策略的 UDP 套接字直接发送，不经过代理链。主机名使用原生 DNS，或受管 TUN 的引导 DNS，不继承 `dns.default`。当前或保留的 Fake IP 地址池、受保护的 TUN 端点和受管 TUN 子网不能用作 NTP 目的地。嵌入式 VPN 环境建议使用 IP 地址，避免依赖经过 VPN 自身的 DNS。
 
 **限制和信任边界：**
 
@@ -70,7 +84,7 @@ NTP 通过 blazecore 的受保护、遵循路由策略的 UDP 套接字直接发
 - Shadowsocks 2022 的盐缓存按单调时间过期。足够大的时间回退可能让旧握手在盐缓存过期后重新落入有效时间窗口。系统时钟回退也有同样限制。协议窗口宽度不变；NTP 不能消除时间跳变带来的重放风险。
 - 支持通常的时钟偏差及 2036 年 NTP 回绕，不保证任意错误日期恢复。原始日期早于 1970 年时同步失败；超过约 68 年的偏移可能存在歧义。偏移量不跨进程重启持久化。
 
-参见[重载行为](/zh-cn/operations/reload/)及完整的 [`ntp.yaml` 示例](/zh-cn/examples/ntp/)。
+参见[重载行为](/zh-cn/operations/reload/)及完整的 [`ntp.json` 示例](/zh-cn/examples/ntp/)。
 
 <a id="admission-caps"></a>
 ## 准入上限

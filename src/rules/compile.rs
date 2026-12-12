@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn legacy_rule_config_keeps_its_compilation_budget() {
         let mut rule: crate::config::RuleConfig =
-            serde_yaml::from_str("masks: 0.0.0.0/0\naction: block").unwrap();
+            serde_json::from_str(r#"{"masks":"0.0.0.0/0","action":"block"}"#).unwrap();
         let mut compiler = Compiler::default();
         rule.compile(&mut compiler).unwrap();
         assert_eq!(compiler.charged_bytes(), 256);

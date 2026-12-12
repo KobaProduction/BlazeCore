@@ -133,7 +133,7 @@ async fn explicit_fallback_follows_authenticated_candidate_exhaustion() {
     let (connector, acceptor, ca) =
         tls_pair_for_names(&[HOST], true, None, &rustls::version::TLS13);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let mut config = config(proxy, selected, dns.local_addr().unwrap(), &ca);
     config[1]["global_settings"]["anti_dpi_profiles"]["rescue"] =
         config[1]["global_settings"]["anti_dpi_profiles"]["working"].clone();
@@ -269,7 +269,7 @@ async fn real_https_selects_applied_profile_only_for_the_configured_authority() 
     let (connector, acceptor, ca) =
         tls_pair_for_names(&[HOST], true, None, &rustls::version::TLS13);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let mut config = config(proxy, selected, dns.local_addr().unwrap(), &ca);
     let controller = reserve_controller(&mut config);
     let view = SelectionView {

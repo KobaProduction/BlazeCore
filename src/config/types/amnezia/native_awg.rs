@@ -121,8 +121,17 @@ mod tests {
 
     #[test]
     fn profile_uses_native_inclusive_bounds() {
-        let profile: AmneziaConfig = serde_yaml::from_str(
-            "version: '3.1'\njc: 2\njmin: 9\njmax: 15\nh1: '100-102'\npersistent_keepalive_interval: '15-19'\n",
+        let profile: AmneziaConfig = serde_json::from_str(
+            r#"
+{
+  "version": "3.1",
+  "jc": 2,
+  "jmin": 9,
+  "jmax": 15,
+  "h1": "100-102",
+  "persistent_keepalive_interval": "15-19"
+}
+"#,
         )
         .unwrap();
         let native = profile.native_awg_profile(1380, 25).unwrap();
@@ -134,10 +143,10 @@ mod tests {
     #[test]
     fn unobservable_init_packets_and_incompatible_timers_are_rejected() {
         for settings in [
-            "version: '3.1'\nreject_after_time: '178-180'",
-            "version: '3.1'\ni1: '<b 0x01>'",
+            r#"{"version":"3.1","reject_after_time":"178-180"}"#,
+            r#"{"version":"3.1","i1":"<b 0x01>"}"#,
         ] {
-            let profile: AmneziaConfig = serde_yaml::from_str(settings).unwrap();
+            let profile: AmneziaConfig = serde_json::from_str(settings).unwrap();
             assert!(profile.native_awg_profile(1380, 0).is_err());
         }
     }

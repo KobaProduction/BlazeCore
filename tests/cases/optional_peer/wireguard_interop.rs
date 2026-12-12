@@ -91,7 +91,7 @@ async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
             } else {
                 Some(reservation)
             };
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore).unwrap())?;
             if !blazecore_is_server {
                 // Xray allocates a readiness listener; bind BlazeCore' SOCKS port first.
                 blazecore_test_support::xray::wait_socks(([127, 0, 0, 1], entry).into()).await?;
@@ -144,7 +144,7 @@ async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
                 )
             };
             drop(reservation);
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore).unwrap())?;
             let _peer = start_singbox_server_with_binary(
                 &peer.to_string(),
                 &binary,
@@ -250,7 +250,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             let mut ports = PortHelper::new();
             let (_, prefix_port) = ports.get_localhost_listener_port();
             let (_, exit_port) = ports.get_localhost_listener_port();
-            let _proxies = start_blazecore_server(&serde_yaml::to_string(&json!([
+            let _proxies = start_blazecore_server(&serde_json::to_string(&json!([
                 {"address":format!("0.0.0.0:{prefix_port}"), "protocol":{"type":"socks"}},
                 {"address":format!("0.0.0.0:{exit_port}"), "protocol":vless_protocol(),
                  "rules":[
@@ -327,7 +327,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             let mut client = config::client(peer_port);
             client["client_chains"][0]["address"] = json!(format!("192.0.2.200:{peer_port}"));
             client["client_chains"][0]["protocol"]["peer_client_chain"] = json!("carrier");
-            let _client = start_blazecore_server(&serde_yaml::to_string(&json!([
+            let _client = start_blazecore_server(&serde_json::to_string(&json!([
                 {"client_group":"carrier", "type":"url-test", "lazy":true, "interval":3, "timeout":1000,
                  "url":format!("http://192.0.2.1:{probe_port}/lazy"), "client_chains":[{"name":"via-exit", "chain":[
                     {"address":format!("127.0.0.1:{carrier_port}"), "protocol":{"type":"socks"}},
@@ -503,7 +503,7 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         peer["endpoints"][0]["peers"][0].as_object_mut().unwrap().remove("pre_shared_key");
         drop(reservation);
         let _peer = start_singbox_server_with_binary(&peer.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
-        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore_config).unwrap())?;
         ports.wait_for_all_ports().await?;
         let echoes = EchoTargets::new(false).await?;
         let mut target = echoes.tcp();

@@ -205,9 +205,13 @@ async fn check_http3_initial_loss(repeat: Value, drop_count: usize) {
         .each_ref()
         .map(|socket| socket.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("stand.yaml");
+    let config = dir.path().join("stand.json");
     let ca_path = dir.path().join("ca.pem");
-    std::fs::write(&config, stand(listeners, relays, repeat).to_string()).unwrap();
+    std::fs::write(
+        &config,
+        blazecore_test_support::config::to_string(&stand(listeners, relays, repeat)).unwrap(),
+    )
+    .unwrap();
     std::fs::write(&ca_path, ca).unwrap();
     drop(reservations);
     let mut proxy = Process::start(&config, &["--no-reload"]);

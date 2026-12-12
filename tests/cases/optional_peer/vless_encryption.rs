@@ -161,7 +161,12 @@ async fn start_options(
         .tempdir_in(std::env::var_os("HOME").unwrap())
         .unwrap();
     let path = directory.path().join("config.json");
-    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let source = if kind == Kind::BlazeCore {
+        blazecore_test_support::config::to_string(&config).unwrap()
+    } else {
+        config.to_string()
+    };
+    std::fs::write(&path, source).unwrap();
     let log = std::fs::File::create(directory.path().join("peer.log")).unwrap();
     let mut command = Command::new(binary);
     match kind {

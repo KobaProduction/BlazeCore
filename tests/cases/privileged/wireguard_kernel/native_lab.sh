@@ -255,76 +255,91 @@ remote_public=$("$wireguard_tool" pubkey <"$work/remote.key")
 write_plan() {
     {
         cat <<EOF
-- global_settings:
-    linux_wireguard:
-      protected_table: 176
-      interfaces:
-        - role: client
+{
+  "version": 1,
+  "settings": {
+    "linux_wireguard": {
+      "protected_table": 176,
+      "interfaces": [{
+        "role": "client",
 EOF
         if [ "$inner_family" = -6 ]; then
-            printf '%s\n' '          initial_state: up_keyless'
+            printf '%s\n' '        "initial_state": "up_keyless",'
         fi
         cat <<EOF
-          device_name: $device
-          device_alias: $alias
-          backend: $1
-          private_key: "$(cat "$work/local.key")"
-          listen_port: ${2:-$listen_port}
-          mtu: $mtu
-          addresses: [$client_cidr]
-          routes: [$peer_cidr]
-          underlay_device: $underlay
-          underlay_routes: [{prefix: "$outer_prefix"}]
-          underlay_mark: $((mark))
-          underlay_table: $table
-          peers:
-            - public_key: "$remote_public"
-              pre_shared_key: "$(cat "$work/psk")"
-              endpoint: "$outer_peer_host:51821"
-              allowed_ips: [$peer_cidr]
+        "device_name": "$device",
+        "device_alias": "$alias",
+        "backend": "$1",
+        "private_key": "$(cat "$work/local.key")",
+        "listen_port": ${2:-$listen_port},
+        "mtu": $mtu,
+        "addresses": ["$client_cidr"],
+        "routes": ["$peer_cidr"],
+        "underlay_device": "$underlay",
+        "underlay_routes": [{"prefix": "$outer_prefix"}],
+        "underlay_mark": $((mark)),
+        "underlay_table": $table,
+        "peers": [{
+          "public_key": "$remote_public",
+          "pre_shared_key": "$(cat "$work/psk")",
+          "endpoint": "$outer_peer_host:51821",
+          "allowed_ips": ["$peer_cidr"]
+        }]
 EOF
         if [ "$link_kind" = amneziawg ]; then
             cat <<'EOF'
-          amnezia:
-            version: '3.1'
-            jc: 2
-            jmin: 9
-            jmax: 15
-            s1: 12
-            s2: 12
-            s3: 12
-            s4: 12
-            h1: '101-110'
-            h2: '201-210'
-            h3: '301-310'
-            h4: '401-410'
+        , "amnezia": {
+          "version": "3.1",
+          "jc": 2,
+          "jmin": 9,
+          "jmax": 15,
+          "s1": 12,
+          "s2": 12,
+          "s3": 12,
+          "s4": 12,
+          "h1": "101-110",
+          "h2": "201-210",
+          "h3": "301-310",
+          "h4": "401-410"
+        }
 EOF
         fi
-    } >"$work/config.yaml"
-    "$binary" check "$work/config.yaml" >"$work/check.log" 2>&1 ||
+        printf '%s\n' '      }]' '    }' '  }' '}'
+    } >"$work/config.json"
+    "$binary" check "$work/config.json" >"$work/check.log" 2>&1 ||
         fail_with_log "$work/check.log" 'native preset failed config check'
 }
 
 write_raw_benchmark_plan() {
-    cat >"$work/config.yaml" <<EOF
-- stack: raw_ip
-  device_fd: 0
-  mtu: $mtu
-  rules:
-    - masks: "$peer_cidr"
-      action: allow
-      client_chain:
-        address: "192.0.2.2:51821"
-        bind_interface: "$underlay"
-        protocol:
-          type: wireguard
-          backend: require_userspace
-          private_key: "$(cat "$work/local.key")"
-          public_key: "$remote_public"
-          pre_shared_key: "$(cat "$work/psk")"
-          addresses: [$client_cidr]
-          allowed_ips: [$peer_cidr]
-          mtu: $mtu
+    cat >"$work/config.json" <<EOF
+{
+  "version": 1,
+  "inbounds": {
+    "lab": {"tun": {"stack": "raw_ip", "device_fd": 0, "mtu": $mtu}, "routing": "main"}
+  },
+  "outbounds": {
+    "tunnel": {
+      "server": "192.0.2.2:51821",
+      "bind_interface": "$underlay",
+      "protocol": {
+        "type": "wireguard",
+        "backend": "require_userspace",
+        "private_key": "$(cat "$work/local.key")",
+        "public_key": "$remote_public",
+        "pre_shared_key": "$(cat "$work/psk")",
+        "addresses": ["$client_cidr"],
+        "allowed_ips": ["$peer_cidr"],
+        "mtu": $mtu
+      }
+    }
+  },
+  "routing": {
+    "main": {
+      "rules": [{"match": "$peer_cidr", "action": {"type": "route", "target": "tunnel"}}],
+      "default": {"type": "reject"}
+    }
+  }
+}
 EOF
 }
 
@@ -333,7 +348,7 @@ check_missing_family() {
     for policy in require_native prefer_native; do
         write_plan "$policy"
         status=0
-        timeout -k 2 12 "$binary" --no-reload "$work/config.yaml" >"$work/core.log" 2>&1 || status=$?
+        timeout -k 2 12 "$binary" --no-reload "$work/config.json" >"$work/core.log" 2>&1 || status=$?
         [ "$status" -eq 1 ] || fail_with_log "$work/core.log" \
             "$policy did not reject missing WireGuard at startup (status $status)"
         grep -Fq 'native Linux WireGuard is unavailable (kernel family is not registered)' \
@@ -508,7 +523,7 @@ saw_readiness() {
 start_core() {
     core_log=$work/$1.log
     shift
-    launch_core "$binary" "$@" --no-reload "$work/config.yaml"
+    launch_core "$binary" "$@" --no-reload "$work/config.json"
 }
 
 launch_core() {
@@ -648,10 +663,10 @@ check_awg_shape() {
 }
 
 check_awg_profile_rejection() {
-    sed 's/^            jmin: 9$/            jmin: 10/' "$work/config.yaml" >"$work/awg-mismatch.yaml"
+    sed 's/"jmin": 9/"jmin": 10/' "$work/config.json" >"$work/awg-mismatch.json"
     core_log=$work/awg-mismatch.log
     status=0
-    timeout -k 2 12 "$binary" --no-reload "$work/awg-mismatch.yaml" >"$core_log" 2>&1 || status=$?
+    timeout -k 2 12 "$binary" --no-reload "$work/awg-mismatch.json" >"$core_log" 2>&1 || status=$?
     [ "$status" -eq 1 ] && [ "$(ready_count)" = 0 ] &&
         grep -Fq 'operator AmneziaWG profile does not match configuration' "$core_log" ||
         fail_with_log "$core_log" 'native AmneziaWG did not reject a mismatched profile'
@@ -771,16 +786,22 @@ check_recovery_before_reactivation() {
     printf '%s\n' "$tcp_port" | grep -Eq '^[1-9][0-9]*$' ||
         fail 'invalid conflicting loopback port'
     # This extra listener fails after journal recovery and before network activation.
-    cat >>"$work/config.yaml" <<EOF
-- address: "127.0.0.1:$tcp_port"
-  protocol:
-    type: forward
-    target: "127.0.0.1:9"
-  rules: allow-all-direct
+    cat >"$work/conflict.json" <<EOF
+{
+  "version": 1,
+  "inbounds": {
+    "conflict": {
+      "listen": "127.0.0.1:$tcp_port",
+      "protocol": {"type": "forward", "target": "127.0.0.1:9"},
+      "routing": "conflict"
+    }
+  },
+  "routing": {"conflict": {"default": {"type": "route", "target": "direct"}}}
+}
 EOF
     core_log=$work/recovery-conflict.log
     status=0
-    LC_ALL=C timeout -k 2 15 "$binary" --no-reload "$work/config.yaml" >"$core_log" 2>&1 || status=$?
+    LC_ALL=C timeout -k 2 15 "$binary" --no-reload "$work/config.json" "$work/conflict.json" >"$core_log" 2>&1 || status=$?
     [ "$status" -eq 1 ] && grep -Fq 'Address already in use' "$core_log" &&
         [ "$(ready_count)" = 0 ] ||
         fail_with_log "$core_log" 'recovery did not reach the reserved loopback listener conflict'
@@ -847,7 +868,7 @@ check_native_lifecycle() {
 expect_protected_scope_rejection() {
     core_log=$work/$1.log
     status=0
-    timeout -k 2 12 "$binary" --no-reload "$work/config.yaml" >"$core_log" 2>&1 || status=$?
+    timeout -k 2 12 "$binary" --no-reload "$work/config.json" >"$core_log" 2>&1 || status=$?
     [ "$status" -eq 1 ] && [ "$(ready_count)" = 0 ] && grep -Fq "$2" "$core_log" ||
         fail_with_log "$core_log" "native fixture did not reject $1 before readiness"
     check_operator_empty
@@ -999,7 +1020,7 @@ check_benchmark() {
         start_core benchmark -t 1
     else
         core_log=$work/benchmark.log
-        launch_core "$probe" attach "$outer_net" "$binary" "$work/config.yaml"
+        launch_core "$probe" attach "$outer_net" "$binary" "$work/config.json"
     fi
     if [ -n "$comparison" ]; then
         export BLAZECORE_BENCH_CORE_PID=$core_pid

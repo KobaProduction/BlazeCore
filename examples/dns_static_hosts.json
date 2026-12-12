@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "alibaba-dns"
+      },
+      "routing": "direct"
+    },
+    "http": {
+      "listen": "0.0.0.0:8080",
+      "protocol": {
+        "type": "http"
+      },
+      "dns": {
+        "servers": "alibaba-dns"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "alibaba-dns": {
+        "hosts": {
+          "ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com": [
+            "47.238.137.75",
+            "47.238.193.242"
+          ]
+        },
+        "servers": "https://1.1.1.1/dns-query"
+      }
+    }
+  }
+}

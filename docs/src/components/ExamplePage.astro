@@ -18,6 +18,6 @@ const catalog = chinese ? '/zh-cn/start/examples/' : '/start/examples/';
   {chinese
     ? <p>使用前请修改地址、凭据、证书路径和其他部署相关的值。这是完整的源文件，但不保证未经修改即可在你的机器上运行。请阅读文件中的注释了解前置条件，然后对修改后的文件运行 <code>blazecore check</code>。</p>
     : <p>Change addresses, credentials, certificate paths, and other deployment-specific values before use. This is a complete source file, not a guarantee it can run unchanged on your machine. Read its comments for prerequisites, then run <code>blazecore check</code> with the adapted file.</p>}
-  <Code code={code} lang="yaml" title={`examples/${filename}`} />
+  <Code code={code} lang="json" title={`examples/${filename}`} />
   {sourceRefKnown && <p><a href={`${repositoryUrl}/blob/${sourceRef}/examples/${filename}`}>{chinese ? '查看此修订版本的源文件' : 'View source at this revision'}</a></p>}
 </StarlightPage>

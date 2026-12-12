@@ -26,22 +26,28 @@ async fn xudp_preserves_a_domain_destination_across_the_proxy_chain() -> TestRes
 
     let (cert_path, key_path) = generate_test_cert_files()?;
     let blazecore_config = format!(
-        r#"
-- address: "{blazecore_ip}:{blazecore_port}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{TEST_UUID}"
-          udp_enabled: true
-"#,
-        AsRef::<Path>::as_ref(&cert_path).display(),
-        AsRef::<Path>::as_ref(&key_path).display(),
+        r#"[
+  {{
+    "address": "{blazecore_ip}:{blazecore_port}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{TEST_UUID}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let singbox_config = format!(
         r#"{{

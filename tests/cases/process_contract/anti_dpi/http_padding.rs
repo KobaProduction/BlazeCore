@@ -78,7 +78,7 @@ async fn start_host_profile_pair(
         ]}
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);

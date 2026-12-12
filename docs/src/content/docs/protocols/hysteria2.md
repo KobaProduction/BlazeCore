@@ -3,17 +3,20 @@ title: "Hysteria2"
 description: blazecore hysteria2 configuration.
 ---
 
-**Complete example:** [hysteria2.yaml](/examples/hysteria2/). Adapt addresses and secrets before deployment.
+**Complete example:** [hysteria2.json](/examples/hysteria2/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: hysteria2
-  password: string
-  udp_enabled: true            # Default: true
+```json
+{
+  "protocol": {
+    "type": "hysteria2",
+    "password": "string",
+    "udp_enabled": true
+  }
+}
 ```
 
 For [live access management](/operations/management-api/), set `managed_users: true`
@@ -22,17 +25,21 @@ and UDP associations. Revoking the grant closes that connection and its flows.
 
 ## Client
 
-**Complete client example:** [quic_clients.yaml](/examples/quic_clients/).
+**Complete client example:** [quic_clients.json](/examples/quic_clients/).
 
-```yaml
-address: proxy.example.com:443
-quic_settings:
-  sni_hostname: proxy.example.com
-  verify: true
-protocol:
-  type: hysteria2 # alias: hy2
-  password: your-password
-  udp_enabled: true
+```json
+{
+  "listen": "proxy.example.com:443",
+  "quic_settings": {
+    "sni_hostname": "proxy.example.com",
+    "verify": true
+  },
+  "protocol": {
+    "type": "hysteria2",
+    "password": "your-password",
+    "udp_enabled": true
+  }
+}
 ```
 
 Transport defaults to QUIC and ALPN to `h3`. TLS verification, certificate
@@ -63,14 +70,19 @@ implement this option.
 
 Optional port hopping uses a dedicated connection-owned endpoint:
 
-```yaml
-protocol:
-  type: hysteria2
-  password: your-password
-  hopping:
-    ports: '443,20000-30000' # Inclusive ranges, nonzero ports
-    interval_secs: 30       # Minimum 5; default 30
-    # Alternatively: min_interval_secs: 5, max_interval_secs: 30
+Alternatively: min_interval_secs: 5, max_interval_secs: 30
+
+```json
+{
+  "protocol": {
+    "type": "hysteria2",
+    "password": "your-password",
+    "hopping": {
+      "ports": "443,20000-30000",
+      "interval_secs": 30
+    }
+  }
+}
 ```
 
 All listed ports must reach the same server connection state (usually through

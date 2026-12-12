@@ -35,7 +35,7 @@ impl ClientIdentity {
 struct ClientRegistry {
     identities: HashMap<ClientIdentity, usize>,
     devices: Vec<WireguardDeviceConfig>,
-    settings: Vec<serde_yaml::Value>,
+    settings: Vec<serde_json::Value>,
 }
 
 impl ClientRegistry {
@@ -75,7 +75,7 @@ impl ClientRegistry {
             Ok(())
         })?;
         // Serialization excludes generation-local IDs and prepared connectors.
-        let settings = serde_yaml::to_value((settings, selection_paths))
+        let settings = serde_json::to_value((settings, selection_paths))
             .map_err(|_| invalid("cannot compare WireGuard client settings"))?;
         let ResolvedClientProxyConfig::Wireguard(config) = &mut client.protocol else {
             unreachable!("checked WireGuard protocol")

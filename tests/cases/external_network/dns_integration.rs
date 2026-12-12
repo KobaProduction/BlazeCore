@@ -46,48 +46,63 @@ async fn test_dns_through_vless_tcp() -> Result<(), Box<dyn std::error::Error>> 
     // 1. VLESS+TLS server (acts as DNS proxy tunnel)
     // 2. HTTP proxy server with dns_group that routes DNS through VLESS
     let blazecore_config = format!(
-        r#"
-# VLESS+TLS server that forwards DNS queries to upstream
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      dns.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# Client proxy group for DNS routing
-- client_group: vless-dns-tunnel
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: dns.local
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# DNS group that routes queries through VLESS
-- dns_group: proxied-dns
-  dns_servers:
-    - url: tcp://8.8.8.8
-      client_chain: vless-dns-tunnel
-
-# HTTP proxy server using the proxied DNS
-- address: "{}:{}"
-  dns:
-    servers: proxied-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "dns.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "vless-dns-tunnel",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "dns.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "proxied-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8",
+        "client_chain": "vless-dns-tunnel"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "proxied-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID,
         vless_ip,
         vless_port,
@@ -166,49 +181,64 @@ async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> 
 
     // blazecore config with DoT (DNS-over-TLS) through VLESS
     let blazecore_config = format!(
-        r#"
-# VLESS+TLS server
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      dns.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# Client proxy group for DNS routing
-- client_group: vless-dns-tunnel
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: dns.local
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# DNS group using DoT (DNS-over-TLS) through VLESS
-- dns_group: proxied-dot-dns
-  dns_servers:
-    - url: tls://8.8.8.8
-      client_chain: vless-dns-tunnel
-      server_name: dns.google
-
-# HTTP proxy server using the proxied DNS
-- address: "{}:{}"
-  dns:
-    servers: proxied-dot-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "dns.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "vless-dns-tunnel",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "dns.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "proxied-dot-dns",
+    "dns_servers": [
+      {{
+        "url": "tls://8.8.8.8",
+        "client_chain": "vless-dns-tunnel",
+        "server_name": "dns.google"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "proxied-dot-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID,
         vless_ip,
         vless_port,
@@ -279,21 +309,26 @@ async fn test_dns_h3_direct() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using H3 (DNS-over-HTTP/3) - direct only, no proxy support
-# H3 requires proper hostname for SNI, so use bootstrap to resolve dns.google
-- dns_group: h3-dns
-  dns_servers:
-    - url: h3://dns.google/dns-query
-      bootstrap_url: udp://8.8.8.8
-
-# HTTP proxy server using H3 DNS
-- address: "{}:{}"
-  dns:
-    servers: h3-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "h3-dns",
+    "dns_servers": [
+      {{
+        "url": "h3://dns.google/dns-query",
+        "bootstrap_url": "udp://8.8.8.8"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "h3-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -351,20 +386,26 @@ async fn test_dns_h3_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using H3 to Cloudflare with GREASE disabled
-- dns_group: h3-cloudflare
-  dns_servers:
-    - url: h3://cloudflare-dns.com/dns-query
-      bootstrap_url: udp://1.1.1.1
-
-# HTTP proxy server using Cloudflare H3 DNS
-- address: "{}:{}"
-  dns:
-    servers: h3-cloudflare
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "h3-cloudflare",
+    "dns_servers": [
+      {{
+        "url": "h3://cloudflare-dns.com/dns-query",
+        "bootstrap_url": "udp://1.1.1.1"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "h3-cloudflare"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -433,48 +474,63 @@ async fn test_dns_through_vless_doh() -> Result<(), Box<dyn std::error::Error>> 
 
     // blazecore config with DoH through VLESS
     let blazecore_config = format!(
-        r#"
-# VLESS+TLS server
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      dns.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# Client proxy group for DNS routing
-- client_group: vless-dns-tunnel
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: dns.local
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# DNS group using DoH through VLESS
-- dns_group: proxied-doh
-  dns_servers:
-    - url: https://1.1.1.1/dns-query
-      client_chain: vless-dns-tunnel
-
-# HTTP proxy server using DoH DNS
-- address: "{}:{}"
-  dns:
-    servers: proxied-doh
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "dns.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "vless-dns-tunnel",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "dns.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "proxied-doh",
+    "dns_servers": [
+      {{
+        "url": "https://1.1.1.1/dns-query",
+        "client_chain": "vless-dns-tunnel"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "proxied-doh"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID,
         vless_ip,
         vless_port,
@@ -545,50 +601,67 @@ async fn test_dns_through_vless_multiple_servers() -> Result<(), Box<dyn std::er
 
     // blazecore config with multiple DNS servers through VLESS
     let blazecore_config = format!(
-        r#"
-# VLESS+TLS server
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      dns.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# Client proxy group
-- client_group: vless-dns-tunnel
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: dns.local
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# DNS group with multiple servers for redundancy
-- dns_group: multi-dns
-  dns_servers:
-    - url: tcp://8.8.8.8
-      client_chain: vless-dns-tunnel
-    - url: tcp://1.1.1.1
-      client_chain: vless-dns-tunnel
-
-# HTTP proxy using multi-DNS
-- address: "{}:{}"
-  dns:
-    servers: multi-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "dns.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "vless-dns-tunnel",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "dns.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "multi-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8",
+        "client_chain": "vless-dns-tunnel"
+      }},
+      {{
+        "url": "tcp://1.1.1.1",
+        "client_chain": "vless-dns-tunnel"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "multi-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID,
         vless_ip,
         vless_port,
@@ -652,21 +725,26 @@ async fn test_dns_udp_direct() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using UDP (direct, no proxy)
-# Use ipv4_only to avoid test flakiness when IPv6 is unreachable
-- dns_group: udp-dns
-  dns_servers:
-    - url: udp://8.8.8.8
-      ip_strategy: ipv4_only
-
-# HTTP proxy server using UDP DNS
-- address: "{}:{}"
-  dns:
-    servers: udp-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "udp-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://8.8.8.8",
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "udp-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -720,19 +798,25 @@ async fn test_dns_tcp_direct() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using TCP (direct, no proxy)
-- dns_group: tcp-dns
-  dns_servers:
-    - url: tcp://8.8.8.8
-
-# HTTP proxy server using TCP DNS
-- address: "{}:{}"
-  dns:
-    servers: tcp-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "tcp-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "tcp-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -775,20 +859,26 @@ async fn test_dns_dot_direct() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using DoT (direct, no proxy)
-- dns_group: dot-dns
-  dns_servers:
-    - url: tls://8.8.8.8
-      server_name: dns.google
-
-# HTTP proxy server using DoT DNS
-- address: "{}:{}"
-  dns:
-    servers: dot-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "dot-dns",
+    "dns_servers": [
+      {{
+        "url": "tls://8.8.8.8",
+        "server_name": "dns.google"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "dot-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -831,19 +921,25 @@ async fn test_dns_doh_direct() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using DoH (direct, no proxy)
-- dns_group: doh-dns
-  dns_servers:
-    - url: https://1.1.1.1/dns-query
-
-# HTTP proxy server using DoH DNS
-- address: "{}:{}"
-  dns:
-    servers: doh-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "doh-dns",
+    "dns_servers": [
+      {{
+        "url": "https://1.1.1.1/dns-query"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "doh-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -886,19 +982,25 @@ async fn test_dns_system_resolver() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using system resolver
-- dns_group: system-dns
-  dns_servers:
-    - url: system
-
-# HTTP proxy server using system DNS
-- address: "{}:{}"
-  dns:
-    servers: system-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "system-dns",
+    "dns_servers": [
+      {{
+        "url": "system"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -942,26 +1044,35 @@ async fn test_dns_mixed_protocols() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group with multiple protocols
-# Use ipv4_only to avoid test flakiness when IPv6 is unreachable
-- dns_group: mixed-dns
-  dns_servers:
-    - url: udp://8.8.8.8
-      ip_strategy: ipv4_only
-    - url: tcp://1.1.1.1
-      ip_strategy: ipv4_only
-    - url: tls://8.8.4.4
-      server_name: dns.google
-      ip_strategy: ipv4_only
-
-# HTTP proxy server using mixed DNS
-- address: "{}:{}"
-  dns:
-    servers: mixed-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "mixed-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://8.8.8.8",
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "tcp://1.1.1.1",
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "tls://8.8.4.4",
+        "server_name": "dns.google",
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "mixed-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -1014,20 +1125,26 @@ async fn test_dns_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using DoT with hostname, bootstrapped by Cloudflare
-- dns_group: bootstrapped-dns
-  dns_servers:
-    - url: tls://dns.google
-      bootstrap_url: udp://1.1.1.1
-
-# HTTP proxy server using bootstrapped DNS
-- address: "{}:{}"
-  dns:
-    servers: bootstrapped-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "bootstrapped-dns",
+    "dns_servers": [
+      {{
+        "url": "tls://dns.google",
+        "bootstrap_url": "udp://1.1.1.1"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "bootstrapped-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -1075,20 +1192,26 @@ async fn test_dns_doh_with_bootstrap() -> Result<(), Box<dyn std::error::Error>>
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group using DoH with hostname, bootstrapped by Google DNS
-- dns_group: bootstrapped-doh
-  dns_servers:
-    - url: https://cloudflare-dns.com/dns-query
-      bootstrap_url: tcp://8.8.8.8
-
-# HTTP proxy server using bootstrapped DoH
-- address: "{}:{}"
-  dns:
-    servers: bootstrapped-doh
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "bootstrapped-doh",
+    "dns_servers": [
+      {{
+        "url": "https://cloudflare-dns.com/dns-query",
+        "bootstrap_url": "tcp://8.8.8.8"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "bootstrapped-doh"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -1142,63 +1265,87 @@ async fn test_dns_two_hop_chain() -> Result<(), Box<dyn std::error::Error>> {
 
     // Config with 2-hop chain: SOCKS5 -> VLESS+TLS
     let blazecore_config = format!(
-        r#"
-# Hop 1: SOCKS5 server (entry point)
-- address: "{}:{}"
-  protocol:
-    type: socks
-
-# Hop 2: VLESS+TLS server (exit point)
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      exit.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# Client group for first hop (SOCKS5)
-- client_group: socks-hop
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: socks
-
-# Client group for second hop (VLESS+TLS)
-- client_group: vless-hop
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: exit.local
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-# DNS group with 2-hop chain: SOCKS5 -> VLESS -> upstream DNS
-- dns_group: two-hop-dns
-  dns_servers:
-    - url: tcp://8.8.8.8
-      client_chain:
-        chain: [socks-hop, vless-hop]
-
-# HTTP proxy server using 2-hop DNS
-- address: "{}:{}"
-  dns:
-    servers: two-hop-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }},
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "exit.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "socks-hop",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "socks"
+        }}
+      }}
+    ]
+  }},
+  {{
+    "client_group": "vless-hop",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "exit.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "two-hop-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8",
+        "client_chain": {{
+          "chain": [
+            "socks-hop",
+            "vless-hop"
+          ]
+        }}
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "two-hop-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         socks_ip,
         socks_port,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID,
         socks_ip,
         socks_port,
@@ -1265,27 +1412,34 @@ async fn test_dns_timeout_with_fallback() -> Result<(), Box<dyn std::error::Erro
     eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
 
     let blazecore_config = format!(
-        r#"
-# DNS group with blackhole primary and real fallback.
-# timeout_secs=2 and attempts=1 limits the blackhole delay.
-- dns_group: timeout-test-dns
-  dns_servers:
-    - url: udp://10.255.255.1
-      timeout_secs: 2
-      attempts: 1
-      ip_strategy: ipv4_only
-    - url: udp://8.8.8.8
-      timeout_secs: 5
-      attempts: 1
-      ip_strategy: ipv4_only
-
-# HTTP proxy using the timeout-test DNS
-- address: "{}:{}"
-  dns:
-    servers: timeout-test-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "timeout-test-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://10.255.255.1",
+        "timeout_secs": 2,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "udp://8.8.8.8",
+        "timeout_secs": 5,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "timeout-test-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 
@@ -1339,23 +1493,29 @@ async fn test_dns_custom_attempts_and_connect_timeout() -> Result<(), Box<dyn st
     let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
 
     let blazecore_config = format!(
-        r#"
-# DNS group with explicit attempts and connect_timeout_secs
-- dns_group: tuned-dns
-  dns_servers:
-    - url: udp://8.8.8.8
-      timeout_secs: 3
-      connect_timeout_secs: 1
-      attempts: 1
-      ip_strategy: ipv4_only
-
-# HTTP proxy using the tuned DNS
-- address: "{}:{}"
-  dns:
-    servers: tuned-dns
-  protocol:
-    type: http
-"#,
+        r#"[
+  {{
+    "dns_group": "tuned-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://8.8.8.8",
+        "timeout_secs": 3,
+        "connect_timeout_secs": 1,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "tuned-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         http_proxy_ip, http_proxy_port
     );
 

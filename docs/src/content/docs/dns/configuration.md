@@ -4,7 +4,7 @@ description: Choose resolvers, reusable groups, bootstrap, and proxy routing.
 ---
 
 A server, WireGuard listener, or TUN entry can select an inline resolver or a
-named `dns_group`. Omitted or null `dns` inherits `global_settings.default_dns`
+named `dns.groups`. Omitted or null `dns` inherits `dns.default`
 when set, otherwise it uses the native system resolver; see
 [native DNS freshness](/dns/native/) for its cache behavior. Use
 [Fake DNS](/dns/fake/) only when synthetic address mapping is needed.
@@ -12,23 +12,57 @@ when set, otherwise it uses the native system resolver; see
 An explicit `dns` object, including `dns: {}`, replaces the default; see
 [global settings](/config/global-settings/#default-dns) for precedence and scope.
 
-**Complete example:** [dns_tuning.yaml](/examples/dns_tuning/). Its proxy
+**Complete example:** [dns_tuning.json](/examples/dns_tuning/). Its proxy
 addresses and credentials need deployment-specific values.
 
-```yaml
-- dns_group: secure-dns
-  dns_servers:
-    - url: tls://1.1.1.1
-      server_name: cloudflare-dns.com
-      timeout_secs: 5
-
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  dns: {servers: secure-dns}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "secure-dns"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "secure-dns": {
+        "servers": [
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "timeout_secs": 5
+          }
+        ]
+      }
+    }
+  }
+}
 ```
 
-`dns.servers` and a group's `dns_servers` each accept one server or a list.
-`dns.server` and `dns_server` are singular aliases. A plain string is either a
+`dns.servers` and a group's `servers` each accept one server or a list. A plain string is either a
 named group reference or a resolver URL. Resolver URLs support `system`,
 `udp://`, `tcp://`, `tls://` (DNS-over-TLS), `https://` (DNS-over-HTTPS), and
 `h3://` (DNS-over-HTTP/3). Default ports are 53, 53, 853, 443, and 443,
@@ -80,22 +114,56 @@ chain wrappers or a named group to preserve alternative routes.
 ## Static Hosts
 
 Add `hosts` to a named DNS group or an inline `dns` object, including
-`global_settings.default_dns`. The map belongs to that resolver, not to the
+`dns.default`. The map belongs to that resolver, not to the
 process or a particular outbound proxy.
 
-**Complete example:** [dns_static_hosts.yaml](/examples/dns_static_hosts/).
+**Complete example:** [dns_static_hosts.json](/examples/dns_static_hosts/).
 
-```yaml
-- dns_group: alibaba-dns
-  hosts:
-    ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com:
-      - 47.238.137.75
-      - 47.238.193.242
-  dns_servers: https://1.1.1.1/dns-query
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  dns: {servers: alibaba-dns}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "alibaba-dns"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "alibaba-dns": {
+        "hosts": {
+          "ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com": [
+            "47.238.137.75",
+            "47.238.193.242"
+          ]
+        },
+        "servers": "https://1.1.1.1/dns-query"
+      }
+    }
+  }
+}
 ```
 
 Each value accepts one IP or a nonempty IP list. Names are exact matches,
@@ -134,7 +202,7 @@ referenced group and reference it without an inline overlay.
 
 With no `servers`, an inline hosts map uses the cached native resolver for misses.
 An explicit `dns` object still replaces, rather than merges with,
-`global_settings.default_dns`. A DNS upstream's own hostname and its DNS proxy
+`dns.default`. A DNS upstream's own hostname and its DNS proxy
 chain use the separate `bootstrap_url` policy; select a named hosts-bearing group
 there when static bootstrap is needed. Hosts do not replace bootstrap cycle checks
 or make an invalid upstream configuration valid.

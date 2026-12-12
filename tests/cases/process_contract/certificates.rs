@@ -22,10 +22,10 @@ async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
             "credentials": null, "certificate": null, "private_key": null, "order_url": null, "order_key": null, "retry_at": retry_at
         })).unwrap()).unwrap();
         std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let (challenge_listener, challenge) = reserve_address();
         let (proxy_listener, proxy) = reserve_address();
-        std::fs::write(&path, serde_yaml::to_string(&json!([
+        std::fs::write(&path, blazecore_test_support::config::to_string(&json!([
             {"certificate_source": "managed", "type": "acme", "domains": ["proxy.test"], "directory_url": url,
              "state_dir": state, "challenge": {"type": "http01", "listen": [challenge.to_string()]}},
             {"address": proxy.to_string(), "protocol": {"type": "socks"}}
@@ -77,10 +77,10 @@ async fn certificate_failures_are_visible_with_default_logging() {
             }
             stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
         });
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let (challenge_listener, challenge) = reserve_address();
         let (proxy_listener, proxy) = reserve_address();
-        std::fs::write(&path, serde_yaml::to_string(&json!([
+        std::fs::write(&path, blazecore_test_support::config::to_string(&json!([
             {"certificate_source": "files", "type": "files", "cert": cert, "key": key},
             {"certificate_source": "managed", "type": "acme", "domains": ["proxy.test"], "directory_url": url,
                 "state_dir": directory.path().join("state"), "challenge": {"type": "http01", "listen": [challenge.to_string()]}},
@@ -115,7 +115,7 @@ async fn legacy_file_references_rotate_without_triggering_config_reload() {
 async fn rotation_roundtrip(named: bool, no_reload: bool) {
     timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let cert_path = directory.path().join("cert.pem");
         let key_path = directory.path().join("key.pem");
         let first = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
@@ -144,7 +144,7 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
             quic.insert("key".into(), json!(key_path));
             config.as_array_mut().unwrap().remove(0);
         }
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let mut child = Process::start(&path, if no_reload { &["--no-reload"] } else { &[] });
         child.wait_for("Servers ready").await;
         let mut roots = rustls::RootCertStore::empty();
@@ -194,7 +194,7 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
         }
         while let Ok(line) = child.lines.try_recv() { assert!(!line.contains("Servers ready"), "certificate rotation must not reload listeners"); }
         config[usize::from(named)]["protocol"]["tls_targets"]["proxy.test"]["certificate_source"] = json!("missing");
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Reload rejected").await;
         old_tls.write_all(b"still!").await.unwrap();
@@ -235,13 +235,13 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
     timeout(Duration::from_secs(60), async {
         for kind in ["legacy", "named-pem", "named-source"] {
             let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("config.yaml");
+            let path = directory.path().join("config.json");
             let address = available_address();
             let cert_path = directory.path().join("new/cert.pem");
             let key_path = directory.path().join("new/key.pem");
             let first = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
             let second = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
-            std::fs::write(&path, serde_yaml::to_string(&json!([
+            std::fs::write(&path, blazecore_test_support::config::to_string(&json!([
                 {"address": address.to_string(), "protocol": {"type": "socks"}}
             ])).unwrap()).unwrap();
             let mut child = Process::start(&path, &[]);
@@ -262,7 +262,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
                 _ => {}
             }
             config.push(json!({"address": address.to_string(), "protocol": {"type": "tls", "default_tls_target": target}}));
-            std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
             child.signal(libc::SIGHUP);
             child.wait_for("Reload rejected").await;
             let mut old = TcpStream::connect(address).await.unwrap();
@@ -300,7 +300,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
 async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() {
     timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let (challenge_listener, challenge) = reserve_address();
         let (proxy_listener, proxy) = reserve_address();
         let mut config = json!([
@@ -310,7 +310,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
             {"address": proxy.to_string(), "protocol": {"type": "tls", "default_tls_target": {
                 "certificate_source": "managed", "protocol": {"type": "socks"}}}}
         ]);
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         drop(challenge_listener);
         drop(proxy_listener);
         let mut child = Process::start(&path, &[]);
@@ -318,7 +318,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
         config[0]["challenge"] = json!({"type": "tls_alpn01"});
         config.as_array_mut().unwrap().push(json!({"address": challenge.to_string(), "protocol": {"type": "socks"}}));
         config.as_array_mut().unwrap().push(json!({"path":directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}));
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Reload rejected; previous servers restored").await;
         let mut restored = TcpStream::connect(challenge).await.unwrap();
@@ -327,7 +327,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
         restored.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
         config.as_array_mut().unwrap().pop();
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Servers ready").await;
         let mut stream = TcpStream::connect(challenge).await.unwrap();
@@ -340,7 +340,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         config[0]["challenge"] = json!({"type": "http01", "listen": [challenge.to_string(), occupied.local_addr().unwrap().to_string()]});
         config.as_array_mut().unwrap().pop();
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Reload rejected").await;
         let mut stream = TcpStream::connect(challenge).await.unwrap();
@@ -351,7 +351,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
 
         config[0]["challenge"]["listen"] = json!([challenge.to_string()]);
         config.as_array_mut().unwrap().push(json!({"path":directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}));
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Reload rejected; previous servers restored").await;
         let mut stream = TcpStream::connect(challenge).await.unwrap();
@@ -360,7 +360,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
         assert_eq!(reply, [5, 0], "failed HTTP-01 activation must restore the proxy");
         drop(stream);
         config.as_array_mut().unwrap().pop();
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Servers ready").await;
         let mut stream = TcpStream::connect(challenge).await.unwrap();
@@ -377,18 +377,26 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
 async fn unused_named_pem_rejection_recovers_from_file_creation() {
     timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let pem = directory.path().join("new/unused.pem");
         let address = available_address();
         let mut config = json!([{"address": address.to_string(), "protocol": {"type": "socks"}}]);
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         let mut child = Process::start(&path, &[]);
         child.wait_for("Servers ready").await;
         config
             .as_array_mut()
             .unwrap()
             .push(json!({"pem": "unused", "path": pem}));
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         child.signal(libc::SIGHUP);
         child.wait_for("Reload rejected").await;
         std::fs::create_dir(pem.parent().unwrap()).unwrap();
@@ -412,7 +420,7 @@ async fn unused_named_pem_rejection_recovers_from_file_creation() {
 async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencies() {
     timeout(Duration::from_secs(90), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let cert_path = directory.path().join("client.crt");
         let key_path = directory.path().join("client.key");
         let ca_path = directory.path().join("ca.crt");
@@ -439,7 +447,7 @@ async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencie
                         "protocol": {"type": "socks"}}
                 }]}]}
         ]);
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let mut child = Process::start(&path, &[]);
         child.wait_for("Servers ready").await;
 
@@ -472,7 +480,7 @@ async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencie
 
         let missing = directory.path().join("new/client.key");
         config[2]["rules"][0]["client_chain"][0]["protocol"]["key"] = json!(missing);
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.wait_for("Reload rejected").await;
         std::fs::create_dir(missing.parent().unwrap()).unwrap();
         std::fs::write(&missing, second.signing_key.serialize_pem()).unwrap();
@@ -480,7 +488,7 @@ async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencie
 
         config[2]["rules"] = json!(["allow-all-direct"]);
         config.as_array_mut().unwrap().remove(0);
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         child.wait_for("Servers ready").await;
         std::fs::write(&cert_path, "removed dependency").unwrap();
         std::fs::write(&missing, "removed dependency").unwrap();
@@ -505,7 +513,7 @@ async fn reload_only_pems_debounce_recover_and_stop_watching_removed_dependencie
 #[test]
 fn managed_check_has_no_network_state_or_bind_side_effects() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let state = directory.path().join("state");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     occupied.set_nonblocking(true).unwrap();
@@ -518,7 +526,11 @@ fn managed_check_has_no_network_state_or_bind_side_effects() {
             "certificate_source":"managed", "protocol":{"type":"socks"}
         }}}}
     ]);
-    std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     for mode in ["check", "--dry-run"] {
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([mode, "-t", "1"])

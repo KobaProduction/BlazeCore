@@ -279,7 +279,7 @@ async fn real_quic_v2_retry_advances_the_explicit_http3_route_and_rejects_v1() {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let mut config = config(proxy, &authority.to_string(), &ca);
     config[2]["rules"][0]["anti_dpi_auto"]["quic_version"] = json!("v2");
     replace_config(&path, &config);

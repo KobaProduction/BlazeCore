@@ -109,7 +109,7 @@ mod tests {
         peer["protocol"]["allowed_ips"] = json!(["198.51.100.0/24"]);
         peer["protocol"]["traffic"] = json!("raw_ip");
         peer["protocol"]["backend"] = json!("prefer_native");
-        let source = serde_yaml::to_value(json!([{
+        let source = serde_json::to_value(json!([{
             "device_fd": 7,
             "stack": "raw_ip",
             "mtu": 1408,
@@ -120,7 +120,7 @@ mod tests {
             }],
         }]))
         .unwrap();
-        let validated = create_server_configs(serde_yaml::from_value(source).unwrap()).unwrap();
+        let validated = create_server_configs(serde_json::from_value(source).unwrap()).unwrap();
 
         let mut lines = Vec::new();
         validated.describe_data_plane_plan(|message| lines.push(message.to_string()));

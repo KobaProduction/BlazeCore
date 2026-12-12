@@ -19,11 +19,15 @@ async fn first_response_survives_one_byte_credit() -> Result<(), Box<dyn std::er
         let (_, blazecore_port) = ports.get_localhost_listener_port();
         let echo = start_tcp_eof_echo_server("0.0.0.0", 0).await?;
         let config = format!(
-            r#"- address: '0.0.0.0:{blazecore_port}'
-  protocol:
-    type: vless
-    user_id: '{TEST_UUID}'
-"#
+            r#"[
+  {{
+    "address": "0.0.0.0:{blazecore_port}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{TEST_UUID}"
+    }}
+  }}
+]"#
         );
         let (_blazecore, _config) = start_blazecore_server(&config)?;
         ports.wait_for_all_ports().await?;

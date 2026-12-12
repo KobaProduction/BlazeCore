@@ -13,7 +13,7 @@ fn check_enforces_xhttp_native_download_position_inside_choices() {
     use serde_json::{Value, json};
 
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.blazecore.yaml");
+    let config = directory.path().join("config.blazecore.json");
     let native = json!({
         "name": "split", "address": "127.0.0.1:443", "protocol": {
             "type": "xhttp", "http_version": "h1", "mode": "packet-up",
@@ -34,7 +34,11 @@ fn check_enforces_xhttp_native_download_position_inside_choices() {
     let check = |group: Value, route: Value, valid: bool| {
         let server = json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},
             "rules":[{"mask":"0.0.0.0/0","client_chain":route}]});
-        std::fs::write(&config, serde_json::to_vec(&[group, server]).unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            blazecore_test_support::config::to_string(&[group, server]).unwrap(),
+        )
+        .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .arg("check")
             .arg(&config)
@@ -74,8 +78,8 @@ async fn outbound_capabilities_reports_native_support_without_loading_config() {
     use std::time::Duration;
 
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.blazecore.yaml");
-    let invalid_config = b"- malformed: [\n";
+    let config = directory.path().join("config.blazecore.json");
+    let invalid_config = br#"{"version":1,"settings":["#;
     std::fs::write(&config, invalid_config).unwrap();
 
     let output = tokio::time::timeout(
@@ -306,7 +310,7 @@ async fn outbound_capabilities_reserves_only_the_leading_argument() {
     let directory = tempfile::tempdir().unwrap();
     let config_name = "outbound-capabilities";
     let config = directory.path().join(config_name);
-    let contents = b"- global_settings: {max_connections: 42}\n";
+    let contents = br#"{"version":1,"settings":{"max_connections":42}}"#;
     std::fs::write(&config, contents).unwrap();
 
     let run = |args: &[&str]| {
@@ -341,13 +345,12 @@ async fn outbound_capabilities_reserves_only_the_leading_argument() {
 }
 
 #[test]
-fn legacy_global_limits_warns_but_canonical_settings_do_not() {
+fn legacy_global_limits_is_rejected_and_canonical_settings_validate() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.yaml");
-    let warning =
-        "global_limits will be deprecated in the next version; rename it to global_settings";
-    for name in ["global_settings", "global_limits"] {
-        std::fs::write(&path, format!("- {name}: {{max_connections: 42}}\n")).unwrap();
+    let path = directory.path().join("settings.json");
+    for (name, valid) in [("settings", true), ("global_limits", false)] {
+        let config = serde_json::json!({"version":1,name:{"max_connections":42}});
+        std::fs::write(&path, config.to_string()).unwrap();
         for mode in ["check", "--dry-run"] {
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .env("RUST_LOG", "warn")
@@ -356,12 +359,7 @@ fn legacy_global_limits_warns_but_canonical_settings_do_not() {
                 .output()
                 .unwrap();
             let diagnostic = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{diagnostic}");
-            assert_eq!(
-                diagnostic.contains(warning),
-                name == "global_limits",
-                "{diagnostic}"
-            );
+            assert_eq!(output.status.success(), valid, "{diagnostic}");
         }
     }
 }
@@ -369,18 +367,22 @@ fn legacy_global_limits_warns_but_canonical_settings_do_not() {
 #[test]
 fn conditions_and_existing_mask_forms_validate_without_deprecation_warnings() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("conditions.yaml");
+    let path = directory.path().join("conditions.json");
     std::fs::write(
         &path,
-        r#"- address: '127.0.0.1:0'
-  protocol: {type: socks}
-  rules:
-    - masks: example.com
-    - masks: [example.com, '192.0.2.0/24']
-    - mask: {domain_suffix: [example.com]}
-    - masks: {all: [{domain_suffix: [example.com]}, {destination_port: [443]}]}
-    - conditions: {all: [{masks: [example.com, '192.0.2.0/24']}, {destination_port: [443]}]}
-"#,
+        r#"{
+            "version":1,
+            "inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"socks"},"routing":"main"}},
+            "routing":{"main":{"rules":[
+                {"match":"example.com","action":{"type":"route","target":"direct"}},
+                {"match":["example.com","192.0.2.0/24"],"action":{"type":"route","target":"direct"}},
+                {"match":{"domain_suffix":["example.com"]},"action":{"type":"route","target":"direct"}},
+                {"match":{"all":[{"domain_suffix":["example.com"]},{"destination_port":[443]}]},
+                 "action":{"type":"route","target":"direct"}},
+                {"match":{"all":[{"masks":["example.com","192.0.2.0/24"]},{"destination_port":[443]}]},
+                 "action":{"type":"route","target":"direct"}}
+            ],"default":{"type":"reject"}}}
+        }"#,
     )
     .unwrap();
     for mode in ["check", "--dry-run"] {
@@ -399,9 +401,9 @@ fn conditions_and_existing_mask_forms_validate_without_deprecation_warnings() {
 #[test]
 fn check_diagnostic_paths_accept_display_and_debug_formats() {
     for path in [
-        r"C:\tmp\nested.yaml",
-        r"/tmp/with\backslash/nested.yaml",
-        "/tmp/with\"quote/nested.yaml",
+        r"C:\tmp\nested.json",
+        r"/tmp/with\backslash/nested.json",
+        "/tmp/with\"quote/nested.json",
     ] {
         assert!(diagnostic_contains_path(
             &format!("Could not parse config file {path}"),
@@ -411,117 +413,72 @@ fn check_diagnostic_paths_accept_display_and_debug_formats() {
             &format!("Could not validate config files {:?}", [path]),
             Path::new(path)
         ));
-        assert!(!diagnostic_contains_path("other.yaml", Path::new(path)));
+        assert!(!diagnostic_contains_path("other.json", Path::new(path)));
     }
 }
 
 #[test]
-fn check_warns_for_legacy_proxy_aliases_without_changing_alternatives() {
+fn check_rejects_legacy_proxy_fields_in_named_policies() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.yaml");
+    let path = directory.path().join("legacy.json");
     for field in ["client_proxy", "client_proxies"] {
-        for legacy in [
-            format!("- client_group: out\n  {field}: [direct, direct]\n"),
-            format!(
-                "- address: '127.0.0.1:0'\n  protocol: {{type: socks}}\n  rules:\n    - masks: '0.0.0.0/0'\n      {field}: [direct, direct]\n"
-            ),
-        ] {
-            std::fs::write(&path, legacy).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-                .env("RUST_LOG", "warn")
-                .args(["check", "-t", "1"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            let diagnostic = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "{diagnostic}");
-            assert!(
-                diagnostic.contains("client_proxy/client_proxies is deprecated"),
-                "{diagnostic}"
-            );
-            assert!(
-                diagnostic.contains("client_chain/client_chains"),
-                "{diagnostic}"
-            );
-            assert!(diagnostic.contains("sequential hops"), "{diagnostic}");
-        }
+        let config = serde_json::json!({
+            "version":1,
+            "routing":{"main":{"rules":[{
+                "match":{"any_destination":true},
+                "action":{"type":"route","target":"direct"},
+                field:["direct","direct"]
+            }],"default":{"type":"reject"}}}
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .args(["check", "-t", "1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("/routing/main/rules/0"));
     }
 }
 
 #[test]
 fn check_diagnostics_include_file_and_nested_context_without_credentials() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("nested.yaml");
+    let path = directory.path().join("nested.json");
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let valid = format!(
-        r#"- address: '{}'
-  protocol: {{type: socks}}
-"#,
-        occupied.local_addr().unwrap()
-    );
-    for (config, context) in [
+    use serde_json::json;
+    let valid = json!({
+        "version":1,
+        "inbounds":{"entry":{"listen":occupied.local_addr().unwrap(),
+                             "protocol":{"type":"socks","password":"PASSWORD_SECRET_SENTINEL"},
+                             "routing":"main"}},
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}}
+    });
+    let cases = [
         (
-            r#"- rule_source_group: imported
-  rules:
-    - first.srs
-    - path: [VALUE_SECRET_SENTINEL]
-"#,
-            "rules[1]",
+            "/inbounds/entry/protocol/password",
+            json!(7315802492301441u64),
+            "/inbounds/entry",
         ),
         (
-            r#"- global_settings: {unsupported_policy: VALUE_SECRET_SENTINEL}
-"#,
-            "unknown field `unsupported_policy`",
+            "/inbounds/entry/protocol/type",
+            json!("VALUE_SECRET_SENTINEL"),
+            "/inbounds/entry",
         ),
         (
-            r#"- pem: private
-  data: PEM_SECRET_SENTINEL
-  unsupported_policy: true
-"#,
-            "unknown field `unsupported_policy`",
+            "/routing/main/default/target",
+            json!("VALUE_SECRET_SENTINEL"),
+            "/routing/main/default",
         ),
-        (
-            r#"- proxy-providers:
-    remote:
-      url: 'https://user:URL_SECRET_SENTINEL@example.invalid/nodes'
-"#,
-            "Unable to determine config type",
-        ),
-        (
-            r#"- clash_api_address: '127.0.0.1:9090'
-  secret: CONTROLLER_SECRET_SENTINEL
-- global_settings: {max_connections: 0}
-"#,
-            "global_settings.max_connections",
-        ),
-        (
-            r#"- address: '127.0.0.1:1080'
-  protocol: {type: socks, username: user, password: PASSWORD_SECRET_SENTINEL}
-  rules:
-    - masks: '0.0.0.0/0'
-      client_chain: missing-group
-"#,
-            "missing-group",
-        ),
-        (
-            r#"- address: '127.0.0.1:1080'
-  protocol: {type: socks, password: PASSWORD_SECRET_SENTINEL}
-  tcp_settings: [
-"#,
-            "line ",
-        ),
-        (
-            r#"- address: '127.0.0.1:1080'
-  protocol: {type: mixed, password: 7315802492301441}
-"#,
-            "password must be a string or null",
-        ),
-    ] {
-        std::fs::write(&path, format!("{valid}{config}")).unwrap();
+    ];
+    let malformed = (r#"{"version":1,"inbounds":["#.to_owned(), "invalid_json");
+    let documents = cases.into_iter().map(|(pointer, value, context)| {
+        let mut config = valid.clone();
+        *config.pointer_mut(pointer).unwrap() = value;
+        (config.to_string(), context)
+    });
+    for (source, context) in std::iter::once(malformed).chain(documents) {
+        std::fs::write(&path, source).unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
@@ -534,8 +491,10 @@ fn check_diagnostics_include_file_and_nested_context_without_credentials() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(output.status.code(), Some(1), "{mode}: {diagnostic}");
-            assert!(diagnostic_contains_path(&diagnostic, &path), "{diagnostic}");
             assert!(diagnostic.contains(context), "{diagnostic}");
+            if context == "invalid_json" {
+                assert!(diagnostic_contains_path(&diagnostic, &path), "{diagnostic}");
+            }
             assert!(!diagnostic.contains("SECRET_SENTINEL"), "{diagnostic}");
             assert!(!diagnostic.contains("7315802492301441"), "{diagnostic}");
             assert!(!diagnostic.contains("Servers ready"), "{diagnostic}");
@@ -546,7 +505,7 @@ fn check_diagnostics_include_file_and_nested_context_without_credentials() {
 #[test]
 fn removed_fallback_groups_fail_before_runtime_side_effects() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("removed.yaml");
+    let path = directory.path().join("removed.json");
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
@@ -563,13 +522,15 @@ fn removed_fallback_groups_fail_before_runtime_side_effects() {
         })),
     ] {
         let mut config = base.clone();
-        let expected = if let Some(check) = check {
+        if let Some(check) = check {
             config[2]["health_check"] = check;
-            "unknown field `health_check`"
-        } else {
-            "unknown client group type: fallback"
-        };
-        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        }
+        let expected = "invalid_config_field at /groups/removed";
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
@@ -591,8 +552,8 @@ fn check_dry_run_validates_all_files_without_forwarding_or_state_writes() {
         .prefix("config'OConnor-")
         .tempdir()
         .unwrap();
-    let groups = directory.path().join("groups.yaml");
-    let server = directory.path().join("server.yaml");
+    let groups = directory.path().join("groups.json");
+    let server = directory.path().join("server.json");
     let cache = directory.path().join("selectors.db");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -600,7 +561,7 @@ fn check_dry_run_validates_all_files_without_forwarding_or_state_writes() {
     let address = listener.local_addr().unwrap();
     std::fs::write(
         &groups,
-        serde_yaml::to_string(&serde_json::json!([
+        blazecore_test_support::config::to_string(&serde_json::json!([
             {"cache_file_path": cache},
             {
                 "client_group": "outbound",
@@ -620,33 +581,25 @@ fn check_dry_run_validates_all_files_without_forwarding_or_state_writes() {
         for (chain, expected) in [("outbound", 0), ("missing-group", 1)] {
             std::fs::write(
                 &server,
-                format!(
-                    r#"- address: '{address}'
-  protocol: {{type: socks}}
-  rules:
-    - masks: '0.0.0.0/0'
-      client_chain: {chain}
-"#
-                ),
+                serde_json::json!({
+                    "version":1,
+                    "inbounds":{"entry":{"listen":address, "protocol":{"type":"socks"},"routing":"main"}},
+                    "routing":{"main":{"default":{"type":"route","target":chain}}}
+                }).to_string(),
             )
             .unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-                .args([mode, "-t", "1"])
-                .args([&groups, &server])
-                .output()
-                .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
+            command.args([mode, "-t", "1"]);
+            if mode == "check" {
+                command.arg("--config").arg(&groups).arg("-c").arg(&server);
+            } else {
+                command.args([&groups, &server]);
+            }
+            let output = command.output().unwrap();
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(expected), "{diagnostic}");
             if expected == 1 {
-                assert!(
-                    diagnostic_contains_path(&diagnostic, &groups),
-                    "{diagnostic}"
-                );
-                assert!(
-                    diagnostic_contains_path(&diagnostic, &server),
-                    "{diagnostic}"
-                );
-                assert!(diagnostic.contains("missing-group"), "{diagnostic}");
+                assert!(diagnostic.contains("/routing/main/default"), "{diagnostic}");
             }
             assert!(!cache.exists());
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
@@ -658,43 +611,45 @@ fn check_dry_run_validates_all_files_without_forwarding_or_state_writes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn managed_check_requires_literal_listener_addresses() {
+    use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("managed.yaml");
-    let example = include_str!("../../../examples/tun_desktop.yaml");
-    let unix = serde_yaml::to_string(&serde_json::json!([{
-        "clash_api_path": directory.path().join("api.sock"),
-        "secret": "test",
-    }]))
-    .unwrap();
+    let managed = directory.path().join("managed.json");
+    std::fs::write(&managed, include_str!("../../../examples/tun_desktop.json")).unwrap();
+    let listener = directory.path().join("listener.json");
+    let inbound = |listen| {
+        json!({"version":1,"inbounds":{"extra":{
+        "listen":listen,"protocol":{"type":"socks"},"routing":"extra"
+    }},"routing":{"extra":{"default":{"type":"reject"}}}})
+    };
+    let management = |binding: serde_json::Value| {
+        let mut listener = binding;
+        listener["secret"] = "test".into();
+        json!({"version":1,"management":{"listeners":{"extra":listener}}})
+    };
     for mode in ["check", "--dry-run"] {
-        for (listener, valid) in [
-            ("", true),
+        for (document, valid) in [
+            (json!({"version":1}), true),
+            (inbound(json!("localhost:1080")), false),
+            (inbound(json!(["127.0.0.1:1080", "localhost:1081"])), false),
+            (management(json!({"listen":"localhost:9090"})), false),
             (
-                "- address: 'localhost:1080'\n  protocol: {type: socks}\n",
-                false,
-            ),
-            (
-                "- addresses: ['127.0.0.1:1080', 'localhost:1081']\n  protocol: {type: socks}\n",
-                false,
-            ),
-            (
-                "- clash_api_address: 'localhost:9090'\n  secret: test\n",
-                false,
-            ),
-            (
-                "- addresses: ['127.0.0.1:1080-1081', '[::1]:1080', '[fe80::1%2]:1080']\n  protocol: {type: socks}\n",
+                inbound(json!([
+                    "127.0.0.1:1080-1081",
+                    "[::1]:1080",
+                    "[fe80::1%2]:1080"
+                ])),
                 true,
             ),
+            (management(json!({"listen":"127.0.0.1:9090"})), true),
             (
-                "- clash_api_address: '127.0.0.1:9090'\n  secret: test\n",
+                management(json!({"path":directory.path().join("api.sock")})),
                 true,
             ),
-            (unix.as_str(), true),
         ] {
-            std::fs::write(&path, format!("{example}\n{listener}")).unwrap();
+            std::fs::write(&listener, document.to_string()).unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
-                .arg(&path)
+                .args([&managed, &listener])
                 .output()
                 .unwrap();
             let diagnostic = format!(
@@ -702,20 +657,15 @@ fn managed_check_requires_literal_listener_addresses() {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(
-                output.status.code(),
-                Some(if valid { 0 } else { 1 }),
-                "{listener}: {diagnostic}"
-            );
+            assert_eq!(output.status.success(), valid, "{diagnostic}");
             if !valid {
                 assert!(
                     diagnostic.contains("managed TUN requires literal listener addresses"),
                     "{diagnostic}"
                 );
-                std::fs::write(&path, listener).unwrap();
                 let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                     .args([mode, "-t", "1"])
-                    .arg(&path)
+                    .arg(&listener)
                     .output()
                     .unwrap();
                 assert!(
@@ -736,7 +686,7 @@ fn check_dry_run_does_not_dispatch_cleanup() {
     for mode in ["check", "--dry-run"] {
         for (config, expected) in [
             (
-                "- address: '127.0.0.1:12345'\n  protocol: {type: socks}\n",
+                r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:12345","protocol":{"type":"socks"},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#,
                 0,
             ),
             ("invalid configuration", 1),
@@ -794,7 +744,7 @@ async fn check_dry_run_keeps_default_signal_actions() {
     use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("blocked.yaml");
+    let path = directory.path().join("blocked.json");
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     for mode in ["check", "--dry-run"] {
@@ -824,7 +774,7 @@ async fn startup_reads_configuration_once_and_remains_interruptible() {
     use std::os::unix::ffi::OsStrExt;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("startup.yaml");
+    let path = directory.path().join("startup.json");
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     for signal in [Some(libc::SIGINT), Some(libc::SIGTERM), None] {
@@ -836,7 +786,7 @@ async fn startup_reads_configuration_once_and_remains_interruptible() {
             drop(writer);
         } else {
             writer
-                .write_all(b"- address: '127.0.0.1:0'\n  protocol: {type: socks}\n")
+                .write_all(br#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"socks"},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#)
                 .unwrap();
             drop(writer);
             process.wait_for("Servers ready").await;
@@ -853,13 +803,13 @@ async fn startup_keeps_configuration_changes_queued_during_initial_read() {
     use std::os::unix::ffi::OsStrExt;
 
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("server.yaml");
+    let config = directory.path().join("server.json");
     std::fs::write(
         &config,
-        "- address: '127.0.0.1:0'\n  protocol: {type: socks}\n",
+        r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"socks"},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#,
     )
     .unwrap();
-    let pipe = directory.path().join("blocked.yaml");
+    let pipe = directory.path().join("blocked.json");
     let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let mut process = super::Process::start(&pipe, &[config.to_str().unwrap()]);
@@ -867,9 +817,9 @@ async fn startup_keeps_configuration_changes_queued_during_initial_read() {
 
     // The second read holds startup open after the first config has been loaded.
     std::fs::write(&config, "invalid configuration").unwrap();
-    writer.write_all(b"[]\n").unwrap();
-    let replacement = directory.path().join("replacement.yaml");
-    std::fs::write(&replacement, "[]\n").unwrap();
+    writer.write_all(br#"{"version":1}"#).unwrap();
+    let replacement = directory.path().join("replacement.json");
+    std::fs::write(&replacement, r#"{"version":1}"#).unwrap();
     std::fs::rename(&replacement, &pipe).unwrap();
     drop(writer);
 
@@ -879,38 +829,32 @@ async fn startup_keeps_configuration_changes_queued_during_initial_read() {
     assert!(process.exit().await.success());
 }
 #[test]
-fn json_files_use_the_yaml_config_model_and_reject_non_json_or_duplicate_keys() {
+fn native_config_requires_versioned_json_and_rejects_duplicate_keys() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
-    let yaml_path = directory.path().join("config.yaml");
-    let valid_json =
-        r#"[{"name":"fixture\uD83D\uDE00","address":"127.0.0.1:0","protocol":{"type":"socks"}}]"#;
-    std::fs::write(
-        &yaml_path,
-        "- address: '127.0.0.1:0'\n  protocol: {type: socks}\n",
-    )
-    .unwrap();
     for (input, failure) in [
-        (valid_json, None),
         (
-            r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks",}}]"#,
-            Some("trailing comma"),
+            r#"{"version":1,"inbounds":{"fixture\uD83D\uDE00":{"listen":"127.0.0.1:0","protocol":{"type":"socks"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
+            None,
+        ),
+        (r#"{"version":1,}"#, Some("invalid_json")),
+        (r#"{"version":1,"version":1}"#, Some("duplicate")),
+        (
+            r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks"}}]"#,
+            Some("expected"),
+        ),
+        ("version: 1", Some("invalid_json")),
+        (
+            r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"unknown"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
+            Some("/inbounds/entry"),
         ),
         (
-            r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks","type":"http"}}]"#,
-            Some("duplicate"),
+            r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"vless","managed_users":true,"udp_enabeld":false},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
+            Some("/inbounds/entry"),
         ),
         (
-            r#"[{"address":"127.0.0.1:0","protocol":{"type":"unknown"}}]"#,
-            Some("config[0]"),
-        ),
-        (
-            r#"[{"address":"127.0.0.1:0","protocol":{"type":"vless","managed_users":true,"udp_enabeld":false}}]"#,
-            Some("unknown field"),
-        ),
-        (
-            r#"[{"address":"127.0.0.1:0","protocol":{"type":"trojan","password":"fixture","managed_user":true}}]"#,
-            Some("unknown field"),
+            r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"trojan","password":"fixture","managed_user":true},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
+            Some("/inbounds/entry"),
         ),
     ] {
         std::fs::write(&path, input).unwrap();
@@ -925,14 +869,4 @@ fn json_files_use_the_yaml_config_model_and_reject_non_json_or_duplicate_keys() 
             assert!(stderr.contains(expected), "{stderr}");
         }
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-        .arg("check")
-        .arg(yaml_path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }

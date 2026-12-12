@@ -122,6 +122,16 @@ impl ReloadTrigger {
         }
     }
 
+    fn take_input(&mut self) -> ReloadInput {
+        match self {
+            Self::Api(request) => request
+                .edits
+                .take()
+                .map_or(ReloadInput::Files { keep_edits: false }, ReloadInput::Edit),
+            _ => ReloadInput::Files { keep_edits: true },
+        }
+    }
+
     fn should_apply(&self, generation: Option<u64>) -> bool {
         match self {
             Self::Api(request) => {
@@ -131,6 +141,13 @@ impl ReloadTrigger {
         }
     }
 }
+
+enum ReloadInput {
+    Files { keep_edits: bool },
+    Edit(Vec<config::runtime_edit::Edit>),
+}
+
+type ReloadCandidate = (PreparedServers, Option<super::ConfigEditWatch>);
 
 enum ReloadActivation {
     Applied,
@@ -148,7 +165,7 @@ impl blazecore_application::runtime::StartupMonitor for ShutdownSignals {
 }
 
 impl desktop_initial::Effects for Supervisor<'_> {
-    type Configs = Vec<config::Config>;
+    type Configs = config::ConfigCandidate;
     type Candidate = PreparedServers;
     type Error = io::Error;
 
@@ -156,7 +173,7 @@ impl desktop_initial::Effects for Supervisor<'_> {
         tokio::select! {
             biased;
             _ = self.shutdown.recv() => Ok(None),
-            _result = config::load_config_files(&self.paths) => _result.map(Some),
+            _result = config::load_config_candidate(&self.paths, true) => _result.map(Some),
         }
     }
 
@@ -167,14 +184,14 @@ impl desktop_initial::Effects for Supervisor<'_> {
             self.security.clock(),
             &self.egress,
         );
-        *self.network = NetworkSession::prepare(configs, &initial_factory).await?;
+        *self.network = NetworkSession::prepare(&configs.configs, &initial_factory).await?;
         self.egress = self.network.egress();
         Ok(())
     }
 
     async fn prepare_tracked_candidate_unless_shutdown(
         &mut self,
-        configs: Self::Configs,
+        candidate: Self::Configs,
     ) -> io::Result<Option<PreparedServers>> {
         let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
             self.watches.discovered(paths, recovery, root)
@@ -184,7 +201,7 @@ impl desktop_initial::Effects for Supervisor<'_> {
             _ = self.shutdown.recv() => Ok(None),
             _result = prepare_tracking(
                 &self.paths,
-                configs,
+                candidate.configs,
                 None,
                 None,
                 &mut discovered,
@@ -197,7 +214,11 @@ impl desktop_initial::Effects for Supervisor<'_> {
                     security: &self.security,
                     egress: &self.egress,
                 },
-            ) => _result.map(Some),
+            ) => _result.map(|mut prepared| {
+                prepared.file_source = candidate.source.clone();
+                prepared.config_source = candidate.source;
+                Some(prepared)
+            }),
         }
     }
 
@@ -321,28 +342,32 @@ impl Supervisor<'_> {
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
-        while let Some(trigger) = self.wait_to_reload(running, prepared).await? {
+        while let Some(mut trigger) = self.wait_to_reload(running, prepared).await? {
             if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
                 trigger.notify(ApiReloadOutcome::Stale);
                 continue;
             }
-            self.watches.refresh_for_reload(&mut self.changes);
-            let Some(candidate) = self.prepare_reload_candidate(running, prepared).await? else {
+            let input = trigger.take_input();
+            let from_api = matches!(&input, ReloadInput::Edit(_));
+            self.watches
+                .refresh_for_reload(&mut self.changes, !from_api);
+            let Some(candidate) = self
+                .prepare_reload_candidate(running, prepared, input)
+                .await?
+            else {
                 return Ok(());
             };
-            let mut candidate = match candidate {
+            let (mut candidate, edit_watcher) = match candidate {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    eprintln!("Reload rejected; current servers retained: {error}");
-                    trigger.notify(ApiReloadOutcome::Rejected);
+                    reject_reload(trigger, from_api, error);
                     continue;
                 }
             };
             if let Err(error) =
                 reserve_reload(prepared, &mut candidate, self.control.as_ref()).await
             {
-                eprintln!("Reload rejected; current servers retained: {error}");
-                trigger.notify(ApiReloadOutcome::Rejected);
+                reject_reload(trigger, from_api, error);
                 continue;
             }
             // Keep replacement state out of the supervisor's native stack frame.
@@ -356,7 +381,12 @@ impl Supervisor<'_> {
             }
             #[cfg(unix)]
             running.commit_tun_descriptors(&candidate);
-            self.watches.activated(&candidate.validated.reload_files);
+            finish_reload_watches(
+                &mut self.watches,
+                &candidate.validated.reload_files,
+                from_api,
+                edit_watcher,
+            );
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
             report_ready(io::stdout().lock());
@@ -431,18 +461,20 @@ impl Supervisor<'_> {
         &mut self,
         running: &mut RunningServers,
         prepared: &PreparedServers,
-    ) -> io::Result<Option<io::Result<PreparedServers>>> {
+        input: ReloadInput,
+    ) -> io::Result<Option<io::Result<ReloadCandidate>>> {
+        let from_files = matches!(&input, ReloadInput::Files { .. });
         // Reading a FIFO can outlive network changes. Validate against the session after reading.
         let read = wait_with_reconciliation(
             reload_work(
-                config::load_config_files(&self.paths),
+                read_reload_input(&self.paths, prepared, input),
                 self.shutdown.recv(),
                 running.tun_failure(),
             ),
             self.network,
         )
         .await;
-        let configs =
+        let (configs, file_source) =
             match finish_reload_wait(read, running, prepared, self.network, self.control.as_ref())
                 .await?
             {
@@ -455,6 +487,7 @@ impl Supervisor<'_> {
                 &self.paths,
                 configs,
                 &mut self.watches,
+                from_files,
                 prepared,
                 self.control,
                 self.network,
@@ -473,21 +506,26 @@ impl Supervisor<'_> {
         .await?;
         #[cfg(target_os = "linux")]
         let candidate = candidate.map(|result| {
-            result.and_then(|candidate| {
+            result.and_then(|(candidate, watcher)| {
                 self.network
                     .validate_native_wireguard(candidate.validated.linux_wireguard.as_ref())?;
-                Ok(candidate)
+                Ok((candidate, watcher))
             })
         });
         #[cfg(windows)]
         let candidate = candidate.map(|result| {
-            result.and_then(|candidate| {
+            result.and_then(|(candidate, watcher)| {
                 self.network
                     .validate_native_wireguard(candidate.validated.windows_wireguard.as_ref())?;
-                Ok(candidate)
+                Ok((candidate, watcher))
             })
         });
-        Ok(candidate)
+        Ok(candidate.map(|result| {
+            result.map(|(mut next, watcher)| {
+                next.file_source = file_source;
+                (next, watcher)
+            })
+        }))
     }
 
     async fn activate_reload(
@@ -589,20 +627,70 @@ async fn finish_reload_wait<T>(
     }
 }
 
+fn reject_reload(trigger: ReloadTrigger, from_api: bool, error: io::Error) {
+    if from_api {
+        eprintln!("Runtime edit rejected; current servers retained");
+    } else {
+        eprintln!("Reload rejected; current servers retained: {error}");
+    }
+    trigger.notify(ApiReloadOutcome::Rejected);
+}
+
+async fn read_reload_input(
+    paths: &[String],
+    prepared: &PreparedServers,
+    input: ReloadInput,
+) -> io::Result<(
+    config::ConfigCandidate,
+    Option<std::sync::Arc<config::ConfigSource>>,
+)> {
+    match input {
+        ReloadInput::Edit(edits) => {
+            let source = prepared
+                .config_source
+                .clone()
+                .ok_or_else(|| io::Error::other("active configuration source is unavailable"))?;
+            let candidate = config::ConfigCandidate::edited(source, edits).await?;
+            Ok((candidate, prepared.file_source.clone()))
+        }
+        ReloadInput::Files { keep_edits } => {
+            let loaded = config::load_config_candidate(paths, true).await?;
+            let file_source = loaded.source.clone();
+            let candidate = match (&prepared.config_source, &prepared.file_source) {
+                (Some(active), Some(previous))
+                    if keep_edits
+                        && !std::sync::Arc::ptr_eq(active, previous)
+                        && file_source.as_deref() == Some(previous.as_ref()) =>
+                {
+                    config::ConfigCandidate::from_active_source(active.clone()).await?
+                }
+                _ => loaded,
+            };
+            Ok((candidate, file_source))
+        }
+    }
+}
+
 async fn prepare_reload(
     paths: &[String],
-    configs: Vec<config::Config>,
+    candidate: config::ConfigCandidate,
     watches: &mut ConfigWatches,
+    from_files: bool,
     prepared: &PreparedServers,
     control: &mut Option<ControlService>,
     network: &NetworkSession,
-) -> io::Result<PreparedServers> {
+) -> io::Result<ReloadCandidate> {
+    let mut edit_watcher = Ok(None);
     let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-        watches.discovered(paths, recovery, root)
+        if from_files {
+            watches.discovered(paths, recovery, root);
+        } else {
+            edit_watcher = watches.watch_edit(paths, root);
+        }
     };
-    prepare_tracking(
+    let mut next = prepare_tracking(
         paths,
-        configs,
+        candidate.configs,
         Some(&prepared.dns),
         Some(prepared),
         &mut discovered,
@@ -616,7 +704,22 @@ async fn prepare_reload(
             egress: &prepared.egress,
         },
     )
-    .await
+    .await?;
+    next.config_source = candidate.source;
+    Ok((next, edit_watcher?))
+}
+
+fn finish_reload_watches(
+    watches: &mut ConfigWatches,
+    paths: &[PathBuf],
+    from_api: bool,
+    edit_watcher: Option<super::ConfigEditWatch>,
+) {
+    if from_api {
+        watches.activated_edit(paths, edit_watcher);
+    } else {
+        watches.activated(paths);
+    }
 }
 
 async fn reserve_reload(
@@ -737,6 +840,76 @@ mod tests {
             debounce.as_mut().now_or_never(),
             Some(Ok(WaitOutcome::Ready(())))
         ));
+    }
+
+    #[test]
+    fn runtime_config_edit_preserves_pending_disk_reload_and_candidate_recovery() {
+        let (change, mut changes) = mpsc::channel(1);
+        let mut watches = ConfigWatches::new(&[], change.clone(), true).unwrap();
+        let disk_candidate = PathBuf::from("disk-candidate.json");
+        let dependency = PathBuf::from("missing-rule-set.json");
+        let edited = PathBuf::from("active-rule-set.json");
+        watches.discovered(
+            std::slice::from_ref(&disk_candidate),
+            std::slice::from_ref(&dependency),
+            None,
+        );
+        change.try_send(()).unwrap();
+        watches.recovery_tx.try_send(()).unwrap();
+
+        watches.refresh_for_reload(&mut changes, false);
+        watches.activated_edit(std::slice::from_ref(&edited), None);
+
+        changes.try_recv().unwrap();
+        watches.recovery_changes.try_recv().unwrap();
+        assert_eq!(watches.candidate, [disk_candidate]);
+        assert_eq!(watches.recovery, [dependency]);
+        assert_eq!(watches.active, [edited]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_config_edit_watches_new_file_before_and_after_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let dependency = directory.path().join("dependency.pem");
+        std::fs::write(&dependency, "original").unwrap();
+        let paths = std::slice::from_ref(&dependency);
+        let (change, mut changes) = mpsc::channel(1);
+        let mut watches = ConfigWatches::new(&[], change, false).unwrap();
+        let rejected = watches.watch_edit(paths, None).unwrap().unwrap();
+        std::fs::write(&dependency, "changed during rejected preparation").unwrap();
+        wait_for_pending_edit_event(&rejected).await;
+        assert!(changes.try_recv().is_err());
+        drop(rejected);
+        assert!(changes.try_recv().is_err());
+
+        let replacement = watches.watch_edit(paths, None).unwrap().unwrap();
+        std::fs::write(&dependency, "changed during accepted preparation").unwrap();
+        wait_for_pending_edit_event(&replacement).await;
+        assert!(changes.try_recv().is_err());
+
+        watches.activated_edit(paths, Some(replacement));
+        tokio::time::timeout(Duration::from_secs(5), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(watches.watch_edit(paths, None).unwrap().is_none());
+        std::fs::write(&dependency, "changed after activation").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pending_edit_event(watch: &super::super::ConfigEditWatch) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while watch.events.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

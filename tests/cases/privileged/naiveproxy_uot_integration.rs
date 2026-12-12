@@ -64,25 +64,38 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
 
     // Start blazecore NaiveProxy server (TLS + NaiveProxy inner)
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: true
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
@@ -173,25 +186,38 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: true
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
@@ -267,25 +293,38 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: true
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
@@ -358,25 +397,38 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: true
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
@@ -452,25 +504,38 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
 
     // Start blazecore NaiveProxy server with udp_enabled: false
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: false
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": false,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 
@@ -556,25 +621,38 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
 
     // Start blazecore NaiveProxy server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "naive.test":
-        cert: {}
-        key: {}
-        alpn_protocols: ["h2"]
-        protocol:
-          type: naiveproxy
-          udp_enabled: true
-          users:
-            - name: "testuser"
-              username: "testuser"
-              password: "testpassword123""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
 

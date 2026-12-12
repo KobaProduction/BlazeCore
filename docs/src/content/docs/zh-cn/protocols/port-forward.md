@@ -8,19 +8,25 @@ description: "blazecore端口转发配置。"
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: portforward            # Alias: forward
-  targets: string | [string]   # Target address(es)
+```json
+{
+  "protocol": {
+    "type": "portforward",
+    "targets": "string | [string]"
+  }
+}
 ```
 
 
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: portforward            # Aliases: noop
+```json
+{
+  "protocol": {
+    "type": "portforward"
+  }
+}
 ```
 
 通过原始连接而不进行协议包装。对于测试或透明代理很有用。

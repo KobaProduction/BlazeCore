@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "inbounds": {
+    "http": {
+      "listen": "127.0.0.1:8080",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "direct"
+    },
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "dns": {
+        "servers": "tuned-proxied-dns"
+      },
+      "protocol": {
+        "type": "socks",
+        "udp_enabled": true
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "dns-tunnel"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "groups": {
+    "dns-tunnel": {
+      "client_chains": [
+        {
+          "address": "edge.example.com:443",
+          "protocol": {
+            "type": "tls",
+            "sni_hostname": "edge.example.com",
+            "protocol": {
+              "type": "vmess",
+              "cipher": "aes-128-gcm",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "h2mux": {
+                "max_connections": 2,
+                "min_streams": 4,
+                "padding": true
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "dns": {
+    "groups": {
+      "native-short-cache": {
+        "servers": [
+          {
+            "url": "system",
+            "native_cache_secs": 15
+          }
+        ]
+      },
+      "native-no-cache": {
+        "servers": [
+          {
+            "url": "system",
+            "native_cache_secs": 0
+          }
+        ]
+      },
+      "tuned-direct-dns": {
+        "servers": [
+          {
+            "url": "tcp://1.1.1.1",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 3,
+            "connect_timeout_secs": 1,
+            "attempts": 1
+          },
+          {
+            "url": "tls://8.8.8.8",
+            "server_name": "dns.google",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 4,
+            "connect_timeout_secs": 2,
+            "attempts": 1
+          }
+        ]
+      },
+      "tuned-proxied-dns": {
+        "servers": [
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "client_chain": "dns-tunnel",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 4,
+            "connect_timeout_secs": 2,
+            "attempts": 1
+          },
+          {
+            "url": "tcp://8.8.8.8",
+            "client_chain": "dns-tunnel",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 3,
+            "connect_timeout_secs": 1,
+            "attempts": 1
+          }
+        ]
+      }
+    },
+    "default": {
+      "servers": "tuned-direct-dns"
+    }
+  }
+}

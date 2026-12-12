@@ -668,7 +668,7 @@ mod tests {
                         "mask":"0.0.0.0/0", "action":"allow", "client_chain":[client]
                     }]})
                 };
-                let configs = serde_yaml::from_str(
+                let configs = serde_json::from_str(
                     &json!([
                         {"clash_api_address":"127.0.0.1:0", "secret":"test"},
                         {"pem":"client-cert", "data":cert},
@@ -700,31 +700,73 @@ mod tests {
         }
     }
 
-    const CONFIG: &str = "
-- client_group: child
-  client_chains:
-    - chain:
-        - name: east
-          address: east.example:1080
-          protocol: {type: socks}
-    - chain:
-        - name: west
-          address: west.example:1080
-          protocol: {type: socks}
-- client_group: outbound
-  type: selector
-  default: child
-  client_chains: [{chain: [child]}, {chain: [direct]}]
-- address: 127.0.0.1:1080
-  name: inbound
-  protocol: {type: socks}
-  rules: [{mask: 0.0.0.0/0, action: allow, client_chain: outbound}]
-";
+    const CONFIG: &str = r#"
+[
+  {
+    "client_group": "child",
+    "client_chains": [
+      {
+        "chain": [
+          {
+            "name": "east",
+            "address": "east.example:1080",
+            "protocol": {
+              "type": "socks"
+            }
+          }
+        ]
+      },
+      {
+        "chain": [
+          {
+            "name": "west",
+            "address": "west.example:1080",
+            "protocol": {
+              "type": "socks"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "client_group": "outbound",
+    "type": "selector",
+    "default": "child",
+    "client_chains": [
+      {
+        "chain": [
+          "child"
+        ]
+      },
+      {
+        "chain": [
+          "direct"
+        ]
+      }
+    ]
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "name": "inbound",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": [
+      {
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": "outbound"
+      }
+    ]
+  }
+]
+"#;
 
     #[test]
     fn composition_retains_definition_identity_and_every_group_branch() {
         let validated =
-            crate::config::create_server_configs(serde_yaml::from_str(CONFIG).unwrap()).unwrap();
+            crate::config::create_server_configs(serde_json::from_str(CONFIG).unwrap()).unwrap();
         let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
             panic!()
         };
@@ -763,19 +805,15 @@ mod tests {
 
     #[test]
     fn selector_default_uses_declared_direct_name() {
-        let yaml = CONFIG.replace("default: child", "default: direct");
-        for (yaml, expected) in [
-            (yaml.clone(), "DIRECT"),
-            (
-                yaml.replace(
-                    "[{chain: [child]}, {chain: [direct]}]",
-                    "[{chain: [child]}, {chain: [{name: direct, protocol: {type: direct}}]}]",
-                ),
-                "direct",
-            ),
-        ] {
+        let mut first: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        first[1]["default"] = "direct".into();
+        let mut second = first.clone();
+        second[1]["client_chains"][1]["chain"][0] =
+            serde_json::json!({"name":"direct","protocol":{"type":"direct"}});
+        for (input, expected) in [(first, "DIRECT"), (second, "direct")] {
             let validated =
-                crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+                crate::config::create_server_configs(serde_json::from_value(input).unwrap())
+                    .unwrap();
             assert_eq!(
                 validated.catalog.unwrap().selection.snapshot()["outbound"],
                 expected
@@ -850,15 +888,22 @@ mod tests {
 
     #[test]
     fn names_are_not_connector_identity_and_anonymous_ids_are_repeatable() {
-        let mut client: ClientConfig =
-            serde_yaml::from_str("name: east\naddress: host:1080\nprotocol: {type: socks}")
-                .unwrap();
-        let before = serde_yaml::to_string(&client).unwrap();
+        let mut client: ClientConfig = serde_json::from_str(
+            r#"{"name":"east","address":"host:1080","protocol":{"type":"socks"}}"#,
+        )
+        .unwrap();
+        let before = serde_json::to_string(&client).unwrap();
         client.name = Some("west".into());
-        assert_eq!(serde_yaml::to_string(&client).unwrap(), before);
-        let yaml = CONFIG.replace("name: east", "").replace("name: west", "");
+        assert_eq!(serde_json::to_string(&client).unwrap(), before);
+        let mut input: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        for index in 0..2 {
+            input[0]["client_chains"][index]["chain"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("name");
+        }
         let capture = || {
-            crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap())
+            crate::config::create_server_configs(serde_json::from_value(input.clone()).unwrap())
                 .unwrap()
                 .catalog
                 .unwrap()
@@ -872,21 +917,24 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_selectors_and_reserved_or_duplicate_names() {
-        for yaml in [
-            CONFIG.replace("default: child", "default: missing"),
-            CONFIG.replace(
-                "[{chain: [child]}, {chain: [direct]}]",
-                "[{chain: [child]}, {chain: [child]}]",
+        let source: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        for (pointer, replacement) in [
+            ("/1/default", serde_json::json!("missing")),
+            ("/1/client_chains/1/chain/0", serde_json::json!("child")),
+            ("/0/client_chains/1/chain/0/name", serde_json::json!("east")),
+            (
+                "/0/client_chains/1/chain/0/name",
+                serde_json::json!("GLOBAL"),
             ),
-            CONFIG.replace("name: west", "name: east"),
-            CONFIG.replace("name: west", "name: GLOBAL"),
-            CONFIG.replace("type: selector", "type: round-robin"),
-            CONFIG.replace(
-                "[{chain: [child]}, {chain: [direct]}]",
-                "[{protocol: {type: direct}}]",
+            ("/1/type", serde_json::json!("round-robin")),
+            (
+                "/1/client_chains",
+                serde_json::json!([{"protocol":{"type":"direct"}}]),
             ),
         ] {
-            let configs = serde_yaml::from_str(&yaml);
+            let mut input = source.clone();
+            *input.pointer_mut(pointer).unwrap() = replacement;
+            let configs = serde_json::from_value(input);
             assert!(
                 configs.is_err() || crate::config::create_server_configs(configs.unwrap()).is_err()
             );

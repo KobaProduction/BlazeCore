@@ -1163,10 +1163,10 @@ mod tests {
     #[test]
     fn test_client_config_serialization() {
         let original = create_test_client_config();
-        let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
+        let yaml_str = serde_json::to_string(&original).expect("Failed to serialize");
         println!("Client config YAML:\n{yaml_str}");
         let deserialized: ClientConfig =
-            serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+            serde_json::from_str(&yaml_str).expect("Failed to deserialize");
         assert!(matches!(
             deserialized.protocol,
             ClientProxyConfig::Socks { .. }
@@ -1177,12 +1177,14 @@ mod tests {
     fn test_rejects_unknown_field_in_vmess_client() {
         // Test ClientProxyConfig::Vmess directly
         let yaml = r#"
-type: vmess
-cipher: aes-128-gcm
-user_id: "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4"
-unknown_option: true
+{
+  "type": "vmess",
+  "cipher": "aes-128-gcm",
+  "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+  "unknown_option": true
+}
 "#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -1195,13 +1197,16 @@ unknown_option: true
     fn test_rejects_unknown_field_in_tls_client_config() {
         // Test ClientProxyConfig::Tls directly
         let yaml = r#"
-type: tls
-verify: true
-wrong_field: "oops"
-protocol:
-  type: socks
+{
+  "type": "tls",
+  "verify": true,
+  "wrong_field": "oops",
+  "protocol": {
+    "type": "socks"
+  }
+}
 "#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -1214,12 +1219,15 @@ protocol:
     fn test_rejects_unknown_field_in_client_config() {
         // Test ClientConfig directly
         let yaml = r#"
-address: "127.0.0.1:9090"
-protocol:
-  type: socks
-invalid_client_field: "bad"
+{
+  "address": "127.0.0.1:9090",
+  "protocol": {
+    "type": "socks"
+  },
+  "invalid_client_field": "bad"
+}
 "#;
-        let result: Result<ClientConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<ClientConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
@@ -1230,32 +1238,24 @@ invalid_client_field: "bad"
 
     #[test]
     fn test_client_proxy_config_direct() {
-        let yaml = r#"
-type: direct
-"#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let yaml = r#"{"type":"direct"}"#;
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_ok());
         assert!(result.unwrap().is_direct());
     }
 
     #[test]
     fn test_client_proxy_config_socks() {
-        let yaml = r#"
-type: socks
-username: "user"
-password: "pass"
-"#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let yaml = r#"{"type":"socks","username":"user","password":"pass"}"#;
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_ok());
         assert!(matches!(result.unwrap(), ClientProxyConfig::Socks { .. }));
     }
 
     #[test]
     fn test_client_proxy_config_http() {
-        let yaml = r#"
-type: http
-"#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let yaml = r#"{"type":"http"}"#;
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_ok());
         assert!(matches!(result.unwrap(), ClientProxyConfig::Http { .. }));
     }
@@ -1263,12 +1263,15 @@ type: http
     #[test]
     fn test_websocket_client_config() {
         let yaml = r#"
-type: websocket
-matching_path: "/ws"
-protocol:
-  type: direct
+{
+  "type": "websocket",
+  "matching_path": "/ws",
+  "protocol": {
+    "type": "direct"
+  }
+}
 "#;
-        let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
+        let result: Result<ClientProxyConfig, _> = serde_json::from_str(yaml);
         assert!(result.is_ok());
         assert!(matches!(result.unwrap(), ClientProxyConfig::Websocket(_)));
     }

@@ -3,24 +3,33 @@ title: "WebSocket"
 description: "blazecore websocket 配置。"
 ---
 
-**完整示例：** [wss_vmess.yaml](/zh-cn/examples/wss_vmess/)。在部署之前调整地址和机密。
+**完整示例：** [wss_vmess.json](/zh-cn/examples/wss_vmess/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
-```yaml
-protocol:
-  type: websocket              # Aliases: ws
-  targets:
-    - matching_path: string?   # Optional path filter (e.g., "/ws")
-      matching_headers:        # Optional header filters
-        X-Custom-Header: "value"
-      max_early_data: 0        # 0: automatic standard-header reception, up to 2048 bytes
-      early_data_header_name: string? # With positive max: empty/omitted selects path suffix
-      protocol: ServerProxyConfig
-      ping_type: ping-frame    # disabled | ping-frame | empty-frame
-      override_rules: [RuleConfig]
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "targets": [
+      {
+        "matching_path": "string?",
+        "matching_headers": {
+          "X-Custom-Header": "value"
+        },
+        "max_early_data": 0,
+        "early_data_header_name": "string?",
+        "protocol": "ServerProxyConfig",
+        "ping_type": "ping-frame",
+        "override_rules": [
+          "RuleConfig"
+        ]
+      }
+    ]
+  }
+}
 ```
 
 WebSocket 早期数据在 HTTP 升级请求中携带初始字节前缀，而不是在 WebSocket 帧中，也不作为 TLS 0-RTT。客户端仅在明确启用时才发送它。省略或零 `max_early_data` 的服务器自动从 `Sec-WebSocket-Protocol` 接受它，最多 2048 个解码字节。正服务器限制选择显式模式，仅读取配置的承载层；没有自动回退到标准标头。要更改自动上限，请设置正 `max_early_data` 和 `early_data_header_name: Sec-WebSocket-Protocol`。
@@ -40,31 +49,40 @@ WebSocket 早期数据在 HTTP 升级请求中携带初始字节前缀，而不�
 
 <a id="client"></a>
 ## 客户端
-```yaml
-protocol:
-  type: websocket
-  matching_path: string?
-  matching_headers:
-    header_name: string
-  max_early_data: 0            # Decoded-byte limit; 0 keeps eager upgrades
-  early_data_header_name: string? # Empty/omitted: path suffix
-  ping_type: ping-frame        # disabled | ping-frame | empty-frame
-  protocol: ClientProxyConfig
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "matching_path": "string?",
+    "matching_headers": {
+      "header_name": "string"
+    },
+    "max_early_data": 0,
+    "early_data_header_name": "string?",
+    "ping_type": "ping-frame",
+    "protocol": "ClientProxyConfig"
+  }
+}
 ```
 
 Xray 或单盒协议头模式示例：
 
-```yaml
-protocol:
-  type: websocket
-  matching_path: /ws
-  matching_headers:
-    Host: proxy.example.com
-  max_early_data: 2048
-  early_data_header_name: Sec-WebSocket-Protocol
-  protocol:
-    type: vless
-    user_id: "11111111-1111-4111-8111-111111111111"
+```json
+{
+  "protocol": {
+    "type": "websocket",
+    "matching_path": "/ws",
+    "matching_headers": {
+      "Host": "proxy.example.com"
+    },
+    "max_early_data": 2048,
+    "early_data_header_name": "Sec-WebSocket-Protocol",
+    "protocol": {
+      "type": "vless",
+      "user_id": "11111111-1111-4111-8111-111111111111"
+    }
+  }
+}
 ```
 
 早期启用的客户端需要明确的 `matching_headers.Host` 来标识代理，而不是隧道目的地。对于单盒路径后缀模式，省略 `early_data_header_name`；该模式不支持查询字符串。默认情况下，发送保持关闭状态。默认 blazecore 服务器接受最多 2048 字节的标准标头早期数据，无需额外的服务器配置；路径和自定义标头载体需要显式服务器配置。

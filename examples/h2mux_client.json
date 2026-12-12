@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "dns": {
+        "servers": "h2mux-dns"
+      },
+      "protocol": {
+        "type": "socks",
+        "udp_enabled": true
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "h2mux-exit"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "groups": {
+    "h2mux-exit": {
+      "client_chains": [
+        {
+          "address": "example.com:443",
+          "protocol": {
+            "type": "tls",
+            "sni_hostname": "example.com",
+            "protocol": {
+              "type": "vmess",
+              "cipher": "aes-128-gcm",
+              "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+              "h2mux": {
+                "max_connections": 4,
+                "min_streams": 4,
+                "max_streams": 0,
+                "padding": true
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "dns": {
+    "groups": {
+      "h2mux-dns": {
+        "servers": [
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "client_chain": "h2mux-exit",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 4,
+            "connect_timeout_secs": 2,
+            "attempts": 1
+          },
+          {
+            "url": "tcp://8.8.8.8",
+            "client_chain": "h2mux-exit",
+            "ip_strategy": "ipv4_only",
+            "timeout_secs": 3,
+            "connect_timeout_secs": 1,
+            "attempts": 1
+          }
+        ]
+      }
+    }
+  }
+}

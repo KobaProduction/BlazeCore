@@ -31,14 +31,14 @@ With blazecore installed, validate and run the loopback-only SOCKS5 example from
 this checkout:
 
 ```sh
-blazecore check examples/quickstart_socks.yaml
-blazecore examples/quickstart_socks.yaml
+blazecore check --config examples/quickstart_socks.json
+blazecore run --config examples/quickstart_socks.json
 ```
 
 See the [first-configuration guide](docs/src/content/docs/start/first-config.mdx),
 [CLI reference](docs/src/content/docs/operations/cli.md), and
 [example catalog](docs/src/content/docs/start/examples.mdx). The
-[tracked YAML files](examples/) are the source of those example pages.
+[tracked JSON files](examples/README.md) are the source of those example pages.
 
 ## Supported Protocols
 
@@ -93,7 +93,7 @@ ends use the same cipher.
 
 - **Multi-transport**: TCP or QUIC for all protocols
 - **TLS with SNI routing**: Select the outer TLS handler by Server Name Indication
-- **Opt-in TCP hostname sniffing**: Match inner TLS SNI or cleartext HTTP/1 Host without changing the connection destination ([TLS example](examples/sni_sniffing.yaml), [HTTP example](examples/http_host_sniffing.yaml), [semantics](docs/src/content/docs/routing/rules.md#tcp-hostname-sniffing))
+- **Opt-in TCP hostname sniffing**: Match inner TLS SNI or cleartext HTTP/1 Host without changing the connection destination ([TLS example](examples/sni_sniffing.json), [HTTP example](examples/http_host_sniffing.json), [semantics](docs/src/content/docs/routing/rules.md#tcp-hostname-sniffing))
 - **Upstream proxy chaining**: Multi-hop chains with load balancing
 - **Rule-based routing**: Route by IP/CIDR or hostname masks
 - **Named PEM certificates**: Define once, reference everywhere
@@ -101,7 +101,7 @@ ends use the same cipher.
 - **TLS fingerprint authentication**: Certificate pinning for TLS/QUIC
 - **Hot reloading**: Apply config changes without restart
 - **Unix socket support**: Bind to Unix domain sockets
-- **Upstream groups and optional Clash controller**: Round-robin, manual selectors, and automatic URL tests (without an API listener); connection monitoring/cancellation and optional selector persistence ([configuration](docs/src/content/docs/routing/clash-controller.md), [example](examples/clash_api.yaml), [URL-test example](examples/url_test.yaml))
+- **Upstream groups and optional Clash controller**: Round-robin, manual selectors, and automatic URL tests (without an API listener); connection monitoring/cancellation and optional selector persistence ([configuration](docs/src/content/docs/routing/clash-controller.md), [example](examples/clash_api.json), [URL-test example](examples/url_test.json))
 
 For advanced access control (IP allowlist/blocklists), see [tobaru](https://github.com/cfal/tobaru).
 
@@ -127,7 +127,7 @@ When moving a consumer from Shoes to BlazeCore, update the executable and
 library names, build environment variables to the `BLAZECORE_` prefix, and
 native entry points to `blazecore_*` for C or `com.blazecore.BlazeCoreNative`
 for Android. The default CLI configuration filename is
-`config.blazecore.yaml`. The [CLI reference](docs/src/content/docs/operations/cli.md)
+`config.blazecore.json`. The [CLI reference](docs/src/content/docs/operations/cli.md)
 documents the new command and paths.
 For managed Linux TUN, stop the Shoes service and run its cleanup command
 before switching to BlazeCore. BlazeCore keeps new managed state under
@@ -254,8 +254,12 @@ to regenerate the header with
 `cbindgen --config cbindgen.toml --output include/blazecore.h`. CI verifies the header
 matches the Rust interface.
 
-On both platforms, the app supplies `device_fd` in the TUN configuration and
-retains ownership of that descriptor until the native service has stopped.
+Pass version 1 JSON to the native startup methods. Android's `startWithFd`
+receives the descriptor as a separate argument. Its config and the Apple
+`blazecore_start_packet_flow` config each contain one TUN inbound with
+`device_fd` omitted. Android's `start` and Apple's `blazecore_start` read the
+descriptor from `inbounds.<name>.tun.device_fd`. Keep that descriptor open until
+the native service has stopped.
 Distribute [the dependency notices and source information](THIRD_PARTY_NOTICES.md)
 with the app. CI cross-compiles the native libraries without packaging or
 publishing a mobile SDK.
@@ -280,13 +284,24 @@ Verify the image on Linux with Python 3.11 or newer:
 python3 scripts/smoke-docker.py blazecore:local
 ```
 
-The image runs as UID/GID `65532:65532` and reads `/etc/blazecore/config.yaml` by
-default. Create a `config` directory containing `config.yaml`, for example:
+The image runs as UID/GID `65532:65532` and reads `/etc/blazecore/config.json` by
+default. Create a `config` directory containing `config.json`, for example:
 
-```yaml
-- address: "0.0.0.0:1080"
-  protocol:
-    type: socks
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": { "type": "socks" },
+      "routing": "main"
+    }
+  },
+  "outbounds": { "direct": { "protocol": { "type": "direct" } } },
+  "routing": {
+    "main": { "rules": [], "default": { "type": "route", "target": "direct" } }
+  }
+}
 ```
 
 Mount the whole directory so configuration reloads also see files replaced by
@@ -311,7 +326,7 @@ sudo chown 65532:65532 state
 sudo chmod 700 state
 ```
 
-Set `cache_file_path: /var/lib/blazecore/cache.db` in the configuration and add this
+Set `management.cache_file_path` to `/var/lib/blazecore/cache.db` and add this
 option to `docker run`:
 
 ```sh
@@ -328,7 +343,7 @@ Arguments after the image name replace the default configuration argument:
 docker run --rm blazecore:local --version
 docker run --rm \
   --mount type=bind,src="$(pwd)/config",dst=/etc/blazecore,readonly \
-  blazecore:local check /etc/blazecore/config.yaml
+  blazecore:local check /etc/blazecore/config.json
 ```
 
 The runtime includes CA certificates and the license/source notices under

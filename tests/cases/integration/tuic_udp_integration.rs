@@ -93,24 +93,29 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
 
     // Start blazecore TUIC server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: tuic
-    uuid: "{}"
-    password: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "tuic",
+      "uuid": "{}",
+      "password": "{}"
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         TEST_UUID,
         password
     );
@@ -172,24 +177,29 @@ async fn test_tuic_udp_relay_multiple_packets()
 
     // Start blazecore TUIC server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: tuic
-    uuid: "{}"
-    password: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "tuic",
+      "uuid": "{}",
+      "password": "{}"
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         TEST_UUID,
         password
     );
@@ -248,24 +258,29 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
 
     // Start blazecore TUIC server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: tuic
-    uuid: "{}"
-    password: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "tuic",
+      "uuid": "{}",
+      "password": "{}"
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         TEST_UUID,
         password
     );
@@ -336,24 +351,29 @@ async fn test_tuic_udp_relay_multi_destination()
 
     // Start blazecore TUIC server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: tuic
-    uuid: "{}"
-    password: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "tuic",
+      "uuid": "{}",
+      "password": "{}"
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         TEST_UUID,
         password
     );

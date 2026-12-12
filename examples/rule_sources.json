@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        "standard",
+        {
+          "match": {
+            "all": [
+              {
+                "path": "../tests/fixtures/rule_sets/mihomo-ip.mrs"
+              },
+              {
+                "destination_port": [
+                  443
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "rule_sets": {
+    "imported": {
+      "type": "sources",
+      "rules": [
+        "../tests/fixtures/rule_sets/singbox-v2.srs",
+        {
+          "path": "../tests/fixtures/rule_sets/mihomo-domain.txt",
+          "behavior": "domain"
+        }
+      ]
+    },
+    "standard": {
+      "type": "rules",
+      "rules": [
+        {
+          "match": {
+            "rule_source_group": "imported"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": [
+            "192.168.0.0/16",
+            "internal.example"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ]
+    }
+  }
+}

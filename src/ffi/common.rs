@@ -416,20 +416,20 @@ pub(super) fn notify_network_changed(handle: std::ffi::c_long) -> bool {
 /// The config YAML must already have device_fd set in the TUN config.
 #[cfg(test)]
 pub async fn start_from_config(
-    config_yaml: &str,
+    config_json: &str,
     shutdown: oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    start_from_source(config_yaml, shutdown, TunnelSource::ConfiguredFd).await
+    start_from_source(config_json, shutdown, TunnelSource::ConfiguredFd).await
 }
 
 #[cfg(test)]
 async fn start_from_source(
-    config_yaml: &str,
+    config_json: &str,
     shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
 ) -> std::io::Result<()> {
     let (_, work) = run_with_selection(
-        config_yaml.into(),
+        config_json.into(),
         shutdown_rx,
         source,
         super::selection::SessionSelection::new(),
@@ -441,15 +441,15 @@ async fn start_from_source(
 const MOBILE_WORKERS: WorkerCount = WorkerCount::new(2);
 
 async fn prepare_config(
-    config_yaml: Cow<'_, str>,
+    config_json: Cow<'_, str>,
     attached_tun: bool,
 ) -> std::io::Result<crate::config::ValidatedConfigs> {
     info!("Parsing config for TUN server");
 
-    check_config_size(config_yaml.len())?;
-    let config_yaml = config_yaml.into_owned();
+    check_config_size(config_json.len())?;
+    let config_json = config_json.into_owned();
     let mut configs: Vec<Config> =
-        tokio::task::spawn_blocking(move || load_config_str(&config_yaml))
+        tokio::task::spawn_blocking(move || load_config_str(&config_json))
             .await
             .map_err(std::io::Error::other)??;
 
@@ -593,12 +593,12 @@ struct PreparedRuntime {
 }
 
 async fn prepare_runtime(
-    config_yaml: Cow<'_, str>,
+    config_json: Cow<'_, str>,
     attached_tun: bool,
     transport: &ClientTransportFactory<'_>,
 ) -> std::io::Result<PreparedRuntime> {
     let resources = transport.resources();
-    let mut validated = prepare_config(config_yaml, attached_tun).await?;
+    let mut validated = prepare_config(config_json, attached_tun).await?;
     let tun_index = validate_mobile_tun(&validated.configs, attached_tun)?;
     crate::dns::check_interception(
         &validated.configs,
@@ -829,7 +829,7 @@ fn interrupted_worker_failure_is_not_clock_cancellation() {
 }
 
 fn run_with_selection<'a>(
-    config_yaml: Cow<'a, str>,
+    config_json: Cow<'a, str>,
     shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
     selection: Arc<super::selection::SessionSelection>,
@@ -843,7 +843,7 @@ fn run_with_selection<'a>(
     let network = runtime_scope.network_revision().clone();
     let work = Box::pin(async move {
         run_with_security(
-            config_yaml,
+            config_json,
             shutdown_rx,
             source,
             selection,
@@ -857,7 +857,7 @@ fn run_with_selection<'a>(
 }
 
 async fn run_with_security<'a>(
-    config_yaml: impl Into<Cow<'a, str>>,
+    config_json: impl Into<Cow<'a, str>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     source: TunnelSource,
     selection: Arc<super::selection::SessionSelection>,
@@ -880,7 +880,7 @@ async fn run_with_security<'a>(
     } = {
         let transport =
             ClientTransportFactory::new(&runtime_scope, MOBILE_WORKERS, security.clock(), &egress);
-        prepare_runtime(config_yaml.into(), attached_tun, &transport).await?
+        prepare_runtime(config_json.into(), attached_tun, &transport).await?
     };
     drop(runtime_scope);
     let crate::config::ValidatedConfigs {
@@ -996,15 +996,25 @@ mod ntp_tests;
 mod tests {
     #[cfg(unix)]
     #[tokio::test]
-    async fn attached_mobile_tun_rejects_conflicting_yaml_device_settings() {
-        for field in [
-            "device_fd: 42",
-            "packet_information: true",
-            "segmentation_offload: true",
+    async fn attached_mobile_tun_rejects_conflicting_json_device_settings() {
+        for (field, value) in [
+            ("device_fd", serde_json::json!(42)),
+            ("packet_information", serde_json::json!(true)),
+            ("segmentation_offload", serde_json::json!(true)),
         ] {
-            let config =
-                crate::config::load_config_str(&format!("- device_name: Attached\n  {field}\n"))
-                    .unwrap();
+            let document = serde_json::json!({
+                "version": 1,
+                "inbounds": {
+                    "mobile": {
+                        "tun": {"device_name": "Attached", (field): value},
+                        "routing": "main"
+                    }
+                },
+                "routing": {
+                    "main": {"rules": [], "default": {"type": "route", "target": "direct"}}
+                }
+            });
+            let config = crate::config::load_config_str(&document.to_string()).unwrap();
             let result = crate::config::compile_configs_with_attached_tun(config).await;
             assert!(
                 matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput)
@@ -1023,29 +1033,43 @@ mod tests {
         let (_wire, tun) = UnixDatagram::pair().unwrap();
         let flags = unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) };
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = serde_json::json!([
-            {"device_fd": tun.as_raw_fd()},
-            {"address": occupied.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}},
-            {"client_group": "removed", "type": "fallback", "client_proxies": ["direct"]}
-        ]);
+        let mut config = serde_json::json!({
+            "version": 1,
+            "inbounds": {
+                "mobile": {"tun": {"device_fd": tun.as_raw_fd()}, "routing": "main"},
+                "occupied": {
+                    "listen": occupied.local_addr().unwrap().to_string(),
+                    "protocol": {"type": "socks"},
+                    "routing": "main"
+                }
+            },
+            "routing": {
+                "main": {"rules": [], "default": {"type": "route", "target": "direct"}}
+            },
+            "groups": {
+                "removed": {"type": "fallback", "client_chains": ["direct"]}
+            }
+        });
         for check in [
             None,
             Some(serde_json::json!({
                 "url": "http://probe.invalid/", "interval_secs": 30
             })),
         ] {
-            let expected = if let Some(check) = check {
-                config[2]["health_check"] = check;
-                "unknown field `health_check`"
-            } else {
-                "unknown client group type: fallback"
-            };
+            if let Some(check) = check {
+                config["groups"]["removed"]["health_check"] = check;
+            }
             let (_shutdown, shutdown) = oneshot::channel();
             let error = start_from_config(&config.to_string(), shutdown)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid_config_field at /groups/removed"),
+                "{error}"
+            );
             assert_eq!(
                 unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
                 flags
@@ -1055,12 +1079,16 @@ mod tests {
 
     #[tokio::test]
     async fn url_test_configuration_is_rejected_without_a_process_supervisor() {
-        let config = r#"
-- client_group: automatic
-  type: url-test
-  url: http://probe.invalid/
-  client_chains: [direct]
-"#;
+        let config = r#"{
+            "version": 1,
+            "groups": {
+                "automatic": {
+                    "type": "url-test",
+                    "url": "http://probe.invalid/",
+                    "client_chains": ["direct"]
+                }
+            }
+        }"#;
         let (_shutdown, shutdown) = oneshot::channel();
         let error = start_from_config(config, shutdown).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
@@ -1150,22 +1178,24 @@ mod tests {
                 .unwrap();
             Ok(())
         }));
-        let old_config = format!(
-            r#"
-- device_fd: {}
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "127.0.0.1:9"
-          transport: quic
-          quic_settings:
-            verify: false
-          protocol:
-            type: socks
-"#,
-            old_fd.as_raw_fd(),
-        );
+        let old_config = serde_json::json!({
+            "version": 1,
+            "inbounds": {
+                "mobile": {"tun": {"device_fd": old_fd.as_raw_fd()}, "routing": "main"}
+            },
+            "outbounds": {
+                "socks": {
+                    "server": "127.0.0.1:9",
+                    "transport": "quic",
+                    "quic_settings": {"verify": false},
+                    "protocol": {"type": "socks"}
+                }
+            },
+            "routing": {
+                "main": {"rules": [], "default": {"type": "route", "target": "socks"}}
+            }
+        })
+        .to_string();
         let (old_running, old_task, old_egress) = start_test_service(old_config, old_protector);
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
@@ -1181,7 +1211,16 @@ mod tests {
             callback_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }));
-        let config = format!("- device_fd: {}\n", new_fd.as_raw_fd());
+        let config = serde_json::json!({
+            "version": 1,
+            "inbounds": {
+                "mobile": {"tun": {"device_fd": new_fd.as_raw_fd()}, "routing": "main"}
+            },
+            "routing": {
+                "main": {"rules": [], "default": {"type": "route", "target": "direct"}}
+            }
+        })
+        .to_string();
         let (new_running, _, new_egress) = start_test_service(config, protector);
         protect_test_socket(&new_egress).unwrap();
         release_tx.send(()).unwrap();
@@ -1205,8 +1244,10 @@ mod tests {
         assert!(!new_running.load(Ordering::SeqCst));
         assert_no_socket_protector(&new_egress);
 
-        let (failed_running, _, failed_egress) =
-            start_test_service("[]".into(), Arc::new(crate::tun::NoOpSocketProtector));
+        let (failed_running, _, failed_egress) = start_test_service(
+            r#"{"version":1}"#.into(),
+            Arc::new(crate::tun::NoOpSocketProtector),
+        );
         let handle = TUN_SERVICE.get().unwrap().lock().take().unwrap();
         assert!(handle.runtime.block_on(handle.task).unwrap().is_err());
         assert!(!failed_running.load(Ordering::SeqCst));
@@ -1237,7 +1278,15 @@ async fn attached_mobile_fd_owns_its_duplicate_until_service_stops() {
     let source = "192.0.2.4:40001".parse().unwrap();
     let (stop, shutdown) = oneshot::channel();
     let service = tokio::spawn(start_from_source(
-        "- device_name: AndroidFd\n  rules: allow-all-direct\n",
+        r#"{
+            "version": 1,
+            "inbounds": {
+                "mobile": {"tun": {"device_name": "AndroidFd"}, "routing": "main"}
+            },
+            "routing": {
+                "main": {"rules": [], "default": {"type": "route", "target": "direct"}}
+            }
+        }"#,
         shutdown,
         TunnelSource::AttachedFd(duplicate),
     ));

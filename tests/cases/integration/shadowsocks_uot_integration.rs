@@ -57,19 +57,14 @@ async fn start_uot_fixture_with_server_udp(
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
 
-    let udp_enabled = udp_enabled
-        .map(|enabled| format!("    udp_enabled: {enabled}\n"))
-        .unwrap_or_default();
-    let blazecore_config = format!(
-        r#"
-- address: "{blazecore_ip}:{blazecore_port}"
-  protocol:
-    type: shadowsocks
-    cipher: {method}
-    password: "{password}"
-{udp_enabled}
-"#
-    );
+    let mut protocol =
+        serde_json::json!({"type":"shadowsocks","cipher":method,"password":password});
+    if let Some(enabled) = udp_enabled {
+        protocol["udp_enabled"] = enabled.into();
+    }
+    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
+        "address":format!("{blazecore_ip}:{blazecore_port}"), "protocol":protocol
+    }]))?;
     let singbox_config = format!(
         r#"{{
   "log": {{ "level": "debug" }},
@@ -195,13 +190,16 @@ async fn test_shadowsocks_uot_config_parses() -> TestResult {
     let mut ports = common::port_helper::PortHelper::new();
     let (ip, port) = ports.get_listener_port();
     let config = format!(
-        r#"
-- address: "{ip}:{port}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#
+        r#"[
+  {{
+    "address": "{ip}:{port}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{TEST_PASSWORD}"
+    }}
+  }}
+]"#
     );
     let (_blazecore, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;

@@ -353,12 +353,18 @@ mod tests {
     }
 
     fn configure_yaml_limits(scope: &Arc<ResourceScope>) {
-        let configs = serde_yaml::from_str(
-            r#"- global_limits:
-    max_connections: 2
-    max_connections_per_ip: 1
-    max_streams: 1
-    quic_memory_bytes: 16777216
+        let configs = serde_json::from_str(
+            r#"
+[
+  {
+    "global_limits": {
+      "max_connections": 2,
+      "max_connections_per_ip": 1,
+      "max_streams": 1,
+      "quic_memory_bytes": 16777216
+    }
+  }
+]
 "#,
         )
         .unwrap();

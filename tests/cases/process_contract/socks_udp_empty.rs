@@ -20,7 +20,7 @@ async fn socks_udp_direct_preserves_empty_first_datagram_and_reply() {
         let reservation = TcpListener::bind(listen).unwrap();
         let proxy_addr = reservation.local_addr().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("stand.yaml");
+        let path = directory.path().join("stand.json");
         let config = json!([{
             "address": proxy_addr,
             "protocol": {"type": "socks"},
@@ -33,7 +33,11 @@ async fn socks_udp_direct_preserves_empty_first_datagram_and_reply() {
                 "client_chain": "direct",
             }],
         }]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         drop(reservation);
         let mut proxy = Process::start(&path, &["--no-reload"]);
         proxy.wait_for("Servers ready").await;

@@ -2459,19 +2459,19 @@ mod tests {
             false,
             true,
             &[
-                "{type: socks}",
-                "{type: xhttp, http_version: h3, protocol: {type: socks}}",
+                r#"{"type":"socks"}"#,
+                r#"{"type":"xhttp","http_version":"h3","protocol":{"type":"socks"}}"#,
             ],
         )
         .await;
     }
 
     const QUIC_PROTOCOLS: &[&str] = &[
-        "{type: socks}",
-        "{type: xhttp, http_version: h3, protocol: {type: socks}}",
-        "{type: xhttp, http_version: h3, quic_params: {disableChromeParrot: true}, protocol: {type: socks}}",
-        "{type: hysteria2, password: password}",
-        "{type: tuic, uuid: 01234567-89ab-4def-8123-456789abcdef, password: password}",
+        r#"{"type":"socks"}"#,
+        r#"{"type":"xhttp","http_version":"h3","protocol":{"type":"socks"}}"#,
+        r#"{"type":"xhttp","http_version":"h3","quic_params":{"disableChromeParrot":true},"protocol":{"type":"socks"}}"#,
+        r#"{"type":"hysteria2","password":"password"}"#,
+        r#"{"type":"tuic","uuid":"01234567-89ab-4def-8123-456789abcdef","password":"password"}"#,
     ];
 
     #[tokio::test]
@@ -2551,16 +2551,19 @@ mod tests {
         } else {
             host.to_owned()
         };
-        let sni_yaml = match sni {
-            NoneOrOne::Unspecified => String::new(),
-            NoneOrOne::None => "sni_hostname: null, ".into(),
-            NoneOrOne::One(name) => format!("sni_hostname: '{name}', "),
-        };
+        let mut quic = serde_json::json!({"verify":true,"alpn_protocols":["h3"]});
+        match sni {
+            NoneOrOne::Unspecified => {}
+            NoneOrOne::None => quic["sni_hostname"] = serde_json::Value::Null,
+            NoneOrOne::One(name) => quic["sni_hostname"] = name.into(),
+        }
         for protocol in protocols {
-            let config: ResolvedClientConfig = crate::config::test_support::from_yaml(&format!(
-                "address: '{host}:{port}'\ntransport: quic\nquic_settings: {{verify: true, {sni_yaml}alpn_protocols: [h3]}}\nprotocol: {protocol}\n"
-            ))
-            .unwrap();
+            let config: ResolvedClientConfig =
+                crate::config::test_support::from_json(serde_json::json!({
+                    "address":format!("{host}:{port}"),"transport":"quic","quic_settings":quic,
+                    "protocol":serde_json::from_str::<serde_json::Value>(protocol).unwrap()
+                }))
+                .unwrap();
             let expected_sni = match sni {
                 NoneOrOne::Unspecified => config.address.address().hostname(),
                 NoneOrOne::None => None,
@@ -2677,7 +2680,21 @@ mod tests {
                 vec![server_addr]
             };
             let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(addresses));
-            let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: 'localhost:443'\ntransport: quic\nquic_settings: {verify: false}\nprotocol: {type: socks}\n").unwrap();
+            let config: ResolvedClientConfig = crate::config::test_support::from_json_str(
+                r#"
+{
+  "address": "localhost:443",
+  "transport": "quic",
+  "quic_settings": {
+    "verify": false
+  },
+  "protocol": {
+    "type": "socks"
+  }
+}
+"#,
+            )
+            .unwrap();
             let connector =
                 SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
                     .unwrap();

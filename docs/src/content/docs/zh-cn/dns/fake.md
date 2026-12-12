@@ -5,10 +5,13 @@ description: "blazecore假dns配置。"
 
 假 DNS 在服务器（包括 WireGuard）或 TUN 配置上选择加入：
 
-```yaml
-dns:
-  servers: "tls://1.1.1.1"
-  fake_ip: true
+```json
+{
+  "dns": {
+    "servers": "tls://1.1.1.1",
+    "fake_ip": true
+  }
+}
 ```
 
 它在入站身份验证/准入之后、目标规则之前拦截端口 53 上的逻辑 TCP 和 UDP 目标。它不会打开 DNS 监听器或拦截加密的 DNS。截获的 DNS 在本地应答或通过 `dns.servers` 转发，永远不会转发到应用程序请求的解析器​​。对端口 53 的显式规则覆盖是普通转发，而不是拦截。
@@ -20,15 +23,18 @@ A/AAAA 综合创建范围映射。稍后与这些地址的连接会在路由或�
 
 `false` 禁用该功能。选项对象使用以下默认值启用它：
 
-```yaml
-fake_ip:
-  ipv4_range: "198.18.0.0/15"
-  ipv6_range: null
-  max_entries: 65536
-  bypass_domains: []
-  missing_family: forward
-  https_records: forward
-  state_file: null
+```json
+{
+  "fake_ip": {
+    "ipv4_range": "198.18.0.0/15",
+    "ipv6_range": null,
+    "max_entries": 65536,
+    "bypass_domains": [],
+    "missing_family": "forward",
+    "https_records": "forward",
+    "state_file": null
+  }
+}
 ```
 
 - 池必须是具有可用地址的 CIDR；保留不冲突的范围并将它们路由到相同的入口。基地址和基地址+1 地址被保留，IPv4 广播也是如此。真实的上游、引导、代理、配置的转发/回退目标和文字规则覆盖地址不能位于任何活动或保留的虚假范围内。这些检查甚至适用于没有 Fake DNS 或明确禁用它的入站。
@@ -39,22 +45,57 @@ fake_ip:
 - `https_records: forward` 保留 HTTPS/SVCB 答案； `suppress` 为这两种类型返回空的成功答案。转发的地址提示和 ECH 可以绕过基于主机名的路由；压制会牺牲这些能力。
 - 其他记录类型使用真正的上游交换。保留有效的否定/错误答案。多问题查询收到FORMERR； TSIG/SIG(0)、区域传输和非查询操作被拒绝。综合答案未签名，并且不声明 DNSSEC 身份验证。
 
-包含 `fake_ip` 的 `global_settings.default_dns` 会让所有继承它的入站共享一个池；参见[全局设置](/zh-cn/config/global-settings/#default-dns)。
+包含 `fake_ip` 的 `dns.default` 会让所有继承它的入站共享一个池；参见[全局设置](/zh-cn/config/global-settings/#default-dns)。
 
 命名的 DNS 组在每个引用入站之间共享一个池：
 
-```yaml
-- dns_group: shared-fake
-  dns_servers: ["tls://1.1.1.1"]
-  fake_ip: true
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  dns: {servers: shared-fake}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "shared-fake"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "shared-fake": {
+        "fake_ip": true,
+        "servers": [
+          "tls://1.1.1.1"
+        ]
+      }
+    }
+  }
+}
 ```
 
 每个入站自身的内联 `fake_ip` 会创建私有上下文，即使 `servers` 引用命名组也是如此。省略内联覆盖以共享组的映射。组合启用假的组需要对组合组制定明确的策略。
 
-私有上下文身份使用服务器传输和配置的侦听地址（包括它们的顺序）或 Unix 套接字路径。 TUN上下文使用`device_name`（省略时为`default`）； WireGuard 上下文使用 [名称/公钥身份](/zh-cn/protocols/wireguard/)。更改这些输入会更改专用池和快照所有权。当所有权必须保留监听器更改或地址重新排序时，请使用命名的 `dns_group`。具有不同所有者的现有状态文件将被拒绝。
+私有上下文身份使用服务器传输和配置的侦听地址（包括它们的顺序）或 Unix 套接字路径。 TUN上下文使用`device_name`（省略时为`default`）； WireGuard 上下文使用 [名称/公钥身份](/zh-cn/protocols/wireguard/)。更改这些输入会更改专用池和快照所有权。当所有权必须保留监听器更改或地址重新排序时，请使用命名的 `dns.groups`。具有不同所有者的现有状态文件将被拒绝。
 
 兼容的重新加载保留映射，包括在同一组/内联标识下显式禁用/重新启用。池范围、容量或状态文件所有权更改需要重新启动。如果没有 `state_file`，重新启动会丢失映射。以前的活动合成范围和端点仍然被排除在实际 DNS、承载层分辨率和配置的转发/覆盖目标之外，直到重新启动为止，包括删除上下文之后。使用状态文件，快照是私有的、自动替换的、针对多个编写器锁定的，并检查池和上下文身份兼容性。启动前创建其父目录；保护它，因为该文件记录了查询的域。状态文件名不得以 `.lock` 结尾（不区分大小写）；该后缀是为所有权锁保留的。游标保留在发出前保持不变；崩溃可能会丢失最近的映射，然后关闭失败，而不是恢复过时的所有者。在更改其池配置之前备份或显式删除不兼容状态。持久族需要至少两个可分配地址，并且持久池仅限于 383,473 个条目才能满足快照读取限制；异常长的上下文名称会减少可用的快照容量。重启后预订可能会跳过未使用的地址； Windows 断电持久性和状态文件 ACL 需要特定于平台的验证。
 

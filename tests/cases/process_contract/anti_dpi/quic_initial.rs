@@ -60,8 +60,12 @@ async fn anti_dpi_quic_initial_reassembles_and_replays_multiple_socks_datagrams(
         ]
     }]);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

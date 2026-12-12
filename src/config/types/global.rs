@@ -27,37 +27,37 @@ pub struct GlobalSettings {
 impl<'de> Deserialize<'de> for GlobalSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        use serde_yaml::{Mapping, Value};
+        use serde_json::{Map, Value};
 
         // Splitting the map preserves strict limit validation without flatten + deny_unknown_fields.
-        let mut fields = Mapping::deserialize(deserializer)?;
+        let mut fields = Map::<String, Value>::deserialize(deserializer)?;
         let rule_cache_dir = match fields.remove("rule_cache_dir") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let default_dns = match fields.remove("default_dns") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let wireguard_bootstrap_dns = match fields.remove("wireguard_bootstrap_dns") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let ntp = match fields.remove("ntp") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let linux_wireguard = match fields.remove("linux_wireguard") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let windows_wireguard = match fields.remove("windows_wireguard") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig> =
             match fields.remove("anti_dpi_profiles") {
-                Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+                Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
                 None => BTreeMap::new(),
             };
         for (name, profile) in &anti_dpi_profiles {
@@ -65,7 +65,7 @@ impl<'de> Deserialize<'de> for GlobalSettings {
                 .to_strategy()
                 .map_err(|error| Error::custom(format!("anti_dpi profile {name:?}: {error}")))?;
         }
-        let limits = serde_yaml::from_value(Value::Mapping(fields)).map_err(Error::custom)?;
+        let limits = serde_json::from_value(Value::Object(fields)).map_err(Error::custom)?;
         Ok(Self {
             limits,
             rule_cache_dir,
@@ -193,19 +193,14 @@ impl GlobalLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, create_server_configs};
+    use crate::config::{create_server_configs, load_config_str};
+    use serde_json::json;
 
     #[test]
     fn omitted_and_empty_limits_are_unlimited() {
-        for yaml in [
-            "[]",
-            "- global_settings:",
-            "- global_settings: {}",
-            "- global_limits:",
-            "- global_limits: {}",
-        ] {
-            let configs = serde_yaml::from_str(yaml).unwrap();
-            let result = create_server_configs(configs).unwrap();
+        for document in [json!({"version": 1}), json!({"version": 1, "settings": {}})] {
+            let result =
+                create_server_configs(load_config_str(&document.to_string()).unwrap()).unwrap();
             assert!(result.configs.is_empty());
             assert_eq!(result.global_limits, GlobalLimits::default());
             assert!(result.global_limits.max_connections.is_none());
@@ -219,19 +214,17 @@ mod tests {
     }
 
     #[test]
-    fn limits_round_trip_and_do_not_become_listeners() {
-        let configs: Vec<Config> = serde_yaml::from_str(
-            r#"- global_settings:
-    max_connections: 1024
-    reload_grace_secs: 0
-- address: '0.0.0.0:1080'
-  protocol:
-    type: socks
-"#,
-        )
-        .unwrap();
-        let serialized = serde_yaml::to_string(&configs).unwrap();
-        let result = create_server_configs(serde_yaml::from_str(&serialized).unwrap()).unwrap();
+    fn settings_do_not_become_listeners() {
+        let document = json!({
+            "version": 1,
+            "settings": {"max_connections":1024,"reload_grace_secs":0},
+            "inbounds": {
+                "local": {"listen": "0.0.0.0:1080", "protocol": {"type":"socks"}, "routing": "main"}
+            },
+            "routing": {"main":{"default":{"type":"route","target":"direct"}}}
+        });
+        let result =
+            create_server_configs(load_config_str(&document.to_string()).unwrap()).unwrap();
         assert_eq!(result.global_limits.max_connections, Some(1024));
         assert_eq!(result.global_limits.reload_grace_secs, 0);
         assert_eq!(result.configs.len(), 1);
@@ -239,151 +232,116 @@ mod tests {
 
     #[test]
     fn quic_socket_buffer_override_is_preserved() {
-        let configs =
-            serde_yaml::from_str("- global_settings: {quic_socket_buffer: 65536}").unwrap();
-        let result = create_server_configs(configs).unwrap();
+        let document = r#"{"version":1,"settings":{"quic_socket_buffer":65536}}"#;
+        let result = create_server_configs(load_config_str(document).unwrap()).unwrap();
         assert_eq!(result.global_limits.quic_socket_buffer, 65536);
     }
 
     #[test]
     fn duplicate_entries_are_rejected_even_when_empty() {
-        for yaml in [
-            "- global_settings:\n- global_settings:",
-            "- global_settings: {}\n- global_limits: {max_connections: 2}",
-            "- global_limits:\n- global_settings:",
-            "- global_limits:\n- global_limits:",
-            "- global_limits: {}\n- global_limits: {max_connections: 2}",
-        ] {
-            let error = create_server_configs(serde_yaml::from_str(yaml).unwrap())
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("only be specified once"));
-        }
-        let mut configs: Vec<Config> = serde_yaml::from_str("- global_settings: {}").unwrap();
-        configs.extend(serde_yaml::from_str::<Vec<Config>>("- global_limits: {}").unwrap());
-        assert!(create_server_configs(configs).is_err());
+        let document = r#"{"version":1,"settings":{},"settings":{}}"#;
+        let error = load_config_str(document).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate_json_key at /settings")
+        );
     }
 
     #[test]
     fn invalid_limits_and_unknown_fields_are_rejected() {
-        for fields in [
-            "max_connections: 0",
-            "max_streams: 0",
-            "quic_memory_bytes: 0",
-            "quic_receive_window: 1",
-            "quic_send_window: 67108865",
-            "quic_dns_memory_bytes: 0",
-            "quic_socket_buffer: 0",
-            "quic_socket_buffer: 16777217",
-            "reload_grace_secs: 86401",
+        for (field, value) in [
+            ("max_connections", 0),
+            ("max_streams", 0),
+            ("quic_memory_bytes", 0),
+            ("quic_receive_window", 1),
+            ("quic_send_window", 67108865),
+            ("quic_dns_memory_bytes", 0),
+            ("quic_socket_buffer", 0),
+            ("quic_socket_buffer", 16777217),
+            ("reload_grace_secs", 86401),
         ] {
-            for name in ["global_settings", "global_limits"] {
-                let configs = serde_yaml::from_str(&format!("- {name}: {{{fields}}}")).unwrap();
-                assert!(create_server_configs(configs).is_err(), "accepted {fields}");
-            }
+            let document = json!({"version": 1,"settings":{ (field): value }});
+            assert!(
+                create_server_configs(load_config_str(&document.to_string()).unwrap()).is_err(),
+                "accepted {field}={value}"
+            );
         }
-        for name in ["global_settings", "global_limits"] {
-            for fields in [
-                "{unknown: 2}",
-                "{rule_cache_dir: ./cache, unknown: 2}",
-                "{limits: {max_connections: 2}}",
-                "{rule_cache_dir: []}",
-                "{}\n  address: '0.0.0.0:1080'",
-                "false",
-                "[]",
-                "{}\n  global_settings: null",
-                "{}\n  global_limits: null",
-                "null\n  global_settings: {}",
-                "null\n  global_limits: {}",
-            ] {
-                let yaml = format!("- {name}: {fields}");
-                assert!(
-                    serde_yaml::from_str::<Vec<Config>>(&yaml).is_err(),
-                    "{yaml}"
-                );
-            }
+        for settings in [
+            json!({"unknown":2}),
+            json!({"rule_cache_dir":"./cache","unknown":2}),
+            json!({"limits":{"max_connections":2}}),
+            json!({"rule_cache_dir":[]}),
+            json!(false),
+            json!([]),
+        ] {
+            let document = json!({"version":1,"settings":settings});
+            assert!(
+                load_config_str(&document.to_string()).is_err(),
+                "{document}"
+            );
         }
     }
 
     #[test]
-    fn alias_round_trips_as_flat_global_settings() {
-        for name in ["global_settings", "global_limits"] {
-            for cache in ["null", "./cache"] {
-                let yaml = format!(
-                    "- {name}: {{max_connections: 42, reload_grace_secs: 7, rule_cache_dir: {cache}, default_dns: {{servers: system, fake_ip: false}}}}"
-                );
-                let configs: Vec<Config> = serde_yaml::from_str(&yaml).unwrap();
-                let Config::GlobalSettings(settings) = &configs[0] else {
-                    panic!("expected global settings");
-                };
-                assert_eq!(settings.limits.max_connections, Some(42));
-                assert_eq!(settings.limits.reload_grace_secs, 7);
-                assert_eq!(settings.limits.quic_socket_buffer, 8 << 20);
-                assert_eq!(
-                    settings.rule_cache_dir,
-                    (cache != "null").then(|| cache.into())
-                );
-                let json = serde_json::to_value(&configs).unwrap();
-                assert!(json[0].get("global_limits").is_none());
-                assert!(json[0]["global_settings"].get("limits").is_none());
-                assert_eq!(json[0]["global_settings"]["max_connections"], 42);
-                assert_eq!(
-                    json[0]["global_settings"]["default_dns"]["servers"],
-                    "system"
-                );
-                assert_eq!(json[0]["global_settings"]["default_dns"]["fake_ip"], false);
-                let decoded: Vec<Config> = serde_json::from_value(json.clone()).unwrap();
-                assert_eq!(serde_json::to_value(decoded).unwrap(), json);
-                let serialized = serde_yaml::to_string(&configs).unwrap();
-                let decoded: Vec<Config> = serde_yaml::from_str(&serialized).unwrap();
-                assert_eq!(serde_json::to_value(decoded).unwrap(), json);
-            }
+    fn global_dns_and_settings_lower_to_one_settings_record() {
+        for cache in [None, Some("./cache")] {
+            let document = json!({
+                "version": 1,
+                "settings": {"max_connections":42,"reload_grace_secs":7,"rule_cache_dir":cache},
+                "dns": {"default":{"servers":"system","fake_ip":false}},
+            });
+            let configs = load_config_str(&document.to_string()).unwrap();
+            let [crate::config::Config::GlobalSettings(settings)] = configs.as_slice() else {
+                panic!("expected global settings");
+            };
+            assert_eq!(settings.limits.max_connections, Some(42));
+            assert_eq!(settings.limits.reload_grace_secs, 7);
+            assert_eq!(settings.limits.quic_socket_buffer, 8 << 20);
+            assert_eq!(settings.rule_cache_dir, cache.map(std::path::PathBuf::from));
+            let settings = serde_json::to_value(settings).unwrap();
+            assert_eq!(settings["default_dns"]["servers"], "system");
+            assert_eq!(settings["default_dns"]["fake_ip"], false);
         }
     }
 
     #[test]
-    fn standalone_cache_directory_has_migration_error() {
-        let error = serde_yaml::from_str::<Vec<Config>>("- rule_cache_dir: ./cache").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("rule_cache_dir must be inside global_settings")
-        );
+    fn standalone_cache_directory_is_rejected() {
+        assert!(load_config_str(r#"{"version":1,"rule_cache_dir":"./cache"}"#).is_err());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn settings_cache_directory_is_anchored_to_declaring_file_without_creating_it() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.yaml");
+        let file = dir.path().join("config.json");
         let cache = dir.path().join("cache");
-        for name in ["global_settings", "global_limits"] {
-            std::fs::write(
-                &file,
-                format!("- {name}: {{max_connections: 42, rule_cache_dir: ./cache}}"),
-            )
-            .unwrap();
-            let configs = crate::config::load_configs(&[file.to_str().unwrap().into()])
-                .await
-                .unwrap();
-            let validated = create_server_configs(configs).unwrap();
-            assert_eq!(validated.rule_cache_dir.as_ref(), Some(&cache));
-            assert_eq!(validated.global_limits.max_connections, Some(42));
-            assert!(!cache.exists());
-
-            let other = dir.path().join("other.yaml");
-            std::fs::write(&other, "- global_settings: {}").unwrap();
-            let error = crate::config::load_configs(&[
-                file.to_str().unwrap().into(),
-                other.to_str().unwrap().into(),
-            ])
+        std::fs::write(
+            &file,
+            r#"{"version":1,"settings":{"max_connections":42,"rule_cache_dir":"./cache"}}"#,
+        )
+        .unwrap();
+        let configs = crate::config::load_configs(&[file.to_str().unwrap().into()])
             .await
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("only be specified once"),
-                "{error}"
-            );
-            assert!(!cache.exists());
-        }
+            .unwrap();
+        let validated = create_server_configs(configs).unwrap();
+        assert_eq!(validated.rule_cache_dir.as_ref(), Some(&cache));
+        assert_eq!(validated.global_limits.max_connections, Some(42));
+        assert!(!cache.exists());
+
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, r#"{"version":1,"settings":{}}"#).unwrap();
+        let error = crate::config::load_configs(&[
+            file.to_str().unwrap().into(),
+            other.to_str().unwrap().into(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate_config_definition at /settings")
+        );
+        assert!(!cache.exists());
     }
 }

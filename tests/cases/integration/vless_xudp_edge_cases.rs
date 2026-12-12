@@ -24,13 +24,16 @@ async fn start_xudp_client() -> TestResult<(XudpClient<TcpStream>, ProcessGuard,
     let mut ports = common::port_helper::PortHelper::new();
     let (ip, port) = ports.get_listener_port();
     let config = format!(
-        r#"
-- address: "{ip}:{port}"
-  protocol:
-    type: vless
-    user_id: "{TEST_UUID}"
-    udp_enabled: true
-"#
+        r#"[
+  {{
+    "address": "{ip}:{port}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{TEST_UUID}",
+      "udp_enabled": true
+    }}
+  }}
+]"#
     );
     let (guard, config_file) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;

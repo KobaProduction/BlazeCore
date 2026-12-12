@@ -14,10 +14,12 @@ mod anti_dpi_probe;
 mod outbound_capabilities;
 mod tendns_generator;
 
-fn print_usage_and_exit(arg0: String) -> ! {
-    eprintln!("{arg0} [OPTIONS] <config.yaml> [config.yaml...]");
+fn print_usage_and_exit(arg0: &str) -> ! {
+    eprintln!("{arg0} run [OPTIONS] --config <config.json> [--config <config.json> ...]");
+    eprintln!("{arg0} [OPTIONS] <config.json> [config.json...]");
     eprintln!();
     eprintln!("OPTIONS:");
+    eprintln!("    -c, --config PATH    Load a JSON v1 configuration file (repeatable)");
     eprintln!("    -t, --threads NUM    Set the number of worker threads (default: CPU count)");
     eprintln!(
         "    -l, --log-file PATH  Log to file (repeatable; \"-\" means stderr; default: stderr)"
@@ -28,21 +30,18 @@ fn print_usage_and_exit(arg0: String) -> ! {
     eprintln!("    --no-reload          Disable automatic config reloading on file changes");
     #[cfg(unix)]
     eprintln!("    --inherit-tun-fd FD  Take an inherited TUN descriptor (standalone, repeatable)");
-    eprintln!(
-        "    global_settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)"
-    );
+    eprintln!("    settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)");
     eprintln!("    QUIC connections disconnect immediately on reload.");
     eprintln!("    -V                   Print the short version and exit");
     eprintln!("    --version            Print version, target, and compiler and exit");
     eprintln!();
     eprintln!("RESOURCE LIMITS:");
-    eprintln!("    Optional YAML entry: - global_settings: {{ max_connections: 1024 }}");
-    eprintln!(
-        "    Admission is unlimited unless configured. Only one global_settings entry is allowed."
-    );
+    eprintln!(r#"    Optional JSON section: "settings": {{ "max_connections": 1024 }}"#);
+    eprintln!("    Admission is unlimited unless configured.");
     eprintln!();
     eprintln!("COMMANDS:");
-    eprintln!("    check <config.yaml>                            Validate configuration and exit");
+    eprintln!("    run --config <config.json>                     Start BlazeCore");
+    eprintln!("    check --config <config.json>                   Validate configuration and exit");
     eprintln!("    version                                        Print version information");
     eprintln!("    outbound-capabilities                          Print outbound support as JSON");
     eprintln!(
@@ -161,6 +160,7 @@ struct Options {
     num_threads: usize,
     dry_run: bool,
     no_reload: bool,
+    explicit_config: bool,
     log_files: Vec<String>,
     #[cfg(unix)]
     inherited_tun_fds: Vec<std::os::fd::RawFd>,
@@ -171,39 +171,51 @@ fn parse_options(
     mut args: Vec<String>,
     #[cfg(unix)] standalone: bool,
 ) -> Option<Options> {
-    if args.first().is_some_and(|arg| arg == "check") {
-        args[0] = "--dry-run".into();
-    } else if args.first().is_some_and(|arg| arg == "version") {
-        args[0] = "--version".into();
-    }
+    let explicit_run = match args.first().map(String::as_str) {
+        Some("run") => {
+            args.remove(0);
+            true
+        }
+        Some("check") => {
+            args[0] = "--dry-run".into();
+            false
+        }
+        Some("version") => {
+            args[0] = "--version".into();
+            false
+        }
+        _ => false,
+    };
     let mut num_threads = 0usize;
     let mut dry_run = false;
     let mut no_reload = false;
     let mut log_files: Vec<String> = Vec::new();
+    let mut config_files = Vec::new();
     #[cfg(unix)]
     let mut inherited_tun_fds = Vec::new();
 
     while !args.is_empty() && args[0].starts_with("-") {
         match args.remove(0).as_str() {
-            "--threads" | "-t" => {
-                if args.is_empty() {
-                    eprintln!("Missing threads argument.");
-                    print_usage_and_exit(arg0);
+            "--config" | "-c" => {
+                if args
+                    .first()
+                    .is_none_or(|path| path.is_empty() || path.starts_with('-'))
+                {
+                    eprintln!("Missing configuration path.");
+                    print_usage_and_exit(&arg0);
                 }
-                num_threads = match args.remove(0).parse::<usize>() {
-                    Ok(n) => n,
-                    Err(e) => {
-                        eprintln!("Invalid thread count: {e}");
-                        print_usage_and_exit(arg0);
-                    }
-                };
+                config_files.push(args.remove(0));
+            }
+            "--threads" | "-t" => {
+                num_threads = take_option_value(&mut args, &arg0, "threads")
+                    .parse()
+                    .unwrap_or_else(|error| {
+                        eprintln!("Invalid thread count: {error}");
+                        print_usage_and_exit(&arg0);
+                    });
             }
             "--log-file" | "-l" => {
-                if args.is_empty() {
-                    eprintln!("Missing log-file argument.");
-                    print_usage_and_exit(arg0);
-                }
-                log_files.push(args.remove(0));
+                log_files.push(take_option_value(&mut args, &arg0, "log-file"));
             }
             #[cfg(unix)]
             "--inherit-tun-fd" => {
@@ -211,7 +223,7 @@ fn parse_options(
                     take_inherit_tun_option(&mut args, &mut inherited_tun_fds, standalone)
                 {
                     eprintln!("{error}");
-                    print_usage_and_exit(arg0);
+                    print_usage_and_exit(&arg0);
                 }
             }
             "--dry-run" | "-d" => dry_run = true,
@@ -228,20 +240,31 @@ fn parse_options(
             }
             other => {
                 eprintln!("Invalid argument: {other}");
-                print_usage_and_exit(arg0);
+                print_usage_and_exit(&arg0);
             }
         }
     }
+    let explicit_config = explicit_run || !config_files.is_empty();
+    config_files.append(&mut args);
     Some(Options {
         arg0,
-        args,
+        args: config_files,
         num_threads,
         dry_run,
         no_reload,
+        explicit_config,
         log_files,
         #[cfg(unix)]
         inherited_tun_fds,
     })
+}
+
+fn take_option_value(args: &mut Vec<String>, arg0: &str, option: &str) -> String {
+    if args.is_empty() {
+        eprintln!("Missing {option} argument.");
+        print_usage_and_exit(arg0);
+    }
+    args.remove(0)
 }
 
 #[cfg(unix)]
@@ -475,31 +498,30 @@ fn run(#[cfg(unix)] standalone: bool) -> i32 {
     let Ok(_file_logs) = initialize_logging(&options.log_files) else {
         return 1;
     };
-    if let Some(status) = anti_dpi_probe::command(&options.args, options.dry_run) {
-        return status;
+    if !options.explicit_config {
+        if let Some(status) = anti_dpi_probe::command(&options.args, options.dry_run) {
+            return status;
+        }
+        if let Some(status) = run_generator(&options.args, &options.arg0) {
+            return status;
+        }
     }
-    if let Some(status) = run_generator(&options.args, &options.arg0) {
-        return status;
-    }
-    run_process(
-        options.args,
-        options.num_threads,
-        options.dry_run,
-        options.no_reload,
-        inherited_tun_fds,
-    )
+    run_process(options, inherited_tun_fds)
 }
 
-fn run_process(
-    mut args: Vec<String>,
-    mut num_threads: usize,
-    dry_run: bool,
-    no_reload: bool,
-    inherited_tun_fds: process::InheritedTunFds,
-) -> i32 {
+fn run_process(options: Options, inherited_tun_fds: process::InheritedTunFds) -> i32 {
+    let Options {
+        mut args,
+        mut num_threads,
+        dry_run,
+        no_reload,
+        #[cfg(target_os = "linux")]
+        explicit_config,
+        ..
+    } = options;
     if args.is_empty() {
-        println!("No config specified, assuming loading from file config.blazecore.yaml");
-        args.push("config.blazecore.yaml".to_string())
+        println!("No config specified, assuming loading from file config.blazecore.json");
+        args.push("config.blazecore.json".to_string())
     }
 
     if dry_run {
@@ -535,7 +557,7 @@ fn run_process(
 
     let result = runtime.block_on(async {
         #[cfg(target_os = "linux")]
-        if !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
+        if !explicit_config && !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
             return crate::desktop::cleanup().await;
         }
         let browser = crate::xhttp::browser::Dialer::from_environment(dry_run).await?;

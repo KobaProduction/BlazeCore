@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "inbounds": {
+    "vmess": {
+      "listen": "127.0.0.1:55555",
+      "transport": "tcp",
+      "protocol": {
+        "type": "vmess",
+        "cipher": "any",
+        "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4"
+      },
+      "routing": "vmess"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "vmess": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

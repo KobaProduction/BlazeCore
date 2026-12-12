@@ -168,8 +168,12 @@ async fn anti_dpi_quic_initial_repeat_recovers_one_dropped_initial() {
     let address = reservation.local_addr().unwrap();
     let config = config(address, origin.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -201,7 +205,7 @@ async fn anti_dpi_quic_initial_repeat_accepts_out_of_order_client_hello_fragment
     let mut config = config(proxy_addr, origin.local_addr().unwrap());
     config[0]["global_settings"]["anti_dpi_profiles"]["repeat"]["repeat_copies"] = json!(2);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -248,7 +252,7 @@ async fn anti_dpi_quic_version_negotiation_shares_repeat_budget_across_versions(
         "max_repeat_payload_bytes": 2 * v2.len() + v1.len(),
     });
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -343,8 +347,12 @@ async fn anti_dpi_named_direct_outbound_selects_profiles_per_transport() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -392,7 +400,7 @@ async fn anti_dpi_profiled_udp_accepts_only_the_selected_peer() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -493,7 +501,7 @@ async fn anti_dpi_quic_repeat_budget_limits_fixed_and_mapped_profiles() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -566,7 +574,7 @@ async fn anti_dpi_named_direct_udp_initial_repeat_selects_one_protocol() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -695,7 +703,7 @@ async fn anti_dpi_named_direct_udp_protocol_profiles_retain_the_first_decision()
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -876,21 +884,24 @@ async fn anti_dpi_quic_reload_retains_the_association_and_releases_its_sockets_o
         {"clash_api_address": controller, "secret": SECRET},
     ]);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     replace_config(&path, &config);
     drop((reservation, controller_reservation));
     let mut proxy = Process::start(&path, &[]);
     proxy.wait_for("Servers ready").await;
 
     let expected_plan = |cap| {
-        [Some(json!({
-            "udp_protocols": {"quic": "quic_initial_repeat", "unmatched": "reject"},
-            "max_repeat_payload_bytes": cap,
-            "udp_repeats": {"quic": {
-                "repeat_copies": 1, "repeat_delay_ms": null, "repeat_window_ms": 300,
-                "max_repeat_payload_bytes": cap, "max_initial_datagrams": 4,
-            }},
-        }))]
+        [
+            Some(json!({
+                "udp_protocols": {"quic": "quic_initial_repeat", "unmatched": "reject"},
+                "max_repeat_payload_bytes": cap,
+                "udp_repeats": {"quic": {
+                    "repeat_copies": 1, "repeat_delay_ms": null, "repeat_window_ms": 300,
+                    "max_repeat_payload_bytes": cap, "max_initial_datagrams": 4,
+                }},
+            })),
+            None,
+        ]
     };
     let before = rules_snapshot(controller).await;
     let old_generation = rules_generation(&before);

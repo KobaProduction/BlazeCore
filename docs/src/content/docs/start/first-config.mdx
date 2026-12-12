@@ -4,19 +4,19 @@ description: Validate and run a local SOCKS5 listener.
 ---
 
 import { Code } from '@astrojs/starlight/components';
-import quickstart from '../../../../../examples/quickstart_socks.yaml?raw';
+import quickstart from '../../../../../examples/quickstart_socks.json?raw';
 
 This example listens on loopback, so only programs on the same machine can connect. It requires no certificate or external proxy.
 
-Create `quickstart_socks.yaml` in your working directory with this configuration:
+Create `quickstart_socks.json` in your working directory with this configuration:
 
-<Code code={quickstart} lang="yaml" title="quickstart_socks.yaml" />
+<Code code={quickstart} lang="json" title="quickstart_socks.json" />
 
 With [blazecore installed](/start/installation/), validate the file before starting a listener:
 
 ```sh
-blazecore check quickstart_socks.yaml
-blazecore quickstart_socks.yaml
+blazecore check --config quickstart_socks.json
+blazecore run --config quickstart_socks.json
 ```
 
 Point a SOCKS5-capable application at `127.0.0.1:1080`. The listener allows direct connections by default. To accept remote users, bind to another interface and add authentication and destination rules before exposing the port. See [SOCKS5](/protocols/socks5/) and [rules](/routing/rules/).

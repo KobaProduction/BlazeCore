@@ -33,7 +33,11 @@ fn listener(address: SocketAddr, chain: Value) -> Value {
 }
 
 fn write_config(path: &Path, entries: Value) {
-    std::fs::write(path, serde_yaml::to_string(&entries).unwrap()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&entries).unwrap(),
+    )
+    .unwrap();
 }
 
 fn command(path: &Path, arguments: &[&str]) -> Command {
@@ -51,7 +55,7 @@ fn command(path: &Path, arguments: &[&str]) -> Command {
 #[test]
 fn xhttp_browser_check_uses_effective_mode_without_binding_any_listener() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bound = occupied.local_addr().unwrap();
     for (mode, success) in [("auto", true), ("packet-up", true), ("stream-up", false)] {
@@ -76,7 +80,7 @@ fn xhttp_browser_check_uses_effective_mode_without_binding_any_listener() {
 #[test]
 fn xhttp_browser_check_rejects_a_later_hop_in_a_named_chain() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let chain = json!({"chain": later_hop("packet-up")});
     write_config(
         &path,
@@ -97,7 +101,7 @@ fn xhttp_browser_check_rejects_a_later_hop_in_a_named_chain() {
 #[tokio::test]
 async fn xhttp_browser_inline_later_hop_fails_check_and_startup() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     write_config(
         &path,
         json!([listener(available_address(), later_hop("packet-up"))]),
@@ -117,7 +121,7 @@ async fn xhttp_browser_inline_later_hop_fails_check_and_startup() {
 #[tokio::test]
 async fn xhttp_browser_allows_unused_group_until_it_is_exposed_to_probes() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let group = json!({
         "client_group": "unused",
         "client_chains": [{"chain": later_hop("packet-up")}, outbound("stream-up")]
@@ -150,7 +154,7 @@ async fn xhttp_browser_allows_unused_group_until_it_is_exposed_to_probes() {
 #[test]
 fn xhttp_browser_allows_unused_rule_group_in_a_cache_only_catalog() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     write_config(
         &path,
         json!([
@@ -187,7 +191,7 @@ fn start(path: &Path) -> Process {
 #[tokio::test]
 async fn xhttp_browser_startup_rejects_the_same_unsupported_mode() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     write_config(
         &path,
         json!([listener(available_address(), outbound("stream-up"))]),
@@ -204,7 +208,7 @@ async fn xhttp_browser_invalid_reload_retains_the_running_generation() {
     use tokio::net::TcpStream;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();

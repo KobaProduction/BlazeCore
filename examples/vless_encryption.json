@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "inbounds": {
+    "vless": {
+      "listen": "0.0.0.0:18443",
+      "protocol": {
+        "type": "vless",
+        "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+        "decryption": "mlkem768x25519plus.native.600s.rzk6eW5Hwh0VCNry0pr0NmZNUS57gSjGW_OTx_02HdI",
+        "vision": true,
+        "encryption_limits": {
+          "max_sessions": 4096,
+          "max_replays": 262144,
+          "max_replays_per_session": 65536
+        }
+      },
+      "routing": "direct"
+    },
+    "socks": {
+      "listen": "0.0.0.0:11080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "socks-egress-1": {
+      "server": "127.0.0.1:18443",
+      "protocol": {
+        "type": "vless",
+        "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+        "encryption": "mlkem768x25519plus.native.0rtt.KjMKlkHxbs2nFyfvxcVAilQmTR3aD7jHjp5E6Rwa80I",
+        "vision": true
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

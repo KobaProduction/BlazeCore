@@ -737,20 +737,29 @@ async fn test_blazecore_reality_fallback_to_dest() -> Result<(), Box<dyn std::er
 
     // Manually build the server config
     let server_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": false
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         ip,
         port,
         config.server_name,

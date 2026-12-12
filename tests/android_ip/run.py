@@ -152,11 +152,20 @@ def config(ready, provider):
     if provider == "awg":
         protocol["amnezia"] = {"version": "3.1", "s1": 12, "s2": 12, "s3": 12, "s4": 12,
                                "h1": 101, "h2": 201, "h3": 301, "h4": 401}
-    yaml = json.dumps([{"stack": "raw_ip", "device_name": "ipprobe", "mtu": 1408,
-                        "source_prefixes": ["10.77.0.2/32", "fd77::2/128"],
-                        "rules": [{"masks": ["0.0.0.0/0", "::/0"], "action": "allow", "client_chain": {
-                            "address": f"10.0.2.2:{ready['udp_port']}", "protocol": protocol}}]}])
-    return base64.b64encode(json.dumps({"yaml": yaml, "guard_port": ready["guard_port"]}).encode()).decode()
+    document = {
+        "version": 1,
+        "inbounds": {
+            "ipprobe": {
+                "tun": {"stack": "raw_ip", "device_name": "ipprobe", "mtu": 1408,
+                        "source_prefixes": ["10.77.0.2/32", "fd77::2/128"]},
+                "routing": "main",
+            },
+        },
+        "outbounds": {"peer": {"server": f"10.0.2.2:{ready['udp_port']}", "protocol": protocol}},
+        "routing": {"main": {"default": {"type": "route", "target": "peer"}}},
+    }
+    settings = {"config": json.dumps(document), "guard_port": ready["guard_port"]}
+    return base64.b64encode(json.dumps(settings).encode()).decode()
 
 
 def build_apk(args, directory):

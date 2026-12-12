@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "inbounds": {
+    "http": {
+      "listen": "0.0.0.0:8080",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "direct"
+    },
+    "http-2": {
+      "listen": "0.0.0.0:8081",
+      "protocol": {
+        "type": "http",
+        "username": "proxyuser",
+        "password": "proxypass"
+      },
+      "routing": "direct"
+    },
+    "tls": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "cert.pem",
+          "key": "key.pem",
+          "protocol": {
+            "type": "http",
+            "username": "secureuser",
+            "password": "securepass"
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-2": {
+      "listen": "0.0.0.0:9443",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "server-cert.pem",
+          "key": "server-key.pem",
+          "client_ca_certs": [
+            "ca-cert.pem"
+          ],
+          "client_fingerprints": [
+            "SHA256:1234567890abcdef..."
+          ],
+          "protocol": {
+            "type": "http"
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "http-3": {
+      "listen": "0.0.0.0:3128",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http-3"
+    },
+    "http-4": {
+      "listen": "0.0.0.0:8082",
+      "protocol": {
+        "type": "http",
+        "username": "chainuser",
+        "password": "chainpass"
+      },
+      "routing": "http-4"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "http-4-egress-1": {
+      "server": "socks5.proxy.com:1080",
+      "protocol": {
+        "type": "socks",
+        "username": "socksuser",
+        "password": "sockspass"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "http-3": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12"
+          ],
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "http-4": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "http-4-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

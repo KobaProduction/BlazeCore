@@ -149,13 +149,11 @@ mod request_tests {
         for authority in ["example.com:80", "192.0.2.1:8080", "[2001:db8::1]:443"] {
             for override_host in [None, Some("front.example")] {
                 let (client, peer) = tokio::io::duplex(2048);
-                let headers = override_host
-                    .map(|host| format!("matching_headers: {{hOsT: '{host}'}}\n"))
-                    .unwrap_or_default();
-                let config = crate::config::test_support::from_yaml(&format!(
-                    "type: websocket\n{headers}protocol: {{type: noop}}\n"
-                ))
-                .unwrap();
+                let mut config = serde_json::json!({"type":"websocket","protocol":{"type":"noop"}});
+                if let Some(host) = override_host {
+                    config["matching_headers"] = serde_json::json!({"hOsT":host});
+                }
+                let config = crate::config::test_support::from_json(config).unwrap();
                 let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
                     config,
                     &crate::address::NetLocation::from_str(authority, None).unwrap(),

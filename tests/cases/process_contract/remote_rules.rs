@@ -45,7 +45,11 @@ fn write_config(
             {"masks": {"any_destination": true}, "action": "allow"}
          ]}
     ]);
-    std::fs::write(path, value.to_string()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     value
 }
 
@@ -123,7 +127,11 @@ fn write_memory_config(
     let mut value = write_config(path, address, target, url, interval);
     value.as_array_mut().unwrap().remove(0);
     value[0]["rules"][0].as_object_mut().unwrap().remove("path");
-    std::fs::write(path, value.to_string()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     value
 }
 
@@ -131,7 +139,7 @@ fn write_memory_config(
 async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after_restart() {
     let dir = directory();
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -149,7 +157,11 @@ async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after
         .as_array_mut()
         .unwrap()
         .insert(0, duplicate);
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
 
     let offline = command(&path, &["--dry-run"]).await;
     assert!(!offline.status.success());
@@ -189,7 +201,7 @@ async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after
 async fn memory_refresh_replaces_rules_and_retains_them_on_unchanged_or_invalid_downloads() {
     let dir = directory();
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -226,7 +238,7 @@ async fn memory_refresh_replaces_rules_and_retains_them_on_unchanged_or_invalid_
 async fn memory_refresh_survives_activation_failure_and_recovers_without_download() {
     let dir = directory();
     std::fs::remove_dir(dir.path().join("cache")).unwrap();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -249,7 +261,11 @@ async fn memory_refresh_survives_activation_failure_and_recovers_without_downloa
     value.as_array_mut().unwrap().push(serde_json::json!({
         "path": dir.path().join("missing/listener.sock"), "protocol": {"type": "socks"}
     }));
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     respond(pending, BLOCK).await;
     child
         .wait_for("Reload rejected; previous servers restored")
@@ -257,7 +273,11 @@ async fn memory_refresh_survives_activation_failure_and_recovers_without_downloa
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     roundtrip(&mut retained).await;
     value.as_array_mut().unwrap().pop();
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     drop(origin);
     child.signal(libc::SIGHUP);
     child.wait_for("Servers ready").await;
@@ -271,7 +291,7 @@ async fn memory_refresh_survives_activation_failure_and_recovers_without_downloa
 #[tokio::test]
 async fn generated_cache_paths_allow_restart_during_an_origin_outage() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = available_address();
     let mut value = write_memory_config(
@@ -285,7 +305,11 @@ async fn generated_cache_paths_allow_restart_during_an_origin_outage() {
         0,
         serde_json::json!({"global_settings": {"rule_cache_dir": "./cache"}}),
     );
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
     respond(request(&origin).await, BLOCK).await;
     child.wait_for("Servers ready").await;
@@ -313,7 +337,7 @@ async fn generated_cache_paths_allow_restart_during_an_origin_outage() {
 async fn cache_save_failures_do_not_block_startup_refresh_or_reload() {
     for cold_start in [false, true] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let cache = dir.path().join("cache/rules.json");
         let stage = dir.path().join("cache/rules.json.blazecore-update.tmp");
         let trap = dir.path().join("untouched");
@@ -380,7 +404,7 @@ async fn cache_save_failures_do_not_block_startup_refresh_or_reload() {
 async fn lost_cache_lease_does_not_block_memory_updates_or_touch_replacement_files() {
     for replace_root in [false, true] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let root = dir.path().join("cache");
         let cache = root.join("rules.json");
         cached(&cache, MISS);
@@ -425,7 +449,7 @@ async fn lost_cache_lease_does_not_block_memory_updates_or_touch_replacement_fil
 #[tokio::test]
 async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let root = dir.path().join("cache");
     let cache = root.join("rules.json");
     std::fs::remove_dir(&root).unwrap();
@@ -493,7 +517,7 @@ async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
 #[tokio::test]
 async fn config_edits_during_bootstrap_survive_watch_rebuilds() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -509,7 +533,11 @@ async fn config_edits_during_bootstrap_survive_watch_rebuilds() {
     let mut child = Process::start(&path, &[]);
     let pending = request(&origin).await;
     value[1]["rules"][0]["action"] = serde_json::json!("allow");
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     respond(pending, BLOCK).await;
     child.wait_for("Servers ready").await;
     blocked(address).await;
@@ -523,7 +551,7 @@ async fn config_edits_during_bootstrap_survive_watch_rebuilds() {
 #[tokio::test]
 async fn startup_creates_nested_caches_before_listeners_and_holds_the_lease() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let root = dir.path().join("missing/nested/cache");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = available_address();
@@ -536,7 +564,11 @@ async fn startup_creates_nested_caches_before_listeners_and_holds_the_lease() {
     );
     value[0]["global_settings"]["rule_cache_dir"] = serde_json::json!("missing/nested/cache");
     value[1]["rules"][0]["path"] = serde_json::json!("missing/nested/cache/rules.json");
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     let dry_run = command(&path, &["--dry-run"]).await;
     let check = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["check", "-t", "1"])
@@ -575,7 +607,7 @@ async fn restrictive_umasks_require_explicit_cache_directory_setup() {
         let dir = directory();
         let root = dir.path().join("cache");
         std::fs::remove_dir(&root).unwrap();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = available_address();
         write_config(
@@ -631,7 +663,7 @@ async fn restrictive_umasks_require_explicit_cache_directory_setup() {
 async fn bootstrap_keeps_completed_files_without_activating_a_failed_candidate() {
     for failure in ["download", "compile"] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = available_address();
         let mut value = write_config(
@@ -647,9 +679,15 @@ async fn bootstrap_keeps_completed_files_without_activating_a_failed_candidate()
             value[1]["rules"].as_array_mut().unwrap().push(second);
         } else {
             value[1]["rules"][0]["action"] = serde_json::json!("allow");
-            value[1]["rules"][0]["client_chain"] = serde_json::json!("missing-client");
+            // A missing route target fails during document loading. An undefined profile
+            // is resolved when compiling the rules after the cache has been populated.
+            value[1]["rules"][0]["anti_dpi"] = serde_json::json!("missing-profile");
         }
-        std::fs::write(&path, value.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&value).unwrap(),
+        )
+        .unwrap();
         let mut child = Process::start(&path, &["--no-reload"]);
         respond(request(&listener).await, BLOCK).await;
         if failure == "download" {
@@ -662,16 +700,24 @@ async fn bootstrap_keeps_completed_files_without_activating_a_failed_candidate()
         );
         assert!(!dir.path().join("cache/second.json").exists());
         assert!(TcpStream::connect(address).await.is_err());
+        let expected = if failure == "download" {
+            "download failed BlazeCore rule validation"
+        } else {
+            "unknown anti_dpi profile"
+        };
+        let mut saw_failure = false;
         while let Some(line) = child.lines.recv().await {
+            saw_failure |= line.contains(expected);
             assert!(!line.contains("DOWNLOADED_SECRET"), "{line}");
         }
+        assert!(saw_failure, "missing diagnostic for {failure} failure");
     }
 }
 
 #[tokio::test]
 async fn bootstrap_uses_inline_proxy_and_never_falls_back_to_direct() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = available_address();
@@ -685,7 +731,11 @@ async fn bootstrap_uses_inline_proxy_and_never_falls_back_to_direct() {
     value[1]["rules"][0]["download"]["client_chain"] = serde_json::json!({
         "address": format!("localhost:{}", proxy.local_addr().unwrap().port()), "protocol": {"type": "socks"}
     });
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
     let (mut stream, _) = timeout(Duration::from_secs(8), proxy.accept())
         .await
@@ -731,7 +781,7 @@ async fn bootstrap_uses_inline_proxy_and_never_falls_back_to_direct() {
 async fn unsupported_bootstrap_routes_only_fail_when_caches_are_missing() {
     for route in ["round-robin", "selector", "url-test", "named-dns", "quic"] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = available_address();
         let mut value = write_config(
@@ -760,7 +810,11 @@ async fn unsupported_bootstrap_routes_only_fail_when_caches_are_missing() {
                 value[1]["rules"][0]["download"]["client_chain"] = serde_json::json!("outbound");
             }
         }
-        std::fs::write(&path, value.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&value).unwrap(),
+        )
+        .unwrap();
         let output = command(&path, &[]).await;
         assert!(!output.status.success(), "{route}");
         let expected = if route == "named-dns" {
@@ -791,7 +845,7 @@ async fn unsupported_bootstrap_routes_only_fail_when_caches_are_missing() {
 #[tokio::test]
 async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_once() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -814,7 +868,11 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
     let cache = dir.path().join("cache/next.json");
     value[1]["rules"][0]["path"] = serde_json::json!("cache/next.json");
     // SIGHUP here would race the watched edit's delayed FSEvents notification.
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     let pending = request(&listener).await;
     roundtrip(&mut retained).await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
@@ -832,7 +890,11 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
     quiet(&mut child).await;
     value[0]["global_settings"]["rule_cache_dir"] = serde_json::json!("./other");
     value[1]["rules"][0]["path"] = serde_json::json!("other/rules.json");
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     child.signal(libc::SIGHUP);
     child
         .wait_for("changing rule_cache_dir requires a restart")
@@ -840,7 +902,11 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
     assert!(!dir.path().join("other").exists());
     value[0]["global_settings"]["rule_cache_dir"] = serde_json::json!("./cache");
     value[1]["rules"][0]["path"] = serde_json::json!("cache/next.json");
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     std::fs::remove_dir_all(dir.path().join("cache")).unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("Servers ready").await;
@@ -855,7 +921,7 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
 async fn refresh_owns_reload_and_retains_noops_failures_and_existing_flows() {
     for flags in [vec![], vec!["--no-reload"]] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let cache = dir.path().join("cache/rules.json");
         cached(&cache, MISS);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -910,7 +976,7 @@ async fn refresh_owns_reload_and_retains_noops_failures_and_existing_flows() {
 #[tokio::test]
 async fn cache_edits_do_not_replace_retained_rules_but_yaml_remains_watched() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let cache = dir.path().join("cache/rules.json");
     cached(&cache, MISS);
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
@@ -933,7 +999,11 @@ async fn cache_edits_do_not_replace_retained_rules_but_yaml_remains_watched() {
     child.wait_for("Servers ready").await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     value[1]["rules"].as_array_mut().unwrap().remove(0);
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     child.wait_for("Servers ready").await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     child.signal(libc::SIGTERM);
@@ -943,7 +1013,7 @@ async fn cache_edits_do_not_replace_retained_rules_but_yaml_remains_watched() {
 #[tokio::test]
 async fn config_edits_cancel_inflight_refresh_without_publishing() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let cache = dir.path().join("cache/rules.json");
     cached(&cache, MISS);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -960,7 +1030,11 @@ async fn config_edits_cancel_inflight_refresh_without_publishing() {
     let mut pending = request(&listener).await;
     value[1]["rules"] =
         serde_json::json!([{"masks": {"any_destination": true}, "action": "block"}]);
-    std::fs::write(&path, value.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&value).unwrap(),
+    )
+    .unwrap();
     child.wait_for("Servers ready").await;
     assert!(
         timeout(Duration::from_secs(2), pending.read_u8())
@@ -983,7 +1057,7 @@ async fn config_edits_cancel_inflight_refresh_without_publishing() {
 async fn cancelled_bootstrap_releases_lease_and_recovers_staging() {
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = available_address();
         write_config(
@@ -1018,7 +1092,7 @@ async fn cancelled_bootstrap_releases_lease_and_recovers_staging() {
 #[tokio::test]
 async fn startup_bind_failure_keeps_installed_cache_for_restart() {
     let dir = directory();
-    let path = dir.path().join("config.yaml");
+    let path = dir.path().join("config.json");
     let cache = dir.path().join("cache/rules.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1051,7 +1125,7 @@ async fn startup_bind_failure_keeps_installed_cache_for_restart() {
 async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache() {
     for refresh in [false, true] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let mut cache = dir.path().join("cache/rules.json");
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo =
@@ -1067,7 +1141,11 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
             "7d",
         );
         value[0]["global_settings"]["reload_grace_secs"] = serde_json::json!(60);
-        std::fs::write(&path, value.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&value).unwrap(),
+        )
+        .unwrap();
         cached(&cache, MISS);
         if refresh {
             std::fs::File::open(&cache)
@@ -1085,11 +1163,19 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
         value.as_array_mut().unwrap().push(serde_json::json!({
             "path": missing.join("listener.sock"), "protocol": {"type": "socks"}
         }));
-        std::fs::write(&path, value.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&value).unwrap(),
+        )
+        .unwrap();
         if !refresh {
             cache = dir.path().join("cache/changed.json");
             value[1]["rules"][0]["path"] = serde_json::json!("cache/changed.json");
-            std::fs::write(&path, value.to_string()).unwrap();
+            std::fs::write(
+                &path,
+                blazecore_test_support::config::to_string(&value).unwrap(),
+            )
+            .unwrap();
             child.signal(libc::SIGHUP);
         }
         let pending = request(&origin).await;
@@ -1137,7 +1223,7 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
     let expected = include_str!("../../fixtures/rule_sets/singbox.json").replace("\r\n", "\n");
     for refresh in [false, true] {
         let dir = directory();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.json");
         let cache = dir.path().join("cache/rules.json");
         let echo =
             blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
@@ -1158,7 +1244,11 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
                 ]
             }));
         }
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&value).unwrap(),
+        )
+        .unwrap();
         if refresh {
             cached(&cache, BLOCK);
             std::fs::File::open(&cache)

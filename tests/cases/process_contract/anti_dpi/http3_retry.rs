@@ -405,8 +405,12 @@ async fn run_profiled_retry_exchange(
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("stand.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

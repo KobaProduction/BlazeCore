@@ -100,7 +100,9 @@ for (const name of ['README.md', 'CHANGELOG.md']) {
 
 const docsRoot = fileURLToPath(new URL('../src/content/docs/', import.meta.url));
 function codeNodes(file) {
-  const content = readFileSync(file, 'utf8').replace(/^---\n[\s\S]*?\n---\n/, '');
+  const content = readFileSync(file, 'utf8')
+    .replace(/\r\n/g, '\n')
+    .replace(/^---\n[\s\S]*?\n---\n/, '');
   const blocks = [];
   const inline = [];
   function visit(node) {
@@ -142,7 +144,7 @@ function checkTranslations(dir) {
 checkTranslations(docsRoot);
 
 const examplesRoot = fileURLToPath(new URL('../../examples/', import.meta.url));
-const examples = readdirSync(examplesRoot).filter((name) => name.endsWith('.yaml'));
+const examples = readdirSync(examplesRoot).filter((name) => name.endsWith('.json'));
 for (const locale of ['', 'zh-cn']) {
   for (const name of examples) {
     const page = path.join(root, locale, 'examples', name.slice(0, -5), 'index.html');

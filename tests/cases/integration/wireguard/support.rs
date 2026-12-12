@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub type Process = (ProcessGuard, tempfile::NamedTempFile);
 
 pub fn start(configs: &Value) -> io::Result<Process> {
-    start_blazecore_server(&serde_yaml::to_string(configs).unwrap())
+    start_blazecore_server(&serde_json::to_string(configs).unwrap())
 }
 
 pub fn target(ipv6: bool, port: u16) -> SocketAddr {

@@ -388,9 +388,9 @@ mod tests {
             for enabled in [false, true] {
                 let config = crate::config::ControlConfig {
                     listeners: vec![
-                        serde_yaml::from_str(&format!(
-                            "clash_api_address: '127.0.0.1:0'\nsecret: test\nconnection_notes: {enabled}"
-                        ))
+                        serde_json::from_value(serde_json::json!({
+                            "clash_api_address":"127.0.0.1:0","secret":"test","connection_notes":enabled
+                        }))
                         .unwrap(),
                     ],
                     ..Default::default()

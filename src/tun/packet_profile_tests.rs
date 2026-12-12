@@ -181,7 +181,8 @@ async fn compiled_config(
     source.extend(entries);
     source.push(tun);
     compile_for_runtime(
-        load_config_str(&Value::Array(source).to_string()).unwrap(),
+        load_config_str(&blazecore_test_support::config::to_string(&Value::Array(source)).unwrap())
+            .unwrap(),
         None,
         true,
         WorkerCount::STANDALONE,

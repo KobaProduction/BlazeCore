@@ -495,8 +495,8 @@ mod tests {
         use crate::control::connection_notes::MAX_FLOWS;
         let config = ControlConfig {
             listeners: vec![
-                serde_yaml::from_str(
-                    "clash_api_address: '127.0.0.1:0'\nsecret: test\nconnection_notes: true",
+                serde_json::from_str(
+                    r#"{"clash_api_address":"127.0.0.1:0","secret":"test","connection_notes":true}"#,
                 )
                 .unwrap(),
             ],
@@ -522,7 +522,8 @@ mod tests {
         drop(buffers);
         assert!(registry.start_notes().is_some());
         let mut changed = crate::config::create_server_configs(
-            serde_yaml::from_str("- clash_api_address: '127.0.0.1:0'\n  secret: test").unwrap(),
+            serde_json::from_str(r#"[{"clash_api_address":"127.0.0.1:0","secret":"test"}]"#)
+                .unwrap(),
         )
         .unwrap();
         assert!(

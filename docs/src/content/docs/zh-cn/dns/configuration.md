@@ -3,25 +3,60 @@ title: "DNS配置"
 description: "选择解析器、可重用组、引导程序和代理路由。"
 ---
 
-服务器、WireGuard 监听器或 TUN 条目可以选择内联解析器或命名的 `dns_group`。省略 `dns` 或将其设为 null 时，若设置了 `global_settings.default_dns` 则继承它，否则使用本机系统解析器；请参阅[本机 DNS 新鲜度](/zh-cn/dns/native/) 了解其缓存行为。仅当需要合成地址映射时才使用[Fake DNS](/zh-cn/dns/fake/)。
+服务器、WireGuard 监听器或 TUN 条目可以选择内联解析器或命名的 `dns.groups`。省略 `dns` 或将其设为 null 时，若设置了 `dns.default` 则继承它，否则使用本机系统解析器；请参阅[本机 DNS 新鲜度](/zh-cn/dns/native/) 了解其缓存行为。仅当需要合成地址映射时才使用[Fake DNS](/zh-cn/dns/fake/)。
 
 显式的 `dns` 对象（包括 `dns: {}`）会替换默认值；优先级和适用范围参见[全局设置](/zh-cn/config/global-settings/#default-dns)。
 
-**完整示例：** [dns_tuning.yaml](/zh-cn/examples/dns_tuning/)。其代理地址和凭据需要特定于部署的值。
+**完整示例：** [dns_tuning.json](/zh-cn/examples/dns_tuning/)。其代理地址和凭据需要特定于部署的值。
 
-```yaml
-- dns_group: secure-dns
-  dns_servers:
-    - url: tls://1.1.1.1
-      server_name: cloudflare-dns.com
-      timeout_secs: 5
-
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  dns: {servers: secure-dns}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "secure-dns"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "secure-dns": {
+        "servers": [
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "timeout_secs": 5
+          }
+        ]
+      }
+    }
+  }
+}
 ```
 
-`dns.servers` 和组的 `dns_servers` 各自接受一个服务器或一个列表。 `dns.server` 和 `dns_server` 是单数别名。纯字符串可以是命名组引用，也可以是解析器 URL。解析器 URL 支持 `system`、`udp://`、`tcp://`、`tls://`（DNS-over-TLS）、`https://`（DNS-over-HTTPS）和 `h3://` （DNS-over-HTTP/3）。默认端口分别为 53、53、853、443 和 443。 URL 对象接受以下选项：
+`dns.servers` 和组的 `servers` 各自接受一个服务器或一个列表。纯字符串可以是命名组引用，也可以是解析器 URL。解析器 URL 支持 `system`、`udp://`、`tcp://`、`tls://`（DNS-over-TLS）、`https://`（DNS-over-HTTPS）和 `h3://` （DNS-over-HTTP/3）。默认端口分别为 53、53、853、443 和 443。 URL 对象接受以下选项：
 
 | 字段 | 默认 | 含义 |
 | --- | --- | --- |
@@ -54,22 +89,56 @@ TCP、TLS和HTTPS上游可以使用代理链。 UDP 和 H3 上游仅是直接的
 ## 静态 Hosts
 
 在命名的 DNS 组或内联 `dns` 对象中添加 `hosts`，也可用于
-`global_settings.default_dns`。映射仅属于所选解析器，不是进程全局设置，
+`dns.default`。映射仅属于所选解析器，不是进程全局设置，
 也不局限于某个出站代理。
 
-**完整示例：** [dns_static_hosts.yaml](/zh-cn/examples/dns_static_hosts/)。
+**完整示例：** [dns_static_hosts.json](/zh-cn/examples/dns_static_hosts/)。
 
-```yaml
-- dns_group: alibaba-dns
-  hosts:
-    ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com:
-      - 47.238.137.75
-      - 47.238.193.242
-  dns_servers: https://1.1.1.1/dns-query
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  dns: {servers: alibaba-dns}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "alibaba-dns"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "alibaba-dns": {
+        "hosts": {
+          "ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com": [
+            "47.238.137.75",
+            "47.238.193.242"
+          ]
+        },
+        "servers": "https://1.1.1.1/dns-query"
+      }
+    }
+  }
+}
 ```
 
 每个值可以是单个 IP 或非空 IP 列表。主机名精确匹配，忽略大小写及末尾的一个点。
@@ -98,7 +167,7 @@ TCP、TLS和HTTPS上游可以使用代理链。 UDP 和 H3 上游仅是直接的
 若要共享地址池，应将 `hosts` 放在被引用的组上，并直接引用该组，不添加内联覆盖。
 
 内联 hosts 未指定 `servers` 时，未命中的名称使用带缓存的本机解析器。
-显式 `dns` 对象仍会替换而非合并 `global_settings.default_dns`。
+显式 `dns` 对象仍会替换而非合并 `dns.default`。
 DNS 上游自身的主机名及其代理链使用独立的 `bootstrap_url` 策略；需要静态引导时，
 在该字段选择带有 hosts 的命名组。hosts 不绕过依赖循环或上游配置校验。
 

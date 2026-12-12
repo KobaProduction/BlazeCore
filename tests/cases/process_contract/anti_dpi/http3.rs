@@ -227,11 +227,12 @@ async fn anti_dpi_probe_http3_confirms_quic_rule_over_socks_udp() {
     let baseline_addr = baseline.local_addr().unwrap();
     let routed_addr = routed.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("stand.yaml");
+    let config = dir.path().join("stand.json");
     let ca_path = dir.path().join("ca.pem");
     std::fs::write(
         &config,
-        stand(baseline_addr, routed_addr, origin_addr).to_string(),
+        blazecore_test_support::config::to_string(&stand(baseline_addr, routed_addr, origin_addr))
+            .unwrap(),
     )
     .unwrap();
     std::fs::write(&ca_path, ca).unwrap();

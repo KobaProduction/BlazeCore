@@ -250,6 +250,8 @@ struct PreparedServers {
     #[cfg(unix)]
     remote_rules: crate::rule_updater::Refresh,
     generation: Option<std::sync::Arc<crate::control::runtime::Generation>>,
+    config_source: Option<Arc<config::ConfigSource>>,
+    file_source: Option<Arc<config::ConfigSource>>,
     certificates: crate::certificates::Registry,
     validated: ValidatedConfigs,
     dns: DnsRegistry,
@@ -603,6 +605,8 @@ async fn prepare_tracking(
         })
         .collect();
     Ok(PreparedServers {
+        config_source: None,
+        file_source: None,
         browser: browser.clone(),
         egress: egress.clone(),
         security: security.clone(),
@@ -1456,6 +1460,12 @@ impl Drop for RunningServers {
     }
 }
 
+struct ConfigEditWatch {
+    watcher: RecommendedWatcher,
+    events: mpsc::Receiver<()>,
+    filter: crate::file_watcher::EventFilter,
+}
+
 struct ConfigWatches {
     cache_dir: Option<PathBuf>,
     configs: Vec<PathBuf>,
@@ -1532,13 +1542,61 @@ impl ConfigWatches {
         }
     }
 
+    fn watch_edit(
+        &self,
+        paths: &[PathBuf],
+        root: Option<&Path>,
+    ) -> io::Result<Option<ConfigEditWatch>> {
+        if self.disabled || self.active == paths {
+            return Ok(None);
+        }
+        let paths: Vec<_> = self
+            .configs
+            .iter()
+            .chain(paths)
+            .chain(&self.candidate)
+            .collect();
+        let (tx, events) = mpsc::channel(1);
+        // The candidate must not deduplicate events on behalf of the active watcher.
+        let filter = crate::file_watcher::EventFilter::default();
+        let watcher = crate::file_watcher::watch_excluding(
+            &paths,
+            tx,
+            root,
+            cfg!(target_os = "macos").then_some(&filter),
+        )?;
+        Ok(Some(ConfigEditWatch {
+            watcher,
+            events,
+            filter,
+        }))
+    }
+
+    fn activated_edit(&mut self, paths: &[PathBuf], watch: Option<ConfigEditWatch>) {
+        self.active = paths.to_vec();
+        if let Some(ConfigEditWatch {
+            watcher,
+            mut events,
+            filter,
+        }) = watch
+        {
+            self.events = filter;
+            self.watcher = Some(watcher);
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                while events.recv().await.is_some() {
+                    let _ = tx.try_send(());
+                }
+            });
+        }
+    }
+
     fn activated(&mut self, paths: &[PathBuf]) {
         self.active = paths.to_vec();
         self.candidate.clear();
         self.recovery.clear();
         self.recovery_watcher = None;
-        // Late callbacks and queued identity-only events belong to the candidate,
-        // not the active generation. Preserve the separate config/reload queue.
+        // Keep the main queue. Recovery events belong to the replaced disk candidate.
         (self.recovery_tx, self.recovery_changes) = mpsc::channel(1);
         self.recovery_events = crate::file_watcher::EventFilter::default();
         if let Err(error) = self.refresh() {
@@ -1546,10 +1604,14 @@ impl ConfigWatches {
         }
     }
 
-    fn refresh_for_reload(&mut self, changes: &mut mpsc::Receiver<()>) {
+    fn refresh_for_reload(&mut self, changes: &mut mpsc::Receiver<()>, from_files: bool) {
+        if !from_files {
+            // The edit uses the active snapshot. Pending file changes still need a file reload.
+            return;
+        }
         while changes.try_recv().is_ok() {}
         while self.recovery_changes.try_recv().is_ok() {}
-        // Refresh symlink targets even when the candidate's YAML is invalid.
+        // Refresh symlink targets even when the candidate's JSON is invalid.
         if let Err(error) = self.refresh() {
             log::warn!("Could not refresh config watches: {error}");
         }

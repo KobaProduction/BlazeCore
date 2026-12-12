@@ -128,7 +128,7 @@ mod profile {
 
         #[test]
         fn rejects_missing_duplicate_or_changed_operator_profile_fields() {
-            let profile: AmneziaConfig = serde_yaml::from_str("version: '3.1'").unwrap();
+            let profile: AmneziaConfig = serde_json::from_str(r#"{"version":"3.1"}"#).unwrap();
             let expected = profile.native_awg_profile(1380, 0).unwrap();
             let check = ProfileReadback::new(&expected, None);
             assert!(check.finish(true).is_err());

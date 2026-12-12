@@ -3,35 +3,41 @@ title: "Shadowsocks"
 description: blazecore shadowsocks configuration.
 ---
 
-**Complete example:** [shadowsocks_basic.yaml](/examples/shadowsocks_basic/). Adapt addresses and secrets before deployment.
+**Complete example:** [shadowsocks_basic.json](/examples/shadowsocks_basic/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: shadowsocks            # Aliases: ss
-  cipher: string               # See supported ciphers below
-  password: string
+Supported ciphers:
+- aes-128-gcm
+- aes-256-gcm
+- chacha20-ietf-poly1305
+- 2022-blake3-aes-128-gcm
+- 2022-blake3-aes-256-gcm
+- 2022-blake3-chacha20-ietf-poly1305
 
-# Supported ciphers:
-# - aes-128-gcm
-# - aes-256-gcm
-# - chacha20-ietf-poly1305
-# - 2022-blake3-aes-128-gcm
-# - 2022-blake3-aes-256-gcm
-# - 2022-blake3-chacha20-ietf-poly1305
+```json
+{
+  "protocol": {
+    "type": "shadowsocks",
+    "cipher": "string",
+    "password": "string"
+  }
+}
 ```
 
 
 ## Client
 
-```yaml
-protocol:
-  type: shadowsocks
-  cipher: string
-  password: string
+```json
+{
+  "protocol": {
+    "type": "shadowsocks",
+    "cipher": "string",
+    "password": "string"
+  }
+}
 ```
 
 For `2022-blake3-aes-128-gcm` and `2022-blake3-aes-256-gcm`, a client can connect
@@ -49,4 +55,4 @@ identity chains in server configurations.
 
 `udp_enabled: true` on the client uses the same identity handshake for SagerNet
 UDP-over-TCP and requires a UoT-capable upstream. It does not enable native
-SS2022 UDP. See [examples/shadowsocks-2022-client.yaml](/examples/shadowsocks-2022-client/).
+SS2022 UDP. See [examples/shadowsocks-2022-client.json](/examples/shadowsocks-2022-client/).

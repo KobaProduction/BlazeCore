@@ -338,10 +338,10 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
     {
         use serde::de::Error;
 
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let value = serde_json::Value::deserialize(deserializer)?;
         let map = value
-            .as_mapping()
-            .ok_or_else(|| Error::custom("ServerConfig must be a YAML mapping"))?;
+            .as_object()
+            .ok_or_else(|| Error::custom("ServerConfig must be a JSON object"))?;
 
         const VALID_FIELDS: &[&str] = &[
             "name",
@@ -360,12 +360,10 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 
         // Check for unknown fields
         for key in map.keys() {
-            if let Some(key_str) = key.as_str()
-                && !VALID_FIELDS.contains(&key_str)
-            {
+            if !VALID_FIELDS.contains(&key.as_str()) {
                 return Err(Error::custom(format!(
                     "unknown field `{}` in server config. Expected one of: {}",
-                    key_str,
+                    key,
                     VALID_FIELDS.join(", ")
                 )));
             }
@@ -375,7 +373,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             .get("protocol")
             .ok_or_else(|| Error::custom("missing 'protocol' field in server config"))
             .and_then(|v| {
-                serde_yaml::from_value(v.clone())
+                serde_json::from_value(v.clone())
                     .map_err(|e| Error::custom(format!("invalid protocol: {e}")))
             })?;
         let is_wireguard = matches!(protocol, ServerProxyConfig::Wireguard(_));
@@ -395,15 +393,15 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         let bind_location = if let Some(v) = map.get("address").or_else(|| map.get("addresses")) {
             if is_wireguard {
                 // Checks literal syntax before range parsing can collapse duplicate ports.
-                let _: OneOrSome<SocketAddr> = serde_yaml::from_value(v.clone()).map_err(|_| {
+                let _: OneOrSome<SocketAddr> = serde_json::from_value(v.clone()).map_err(|_| {
                     Error::custom("WireGuard server requires one literal UDP socket address")
                 })?;
             }
-            serde_yaml::from_value(v.clone())
+            serde_json::from_value(v.clone())
                 .map(BindLocation::Address)
                 .map_err(|e| Error::custom(format!("invalid address: {e}")))?
         } else if let Some(v) = map.get("path") {
-            serde_yaml::from_value(v.clone())
+            serde_json::from_value(v.clone())
                 .map(BindLocation::Path)
                 .map_err(|e| Error::custom(format!("invalid path: {e}")))?
         } else if is_wireguard {
@@ -417,7 +415,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         // Parse transport (optional, default)
         let transport: Transport = map
             .get("transport")
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid transport: {e}")))?
             .unwrap_or_else(|| {
@@ -432,7 +430,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         let tcp_settings: Option<TcpConfig> = map
             .get("tcp_settings")
             .filter(|v| !v.is_null())
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid tcp_settings: {e}")))?;
 
@@ -440,7 +438,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         let quic_settings: Option<ServerQuicConfig> = map
             .get("quic_settings")
             .filter(|v| !v.is_null())
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid quic_settings: {e}")))?;
 
@@ -449,7 +447,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             .get("rules")
             .or_else(|| map.get("rule"))
             .filter(|v| !v.is_null())
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid rules: {e}")))?
             .unwrap_or_else(|| {
@@ -464,13 +462,13 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         let dns: Option<DnsConfig> = map
             .get("dns")
             .filter(|v| !v.is_null())
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid dns: {e}")))?;
 
         let sniff = map
             .get("sniff")
-            .map(|v| serde_yaml::from_value(v.clone()))
+            .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .map_err(|e| Error::custom(format!("invalid sniff: {e}")))?
             .unwrap_or(false);
@@ -478,7 +476,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         Ok(ServerConfig {
             name: map
                 .get("name")
-                .map(|v| serde_yaml::from_value(v.clone()))
+                .map(|v| serde_json::from_value(v.clone()))
                 .transpose()
                 .map_err(Error::custom)?,
             sniff,
@@ -762,25 +760,25 @@ impl<'de> serde::de::Deserialize<'de> for ShadowTlsServerHandshakeConfig {
         D: serde::de::Deserializer<'de>,
     {
         use serde::de::Error;
-        use serde_yaml::Value;
+        use serde_json::Value;
 
         // First deserialize to a generic Value to inspect the structure
         let value = Value::deserialize(deserializer)?;
 
         // Check if it's a mapping (as it should be)
-        let map = value.as_mapping().ok_or_else(|| {
-            Error::custom("Expected a YAML mapping for ShadowTLS handshake config")
+        let map = value.as_object().ok_or_else(|| {
+            Error::custom("Expected a JSON object for ShadowTLS handshake config")
         })?;
 
         // Look for discriminating fields
-        let has_cert = map.contains_key(Value::String("cert".to_string()));
-        let has_key = map.contains_key(Value::String("key".to_string()));
-        let has_address = map.contains_key(Value::String("address".to_string()));
+        let has_cert = map.contains_key("cert");
+        let has_key = map.contains_key("key");
+        let has_address = map.contains_key("address");
 
         if has_cert || has_key {
             // This is a Local handshake config
             let handshake: ShadowTlsLocalHandshake =
-                serde_yaml::from_value(value).map_err(|e| {
+                serde_json::from_value(value).map_err(|e| {
                     Error::custom(format!(
                         "Failed to parse local ShadowTLS handshake config: {e}. \
                     Local handshake requires 'cert' and 'key' fields, with optional \
@@ -792,7 +790,7 @@ impl<'de> serde::de::Deserialize<'de> for ShadowTlsServerHandshakeConfig {
         } else if has_address {
             // This is a Remote handshake config
             let handshake: ShadowTlsRemoteHandshake =
-                serde_yaml::from_value(value).map_err(|e| {
+                serde_json::from_value(value).map_err(|e| {
                     Error::custom(format!(
                         "Failed to parse remote ShadowTLS handshake config: {e}. \
                     Remote handshake requires 'address' field, with optional 'client_chain'"
@@ -802,10 +800,7 @@ impl<'de> serde::de::Deserialize<'de> for ShadowTlsServerHandshakeConfig {
             Ok(ShadowTlsServerHandshakeConfig::Remote(handshake))
         } else {
             // Provide a helpful error message
-            let found_fields: Vec<String> = map
-                .keys()
-                .filter_map(|k| k.as_str().map(|s| s.to_string()))
-                .collect();
+            let found_fields: Vec<String> = map.keys().cloned().collect();
 
             Err(Error::custom(format!(
                 "Unable to determine ShadowTLS handshake type. Found fields: {found_fields:?}. Expected one of:\n\

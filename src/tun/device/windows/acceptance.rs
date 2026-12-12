@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{ResolvedTunConfig, test_support::from_yaml},
+    config::{ResolvedTunConfig, test_support::from_json},
     resolver::{NativeResolver, Resolver},
     tun::{StackConfig, TcpStackDirect, proxy_selector, relay_tun},
 };
@@ -137,20 +137,13 @@ fn interface_exists(luid: NET_LUID_LH) -> io::Result<bool> {
 }
 
 fn test_config(name: &str) -> ResolvedTunConfig {
-    let mut config: ResolvedTunConfig = from_yaml(&format!(
-        "
-device_name: {name}
-address: 192.0.2.201
-netmask: 255.255.255.252
-rules:
-  - masks: '192.0.2.202/32'
-    action: allow
-    override_address: '127.0.0.1:0'
-    client_chain:
-      - protocol:
-          type: direct
-"
-    ))
+    let mut config: ResolvedTunConfig = from_json(serde_json::json!({
+        "device_name":name,"address":"192.0.2.201","netmask":"255.255.255.252",
+        "rules":[{
+            "masks":"192.0.2.202/32","action":"allow","override_address":"127.0.0.1:0",
+            "client_chain":[{"protocol":{"type":"direct"}}]
+        }]
+    }))
     .unwrap();
     let mut compiler = crate::rules::Compiler::default();
     for rule in config.rules.iter_mut() {

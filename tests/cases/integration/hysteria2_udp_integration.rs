@@ -89,24 +89,29 @@ async fn test_hysteria2_udp_relay_basic() -> Result<(), Box<dyn std::error::Erro
 
     // Start blazecore Hysteria2 server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: hysteria2
-    password: "{}"
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         password
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -167,24 +172,29 @@ async fn test_hysteria2_udp_relay_multiple_packets()
 
     // Start blazecore Hysteria2 server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: hysteria2
-    password: "{}"
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         password
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -242,24 +252,29 @@ async fn test_hysteria2_udp_relay_various_sizes()
 
     // Start blazecore Hysteria2 server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: hysteria2
-    password: "{}"
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         password
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -329,24 +344,29 @@ async fn test_hysteria2_udp_relay_multi_destination()
 
     // Start blazecore Hysteria2 server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: hysteria2
-    password: "{}"
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        cert.to_str().unwrap(),
-        key.to_str().unwrap(),
+        serde_json::json!(*cert),
+        serde_json::json!(*key),
         password
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;

@@ -40,10 +40,17 @@ async fn measure_block(endpoint: &quinn::Endpoint, ca: &[u8], profiled: bool) ->
     let [baseline, strategy, controller] =
         reservations.each_ref().map(|tcp| tcp.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
-    let config_file = directory.path().join("stand.yaml");
+    let config_file = directory.path().join("stand.json");
     std::fs::write(
         &config_file,
-        stand(baseline, strategy, controller, origin_addr, profiled).to_string(),
+        blazecore_test_support::config::to_string(&stand(
+            baseline,
+            strategy,
+            controller,
+            origin_addr,
+            profiled,
+        ))
+        .unwrap(),
     )
     .unwrap();
     drop(reservations);

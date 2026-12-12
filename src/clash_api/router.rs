@@ -431,8 +431,8 @@ mod tests {
 
     #[test]
     fn private_network_preflight_requires_explicit_permission() {
-        let mut config: ClashApiConfig = serde_yaml::from_str(
-            "clash_api_address: '127.0.0.1:9090'\nsecret: test\ncors_origins: ['https://dashboard.example']",
+        let mut config: ClashApiConfig = serde_json::from_str(
+            r#"{"clash_api_address":"127.0.0.1:9090","secret":"test","cors_origins":["https://dashboard.example"]}"#,
         ).unwrap();
         let request = Request::builder()
             .method(Method::OPTIONS)

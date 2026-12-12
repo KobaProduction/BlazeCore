@@ -6,16 +6,45 @@ description: 管理入站访问权限和运行中的 BlazeCore 配置。
 独立进程可以在专用 Unix 套接字上启用此版本化 API。BlazeCore 负责访问控制、撤销和流量统计。
 调用方确定哪些主体有权访问，并提供对应的授权。更换协议凭据时，主体标识和累计流量保持不变。
 
-```yaml
-- clash_api_path: /run/blazecore/admin.sock
-  secret: replace-with-a-long-random-secret
-  management_api: true
-
-- name: managed-vless
-  address: "127.0.0.1:8443"
-  protocol:
-    type: vless
-    managed_users: true
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "managed-vless": {
+      "listen": "127.0.0.1:8443",
+      "protocol": {
+        "type": "vless",
+        "managed_users": true
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "management": {
+    "listeners": {
+      "controller": {
+        "path": "/run/blazecore/admin.sock",
+        "secret": "replace-with-a-long-random-secret",
+        "management_api": true
+      }
+    }
+  }
+}
 ```
 
 套接字目录必须仅允许所有者访问，套接字权限为 `0600`。每个请求都使用
@@ -101,3 +130,51 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 成功时返回已应用的 `epoch` 和 `generation`。过时请求返回 HTTP 409。
 无效候选配置或已回滚的配置返回 HTTP 422。若请求超时或响应中断，请调用 `GET /v1/runtime` 确认当前配置代。
 修改管理监听器需要重启。
+
+### 编辑运行中的配置
+
+`PATCH /v1/runtime/config` 接受从 `GET /v1/runtime` 取得的当前 `epoch` 和
+`generation`，以及有序的 `changes` 数组。通过私有管理套接字发送请求，
+使用与重载相同的 Bearer 身份验证。每项变更使用带 `value` 的 `set`，
+或使用 `remove`。路径遵循 JSON Pointer 的转义规则，用 `~0` 表示 `~`，
+用 `~1` 表示 `/`。设置操作可插入或替换对象字段、替换现有数组项，
+或使用 `-` 追加数组项。移除操作删除现有字段或数组项。
+单次请求最多包含 256 项变更，大小上限为 64 KiB。
+
+API 可修改展开后的第 1 版 JSON 配置中的以下路径。
+
+- 现有入站和出站的 WireGuard 或 AmneziaWG 协议字段，包括对端和 `amnezia`。
+  协议 `type` 保持固定。也可修改入站的 `listen` 和出站的 `server`。
+  `chains` 和 `groups` 中内联的 WireGuard 跳点可修改协议字段及 `address`。
+- `/settings/anti_dpi_profiles` 下的命名配置、Direct 出站对这些配置的绑定，
+  以及路由规则和规则集中的 `anti_dpi` 或 `anti_dpi_auto`。
+
+此请求将现有规则切换到另一个已定义的配置：
+
+```json
+{
+  "epoch": "epoch-from-runtime",
+  "generation": 4,
+  "changes": [
+    {
+      "op": "set",
+      "path": "/routing/egress/rules/0/anti_dpi",
+      "value": "alternate"
+    }
+  ]
+}
+```
+
+所有变更作为一个候选配置，经过常规验证和激活。成功响应包含同一 `epoch`
+和新的 `generation`。过时请求返回 HTTP 409，无效变更或被拒绝的激活返回
+HTTP 422。响应不包含配置值。若响应超时，请先调用 `GET /v1/runtime`
+确认当前配置代，再提交变更。
+
+成功变更保存在进程内存中，后续变更在当前配置代上继续应用。成功的显式
+`POST /v1/runtime/reload`、配置文件变更或进程重启会恢复基于文件的设置。
+如果配置内容未变，仅依赖项重载会保留运行中的变更。编辑展开的预设实例只影响
+该实例。将变更保存到源 JSON 可使其永久生效。
+
+激活期间进程继续运行。被替换的 WireGuard 和 AmneziaWG 隧道会重新连接，
+保留的 TCP 连接按[重载流程](/zh-cn/operations/reload/)逐步结束。由运维人员
+配置的内核配置文件仍须遵循各平台的重启要求。

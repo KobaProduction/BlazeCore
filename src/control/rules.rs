@@ -929,8 +929,8 @@ mod tests {
 
     #[test]
     fn rule_projection_without_tracking_leaves_flow_context_absent() {
-        let configs = serde_yaml::from_str(
-            "- address: '127.0.0.1:1080'\n  protocol: {type: socks}\n  rules: allow-all-direct",
+        let configs = serde_json::from_str(
+            r#"[{"address":"127.0.0.1:1080","protocol":{"type":"socks"},"rules":"allow-all-direct"}]"#,
         )
         .unwrap();
         let mut validated = crate::config::create_server_configs(configs).unwrap();
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn inherited_protocol_rules_are_projected_without_materializing_overrides() {
-        let configs = serde_yaml::from_str(
+        let configs = serde_json::from_str(
             &serde_json::json!([
                 {"clash_api_address":"127.0.0.1:9090","secret":"test"},
                 {"name":"entry","address":"127.0.0.1:1080","rules":"allow-all-direct",

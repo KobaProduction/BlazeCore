@@ -190,37 +190,42 @@ mod tests {
 
     #[test]
     fn hy2_defaults_and_validation() {
-        let config: ClientConfig = serde_yaml::from_str(
-            "address: '127.0.0.1:443'\nprotocol: {type: hy2, password: secret}",
+        let config: ClientConfig = serde_json::from_str(
+            r#"{"address":"127.0.0.1:443","protocol":{"type":"hy2","password":"secret"}}"#,
         )
         .unwrap();
         assert_eq!(config.transport, Transport::Quic);
         assert!(!format!("{config:?}").contains("secret"));
         assert!(crate::quic_client::validate(&config, true).is_ok());
         assert!(crate::quic_client::validate(&config, false).is_err());
-        for field in ["up_mbps: 1", "zero_rtt: true", "typo: true"] {
-            assert!(
-                serde_yaml::from_str::<ClientConfig>(&format!(
-                    "address: '127.0.0.1:443'\nprotocol: {{type: hy2, password: secret, {field}}}"
-                ))
-                .is_err()
-            );
+        for (field, value) in [
+            ("up_mbps", serde_json::json!(1)),
+            ("zero_rtt", serde_json::json!(true)),
+            ("typo", serde_json::json!(true)),
+        ] {
+            let input = serde_json::json!({
+                "address":"127.0.0.1:443","protocol":{"type":"hy2","password":"secret",(field):value}
+            });
+            assert!(serde_json::from_value::<ClientConfig>(input).is_err());
         }
     }
 
     #[test]
     fn tuic_defaults_and_strict_uuid_validation() {
-        let base = "address: '127.0.0.1:443'\nprotocol: {type: tuic, password: secret-password, uuid: '01234567-89ab-1def-0123-456789abcdef'}";
-        let config: ClientConfig = serde_yaml::from_str(base).unwrap();
+        let base = r#"{"address":"127.0.0.1:443","protocol":{"type":"tuic","password":"secret-password","uuid":"01234567-89ab-1def-0123-456789abcdef"}}"#;
+        let config: ClientConfig = serde_json::from_str(base).unwrap();
         assert_eq!(config.transport, Transport::Quic);
         assert!(crate::quic_client::validate(&config, true).is_ok());
         assert!(!format!("{config:?}").contains("secret-password"));
         assert!(!format!("{config:?}").contains("01234567"));
         for invalid in [
             base.replace("01234567-89ab-1def-0123-456789abcdef", "named-user"),
-            base.replace("type: tuic", "type: tuic, heartbeat_interval_secs: 0"),
+            base.replace(
+                r#""type":"tuic""#,
+                r#""type":"tuic","heartbeat_interval_secs":0"#,
+            ),
         ] {
-            let config = serde_yaml::from_str(&invalid).unwrap();
+            let config = serde_json::from_str(&invalid).unwrap();
             assert!(crate::quic_client::validate(&config, true).is_err());
         }
     }
@@ -229,9 +234,8 @@ mod tests {
     fn raw_and_resolved_native_quic_check_placement_before_settings() {
         use crate::{config::test_support, quic_client};
 
-        let base =
-            "address: '127.0.0.1:443'\nprotocol: {type: tuic, password: secret, uuid: invalid}";
-        let config: ClientConfig = serde_yaml::from_str(base).unwrap();
+        let base = r#"{"address":"127.0.0.1:443","protocol":{"type":"tuic","password":"secret","uuid":"invalid"}}"#;
+        let config: ClientConfig = serde_json::from_str(base).unwrap();
         let placement_error =
             "native QUIC clients require transport: quic at hop 0 without TCP settings";
         for (first, transport, tcp_settings, expected) in [

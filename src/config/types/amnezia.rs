@@ -24,14 +24,14 @@ impl fmt::Debug for AmneziaConfig {
 
 impl<'de> Deserialize<'de> for AmneziaConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_yaml::Value::deserialize(deserializer)
+        let value = serde_json::Value::deserialize(deserializer)
             .map_err(|_| serde::de::Error::custom("invalid Amnezia profile"))?;
-        if !value.is_mapping() {
+        if !value.is_object() {
             return Err(serde::de::Error::custom(
                 "Amnezia profile must be a mapping",
             ));
         }
-        let fields: AmneziaFields = serde_yaml::from_value(value)
+        let fields: AmneziaFields = serde_json::from_value(value)
             .map_err(|_| serde::de::Error::custom("invalid Amnezia profile fields"))?;
         let config = Self(fields);
         config
@@ -165,7 +165,7 @@ impl Serialize for SecretHex32 {
 
 impl<'de> Deserialize<'de> for SecretHex32 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let value = serde_json::Value::deserialize(deserializer)?;
         let decoded = value.as_str().and_then(decode_key);
         decoded.map(Self).ok_or_else(|| {
             serde::de::Error::custom("Amnezia header protection key must contain 64 hex characters")

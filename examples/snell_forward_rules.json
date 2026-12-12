@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "inbounds": {
+    "snell": {
+      "listen": "127.0.0.1:55555",
+      "transport": "tcp",
+      "protocol": {
+        "type": "snell",
+        "cipher": "aes-128-gcm",
+        "password": "secretpass"
+      },
+      "routing": "snell"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "snell": {
+      "rules": [
+        {
+          "match": "hello.com:80",
+          "action": {
+            "type": "route",
+            "target": "direct",
+            "override_address": "127.0.0.1:55556"
+          }
+        },
+        {
+          "match": "10.0.0.0/8",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

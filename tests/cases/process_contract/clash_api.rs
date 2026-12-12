@@ -23,10 +23,10 @@ async fn controller_accept_recovers_after_descriptor_exhaustion() {
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let address = available_address();
     let socket = directory.path().join("api.sock");
-    let config = directory.path().join("config.yaml");
+    let config = directory.path().join("config.json");
     std::fs::write(
         &config,
-        serde_yaml::to_string(&json!([
+        blazecore_test_support::config::to_string(&json!([
             {"clash_api_address":format!("0.0.0.0:{}",address.port()),"secret":SECRET},
             {"clash_api_path":socket,"secret":SECRET}
         ]))
@@ -308,8 +308,8 @@ impl Fixture {
     }
     fn write(&self) {
         std::fs::write(
-            self.directory.path().join("config.yaml"),
-            serde_yaml::to_string(&self.config).unwrap(),
+            self.directory.path().join("config.json"),
+            blazecore_test_support::config::to_string(&self.config).unwrap(),
         )
         .unwrap();
     }
@@ -317,7 +317,7 @@ impl Fixture {
         self.write();
         drop(self.reservations.take());
         let mut process =
-            Process::start(&self.directory.path().join("config.yaml"), &["--no-reload"]);
+            Process::start(&self.directory.path().join("config.json"), &["--no-reload"]);
         process.wait_for("Servers ready").await;
         process
     }
@@ -1743,8 +1743,8 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         let (controller_listener, controller) = reserve_address();
         let (remote_listener, remote) = reserve_address();
         let (entry_listener, entry) = reserve_address();
-        let server_path = directory.path().join("server.yaml");
-        let client_path = directory.path().join("client.yaml");
+        let server_path = directory.path().join("server.json");
+        let client_path = directory.path().join("client.json");
         let mut server_config = json!([
             {"clash_api_address":format!("0.0.0.0:{}", controller.port()), "secret":SECRET},
             {"name":name, "address":format!("0.0.0.0:{}", remote.port()), "protocol":server, "rules":"allow-all-direct"}
@@ -1759,8 +1759,16 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             outbound["transport"] = json!("quic");
             outbound["quic_settings"] = json!({"verify":false, "sni_hostname":"localhost", "alpn_protocols":["h3"], "num_endpoints":1});
         }
-        std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap()).unwrap();
-        std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap()).unwrap();
+        std::fs::write(
+            &server_path,
+            blazecore_test_support::config::to_string(&server_config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &client_path,
+            blazecore_test_support::config::to_string(&client_config).unwrap(),
+        )
+        .unwrap();
         drop(controller_listener);
         drop(remote_listener);
         let mut server = Process::start(&server_path, &["--no-reload"]);
@@ -1930,3 +1938,6 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
 }
 #[path = "clash_api/inbound_access.rs"]
 mod inbound_access;
+
+#[path = "clash_api/runtime_config.rs"]
+pub(crate) mod runtime_config;

@@ -65,7 +65,9 @@ async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
     let (device, input) =
         PacketFlowDevice::new(move |packet| output.send(packet.to_vec()).is_ok()).unwrap();
     let configs =
-        crate::config::load_config_str("- device_name: PacketFlow\n  rules: allow-all-direct\n")
+        crate::config::load_config_str(
+            r#"{"version":1,"inbounds":{"flow":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#,
+        )
             .unwrap();
     let mut validated = crate::config::compile_configs_with_attached_tun(configs)
         .await

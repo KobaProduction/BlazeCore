@@ -283,7 +283,7 @@ impl Fixture {
         let readiness_reservation = PortReservation::new()?;
         let destination = destination_reservation.port();
         let destination_ready = readiness_reservation.port();
-        let config = serde_yaml::to_string(&json!([
+        let config = serde_json::to_string(&json!([
             {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_target":{
                 "cert":cert,"key":key,"key_exchange_groups":["X25519MLKEM768"],
                 "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
@@ -664,7 +664,7 @@ impl Fixture {
                 json!({"global_settings":{"max_streams_per_connection":1}}),
             );
         }
-        Ok((serde_yaml::to_string(&blazecore_config)?, peer_config))
+        Ok((serde_json::to_string(&blazecore_config)?, peer_config))
     }
 
     #[cfg(feature = "optional-peer-tests")]
@@ -755,7 +755,7 @@ mod startup_tests {
         drop(candidate);
         // Deterministically take the released port before the child can bind it.
         let _occupied = TcpListener::bind(("0.0.0.0", port))?;
-        let config = serde_yaml::to_string(&json!([
+        let config = serde_json::to_string(&json!([
             {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks"}}
         ]))?;
         let (mut process, _config) = start_blazecore_server(&config)?;

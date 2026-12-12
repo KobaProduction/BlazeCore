@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import http.server
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -71,11 +72,24 @@ def smoke(image):
     with tempfile.TemporaryDirectory(prefix="blazecore-docker-", dir=tmp_root) as tmp:
         config_dir = Path(tmp)
         config_dir.chmod(0o755)
-        config = config_dir / "config.yaml"
-        config.write_text('- address: "0.0.0.0:1080"\n  protocol:\n    type: http\n')
+        config = config_dir / "config.json"
+        config.write_text(json.dumps({
+            "version": 1,
+            "inbounds": {
+                "proxy": {
+                    "listen": "0.0.0.0:1080",
+                    "protocol": {"type": "http"},
+                    "routing": "main",
+                }
+            },
+            "outbounds": {"direct": {"protocol": {"type": "direct"}}},
+            "routing": {
+                "main": {"rules": [], "default": {"type": "route", "target": "direct"}}
+            },
+        }), encoding="utf-8")
         config.chmod(0o644)
         mount = f"{config_dir}:/etc/blazecore:ro"
-        docker("run", "--rm", "--volume", mount, image, "check", "/etc/blazecore/config.yaml")
+        docker("run", "--rm", "--volume", mount, image, "check", "/etc/blazecore/config.json")
 
         with http.server.ThreadingHTTPServer(("0.0.0.0", 0), Origin) as origin:
             origin_thread = threading.Thread(target=origin.serve_forever, daemon=True)

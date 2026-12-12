@@ -3,30 +3,62 @@ use serde_json::json;
 use std::net::IpAddr;
 
 fn validate(yaml: &str) -> std::io::Result<ValidatedConfigs> {
-    create_server_configs(serde_yaml::from_str(yaml).map_err(std::io::Error::other)?)
+    create_server_configs(serde_json::from_str(yaml).map_err(std::io::Error::other)?)
 }
 
 #[test]
 fn hosts_compose_with_local_then_reference_order_precedence() {
     let validated = validate(
-        r#"
-- dns_group: first
-  hosts: {same.test: [192.0.2.1, '2001:db8::1'], first.test: 192.0.2.10}
-  dns_servers: system
-- dns_group: second
-  hosts: {same.test: ['2001:db8::2', 192.0.2.2], second.test: 192.0.2.20}
-  dns_servers: udp://192.0.2.53
-- dns_group: composed
-  dns_servers: [first, second]
-- dns_group: override
-  hosts: {SAME.test.: 192.0.2.3}
-  dns_servers: composed
-- address: 127.0.0.1:1080
-  protocol: {type: socks}
-  dns:
-    hosts: {same.test: 192.0.2.4}
-    servers: override
-"#,
+        r#"[
+  {
+    "dns_group": "first",
+    "hosts": {
+      "same.test": [
+        "192.0.2.1",
+        "2001:db8::1"
+      ],
+      "first.test": "192.0.2.10"
+    },
+    "dns_servers": "system"
+  },
+  {
+    "dns_group": "second",
+    "hosts": {
+      "same.test": [
+        "2001:db8::2",
+        "192.0.2.2"
+      ],
+      "second.test": "192.0.2.20"
+    },
+    "dns_servers": "udp://192.0.2.53"
+  },
+  {
+    "dns_group": "composed",
+    "dns_servers": [
+      "first",
+      "second"
+    ]
+  },
+  {
+    "dns_group": "override",
+    "hosts": {
+      "SAME.test.": "192.0.2.3"
+    },
+    "dns_servers": "composed"
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "hosts": {
+        "same.test": "192.0.2.4"
+      },
+      "servers": "override"
+    }
+  }
+]"#,
     )
     .unwrap();
     let cases: &[(&str, &[&str])] = &[
@@ -55,23 +87,46 @@ fn hosts_compose_with_local_then_reference_order_precedence() {
 #[test]
 fn hosts_only_inline_defaults_and_explicit_dns_replacement() {
     let validated = validate(
-        r#"
-- global_settings:
-    default_dns:
-      hosts: {global.test: 192.0.2.1}
-- address: 127.0.0.1:1080
-  protocol: {type: socks}
-- address: 127.0.0.1:1081
-  protocol: {type: socks}
-  dns:
-    hosts: {local.test: 192.0.2.2}
-- address: 127.0.0.1:1082
-  protocol: {type: socks}
-  dns: {}
-- device_name: tun0
-  address: 10.0.0.1
-  netmask: 255.255.255.0
-"#,
+        r#"[
+  {
+    "global_settings": {
+      "default_dns": {
+        "hosts": {
+          "global.test": "192.0.2.1"
+        }
+      }
+    }
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    }
+  },
+  {
+    "address": "127.0.0.1:1081",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "hosts": {
+        "local.test": "192.0.2.2"
+      }
+    }
+  },
+  {
+    "address": "127.0.0.1:1082",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {}
+  },
+  {
+    "device_name": "tun0",
+    "address": "10.0.0.1",
+    "netmask": "255.255.255.0"
+  }
+]"#,
     )
     .unwrap();
     assert_eq!(validated.dns_groups.len(), 2);
@@ -212,12 +267,27 @@ fn hosts_reject_protected_addresses_and_preserve_empty_serialization() {
             "{error}"
         );
     }
-    let config: DnsConfig = serde_yaml::from_str("servers: system").unwrap();
+    let config: DnsConfig = serde_json::from_str(r#"{"servers":"system"}"#).unwrap();
     assert!(serde_json::to_value(config).unwrap().get("hosts").is_none());
-    for hosts in ["null", "[]", "{example: []}", "{example: not-an-ip}"] {
+    for hosts in [
+        "null",
+        "[]",
+        r#"{"example":[]}"#,
+        r#"{"example":"not-an-ip"}"#,
+    ] {
         assert!(
             validate(&format!(
-                "- address: 127.0.0.1:1080\n  protocol: {{type: socks}}\n  dns: {{hosts: {hosts}}}"
+                r#"[
+  {{
+    "address": "127.0.0.1:1080",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "dns": {{
+      "hosts": {hosts}
+    }}
+  }}
+]"#
             ))
             .is_err(),
             "accepted hosts: {hosts}"

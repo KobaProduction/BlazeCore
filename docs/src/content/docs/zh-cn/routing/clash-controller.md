@@ -5,36 +5,68 @@ description: "blazecore clash 控制器配置。"
 
 CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则控制器将被禁用。它不会改变现有组的循环行为。
 
-```yaml
-- clash_api_address: "0.0.0.0:9090"
-  secret: "replace-with-a-strong-secret"
-  cors_origins: ["https://dashboard.example.com"]
-
-- clash_api_path: "/run/blazecore/clash.sock"
-  secret: "replace-with-a-local-secret"
-
-- cache_file_path: "./cache.db"
+```json
+{
+  "version": 1,
+  "management": {
+    "listeners": {
+      "controller": {
+        "listen": "0.0.0.0:9090",
+        "secret": "replace-with-a-strong-secret",
+        "cors_origins": [
+          "https://dashboard.example.com"
+        ]
+      },
+      "controller-2": {
+        "path": "/run/blazecore/clash.sock",
+        "secret": "replace-with-a-local-secret"
+      }
+    },
+    "cache_file_path": "./cache.db"
+  }
+}
 ```
 
-`clash_api_address` 使用普通服务器地址语法接受一个地址或一个列表。每个条目使用 `clash_api_address` 或 `clash_api_path`。多个条目共享选择器、连接、计数器和资源预算；他们不是单独的租户。每个都有自己的秘密和浏览器起源。监听器定义和 `cache_file_path` 需要重新启动才能更改。
+`management.listeners` 中的 `listen` 使用普通服务器地址语法接受一个地址或一个列表。每个条目使用 `listen` 或 `path`。多个条目共享选择器、连接、计数器和资源预算；他们不是单独的租户。每个都有自己的秘密和浏览器起源。监听器定义和 `cache_file_path` 需要重新启动才能更改。
 
 每个监听器都需要非空密钥。HTTP 使用 `Authorization: Bearer <secret>`；支持的 WebSocket 升级请求也可以使用 `?token=`。浏览器来源必须与 `cors_origins` 完全匹配，除非 `cors_origins: ["*"]` 明确允许所有来源，包括不透明来源（`null`）。该要求适用于 HTTP 和 WebSocket 请求，且不会关闭身份验证。尽可能指定确切来源；使用 `*` 时，任意网站都能尝试发起经过身份验证的请求，因此应使用足够长的随机密钥。默认的空列表允许不带 Origin 标头的已认证客户端，但拒绝带 Origin 标头的请求。只有单独的 `*` 才是通配符；不接受字面值 `null`。可选的 `allow_private_network: true` 会为允许的来源启用专用网络预检响应，并不能绕过混合内容限制。应使用防火墙和外部 TLS 终止保护 TCP。Unix 套接字必须使用现有的仅所有者可访问目录中的绝对路径，并以 `0600` 权限创建。浏览器要访问 Unix 套接字，需要 HTTP 反向代理。
 
 明确选择手动选择：
 
-```yaml
-- client_group: outbound
-  type: selector
-  default: east
-  client_chains:
-    - chain:
-        - name: east
-          address: "east.example.com:1080"
-          protocol: {type: socks}
-    - chain:
-        - name: west
-          address: "west.example.com:1080"
-          protocol: {type: socks}
+```json
+{
+  "version": 1,
+  "groups": {
+    "outbound": {
+      "type": "selector",
+      "default": "east",
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "east",
+              "address": "east.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "west",
+              "address": "west.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 规则继续使用 `client_chain: outbound`。选择器选择直接命名的成员或引用的组；内联客户端、池包装和多跳成员必须具有 `name`。命名规则、`Relay` 节点和不同跳数的备选路径见[完整路径组](/zh-cn/routing/groups/#client-group)。组的类型字段为 `type`：`round-robin`（默认值）、`selector` 或 `url-test`。已移除的 `strategy` 字段和未知类型都会报错。轮询按直接备选项分配权重，而不是将叶节点展平；重复成员和现有 UDP 过滤行为保持不变。不支持 UDP 的选定分支会使新 UDP 流失败，而不是静默回退。选择更改仅影响新流；现有流、UDP 目的地、DNS 连接和 WireGuard 关联保持固定，直到重新打开。可选的客户端和服务器/TUN `name` 字段提供稳定的仪表板身份。自动生成的匿名名称仅在定义位置不变时保持稳定。
@@ -45,23 +77,44 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 
 自动选择不需要控制器监听器或缓存文件：请参阅 [URL 测试示例](/zh-cn/examples/url_test/) 了解完整文件。
 
-```yaml
-- client_group: fastest
-  type: url-test
-  url: "https://probe.example.com/generate_204"
-  interval: 300       # seconds, 1..86400
-  timeout: 5000       # milliseconds, 1..60000, no longer than interval
-  tolerance: 50       # milliseconds, 0..65535
-  lazy: true
-  client_chains:
-    - chain:
-        - name: east
-          address: "east.example.com:1080"
-          protocol: {type: socks}
-    - chain:
-        - name: west
-          address: "west.example.com:1080"
-          protocol: {type: socks}
+```json
+{
+  "version": 1,
+  "groups": {
+    "fastest": {
+      "type": "url-test",
+      "url": "https://probe.example.com/generate_204",
+      "interval": 300,
+      "timeout": 5000,
+      "tolerance": 50,
+      "lazy": true,
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "east",
+              "address": "east.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "west",
+              "address": "west.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 `url-test`只需要`url`；上面的值是其他默认值。探测策略拒绝的文字 URL 地址（包括环回、链路本地、多播、未指定和综合基准地址）是配置错误。本地解析的主机名在探测时遵循相同的目标策略。与配置或保留的假 IP 范围重叠的文字 URL 也会被拒绝。 `default` 仅是选择器。 `url`、`interval`、`timeout`、`tolerance` 和 `lazy` 仅用于 url 测试。成员必须是非空且不同的；支持对嵌套组的引用。建议为自动内联成员使用显式名称。
@@ -83,7 +136,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 <a id="persistence"></a>
 ## 持久化
 
-所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 blazecore 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 YAML。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 blazecore 停止时删除过时的条目。
+所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 blazecore 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 JSON 配置。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 blazecore 停止时删除过时的条目。
 
 <a id="api-behavior"></a>
 ## API 行为
@@ -112,7 +165,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 
 通过 `anti_dpi_auto` 建立的活动连接会在 HTTP 和 WebSocket 的 `/connections` 快照中报告 `blazecoreAutoSelection`。其中 `profile` 是配置档名称。探测成功时 `outcome` 为 `verified`，采用已配置的回退配置档时为 `fallback`。无论是否启用 `connection_notes`，该字段均可用。
 
-Clash API 条目（`clash_api_address` 或 `clash_api_path`）上的可选 `connection_notes: true` 通过 HTTP 和 WebSocket 将设置注释添加到活动 `/connections` 对象。默认为 false；更改它需要重新启动。如果任何控制器启用它，所有控制器都会公开注释。在 zashboard 中，打开连接的详细信息并选择 **Raw** 以检查 `notes`（`elapsedUs`、`phase`、`text`）及其现有的生成、目标、选定的链和规则元数据。
+Clash API 条目（`listen` 或 `path`）上的可选 `connection_notes: true` 通过 HTTP 和 WebSocket 将设置注释添加到活动 `/connections` 对象。默认为 false；更改它需要重新启动。如果任何控制器启用它，所有控制器都会公开注释。在 zashboard 中，打开连接的详细信息并选择 **Raw** 以检查 `notes`（`elapsedUs`、`phase`、`text`）及其现有的生成、目标、选定的链和规则元数据。
 
 注释描述了准备、路由选择、入站解析器调用和出站设置。它们是尽力而为的：拒绝/失败的设置和关闭的连接没有保留的历史记录或单独的调试端点。仪表板可能会保留以前采样的连接，但可能会错过短暂的连接。 DNS 注释涵盖现有路由/拨号呼叫边界，而不是解析器缓存/上游内部结构或远程 DNS。未观察到初始 UDP 预检查和本地 DNS 处理。注释包含主机名和地址，而不包含有效负载、凭据或错误消息；错误仅使用其类型。它们可能会泄露 API 未公开的出站代理服务器主机名和 IP 地址。
 

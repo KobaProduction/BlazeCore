@@ -40,7 +40,7 @@ fn start_rejects_missing_protector_and_releases_transferred_packet_context() {
         RELEASES.fetch_add(1, Ordering::Relaxed);
     }
 
-    let config = c"- device_name: PacketFlow\n  rules: block-all\n";
+    let config = cr#"{"version":1,"inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#;
     // SAFETY: config is NUL-terminated and the fake callbacks use no pointer context.
     let fd_start = unsafe { super::super::blazecore_start(config.as_ptr(), None) };
     assert_eq!(fd_start, -1);
@@ -65,7 +65,7 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
         blazecore_test_support::isolated::run_isolated(NAME, CHILD, "1");
         return;
     }
-    let config = c"- device_name: PacketFlow\n  rules: block-all\n";
+    let config = cr#"{"version":1,"inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#;
     let packet = [0x45; 20];
     let descriptor = BlazeCorePacket {
         data: packet.as_ptr(),
@@ -181,17 +181,18 @@ fn start_traffic_session(
     upstream: SocketAddr,
 ) -> anyhow::Result<(PacketFlowHandle, mpsc::Receiver<PacketBuffer>)> {
     let prefix = if target.is_ipv6() { 128 } else { 32 };
-    let config = CString::new(format!(
-        r#"- device_name: PacketFlow
-  rules:
-    - masks: '{target}/{prefix}'
-      action: allow
-      override_address: '{upstream}'
-      client_chain:
-        - protocol:
-            type: direct
-"#
-    ))?;
+    let document = serde_json::json!({
+        "version":1,
+        "inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},
+        "routing":{"main":{
+            "rules":[{
+                "match":format!("{target}/{prefix}"),
+                "action":{"type":"route","target":"direct","override_address":upstream}
+            }],
+            "default":{"type":"reject"}
+        }}
+    });
+    let config = CString::new(document.to_string())?;
     let (output, input) = mpsc::channel::<PacketBuffer>(16);
     let context = Box::into_raw(Box::new(output)) as usize;
     let handle = unsafe {

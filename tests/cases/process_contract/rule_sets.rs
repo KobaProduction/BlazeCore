@@ -44,7 +44,7 @@ fn check_config(path: &Path, error: Option<&str>) {
 #[tokio::test]
 async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
@@ -54,15 +54,25 @@ async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
         {"destination_port": [443]},
         {"not": {"masks": "excluded.example.com"}}
     ]});
-    let mut config = json!([
-        {"address": address.to_string(),
-         "protocol": {"type": "forward", "target": "192.0.2.1:443"},
-         "rules": [
-            {"conditions": conditions, "override_address": format!("127.0.0.1:{}", echo.local_addr().port())},
-            {"masks": "0.0.0.0/0", "action": "block"}
-         ]}
-    ]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mut config = json!({
+        "version": 1,
+        "inbounds": {"test": {
+            "listen": address,
+            "protocol": {"type": "forward", "target": "192.0.2.1:443"},
+            "routing": "main",
+        }},
+        "routing": {"main": {
+            "rules": [{
+                "match": conditions,
+                "action": {
+                    "type": "route", "target": "direct",
+                    "override_address": format!("127.0.0.1:{}", echo.local_addr().port()),
+                },
+            }],
+            "default": {"type": "reject"},
+        }},
+    });
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     check_config(&config_path, None);
     drop(reservation);
     let mut process = Process::start(&config_path, &[]);
@@ -70,19 +80,20 @@ async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
     let mut established = TcpStream::connect(address).await.unwrap();
     roundtrip(&mut established).await;
 
-    config[0]["rules"][0]["masks"] = json!("198.51.100.0/24");
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    config["routing"]["main"]["rules"][0]["masks"] = json!("198.51.100.0/24");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     process.wait_for("Reload rejected").await;
-    check_config(&config_path, Some("invalid rules"));
+    check_config(
+        &config_path,
+        Some("invalid_config_field at /routing/main/rules/0"),
+    );
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     roundtrip(&mut established).await;
 
-    config[0]["rules"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("masks");
-    config[0]["rules"][0]["conditions"]["all"][1]["destination_port"] = json!([80]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    let rule = &mut config["routing"]["main"]["rules"][0];
+    rule.as_object_mut().unwrap().remove("masks");
+    rule["match"]["all"][1]["destination_port"] = json!([80]);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     process.wait_for("Servers ready").await;
     blocked(address).await;
     roundtrip(&mut established).await;
@@ -118,7 +129,7 @@ async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
     ] {
         for named in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let config_path = dir.path().join("config.yaml");
+            let config_path = dir.path().join("config.json");
             let source = dir.path().join("list.data");
             std::fs::write(&source, bytes).unwrap();
             let mut config = Vec::new();
@@ -146,7 +157,11 @@ async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
                     ]
                 }));
             }
-            std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            std::fs::write(
+                &config_path,
+                blazecore_test_support::config::to_string(&config).unwrap(),
+            )
+            .unwrap();
             // Check modes must validate sources without binding occupied listeners.
             check_config(&config_path, None);
             drop(reservations);
@@ -191,7 +206,7 @@ async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
             .unwrap();
     let dns = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let address = available_address();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let config = json!([
         {"rule_source_group": "sources", "rules": ["domains.mrs", {"path": "ips.mrs"}]},
         {"address": address.to_string(), "protocol": {"type": "socks"},
@@ -203,7 +218,11 @@ async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
             "block-all"
          ]}
     ]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let mut process = Process::start(&config_path, &["--no-reload"]);
     process.wait_for("Servers ready").await;
     let udp = Socks5UdpAssociation::connect("127.0.0.1", address.port())
@@ -252,7 +271,7 @@ async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
 #[tokio::test]
 async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let list = dir.path().join("list.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
@@ -265,7 +284,11 @@ async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidate
          "rules": [{"masks": {"rule_source_group": "deny"}, "action": "block"}, {"masks": {"any_destination": true}, "action": "allow"}]}
     ]);
     source(&list, false);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let mut process = Process::start(&config_path, &[]);
     process.wait_for("Servers ready").await;
     let mut established = TcpStream::connect(address).await.unwrap();
@@ -283,7 +306,11 @@ async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidate
     check_config(&config_path, Some("rule source group deny"));
 
     config[1]["rules"] = json!(["missing/new.json"]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     process.wait_for("Reload rejected").await;
     blocked(address).await;
     std::fs::create_dir(dir.path().join("missing")).unwrap();
@@ -298,7 +325,7 @@ async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidate
 #[tokio::test]
 async fn rule_sources_follow_symlink_retargeting_and_atomic_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let allowed = dir.path().join("allowed.json");
     let denied = dir.path().join("denied.json");
     let link = dir.path().join("list.json");
@@ -314,7 +341,11 @@ async fn rule_sources_follow_symlink_retargeting_and_atomic_replacement() {
         {"address": address.to_string(), "protocol": {"type": "forward", "target": format!("127.0.0.1:{}", echo.local_addr().port())},
          "rules": [{"masks": {"rule_source_group": "deny"}, "action": "block"}, {"masks": "0.0.0.0/0", "action": "allow"}]}
     ]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let mut process = Process::start(&config_path, &[]);
     process.wait_for("Servers ready").await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
@@ -343,7 +374,7 @@ async fn rejected_cyclic_source_with_remote_cache_recovers_without_a_config_edit
 async fn cyclic_source_recovers(with_remote: bool) {
     let dir = tempfile::tempdir().unwrap();
     let candidate_dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let list = dir.path().join("list.json");
     source(&list, true);
     let loop_path = candidate_dir.path().join("loop.json");
@@ -369,7 +400,11 @@ async fn cyclic_source_recovers(with_remote: bool) {
             .unwrap()
             .push(json!({"global_settings": {"rule_cache_dir": cache_dir}}));
     }
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let mut process = Process::start(&config_path, &[]);
     process.wait_for("Servers ready").await;
     blocked(address).await;
@@ -387,7 +422,11 @@ async fn cyclic_source_recovers(with_remote: bool) {
             }]
         }));
     }
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     process.wait_for("Reload rejected").await;
     blocked(address).await;
     let replacement = candidate_dir.path().join("replacement");
@@ -402,7 +441,7 @@ async fn cyclic_source_recovers(with_remote: bool) {
 #[tokio::test]
 async fn inline_sources_reload_and_missing_nested_sources_recover() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     let list = dir.path().join("list.json");
     source(&list, false);
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
@@ -426,7 +465,11 @@ async fn inline_sources_reload_and_missing_nested_sources_recover() {
             "protocol": {"type": "websocket", "protocol": {"type": "socks"}}
          }}]}
     ]);
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(listener);
     drop(nested_listener);
     drop(client_listener);
@@ -441,7 +484,11 @@ async fn inline_sources_reload_and_missing_nested_sources_recover() {
 
     config[1]["protocol"]["targets"][0]["override_rules"][0]["masks"]["not"]["path"] =
         json!("missing/nested.json");
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::fs::write(
+        &config_path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     process.wait_for("Reload rejected").await;
     blocked(address).await;
     roundtrip(&mut TcpStream::connect(client_address).await.unwrap()).await;

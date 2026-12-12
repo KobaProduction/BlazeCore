@@ -5,26 +5,27 @@ description: blazecore tun config configuration.
 
 TUN (network TUNnel) devices operate at the IP layer (Layer 3), allowing blazecore to act as a transparent VPN.
 
-```yaml
-# Linux: Create TUN device by name
-device_name: string            # Device name (e.g., "tun0")
-address: string                # Device IP address (e.g., "10.0.0.1")
-netmask: string?               # Netmask (e.g., "255.255.255.0")
-destination: string?           # Gateway/destination (Linux only)
-
-# Mobile descriptor form
-device_fd: int                 # Legacy descriptor-based FFI
-
-# Common settings
-mtu: 1500                      # Default: 1500 (Linux), 9000 (Android), 4064 (iOS)
-tcp_enabled: true              # Default: true
-udp_enabled: true              # Default: true
-icmp_enabled: true             # Default: true
-dns_hijack: true               # Optional: intercept TCP/UDP port 53 independently of fake-IP
-
-# Routing rules
-rules: [RuleConfig]
+```json
+{
+  "tun": {
+    "device_name": "tun0",
+    "address": "10.0.0.1",
+    "netmask": "255.255.255.0",
+    "destination": "10.0.0.2",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "icmp_enabled": true,
+    "dns_hijack": true
+  },
+  "routing": "main"
+}
 ```
+
+Set TUN options inside the inbound's `tun` object and select the route policy
+with its `routing` field. For descriptor-based startup, supply `tun.device_fd`
+through the native API. TCP, UDP, and ICMP are enabled by default. Default MTUs
+are 1500 on Linux, 9000 on Android, and 4064 on iOS.
 
 **Platform notes:**
 - **Linux**: Requires root or `CAP_NET_ADMIN`. Creates device with specified name/address.
@@ -48,28 +49,70 @@ and carries arbitrary IPv4/IPv6 payloads, ICMP, IPv4 options and fragments,
 and IPv6 extension/fragment headers. WG/AWG servers can also route directly
 between authenticated peers and their LANs without a host TUN.
 
-```yaml
-- stack: raw_ip
-  device_name: city-router
-  address: "10.77.0.2"
-  netmask: "255.255.255.0"
-  mtu: 1408
-  source_prefixes: ["10.77.0.2/32", "192.168.10.0/24"]
-  rules:
-    - masks: "198.51.100.4/32"
-      action: block
-    - masks: ["0.0.0.0/0", "::/0"]
-      action: allow
-      client_chain:
-        address: "203.0.113.10:51820"
-        bind_interface: "eth0"
-        protocol:
-          type: wireguard
-          traffic: raw_ip
-          private_key: "<client-private-key>"
-          public_key: "<peer-public-key>"
-          addresses: ["10.77.0.2/32"]
-          allowed_ips: ["0.0.0.0/0", "::/0"]
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "stack": "raw_ip",
+        "device_name": "city-router",
+        "address": "10.77.0.2",
+        "netmask": "255.255.255.0",
+        "mtu": 1408,
+        "source_prefixes": [
+          "10.77.0.2/32",
+          "192.168.10.0/24"
+        ]
+      },
+      "routing": "tun"
+    }
+  },
+  "outbounds": {
+    "tun-egress-2": {
+      "server": "203.0.113.10:51820",
+      "bind_interface": "eth0",
+      "protocol": {
+        "type": "wireguard",
+        "traffic": "raw_ip",
+        "private_key": "<client-private-key>",
+        "public_key": "<peer-public-key>",
+        "addresses": [
+          "10.77.0.2/32"
+        ],
+        "allowed_ips": [
+          "0.0.0.0/0",
+          "::/0"
+        ]
+      }
+    }
+  },
+  "routing": {
+    "tun": {
+      "rules": [
+        {
+          "match": "198.51.100.4/32",
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "action": {
+            "type": "route",
+            "target": "tun-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 `source_prefixes` explicitly authorizes this attachment's host and routed LAN
@@ -190,23 +233,51 @@ the packet-flow API, explicitly set `packet_information: false`. This setting
 does not configure routes in the host VPN service.
 
 **Example (Linux):**
-```yaml
-- device_name: "tun0"
-  address: "10.0.0.1"
-  netmask: "255.255.255.0"
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        address: "proxy.example.com:443"
-        protocol:
-          type: tls
-          protocol:
-            type: vless
-            user_id: "uuid"
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "tun0",
+        "address": "10.0.0.1",
+        "netmask": "255.255.255.0",
+        "mtu": 1500,
+        "tcp_enabled": true,
+        "udp_enabled": true
+      },
+      "routing": "tun"
+    }
+  },
+  "outbounds": {
+    "tun-egress-1": {
+      "server": "proxy.example.com:443",
+      "protocol": {
+        "type": "tls",
+        "protocol": {
+          "type": "vless",
+          "user_id": "uuid"
+        }
+      }
+    }
+  },
+  "routing": {
+    "tun": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "tun-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 ### Managed Windows Desktop Capture
@@ -217,13 +288,44 @@ want to capture. With an empty `route_address` list, each configured family uses
 two routes that cover its default route. `route_exclude_address` carves CIDRs
 out of the capture. Windows applies its usual longest-prefix route selection.
 
-```yaml
-- device_name: BlazeCore
-  auto_route: true
-  addresses: [10.233.0.1/30]
-  bootstrap_dns: ["1.1.1.1:53"]
-  route_exclude_address: ["192.168.1.0/24"]
-  rules: allow-all-direct
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "BlazeCore",
+        "auto_route": true,
+        "addresses": [
+          "10.233.0.1/30"
+        ],
+        "bootstrap_dns": [
+          "1.1.1.1:53"
+        ],
+        "route_exclude_address": [
+          "192.168.1.0/24"
+        ]
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}
 ```
 
 Choose an unused TUN subnet and the exclusions for your network. The core binds
@@ -262,22 +364,57 @@ See [the desktop example](/examples/tun_desktop/) and
 [the systemd unit on master](https://github.com/KobaProduction/BlazeCore/blob/master/examples/blazecore-desktop.service).
 These are manual deployment examples, not files installed by the release archive.
 The unit expects the binary at `/usr/local/bin/blazecore` and configuration at
-`/etc/blazecore/desktop.yaml`; install it as
+`/etc/blazecore/desktop.json`; install it as
 `/etc/systemd/system/blazecore-desktop.service` to run under systemd. The
 configuration example forwards DIRECT; replace its `rules` with the desired
 proxy policy before using it as a proxy.
 
-```yaml
-- device_name: blazecore0
-  auto_route: true
-  auto_redirect: true
-  addresses: [10.233.0.1/30, 'fd73:686f:6573::1/126']
-  bootstrap_dns: ['1.1.1.1:53', '9.9.9.9:53']
-  auto_dns: true
-  dns_hijack: true
-  dns:
-    servers: ['udp://1.1.1.1', 'tcp://1.1.1.1']
-  rules: allow-all-direct
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "blazecore0",
+        "auto_route": true,
+        "auto_redirect": true,
+        "addresses": [
+          "10.233.0.1/30",
+          "fd73:686f:6573::1/126"
+        ],
+        "bootstrap_dns": [
+          "1.1.1.1:53",
+          "9.9.9.9:53"
+        ],
+        "auto_dns": true,
+        "dns_hijack": true
+      },
+      "dns": {
+        "servers": [
+          "udp://1.1.1.1",
+          "tcp://1.1.1.1"
+        ]
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}
 ```
 
 | Field | Managed Behavior |

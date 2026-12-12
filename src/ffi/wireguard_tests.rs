@@ -146,8 +146,10 @@ fn raw_fd_wireguard_service_forwards_and_restarts_without_leaks() {
             let _ = protected_tx.send(info);
             Ok(())
         }));
-        let (running, service, egress) =
-            start_test_service(serde_yaml::to_string(&configs).unwrap(), protector);
+        let (running, service, egress) = start_test_service(
+            blazecore_test_support::config::to_string(&configs).unwrap(),
+            protector,
+        );
         assert_protected_sockets(&protected_rx, port);
         let (stack, mut tasks) = runtime.block_on(bridge(wire, framed)).unwrap();
         let _active = runtime.block_on(async {

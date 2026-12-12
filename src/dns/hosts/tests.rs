@@ -8,8 +8,8 @@ use serde_json::json;
 
 use crate::dns::{DnsContext, build_dns_registry};
 
-fn hosts(yaml: &str) -> StaticHosts {
-    serde_yaml::from_str(yaml).unwrap()
+fn hosts(json: &str) -> StaticHosts {
+    serde_json::from_str(json).unwrap()
 }
 
 fn request(name: &str, kind: RecordType) -> Message {
@@ -24,7 +24,15 @@ fn request(name: &str, kind: RecordType) -> Message {
 #[test]
 fn hosts_validate_normalize_and_round_trip() {
     let table = hosts(
-        "MiXeD.Example.: [192.0.2.2, '2001:db8::1', 192.0.2.1, 192.0.2.2]\nsingle: 192.0.2.2",
+        r#"{
+  "MiXeD.Example.": [
+    "192.0.2.2",
+    "2001:db8::1",
+    "192.0.2.1",
+    "192.0.2.2"
+  ],
+  "single": "192.0.2.2"
+}"#,
     );
     let expected =
         ["192.0.2.2", "2001:db8::1", "192.0.2.1"].map(|ip| ip.parse::<IpAddr>().unwrap());
@@ -33,36 +41,35 @@ fn hosts_validate_normalize_and_round_trip() {
         table.lookup("single.").unwrap()[0],
         "192.0.2.2".parse::<IpAddr>().unwrap()
     );
-    for table in [
-        serde_yaml::from_str::<StaticHosts>(&serde_yaml::to_string(&table).unwrap()).unwrap(),
-        serde_json::from_str::<StaticHosts>(&serde_json::to_string(&table).unwrap()).unwrap(),
-    ] {
-        assert_eq!(table.lookup("mixed.example.").unwrap(), expected);
-    }
-    for yaml in [
-        "example: []",
-        "example: null",
-        "example: bogus",
-        "example: 123",
-        "example: [192.0.2.1, invalid]",
-        "example: 0.0.0.0",
-        "example: '::'",
-        "example: '::ffff:0.0.0.0'",
-        "'*.example': 192.0.2.1",
-        "'': 192.0.2.1",
-        "'127.0.0.1': 192.0.2.1",
-        "bad_name: 192.0.2.1",
-        "foo..bar: 192.0.2.1",
-        "'-example': 192.0.2.1",
-        "example..: 192.0.2.1",
+    let table: StaticHosts = serde_json::from_str(&serde_json::to_string(&table).unwrap()).unwrap();
+    assert_eq!(table.lookup("mixed.example.").unwrap(), expected);
+    for json in [
+        r#"{"example": []}"#,
+        r#"{"example": null}"#,
+        r#"{"example": "bogus"}"#,
+        r#"{"example": 123}"#,
+        r#"{"example": ["192.0.2.1", "invalid"]}"#,
+        r#"{"example": "0.0.0.0"}"#,
+        r#"{"example": "::"}"#,
+        r#"{"example": "::ffff:0.0.0.0"}"#,
+        r#"{"*.example":"192.0.2.1"}"#,
+        r#"{"":"192.0.2.1"}"#,
+        r#"{"127.0.0.1":"192.0.2.1"}"#,
+        r#"{"bad_name": "192.0.2.1"}"#,
+        r#"{"foo..bar": "192.0.2.1"}"#,
+        r#"{"-example":"192.0.2.1"}"#,
+        r#"{"example..": "192.0.2.1"}"#,
         "null",
         "[]",
-        "example: 192.0.2.1\nEXAMPLE.: 192.0.2.2",
-        "example: 192.0.2.1\nexample: 192.0.2.2",
+        r#"{
+  "example": "192.0.2.1",
+  "EXAMPLE.": "192.0.2.2"
+}"#,
+        r#"{"example":"192.0.2.1","example":"192.0.2.2"}"#,
     ] {
         assert!(
-            serde_yaml::from_str::<StaticHosts>(yaml).is_err(),
-            "accepted {yaml}"
+            serde_json::from_str::<StaticHosts>(json).is_err(),
+            "accepted {json}"
         );
     }
 }
@@ -96,7 +103,7 @@ async fn hosts_connection_lookup_preserves_all_candidates_and_ports_without_fall
     let fallback = Arc::new(Fallback::default());
     let resolver = HostsResolver::wrap(
         Arc::new(hosts(
-            "proxy.test: [47.238.193.242, '2001:db8::1', 47.238.137.75, 47.238.193.242]",
+            r#"{"proxy.test": ["47.238.193.242", "2001:db8::1", "47.238.137.75", "47.238.193.242"]}"#,
         )),
         fallback.clone(),
     );
@@ -123,7 +130,18 @@ async fn hosts_exchange_answers_both_families_and_nodata_without_fallback() {
     let fallback = Arc::new(Fallback::default());
     let resolver = HostsResolver::wrap(
         Arc::new(hosts(
-            "proxy.test: [192.0.2.2, '2001:db8::2', 192.0.2.1, '2001:db8::1', 192.0.2.2, '2001:db8::2']\nv4.test: 192.0.2.3\nv6.test: '2001:db8::3'",
+            r#"{
+  "proxy.test": [
+    "192.0.2.2",
+    "2001:db8::2",
+    "192.0.2.1",
+    "2001:db8::1",
+    "192.0.2.2",
+    "2001:db8::2"
+  ],
+  "v4.test": "192.0.2.3",
+  "v6.test": "2001:db8::3"
+}"#,
         )),
         fallback.clone(),
     );
@@ -212,7 +230,7 @@ async fn hosts_malformed_mapped_queries_never_fall_through() {
     use crate::dns::fake_ip::FakeIpOptions;
     use hickory_resolver::proto::op::{MessageType, OpCode};
 
-    let table = Arc::new(hosts("v4.test: 192.0.2.3"));
+    let table = Arc::new(hosts(r#"{"v4.test": "192.0.2.3"}"#));
     let fallback = Arc::new(Fallback::default());
     let resolver = HostsResolver::wrap(table.clone(), fallback.clone());
     let contexts = [
@@ -370,7 +388,10 @@ async fn hosts_survive_backend_refresh_without_using_it() {
     )
     .await
     .unwrap();
-    let resolver = HostsResolver::wrap(Arc::new(hosts("proxy.test: 192.0.2.1")), Arc::new(backend));
+    let resolver = HostsResolver::wrap(
+        Arc::new(hosts(r#"{"proxy.test": "192.0.2.1"}"#)),
+        Arc::new(backend),
+    );
     for generation in [1, 2] {
         assert_eq!(
             resolver
@@ -575,7 +596,7 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
         .iter_mut()
         .find(|group| group.name == "other")
         .unwrap()
-        .hosts = hosts("bad.test: 198.18.0.5");
+        .hosts = hosts(r#"{"bad.test": "198.18.0.5"}"#);
     let fake = build_dns_registry(
         groups(json!([{"dns_group": "fake", "dns_servers": "udp://127.0.0.1:9", "fake_ip": true}])),
         &resources,
@@ -695,7 +716,7 @@ async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
     let port = listener.local_addr().unwrap().port();
     let fallback = Arc::new(Fallback::default());
     let resolver = HostsResolver::wrap(
-        Arc::new(hosts("proxy.invalid: ['::1', 127.0.0.1]")),
+        Arc::new(hosts(r#"{"proxy.invalid": ["::1", "127.0.0.1"]}"#)),
         fallback.clone(),
     );
     let chain = build_direct_chain_group(resolver.clone(), &resources);

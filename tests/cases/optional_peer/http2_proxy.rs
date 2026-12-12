@@ -55,7 +55,7 @@ async fn singbox_h2_both_directions_without_fallback() -> Result<(), Box<dyn std
                     }),
                 )
             };
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
             let _singbox = start_singbox_server_with_binary(&singbox.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
             ports.wait_for_all_ports().await?;
             let target = format!("127.0.0.1:{}", echo.local_addr().port());
@@ -90,7 +90,7 @@ async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Resu
                 "skip-cert-verify": true}],
             "rules": ["MATCH,proxy"]
         });
-        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore).unwrap())?;
+        let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore).unwrap())?;
         let _mihomo = start_mihomo_server(&serde_yaml::to_string(&mihomo).unwrap()).await?;
         ports.wait_for_all_ports().await?;
         support::exchange(

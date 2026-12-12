@@ -5,26 +5,26 @@ description: "blazecore TUN 配置参考。"
 
 TUN（网络TUNnel）设备在IP层（第3层）运行，允许blazecore充当透明VPN。
 
-```yaml
-# Linux: Create TUN device by name
-device_name: string            # Device name (e.g., "tun0")
-address: string                # Device IP address (e.g., "10.0.0.1")
-netmask: string?               # Netmask (e.g., "255.255.255.0")
-destination: string?           # Gateway/destination (Linux only)
-
-# Mobile descriptor form
-device_fd: int                 # Legacy descriptor-based FFI
-
-# Common settings
-mtu: 1500                      # Default: 1500 (Linux), 9000 (Android), 4064 (iOS)
-tcp_enabled: true              # Default: true
-udp_enabled: true              # Default: true
-icmp_enabled: true             # Default: true
-dns_hijack: true               # Optional: intercept TCP/UDP port 53 independently of fake-IP
-
-# Routing rules
-rules: [RuleConfig]
+```json
+{
+  "tun": {
+    "device_name": "tun0",
+    "address": "10.0.0.1",
+    "netmask": "255.255.255.0",
+    "destination": "10.0.0.2",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "icmp_enabled": true,
+    "dns_hijack": true
+  },
+  "routing": "main"
+}
 ```
+
+将 TUN 参数放入入站的 `tun` 对象，用该入站的 `routing` 字段选择路由策略。
+使用描述符启动时，可通过原生 API 传入 `tun.device_fd`。TCP、UDP 和 ICMP 默认启用。
+默认 MTU 为 Linux 1500、Android 9000、iOS 4064。
 
 **平台说明：**
 - **Linux**：需要 root 或 `CAP_NET_ADMIN`。创建具有指定名称/地址的设备。
@@ -44,28 +44,70 @@ rules: [RuleConfig]
 原始模式保留内层源/目的地址，支持 ICMP、任意 IP 协议、IPv4 选项/分片和 IPv6 扩展/分片头。
 服务器还可直接在认证对端及其 LAN 之间转发，无需主机 TUN。
 
-```yaml
-- stack: raw_ip
-  device_name: city-router
-  address: "10.77.0.2"
-  netmask: "255.255.255.0"
-  mtu: 1408
-  source_prefixes: ["10.77.0.2/32", "192.168.10.0/24"]
-  rules:
-    - masks: "198.51.100.4/32"
-      action: block
-    - masks: ["0.0.0.0/0", "::/0"]
-      action: allow
-      client_chain:
-        address: "203.0.113.10:51820"
-        bind_interface: "eth0"
-        protocol:
-          type: wireguard
-          traffic: raw_ip
-          private_key: "<client-private-key>"
-          public_key: "<peer-public-key>"
-          addresses: ["10.77.0.2/32"]
-          allowed_ips: ["0.0.0.0/0", "::/0"]
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "stack": "raw_ip",
+        "device_name": "city-router",
+        "address": "10.77.0.2",
+        "netmask": "255.255.255.0",
+        "mtu": 1408,
+        "source_prefixes": [
+          "10.77.0.2/32",
+          "192.168.10.0/24"
+        ]
+      },
+      "routing": "tun"
+    }
+  },
+  "outbounds": {
+    "tun-egress-2": {
+      "server": "203.0.113.10:51820",
+      "bind_interface": "eth0",
+      "protocol": {
+        "type": "wireguard",
+        "traffic": "raw_ip",
+        "private_key": "<client-private-key>",
+        "public_key": "<peer-public-key>",
+        "addresses": [
+          "10.77.0.2/32"
+        ],
+        "allowed_ips": [
+          "0.0.0.0/0",
+          "::/0"
+        ]
+      }
+    }
+  },
+  "routing": {
+    "tun": {
+      "rules": [
+        {
+          "match": "198.51.100.4/32",
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "action": {
+            "type": "route",
+            "target": "tun-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 `source_prefixes` 显式声明此 TUN 允许的主机/LAN 源地址。省略时，仅允许所选原始 WG 客户端的
@@ -129,36 +171,95 @@ UDP 响应会等待有界响应队列和 TUN 输出队列中的可用容量，�
 blazecore 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信息头，且无法关闭。对于外部提供的 `device_fd`，`packet_information` 在 iOS/macOS 上默认为 `true`，在其他平台上默认为 `false`。如果 iOS 或 macOS 应用提供不含此头的 FD，包括从 packet-flow API 桥接的 FD，必须显式设置 `packet_information: false`。该设置不会配置主机 VPN 服务中的路由。
 
 **示例（Linux）：**
-```yaml
-- device_name: "tun0"
-  address: "10.0.0.1"
-  netmask: "255.255.255.0"
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        address: "proxy.example.com:443"
-        protocol:
-          type: tls
-          protocol:
-            type: vless
-            user_id: "uuid"
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "tun0",
+        "address": "10.0.0.1",
+        "netmask": "255.255.255.0",
+        "mtu": 1500,
+        "tcp_enabled": true,
+        "udp_enabled": true
+      },
+      "routing": "tun"
+    }
+  },
+  "outbounds": {
+    "tun-egress-1": {
+      "server": "proxy.example.com:443",
+      "protocol": {
+        "type": "tls",
+        "protocol": {
+          "type": "vless",
+          "user_id": "uuid"
+        }
+      }
+    }
+  },
+  "routing": {
+    "tun": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "tun-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 ### 托管 Windows 桌面捕获
 
 `auto_route: true` 启动由核心管理的 Wintun 适配器，并在 TCP 和 UDP 处理器就绪后添加路由。`addresses` 为每个要捕获的地址族配置一个 CIDR。省略 `route_address` 时，两个前缀覆盖该地址族的默认路由。`route_exclude_address` 从捕获范围中排除 CIDR。Windows 根据最长前缀选择路由。
 
-```yaml
-- device_name: BlazeCore
-  auto_route: true
-  addresses: [10.233.0.1/30]
-  bootstrap_dns: ["1.1.1.1:53"]
-  route_exclude_address: ["192.168.1.0/24"]
-  rules: allow-all-direct
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "BlazeCore",
+        "auto_route": true,
+        "addresses": [
+          "10.233.0.1/30"
+        ],
+        "bootstrap_dns": [
+          "1.1.1.1:53"
+        ],
+        "route_exclude_address": [
+          "192.168.1.0/24"
+        ]
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}
 ```
 
 请选择未使用的 TUN 子网，并根据本地网络设置排除项。核心将出站套接字绑定到底层接口，并使用 `bootstrap_dns` 中的 IP 地址。也可用出站的 `bind_interface` 指定接口别名。默认路由变化后，新建套接字使用更新后的接口，现有套接字保留原有绑定。
@@ -173,19 +274,54 @@ blazecore 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信�
 
 托管捕获要求 Linux 内核支持 nftables `inet` FIB 和 conntrack 表达式。BlazeCore 会在应用规则前验证策略。手动 Linux TUN 模式不使用此 nftables 策略。
 
-请参阅[桌面示例](/zh-cn/examples/tun_desktop/) 和[master 上的 systemd 单元](https://github.com/KobaProduction/BlazeCore/blob/master/examples/blazecore-desktop.service)。这些是手动部署示例，不是发布存档安装的文件。该单元需要 `/usr/local/bin/blazecore` 处的二进制文件和 `/etc/blazecore/desktop.yaml` 处的配置；将其安装为 `/etc/systemd/system/blazecore-desktop.service` 以在 systemd 下运行。配置示例转发DIRECT；在将其用作代理之前，将其 `rules` 替换为所需的代理策略。
+请参阅[桌面示例](/zh-cn/examples/tun_desktop/) 和[master 上的 systemd 单元](https://github.com/KobaProduction/BlazeCore/blob/master/examples/blazecore-desktop.service)。这些是手动部署示例，不是发布存档安装的文件。该单元需要 `/usr/local/bin/blazecore` 处的二进制文件和 `/etc/blazecore/desktop.json` 处的配置；将其安装为 `/etc/systemd/system/blazecore-desktop.service` 以在 systemd 下运行。配置示例转发DIRECT；在将其用作代理之前，将其 `rules` 替换为所需的代理策略。
 
-```yaml
-- device_name: blazecore0
-  auto_route: true
-  auto_redirect: true
-  addresses: [10.233.0.1/30, 'fd73:686f:6573::1/126']
-  bootstrap_dns: ['1.1.1.1:53', '9.9.9.9:53']
-  auto_dns: true
-  dns_hijack: true
-  dns:
-    servers: ['udp://1.1.1.1', 'tcp://1.1.1.1']
-  rules: allow-all-direct
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "blazecore0",
+        "auto_route": true,
+        "auto_redirect": true,
+        "addresses": [
+          "10.233.0.1/30",
+          "fd73:686f:6573::1/126"
+        ],
+        "bootstrap_dns": [
+          "1.1.1.1:53",
+          "9.9.9.9:53"
+        ],
+        "auto_dns": true,
+        "dns_hijack": true
+      },
+      "dns": {
+        "servers": [
+          "udp://1.1.1.1",
+          "tcp://1.1.1.1"
+        ]
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}
 ```
 
 | 字段 | 行为管理 |

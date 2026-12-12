@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks",
+        "username": "proxy-user",
+        "password": "replace-this-password",
+        "udp_enabled": true
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "network": "udp"
+              },
+              {
+                "protocol": [
+                  "stun",
+                  "dtls"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "calls"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "main"
+      }
+    }
+  },
+  "chains": {
+    "calls": {
+      "chain": [
+        {
+          "protocol": {
+            "type": "direct"
+          }
+        }
+      ]
+    },
+    "main": {
+      "chain": [
+        {
+          "address": "proxy.example.com:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    }
+  }
+}

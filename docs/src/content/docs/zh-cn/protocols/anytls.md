@@ -3,22 +3,31 @@ title: "AnyTLS"
 description: "blazecore anytls 配置。"
 ---
 
-**完整示例：** [anytls.yaml](/zh-cn/examples/anytls/)。在部署之前调整地址和机密。
+**完整示例：** [anytls.json](/zh-cn/examples/anytls/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: anytls
-  users:                       # One or more users
-    - name: string?            # Optional display name
-      password: string         # User password
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  padding_scheme: [string]?    # Optional custom padding (e.g., ["stop=8", "0=30-30"])
-  fallback: string?            # Optional fallback destination for failed auth
+```json
+{
+  "protocol": {
+    "type": "anytls",
+    "users": [
+      {
+        "name": "optional-value",
+        "password": "string"
+      }
+    ],
+    "udp_enabled": true,
+    "padding_scheme": [
+      "stop=8",
+      "0=30-30"
+    ],
+    "fallback": "optional-value"
+  }
+}
 ```
 
 AnyTLS是一种基于TLS的具有流量混淆的复用代理协议。应在 TLS 或 Reality 内使用。
@@ -28,16 +37,22 @@ AnyTLS是一种基于TLS的具有流量混淆的复用代理协议。应在 TLS 
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: anytls
-  password: string             # User password
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  padding_scheme: [string]?    # Optional custom padding scheme
-  idle_session_check_interval_secs: 30
-  idle_session_timeout_secs: 30
-  min_idle_session: 0
-  disable_reuse: false
+```json
+{
+  "protocol": {
+    "type": "anytls",
+    "password": "string",
+    "udp_enabled": true,
+    "padding_scheme": [
+      "stop=8",
+      "0=30-30"
+    ],
+    "idle_session_check_interval_secs": 30,
+    "idle_session_timeout_secs": 30,
+    "min_idle_session": 0,
+    "disable_reuse": false
+  }
+}
 ```
 
 TCP 和 UDP-over-TCP 共享空闲会话池。每个请求专门检查其所选代理路由的最近返回的会话；当没有空闲会话时，并发请求会创建额外的会话。热重用可以避免新的套接字和传输握手，包括在代理链和包装传输中。

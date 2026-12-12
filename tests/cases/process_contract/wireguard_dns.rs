@@ -115,8 +115,8 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let directory = tempfile::tempdir()?;
-        let server_path = directory.path().join("server.yaml");
-        let client_path = directory.path().join("client.yaml");
+        let server_path = directory.path().join("server.json");
+        let client_path = directory.path().join("client.json");
         let mut server_config = config::server(port);
         server_config["rules"].as_array_mut().unwrap().insert(
             0,
@@ -128,7 +128,7 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         );
         std::fs::write(
             &server_path,
-            serde_yaml::to_string(&json!([server_config])).unwrap(),
+            blazecore_test_support::config::to_string(&json!([server_config])).unwrap(),
         )?;
         let mut socks = config::socks(entry);
         socks["dns"] = json!({"servers": "tunneled"});
@@ -151,7 +151,7 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         };
         std::fs::write(
             &client_path,
-            serde_yaml::to_string(&client_config(old_dns.port)).unwrap(),
+            blazecore_test_support::config::to_string(&client_config(old_dns.port)).unwrap(),
         )?;
         drop(reservation);
         let mut server = Process::start(&server_path, &["--no-reload"]);
@@ -171,7 +171,7 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
 
         std::fs::write(
             &client_path,
-            serde_yaml::to_string(&client_config(new_dns.port)).unwrap(),
+            blazecore_test_support::config::to_string(&client_config(new_dns.port)).unwrap(),
         )?;
         client.signal(libc::SIGHUP);
         client.wait_for("Servers ready").await;

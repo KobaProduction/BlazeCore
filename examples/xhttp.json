@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "cert.pem",
+          "key": "key.pem",
+          "protocol": {
+            "type": "xhttp",
+            "path": "/tunnel",
+            "mode": "auto",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "xhttp": {
+      "listen": "0.0.0.0:8443",
+      "transport": "quic",
+      "quic_settings": {
+        "cert": "cert.pem",
+        "key": "key.pem"
+      },
+      "protocol": {
+        "type": "xhttp",
+        "path": "/tunnel",
+        "protocol": {
+          "type": "vless",
+          "user_id": "550e8400-e29b-41d4-a716-446655440000"
+        }
+      },
+      "routing": "direct"
+    },
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    },
+    "socks-2": {
+      "listen": "0.0.0.0:1081",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-2"
+    },
+    "socks-3": {
+      "listen": "0.0.0.0:1082",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-3"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "socks-2": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-2-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "socks-3": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-3-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "socks-egress-1": {
+      "chain": [
+        {
+          "address": "127.0.0.1:8443",
+          "protocol": {
+            "type": "tls",
+            "sni_hostname": "localhost",
+            "verify": false,
+            "protocol": {
+              "type": "xhttp",
+              "path": "/tunnel",
+              "http_version": "h2",
+              "mode": "packet-up",
+              "download_idle_timeout_secs": 900,
+              "protocol": {
+                "type": "vless",
+                "user_id": "550e8400-e29b-41d4-a716-446655440000"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "socks-2-egress-1": {
+      "chain": [
+        {
+          "address": "127.0.0.1:8443",
+          "protocol": {
+            "type": "tls",
+            "sni_hostname": "localhost",
+            "verify": false,
+            "protocol": {
+              "type": "xhttp",
+              "path": "/tunnel",
+              "http_version": "h1",
+              "mode": "stream-up",
+              "protocol": {
+                "type": "vless",
+                "user_id": "550e8400-e29b-41d4-a716-446655440000"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "socks-3-egress-1": {
+      "chain": [
+        {
+          "address": "127.0.0.1:8443",
+          "transport": "quic",
+          "quic_settings": {
+            "sni_hostname": "localhost",
+            "verify": false
+          },
+          "protocol": {
+            "type": "xhttp",
+            "path": "/tunnel",
+            "http_version": "h3",
+            "mode": "stream-one",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440000"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,4 +1,4 @@
-const files = import.meta.glob<string>('../../../examples/*.yaml', {
+const files = import.meta.glob<string>('../../../examples/*.json', {
   query: '?raw',
   import: 'default',
   eager: true,

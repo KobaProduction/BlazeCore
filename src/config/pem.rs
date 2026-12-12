@@ -224,6 +224,59 @@ fn pem_dependencies(
     Ok(paths.into_iter().collect())
 }
 
+pub(super) fn anchor(
+    config: &mut Config,
+    file: &std::path::Path,
+    names: &std::collections::BTreeSet<String>,
+) -> io::Result<()> {
+    use std::path::Path;
+    let absolute = std::path::absolute(file)?;
+    let base = absolute
+        .parent()
+        .ok_or_else(|| io::Error::other("config path has no parent"))?;
+    let anchor_path = |path: &mut std::path::PathBuf| {
+        if !path.as_os_str().is_empty() && path.is_relative() {
+            *path = base.join(&*path);
+        }
+    };
+    let anchor_bind = |bind: &mut super::BindLocation| {
+        if let super::BindLocation::Path(path) = bind {
+            anchor_path(path);
+        }
+    };
+    match config {
+        Config::NamedPem(pem) => {
+            if let PemSource::Path(path) = &mut pem.source
+                && !path.is_empty()
+                && Path::new(&*path).is_relative()
+            {
+                *path = base.join(&*path).to_string_lossy().into_owned();
+            }
+        }
+        Config::CertificateSource(source) => match &mut source.source {
+            crate::certificates::SourceConfig::Files { cert, key } => {
+                anchor_path(cert);
+                anchor_path(key);
+            }
+            crate::certificates::SourceConfig::Acme(acme) => {
+                anchor_path(&mut acme.state_dir);
+                if let Some(path) = &mut acme.ca_cert {
+                    anchor_path(path);
+                }
+            }
+        },
+        Config::CacheFile(cache) => anchor_path(&mut cache.cache_file_path),
+        Config::Server(server) => anchor_bind(&mut server.bind_location),
+        Config::ClashApi(api) => anchor_bind(&mut api.bind),
+        _ => {}
+    }
+    visit_config_pems(config, &mut |pem, _| {
+        if !names.contains(pem) && is_pem_file_path(pem) && Path::new(pem.as_str()).is_relative() {
+            *pem = base.join(pem.as_str()).to_string_lossy().into_owned();
+        }
+    })
+}
+
 fn visit_config_pems(config: &mut Config, visitor: &mut PemVisitor<'_>) -> std::io::Result<()> {
     crate::rule_set::visit_sources(std::slice::from_mut(config), &mut |source| {
         if let Some(download) = &mut source.download {
@@ -911,8 +964,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared.pem");
         std::fs::write(&path, "fixture PEM data").unwrap();
-        let configs = serde_yaml::from_value(
-            serde_yaml::to_value(json!([
+        let configs = serde_json::from_value(
+            serde_json::to_value(json!([
                 {"pem": "first", "path": path},
                 {"pem": "second", "path": path},
                 {"client_group": "outbound", "client_chains": {
@@ -987,7 +1040,7 @@ mod tests {
                 *value.pointer_mut(pointer).unwrap() = true.into();
             }
             let mut config: Config =
-                serde_yaml::from_value(serde_yaml::to_value(value).unwrap()).unwrap();
+                serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap();
             let mut visited = Vec::new();
             let result = visit_config_pems(&mut config, &mut |pem, usage| {
                 visited.push((pem.clone(), matches!(usage, PemUsage::ServerIdentity)));
@@ -1052,8 +1105,8 @@ mod tests {
                 "challenge": {"type": "http01", "listen": ["127.0.0.1:18080"]}}
         ]);
         let mut configs: Vec<Config> =
-            serde_yaml::from_value(serde_yaml::to_value(value).unwrap()).unwrap();
-        let before = serde_yaml::to_string(&configs).unwrap();
+            serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap();
+        let before = serde_json::to_string(&configs).unwrap();
         let paths = pem_reload_dependencies(&mut configs).unwrap();
         let mut expected: Vec<_> = [
             "ca.crt",
@@ -1082,7 +1135,7 @@ mod tests {
         .collect();
         expected.sort();
         assert_eq!(paths, expected);
-        assert_eq!(serde_yaml::to_string(&configs).unwrap(), before);
+        assert_eq!(serde_json::to_string(&configs).unwrap(), before);
     }
 
     #[tokio::test]
@@ -1098,7 +1151,7 @@ mod tests {
                 "protocol": {"type": "socks"}
             }}
         }}]);
-        let configs = serde_yaml::from_value(serde_yaml::to_value(value).unwrap()).unwrap();
+        let configs = serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap();
         let (configs, loaded) = convert_cert_paths(configs).await.unwrap();
         assert_eq!(loaded, 1);
         super::super::create_server_configs(configs).unwrap();

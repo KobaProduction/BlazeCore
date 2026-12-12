@@ -736,30 +736,29 @@ mod tests {
                 destination: source,
             },
         ];
-        let settings = serde_json::json!({ "global_settings": { "windows_wireguard": native } });
-        let tun = serde_json::json!({
-            "stack": "raw_ip",
-            "device_name": "Blaze Packet",
-            "mtu": 1408,
-            "source_prefixes": ["10.1.0.0/24"],
-            "rules": [{
-                "masks": ["10.2.0.0/24"],
-                "action": "allow",
-                "client_chain": {
-                    "address": "127.0.0.1:51821",
-                    "protocol": {
-                        "type": "wireguard",
-                        "traffic": "raw_ip",
-                        "backend": "require_userspace",
-                        "private_key": WireguardKey([3; 32]),
-                        "public_key": WireguardKey([4; 32]),
-                        "addresses": ["10.3.0.1/32"],
-                        "allowed_ips": ["10.2.0.0/24"],
-                    },
-                },
-            }],
+        let mut input = serde_json::json!({
+            "version":1,
+            "settings":{"windows_wireguard":native},
+            "inbounds":{"packet":{
+                "routing":"main",
+                "tun":{
+                    "stack":"raw_ip","device_name":"Blaze Packet","mtu":1408,
+                    "source_prefixes":["10.1.0.0/24"]
+                }
+            }},
+            "outbounds":{"vpn":{
+                "server":"127.0.0.1:51821",
+                "protocol":{
+                    "type":"wireguard","traffic":"raw_ip","backend":"require_userspace",
+                    "private_key":WireguardKey([3; 32]),"public_key":WireguardKey([4; 32]),
+                    "addresses":["10.3.0.1/32"],"allowed_ips":["10.2.0.0/24"]
+                }
+            }},
+            "routing":{"main":{
+                "rules":[{"match":["10.2.0.0/24"],"action":{"type":"route","target":"vpn"}}],
+                "default":{"type":"reject"}
+            }}
         });
-        let mut input = serde_json::json!([settings, tun]);
         let configs = crate::config::load_config_str(&input.to_string()).unwrap();
         let compiled = crate::config::compile_configs(configs).await.unwrap();
         let [crate::config::ResolvedConfig::TunServer(tun)] = compiled.configs.as_slice() else {
@@ -768,7 +767,7 @@ mod tests {
         assert_eq!(tun.windows_packet_bridge, Some(guid(bridge_guid).unwrap()));
         assert!(tun.packet_port.is_some());
 
-        input[1]["address"] = serde_json::json!("10.3.0.2");
+        input["inbounds"]["packet"]["tun"]["address"] = serde_json::json!("10.3.0.2");
         let configs = crate::config::load_config_str(&input.to_string()).unwrap();
         let error = crate::config::compile_configs(configs).await.err().unwrap();
         assert_eq!(

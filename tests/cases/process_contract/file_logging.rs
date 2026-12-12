@@ -3,10 +3,39 @@ use super::*;
 #[test]
 fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.yaml");
+    let config = directory.path().join("config.json");
     let log = directory.path().join("check.log");
     let secret = "d55f24e6-5508-4fce-aeaf-858613a97e47";
-    std::fs::write(&config, format!("- address: '127.0.0.1:0'\n  protocol:\n    type: vmess\n    cipher: aes-128-gcm\n    user_id: {secret}\n    force_aead: true\n")).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "vmess",
+        "cipher": "aes-128-gcm",
+        "user_id": "{secret}",
+        "force_aead": true
+      }},
+      "listen": "127.0.0.1:0",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["check", "-t", "1", "-l"])
         .arg(&log)
@@ -28,13 +57,35 @@ fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
 #[tokio::test]
 async fn file_logging_flushes_both_sinks_on_sigterm() {
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.yaml");
+    let config = directory.path().join("config.json");
     let first = directory.path().join("first.log");
     let second = directory.path().join("second.log");
     let address = available_address();
     std::fs::write(
         &config,
-        format!("- address: {address}\n  protocol:\n    type: socks\n"),
+        format!(
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#
+        ),
     )
     .unwrap();
     std::fs::write(&first, "previous record\n").unwrap();

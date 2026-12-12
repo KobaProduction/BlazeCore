@@ -11,9 +11,12 @@ async fn managed_cache_directory_without_remote_sources_is_rejected_by_ffi() {
             {"pem": "missing", "path": "/unavailable/key.pem"}
         ]);
         let (_shutdown, rx) = oneshot::channel();
-        let error = start_from_config(&config.to_string(), rx)
-            .await
-            .unwrap_err();
+        let error = start_from_config(
+            &blazecore_test_support::config::to_string(&config).unwrap(),
+            rx,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
         assert!(error.to_string().contains("remote rule refresh"), "{error}");
     }
@@ -54,9 +57,12 @@ async fn remote_refresh_is_rejected_before_ffi_opens_resources() {
             _ => {}
         }
         let (_shutdown, rx) = oneshot::channel();
-        let error = start_from_config(&config.to_string(), rx)
-            .await
-            .unwrap_err();
+        let error = start_from_config(
+            &blazecore_test_support::config::to_string(&config).unwrap(),
+            rx,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{state}: {error}");
         assert!(error.to_string().contains("remote rule refresh"), "{error}");
         assert_eq!(
@@ -96,7 +102,10 @@ async fn invalid_sources_fail_before_ffi_opens_listeners_or_tun() {
             let (_shutdown, shutdown_rx) = oneshot::channel();
             let error = timeout(
                 Duration::from_secs(5),
-                start_from_config(&serde_json::to_string(&configs).unwrap(), shutdown_rx),
+                start_from_config(
+                    &blazecore_test_support::config::to_string(&configs).unwrap(),
+                    shutdown_rx,
+                ),
             )
             .await
             .unwrap()
@@ -248,7 +257,7 @@ fn rule_source_config(
         "rules": [{"masks": masks,
             "override_address": format!("127.0.0.1:{port}")}, "block-all"]
     }));
-    serde_json::to_string(&configs).unwrap()
+    blazecore_test_support::config::to_string(&configs).unwrap()
 }
 
 fn assert_routed_reply(packet: &[u8]) {

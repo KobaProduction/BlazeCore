@@ -2317,16 +2317,13 @@ mod tests {
     #[test]
     fn tls_sni_split_preserves_scalar_and_list_shapes() {
         for (markers, expected) in [
-            ("middle", &[15][..]),
-            ("start+1", &[11][..]),
-            ("[start+1, middle-3, end-2]", &[11, 12, 18][..]),
+            (json!("middle"), &[15][..]),
+            (json!("start+1"), &[11][..]),
+            (json!(["start+1", "middle-3", "end-2"]), &[11, 12, 18][..]),
         ] {
-            let input: serde_yaml::Value = serde_yaml::from_str(&format!(
-                "strategy: tls_record_split\nsni_split: {markers}\n"
-            ))
-            .unwrap();
-            let profile: AntiDpiProfileConfig = serde_yaml::from_value(input.clone()).unwrap();
-            assert_eq!(serde_yaml::to_value(&profile).unwrap(), input);
+            let input = json!({"strategy":"tls_record_split","sni_split":markers});
+            let profile: AntiDpiProfileConfig = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&profile).unwrap(), input);
             let plan = profile.to_strategy().unwrap().tls_record_plan().unwrap();
             assert_eq!(
                 plan.sni_positions(10..20, 5, 25).collect::<Vec<_>>(),

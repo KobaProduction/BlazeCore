@@ -3,11 +3,15 @@ title: "QUIC 套接字缓冲区"
 description: "blazecore quic 套接字缓冲区配置。"
 ---
 
-`global_settings.quic_socket_buffer` 请求每个 QUIC 监听器、出站 QUIC 代理端点和 DNS-over-HTTP/3 套接字的 UDP 接收和发送缓冲区大小。默认为 **8388608 字节 (8 MiB)**；允许的值为 65536 到 16777216 字节。这是每个套接字，而不是每个 QUIC 连接，并且与 QUIC 流量控制窗口和用户空间缓冲区准入限制分开。普通 UDP 转发套接字保留其现有的缓冲区大小。
+`settings.quic_socket_buffer` 请求每个 QUIC 监听器、出站 QUIC 代理端点和 DNS-over-HTTP/3 套接字的 UDP 接收和发送缓冲区大小。默认为 **8388608 字节 (8 MiB)**；允许的值为 65536 到 16777216 字节。这是每个套接字，而不是每个 QUIC 连接，并且与 QUIC 流量控制窗口和用户空间缓冲区准入限制分开。普通 UDP 转发套接字保留其现有的缓冲区大小。
 
-```yaml
-- global_settings:
-    quic_socket_buffer: 8388608
+```json
+{
+  "version": 1,
+  "settings": {
+    "quic_socket_buffer": 8388608
+  }
+}
 ```
 
 请求是尽力而为的：如果操作系统限制或拒绝大小，则启动将使用可用缓冲区继续。 blazecore 检查结果大小，并在请求未得到满足或无法验证时在每个进程的每个接收/发送方向最多发出一次警告。较小的缓冲区可能会限制突发期间的吞吐量。

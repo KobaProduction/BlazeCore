@@ -3,18 +3,21 @@ title: "TUIC v5"
 description: blazecore tuic v5 configuration.
 ---
 
-**Complete example:** [tuic_v5.yaml](/examples/tuic_v5/). Adapt addresses and secrets before deployment.
+**Complete example:** [tuic_v5.json](/examples/tuic_v5/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: tuic                   # Aliases: tuicv5
-  uuid: string                 # UUID
-  password: string
-  zero_rtt_handshake: false    # Default: false (enables 0-RTT for lower latency)
+```json
+{
+  "protocol": {
+    "type": "tuic",
+    "uuid": "string",
+    "password": "string",
+    "zero_rtt_handshake": false
+  }
+}
 ```
 
 Use `managed_users: true` in place of `uuid` and `password` to enable the
@@ -24,20 +27,24 @@ revocation, or credential rotation closes the connections of the affected subjec
 
 ## Client
 
-**Complete client example:** [quic_clients.yaml](/examples/quic_clients/).
+**Complete client example:** [quic_clients.json](/examples/quic_clients/).
 
-```yaml
-address: proxy.example.com:443
-quic_settings:
-  sni_hostname: proxy.example.com
-  verify: true
-protocol:
-  type: tuic # alias: tuicv5; version 5 only
-  uuid: 01234567-89ab-4def-8123-456789abcdef
-  password: your-password
-  udp_enabled: true
-  udp_relay_mode: native # native QUIC datagrams or quic unidirectional streams
-  heartbeat_interval_secs: 10 # 1..30
+```json
+{
+  "listen": "proxy.example.com:443",
+  "quic_settings": {
+    "sni_hostname": "proxy.example.com",
+    "verify": true
+  },
+  "protocol": {
+    "type": "tuic",
+    "uuid": "01234567-89ab-4def-8123-456789abcdef",
+    "password": "your-password",
+    "udp_enabled": true,
+    "udp_relay_mode": "native",
+    "heartbeat_interval_secs": 10
+  }
+}
 ```
 
 Transport defaults to QUIC, ALPN to `h3`. Placement and TLS settings follow the

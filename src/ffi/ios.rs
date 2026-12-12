@@ -97,7 +97,7 @@ pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
 /// Start the blazecore VPN service.
 ///
 /// # Arguments
-/// * `config_yaml` - YAML configuration string (must include device_fd in TUN config)
+/// * `config_json` - Version 1 JSON configuration string (must include device_fd in TUN config)
 /// * `protect_callback` - Required callback to protect sockets from VPN routing. NULL returns -1.
 ///
 /// # Returns
@@ -105,10 +105,10 @@ pub unsafe extern "C" fn blazecore_init(log_level: *const c_char) -> c_int {
 /// * -1 on error
 ///
 /// # Safety
-/// `config_yaml` must be a valid null-terminated C string.
+/// `config_json` must be a valid null-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn blazecore_start(
-    config_yaml: *const c_char,
+    config_json: *const c_char,
     protect_callback: ProtectSocketCallback,
 ) -> c_long {
     let Some(protect_callback) = protect_callback else {
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn blazecore_start(
     };
     unsafe {
         start_apple(
-            config_yaml,
+            config_json,
             AppleSocketProtector(protect_callback),
             TunnelSource::ConfiguredFd,
             None,
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn blazecore_start(
 }
 
 unsafe fn start_apple(
-    config_yaml: *const c_char,
+    config_json: *const c_char,
     protector: AppleSocketProtector,
     source: TunnelSource,
     packet_flow: Option<crate::tun::PacketFlowInput>,
@@ -137,7 +137,7 @@ unsafe fn start_apple(
         return -1;
     };
     // SAFETY: Both Apple start entry points require a valid NUL-terminated string.
-    let config_str = match unsafe { copy_config_yaml(config_yaml) } {
+    let config_str = match unsafe { copy_config_json(config_json) } {
         Ok(config) => config,
         Err(error) => {
             error!("blazecore_start: {error}");
@@ -161,11 +161,11 @@ unsafe fn start_apple(
 
 /// # Safety
 /// A non-null pointer must point to a valid NUL-terminated C string.
-unsafe fn copy_config_yaml(config: *const c_char) -> io::Result<String> {
+unsafe fn copy_config_json(config: *const c_char) -> io::Result<String> {
     if config.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "config_yaml is null",
+            "config_json is null",
         ));
     }
 
@@ -184,7 +184,7 @@ unsafe fn copy_config_yaml(config: *const c_char) -> io::Result<String> {
         .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid UTF-8 in config_yaml: {error}"),
+                format!("invalid UTF-8 in config_json: {error}"),
             )
         })
 }
@@ -258,15 +258,15 @@ mod tests {
     #[test]
     fn configuration_scan_checks_the_terminator_at_the_byte_limit() {
         let limit = MAX_CONFIG_FILE_BYTES as usize;
-        let mut yaml = vec![b'x'; limit + 2];
-        yaml[limit] = 0;
-        yaml[limit + 1] = 0;
+        let mut json = vec![b'x'; limit + 2];
+        json[limit] = 0;
+        json[limit + 1] = 0;
         // SAFETY: The byte buffer contains a NUL and lives through both calls.
-        let config = unsafe { copy_config_yaml(yaml.as_ptr().cast()) }.unwrap();
+        let config = unsafe { copy_config_json(json.as_ptr().cast()) }.unwrap();
         assert_eq!(config.len(), limit);
         drop(config);
-        yaml[limit] = b'x';
-        let error = unsafe { copy_config_yaml(yaml.as_ptr().cast()) }.unwrap_err();
+        json[limit] = b'x';
+        let error = unsafe { copy_config_json(json.as_ptr().cast()) }.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("exceeds 8 MiB"));
     }

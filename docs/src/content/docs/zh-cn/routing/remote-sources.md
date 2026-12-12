@@ -7,45 +7,92 @@ description: "下载、缓存、刷新和验证远程规则数据。"
 
 使用 `url` 加载远程源。持久缓存是可选的。相同的源对象在 `rule_source_group.rules`、`conditions`/`masks`（包括 `all`/`any`/`not`）下工作，或者与策略组规则中的 `action`、服务器的 `rules` 或支持的 `override_rules` 并排。平铺的规则源不能同时指定 `conditions`、`masks` 或 `mask`。
 
-```yaml
-- global_settings:
-    rule_cache_dir: ./cache
-
-- rule_source_group: regional
-  rules:
-    - url: https://example.net/geoip-cn.srs
-      update_interval: 7d
-      download:
-        client_chain: direct
-        bootstrap_url: system
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  rules:
-    - masks: {rule_source_group: regional}
-      action: block
-    - url: https://example.net/blocked.json
-      download:
-        client_chain:
-          address: "proxy.example.net:1080"
-          protocol: {type: socks}
-        bootstrap_url: system
-      action: block
-    - masks: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "rule_source_group": "regional"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "url": "https://example.net/blocked.json",
+            "download": {
+              "client_chain": {
+                "address": "proxy.example.net:1080",
+                "protocol": {
+                  "type": "socks"
+                }
+              },
+              "bootstrap_url": "system"
+            }
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "rule_sets": {
+    "regional": {
+      "type": "sources",
+      "rules": [
+        {
+          "url": "https://example.net/geoip-cn.srs",
+          "update_interval": "7d",
+          "download": {
+            "client_chain": "direct",
+            "bootstrap_url": "system"
+          }
+        }
+      ]
+    }
+  },
+  "settings": {
+    "rule_cache_dir": "./cache"
+  }
+}
 ```
 
 将 `proxy.example.net:1080` 替换为您的代理地址。 `download.client_chain` 接受[链、池、内联客户端和完整路径组语法](/zh-cn/routing/rules/#client-chains)。它独立于外部策略的 `client_chain`，后者路由匹配的流量。 `download.client_chain` 和 `download.bootstrap_url` 都是必需的。引导程序可以是 `system`、基于 IP 的 DNS URL 或命名的 DNS 组。目标和代理主机名使用此解析器；失败的刷新路由永远不会回退到直接。自动刷新使用活动生成的 DNS、代理客户端和选择器选项。
 
 命名组保留其轮询、选择器或 URL 测试策略，并在每次连接尝试中固定一条完整路径。主机名解析出多个地址时，每个地址的连接尝试可能使用不同路径。下述缺失内容引导所适用的更严格限制仍然有效。
 
-所有运行时远程源都使用内存中保留的已编译规则，包括启用磁盘缓存时。重新加载重用 URL 和解码选项不变的源；运行时编译永远不会回退到缓存文件。省略 `global_settings.rule_cache_dir` 以禁用持久性。 blazecore 在启动监听器之前下载所需的源。定期刷新仍然适用；下载失败或拒绝候选者会使活动规则保持不变。不会创建缓存、锁定、暂存或临时文件。下载缓冲区在验证和可选的缓存保存后被释放；字节相同的刷新不会重新编译规则。冷启动需要网络访问；当没有持久缓存时，远程中断会阻止启动。 `check` 和 `--dry-run` 保持离线状态，无法验证仅内存远程源。本地文件源仍然需要 `path`。
+所有运行时远程源都使用内存中保留的已编译规则，包括启用磁盘缓存时。重新加载重用 URL 和解码选项不变的源；运行时编译永远不会回退到缓存文件。省略 `settings.rule_cache_dir` 以禁用持久性。 blazecore 在启动监听器之前下载所需的源。定期刷新仍然适用；下载失败或拒绝候选者会使活动规则保持不变。不会创建缓存、锁定、暂存或临时文件。下载缓冲区在验证和可选的缓存保存后被释放；字节相同的刷新不会重新编译规则。冷启动需要网络访问；当没有持久缓存时，远程中断会阻止启动。 `check` 和 `--dry-run` 保持离线状态，无法验证仅内存远程源。本地文件源仍然需要 `path`。
 
-`global_settings.rule_cache_dir` 可以在一个托管目录中跨所有配置文件实现尽最大努力的持久性。即使保存失败，有效的下载仍然可用。记录缓存保存失败；下一次成功的下载会重试保存，包括字节相同的下载。在保存成功之前，重新启动可能会恢复较旧的缓存规则或需要网络访问。在源不可用时必须重新启动的路由器上使用持久缓存。它的值与声明文件相关，并且在进程生命周期内是固定的：添加、更改或删除它需要重新启动，即使没有远程源也是如此。远程 `path` 是可选的：省略时，blazecore 从 URL 和解码选项生成稳定的文件名。显式远程路径需要 `rule_cache_dir` 并且必须是该目录的直接子目录。配置、本地规则源（包括别名）、PEM、套接字和其他状态必须位于其外部。 ACME 状态目录不能包含缓存目录或被缓存目录包含。在 Linux 上，`/run/blazecore` 保留用于托管 TUN 所有权和恢复文件；请改用单独的缓存目录，例如 `/run/blazecore/rule-cache`。
+`settings.rule_cache_dir` 可以在一个托管目录中跨所有配置文件实现尽最大努力的持久性。即使保存失败，有效的下载仍然可用。记录缓存保存失败；下一次成功的下载会重试保存，包括字节相同的下载。在保存成功之前，重新启动可能会恢复较旧的缓存规则或需要网络访问。在源不可用时必须重新启动的路由器上使用持久缓存。它的值与声明文件相关，并且在进程生命周期内是固定的：添加、更改或删除它需要重新启动，即使没有远程源也是如此。远程 `path` 是可选的：省略时，blazecore 从 URL 和解码选项生成稳定的文件名。显式远程路径需要 `rule_cache_dir` 并且必须是该目录的直接子目录。配置、本地规则源（包括别名）、PEM、套接字和其他状态必须位于其外部。 ACME 状态目录不能包含缓存目录或被缓存目录包含。在 Linux 上，`/run/blazecore` 保留用于托管 TUN 所有权和恢复文件；请改用单独的缓存目录，例如 `/run/blazecore/rule-cache`。
 
 该目录不必由运行 BlazeCore 的用户拥有：读取、写入和搜索权限可以来自所有者权限、组权限或 ACL，但缓存目录不得允许其他所有用户写入。必须信任目录所有者以及能够写入该目录或其父目录的用户，因为他们可以删除或替换目录项，包括回滚到先前保存的规则。每个运行 BlazeCore 的用户账户应使用独立的缓存目录。缓存文件和锁定、暂存文件仍必须属于运行 BlazeCore 的用户。缓存文件必须是普通文件、只有一个硬链接、不可由组或其他用户写入，并且没有 setuid、setgid 或粘性模式位。获取租约和缓存 I/O 时，任何路径组件中的符号链接和 `..` 遍历都会被拒绝。 `owner.lock`、`.blazecore-update.lock` 和 `.blazecore-update.tmp` 边车已保留。守护进程拥有独占目录租约；另一个守护进程不能同时使用同一目录。替换目录或`owner.lock`使租约失效；随后的运行时缓存读取和写入将被拒绝，直到重新启动为止，而无需获取替换租约。保留的规则、下载和配置重新加载可以在内存中继续。共享缓存的相同声明会被去重；相互矛盾的声明将被拒绝。仅限本地的文件源未更改。
 
-`format` 仍然是可选的：显式覆盖、识别的 SRS/MRS 签名、URL 路径名扩展（忽略查询），然后是缓存路径扩展。支持所有本地解码器； DAT 仍然需要显式格式/代码，而 Mihomo YAML/文本需要行为。无效解码永远不会重试不同的格式。
+`format` 仍然是可选的：显式覆盖、识别的 SRS/MRS 签名、URL 路径名扩展（忽略查询），然后是缓存路径扩展。支持所有本地解码器； DAT 仍然需要显式格式/代码，而 Mihomo JSON/文本需要行为。无效解码永远不会重试不同的格式。
 
 `update_interval` 默认为 `24h`；使用正整数与 `s`、`m`、`h` 或 `d`（从 `1s` 到 `365d`）。守护进程启动将有效的缓存源恢复到内存中。在准备候选监听器之前，将通过其配置的下载路由获取丢失、不可读、无效或空的缓存源。不安全的文件永远不会被读取或替换；新下载的内容可能仍会在内存中运行。配置 `rule_cache_dir` 时，初始目录创建和独占租约获取必须成功。重新加载更喜欢保留规则，因此删除或编辑缓存不会强制重新获取。更改保留源的 URL 或解码选项会获取新源，而不是重用其旧缓存。 `check` 和 `--dry-run` 严格保持离线状态：不进行提取、目录创建、租赁或安装。它们因缓存丢失或无效而失败；运行守护进程来填充丢失的文件。
 

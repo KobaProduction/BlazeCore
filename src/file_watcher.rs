@@ -324,8 +324,8 @@ pub(crate) async fn debounce(changes: &mut mpsc::Receiver<()>, delay: Duration) 
     loop {
         tokio::select! {
             biased;
-            event = changes.recv() => {
-                if event.is_none() {
+            _event = changes.recv() => {
+                if _event.is_none() {
                     return;
                 }
             },
@@ -343,7 +343,7 @@ mod tests {
     async fn new_config_watches_ignore_delayed_creation_events() {
         for _ in 0..64 {
             let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("config.yaml");
+            let path = directory.path().join("config.json");
             std::fs::write(&path, "config").unwrap();
             let filter = EventFilter::default();
             let (tx, mut changes) = mpsc::channel(1);
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn stream_failure_is_fatal_for_every_registration_kind() {
         let directory = PathBuf::from("directory");
-        let file = directory.join("config.yaml");
+        let file = directory.join("config.json");
         let failures: [fn() -> notify::Error; 2] = [
             || notify::Error::generic("unable to start FSEvent stream"),
             || notify::Error::io(io::ErrorKind::WouldBlock.into()),
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn path_local_watch_failures_retain_recovery_fallbacks() {
         let directory = PathBuf::from("directory");
-        let file = directory.join("config.yaml");
+        let file = directory.join("config.json");
         register_paths(
             |path| {
                 let kind = if path == file {
@@ -590,9 +590,9 @@ mod tests {
         let target = root.join("target");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, root.join("alias")).unwrap();
-        let existing = root.join("alias/existing.yaml");
+        let existing = root.join("alias/existing.json");
         std::fs::write(&existing, "existing").unwrap();
-        let missing = target.join("missing.yaml");
+        let missing = target.join("missing.json");
         let (tx, mut events) = mpsc::channel(1);
         let _watcher = watch(
             &[
@@ -613,8 +613,8 @@ mod tests {
     #[test]
     fn system_symlinks_do_not_add_root_directory_watches() {
         let mut files = HashSet::new();
-        resolve_watch_path(Path::new("/var/db/config.yaml"), &mut files, &mut 0).unwrap();
-        assert!(files.contains(Path::new("/private/var/db/config.yaml")));
+        resolve_watch_path(Path::new("/var/db/config.json"), &mut files, &mut 0).unwrap();
+        assert!(files.contains(Path::new("/private/var/db/config.json")));
         assert!(!files.contains(Path::new("/var")));
         assert!(!files.contains(Path::new("/private/var")));
     }
@@ -626,14 +626,14 @@ mod tests {
         let root = directory.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("targets")).unwrap();
         std::os::unix::fs::symlink("targets", root.join("alias")).unwrap();
-        std::os::unix::fs::symlink("alias/missing/config.yaml", root.join("config.yaml")).unwrap();
+        std::os::unix::fs::symlink("alias/missing/config.json", root.join("config.json")).unwrap();
         let mut files = HashSet::new();
-        resolve_watch_path(&root.join("config.yaml"), &mut files, &mut 0).unwrap();
+        resolve_watch_path(&root.join("config.json"), &mut files, &mut 0).unwrap();
         for path in [
-            "config.yaml",
+            "config.json",
             "alias",
             "targets/missing",
-            "targets/missing/config.yaml",
+            "targets/missing/config.json",
         ] {
             assert!(files.contains(&root.join(path)), "missing {path}");
         }
@@ -643,8 +643,8 @@ mod tests {
     #[test]
     fn watch_paths_reject_symlink_cycles() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
-        std::os::unix::fs::symlink("config.yaml", &path).unwrap();
+        let path = directory.path().join("config.json");
+        std::os::unix::fs::symlink("config.json", &path).unwrap();
         assert_eq!(
             resolve_watch_path(&path, &mut HashSet::new(), &mut 0)
                 .unwrap_err()

@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "socks-egress-1": {
+      "server": "127.0.0.1:2000",
+      "protocol": {
+        "type": "tls",
+        "verify": false,
+        "protocol": {
+          "type": "vmess",
+          "cipher": "any",
+          "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4"
+        }
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

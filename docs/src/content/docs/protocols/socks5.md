@@ -3,29 +3,35 @@ title: "SOCKS5"
 description: blazecore socks5 configuration.
 ---
 
-**Complete example:** [socks_basic.yaml](/examples/socks_basic/). Adapt addresses and secrets before deployment.
+**Complete example:** [socks_basic.json](/examples/socks_basic/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: socks                  # Aliases: socks5
-  username: string?
-  password: string?
-  udp_enabled: true            # Default: true (enables UDP ASSOCIATE)
+```json
+{
+  "protocol": {
+    "type": "socks",
+    "username": "string?",
+    "password": "string?",
+    "udp_enabled": true
+  }
+}
 ```
 
 
 ## Client
 
-```yaml
-protocol:
-  type: socks
-  username: string?
-  password: string?
-  udp_mode: disabled # disabled, associate, or uot_v2
+```json
+{
+  "protocol": {
+    "type": "socks",
+    "username": "string?",
+    "password": "string?",
+    "udp_mode": "disabled"
+  }
+}
 ```
 
 Use `udp_mode: associate` for standard SOCKS5 UDP ASSOCIATE. The selected

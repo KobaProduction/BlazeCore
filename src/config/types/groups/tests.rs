@@ -75,8 +75,8 @@ fn test_client_config_group() {
         ]),
     })];
 
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    let deserialized: Vec<Config> = serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
+    let deserialized: Vec<Config> = serde_json::from_str(&json_str).expect("Failed to deserialize");
 
     assert_eq!(deserialized.len(), 1);
     let Config::ClientConfigGroup(group) = &deserialized[0] else {
@@ -91,13 +91,22 @@ fn test_client_config_group() {
 
 #[test]
 fn test_client_config_group_with_group_refs() {
-    let yaml = r#"
-client_group: all-proxies
-client_chains:
-  - chain: [us-proxies]
-  - chain: [eu-proxies]
-"#;
-    let group: ClientConfigGroup = serde_yaml::from_str(yaml).unwrap();
+    let json = r#"{
+  "client_group": "all-proxies",
+  "client_chains": [
+    {
+      "chain": [
+        "us-proxies"
+      ]
+    },
+    {
+      "chain": [
+        "eu-proxies"
+      ]
+    }
+  ]
+}"#;
+    let group: ClientConfigGroup = serde_json::from_str(json).unwrap();
     assert_eq!(group.client_group, "all-proxies");
     let proxies: Vec<_> = group.client_chains.into_vec();
     assert_eq!(proxies.len(), 2);
@@ -111,16 +120,27 @@ client_chains:
 
 #[test]
 fn test_client_config_group_mixed() {
-    let yaml = r#"
-client_group: mixed-group
-client_chains:
-  - chain: [other-group]
-  - chain:
-      - address: "127.0.0.1:1080"
-        protocol:
-          type: direct
-"#;
-    let group: ClientConfigGroup = serde_yaml::from_str(yaml).unwrap();
+    let json = r#"{
+  "client_group": "mixed-group",
+  "client_chains": [
+    {
+      "chain": [
+        "other-group"
+      ]
+    },
+    {
+      "chain": [
+        {
+          "address": "127.0.0.1:1080",
+          "protocol": {
+            "type": "direct"
+          }
+        }
+      ]
+    }
+  ]
+}"#;
+    let group: ClientConfigGroup = serde_json::from_str(json).unwrap();
     let proxies: Vec<_> = group.client_chains.into_vec();
     assert_eq!(proxies.len(), 2);
     assert!(matches!(
@@ -135,51 +155,148 @@ client_chains:
 
 #[test]
 fn policy_and_source_groups_are_explicit_and_roundtrip() {
-    for yaml in [
-        "rule_group: policies\nrules: [{masks: example.com}]",
-        "rule_group: policies\nrule: {mask: example.com, action: block}",
-        "rule_group: policies\nrules: [{conditions: {masks: example.com}, action: block}]",
+    for json in [
+        r#"{
+  "rule_group": "policies",
+  "rules": [
+    {
+      "masks": "example.com"
+    }
+  ]
+}"#,
+        r#"{
+  "rule_group": "policies",
+  "rule": {
+    "mask": "example.com",
+    "action": "block"
+  }
+}"#,
+        r#"{
+  "rule_group": "policies",
+  "rules": [
+    {
+      "conditions": {
+        "masks": "example.com"
+      },
+      "action": "block"
+    }
+  ]
+}"#,
     ] {
-        let group: RuleConfigGroup = serde_yaml::from_str(yaml).unwrap();
+        let group: RuleConfigGroup = serde_json::from_str(json).unwrap();
         assert!(group.rules.iter().next().is_some());
-        let encoded = serde_yaml::to_string(&group).unwrap();
-        let group: RuleConfigGroup = serde_yaml::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&group).unwrap();
+        let group: RuleConfigGroup = serde_json::from_str(&encoded).unwrap();
         assert!(group.rules.iter().next().is_some());
     }
-    for yaml in [
-        "rule_source_group: files\nrules: [a.srs, {path: b, format: srs}]",
-        "rule_source_group: files\nrule: a.srs",
-        "rule_source_group: files\nrule: [{domain: [example.com]}, {path: b, format: srs}]",
-        "rule_source_group: files\nrules: {all: [{domain_suffix: [example.com]}, {destination_port: [443]}]}",
-        "rule_source_group: files\nrules: [a.srs, {masks: example.com}]",
-        "rule_source_group: files\nrules: [{rule_source_group: other}]",
+    for json in [
+        r#"{
+  "rule_source_group": "files",
+  "rules": [
+    "a.srs",
+    {
+      "path": "b",
+      "format": "srs"
+    }
+  ]
+}"#,
+        r#"{
+  "rule_source_group": "files",
+  "rule": "a.srs"
+}"#,
+        r#"{
+  "rule_source_group": "files",
+  "rule": [
+    {
+      "domain": [
+        "example.com"
+      ]
+    },
+    {
+      "path": "b",
+      "format": "srs"
+    }
+  ]
+}"#,
+        r#"{
+  "rule_source_group": "files",
+  "rules": {
+    "all": [
+      {
+        "domain_suffix": [
+          "example.com"
+        ]
+      },
+      {
+        "destination_port": [
+          443
+        ]
+      }
+    ]
+  }
+}"#,
+        r#"{
+  "rule_source_group": "files",
+  "rules": [
+    "a.srs",
+    {
+      "masks": "example.com"
+    }
+  ]
+}"#,
+        r#"{
+  "rule_source_group": "files",
+  "rules": [
+    {
+      "rule_source_group": "other"
+    }
+  ]
+}"#,
     ] {
-        let group: RuleSourceGroup = serde_yaml::from_str(yaml).unwrap();
+        let group: RuleSourceGroup = serde_json::from_str(json).unwrap();
         assert!(!group.rules.is_empty());
-        let encoded = serde_yaml::to_string(&group).unwrap();
-        let group: RuleSourceGroup = serde_yaml::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&group).unwrap();
+        let group: RuleSourceGroup = serde_json::from_str(&encoded).unwrap();
         assert!(!group.rules.is_empty());
     }
     for (rules, error) in [
         ("[]", "cannot be empty"),
         (
-            "[a.srs, {conditions: example.com}]",
+            r#"["a.srs", {"conditions": "example.com"}]"#,
             "unknown rule predicate",
         ),
         (
-            "[{domain: [example.com], action: block}]",
+            r#"[{"domain": ["example.com"], "action": "block"}]"#,
             "exactly one predicate",
         ),
-        ("[{path: a.srs, action: block}]", "unknown field `action`"),
-        ("[{path: a.srs, fromat: srs}]", "unknown field `fromat`"),
-        ("[{rule_group: other}]", "use {rule_source_group: name}"),
+        (
+            r#"[{"path": "a.srs", "action": "block"}]"#,
+            "unknown field `action`",
+        ),
+        (
+            r#"[{"path": "a.srs", "fromat": "srs"}]"#,
+            "unknown field `fromat`",
+        ),
+        (
+            r#"[{"rule_group": "other"}]"#,
+            "use {rule_source_group: name}",
+        ),
     ] {
-        let result = serde_yaml::from_str::<RuleSourceGroup>(&format!(
-            "rule_source_group: x\nrules: {rules}"
+        let result = serde_json::from_str::<RuleSourceGroup>(&format!(
+            r#"{{
+  "rule_source_group": "x",
+  "rules": {rules}
+}}"#
         ));
         assert!(result.unwrap_err().to_string().contains(error), "{rules}");
     }
-    let error = serde_yaml::from_str::<Config>("rule_set: old\npath: a.srs").unwrap_err();
+    let error = serde_json::from_str::<Config>(
+        r#"{
+  "rule_set": "old",
+  "path": "a.srs"
+}"#,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("replaced by rule_source_group"));
 }
 
@@ -187,8 +304,15 @@ fn policy_and_source_groups_are_explicit_and_roundtrip() {
 fn source_group_mask_leaf_round_trips_without_becoming_a_file() {
     use crate::rules::{Compiler, Outcome};
 
-    let group: RuleSourceGroup =
-        serde_yaml::from_str("rule_source_group: addresses\nrules: {masks: example.com}").unwrap();
+    let group: RuleSourceGroup = serde_json::from_str(
+        r#"{
+  "rule_source_group": "addresses",
+  "rules": {
+    "masks": "example.com"
+  }
+}"#,
+    )
+    .unwrap();
     let encoded = serde_json::to_value(&group).unwrap();
     assert_eq!(
         encoded["rules"][0],
@@ -209,35 +333,47 @@ fn source_group_mask_leaf_round_trips_without_becoming_a_file() {
 }
 
 #[test]
-fn policy_group_errors_preserve_element_details_and_migration_guidance() {
+fn policy_group_errors_identify_the_invalid_rule() {
+    use serde_json::json;
+
     for (rules, expected) in [
         (
-            "[{masks: example.com, acton: block}]",
-            "unknown field `acton`",
+            json!([{"match": "example.com", "acton": {"type": "reject"}}]),
+            "invalid_config_field at /rule_sets/policies/rules/0",
         ),
         (
-            "{masks: example.com, acton: block}",
-            "unknown field `acton`",
+            json!([true]),
+            "invalid_config_field at /rule_sets/policies/rules/0",
         ),
-        ("[true]", "a policy rule requires a mapping"),
-        ("[]", "cannot be empty"),
+        (json!([]), "invalid_routing_policy at /rule_sets/policies"),
         (
-            "[a.srs]",
-            "action-free file sources moved to rule_source_group",
-        ),
-        (
-            "a.srs",
-            "action-free file sources moved to rule_source_group",
+            json!(["a.srs"]),
+            "unknown_routing_policy at /rule_sets/policies/rules/0",
         ),
     ] {
-        let error =
-            serde_yaml::from_str::<Config>(&format!("rule_group: policies\nrules: {rules}"))
-                .unwrap_err()
-                .to_string();
+        let document = json!({
+            "version": 1,
+            "rule_sets": {"policies": {"type": "rules", "rules": rules}}
+        });
+        let error = crate::config::load_config_str(&document.to_string())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(expected), "{rules}: {error}");
     }
-    let group: RuleConfigGroup =
-        serde_yaml::from_str("rule_group: policies\nrules: [{path: a.srs}]").unwrap();
+
+    let document = json!({
+        "version": 1,
+        "rule_sets": {
+            "policies": {
+                "type": "rules",
+                "rules": [{"match": {"path": "a.srs"}, "action": {"type": "route", "target": "direct"}}]
+            }
+        }
+    });
+    let groups = crate::config::load_config_str(&document.to_string()).unwrap();
+    let [Config::RuleConfigGroup(group)] = groups.as_slice() else {
+        panic!("expected the named policy rule set");
+    };
     assert!(matches!(
         group.rules.iter().next().unwrap().action,
         RuleActionConfig::Allow { .. }
@@ -279,24 +415,24 @@ fn chain_aliases_share_route_group_and_dns_sequence_semantics() {
             let rule_value = json!({"masks":"0.0.0.0/0", field:value});
             let group_value = json!({"client_group":"out", field:value});
             let dns_value = json!({"url":"tcp://192.0.2.1", field:value});
-            for yaml in [false, true] {
+            for json in [false, true] {
                 let parse_rule = || {
-                    if yaml {
-                        serde_yaml::from_str::<RuleConfig>(
-                            &serde_yaml::to_string(&rule_value).unwrap(),
+                    if json {
+                        serde_json::from_str::<RuleConfig>(
+                            &serde_json::to_string(&rule_value).unwrap(),
                         )
                         .unwrap()
                     } else {
                         serde_json::from_value(rule_value.clone()).unwrap()
                     }
                 };
-                let group: ClientConfigGroup = if yaml {
-                    serde_yaml::from_str(&serde_yaml::to_string(&group_value).unwrap()).unwrap()
+                let group: ClientConfigGroup = if json {
+                    serde_json::from_str(&serde_json::to_string(&group_value).unwrap()).unwrap()
                 } else {
                     serde_json::from_value(group_value.clone()).unwrap()
                 };
-                let dns: DnsServerSpec = if yaml {
-                    serde_yaml::from_str(&serde_yaml::to_string(&dns_value).unwrap()).unwrap()
+                let dns: DnsServerSpec = if json {
+                    serde_json::from_str(&serde_json::to_string(&dns_value).unwrap()).unwrap()
                 } else {
                     serde_json::from_value(dns_value.clone()).unwrap()
                 };
@@ -333,7 +469,7 @@ fn chain_aliases_share_route_group_and_dns_sequence_semantics() {
                     expected
                 );
                 let decoded: DnsServerSpec =
-                    serde_yaml::from_str(&serde_yaml::to_string(&dns).unwrap()).unwrap();
+                    serde_json::from_str(&serde_json::to_string(&dns).unwrap()).unwrap();
                 assert_eq!(hops(decoded.client_chains().iter().cloned()), expected);
             }
         }
@@ -355,10 +491,10 @@ fn group_chain_fields_reject_duplicates_conflicts_and_empty_values() {
             "client_proxy",
             "client_proxies",
         ] {
-            let yaml = format!("client_group: out\n{first}: a\n{second}: b");
+            let json = format!(r#"{{"client_group":"out","{first}":"a","{second}":"b"}}"#);
             assert!(
-                serde_yaml::from_str::<ClientConfigGroup>(&yaml).is_err(),
-                "{yaml}"
+                serde_json::from_str::<ClientConfigGroup>(&json).is_err(),
+                "{json}"
             );
         }
         for value in [json!(null), json!([]), json!({})] {
@@ -413,8 +549,8 @@ fn test_rule_config_group() {
         ]),
     })];
 
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    let deserialized: Vec<Config> = serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
+    let deserialized: Vec<Config> = serde_json::from_str(&json_str).expect("Failed to deserialize");
 
     assert_eq!(deserialized.len(), 1);
     let Config::RuleConfigGroup(group) = &deserialized[0] else {
@@ -427,12 +563,14 @@ fn test_rule_config_group() {
 #[test]
 fn test_config_error_messages() {
     // Test invalid config with no recognized fields
-    let invalid_yaml = r#"
-        - foo: bar
-          baz: qux
-        "#;
+    let invalid_json = r#"[
+  {
+    "foo": "bar",
+    "baz": "qux"
+  }
+]"#;
 
-    let result: Result<Vec<Config>, _> = serde_yaml::from_str(invalid_yaml);
+    let result: Result<Vec<Config>, _> = serde_json::from_str(invalid_json);
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();
     println!("Error for invalid config: {error_msg}");
@@ -450,12 +588,12 @@ fn test_named_pem() {
         source: PemSource::Path("/etc/certs/server.pem".to_string()),
     };
 
-    let yaml = serde_yaml::to_string(&pem_with_path).unwrap();
-    println!("NamedPem with path YAML:\n{yaml}");
-    assert!(yaml.contains("pem: my-server-pem"));
-    assert!(yaml.contains("path: /etc/certs/server.pem"));
+    let json = serde_json::to_string(&pem_with_path).unwrap();
+    println!("NamedPem with path JSON:\n{json}");
+    assert!(json.contains(r#""pem":"my-server-pem""#));
+    assert!(json.contains(r#""path":"/etc/certs/server.pem""#));
 
-    let deserialized: NamedPem = serde_yaml::from_str(&yaml).unwrap();
+    let deserialized: NamedPem = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.pem, "my-server-pem");
     match deserialized.source {
         PemSource::Path(p) => assert_eq!(p, "/etc/certs/server.pem"),
@@ -470,14 +608,14 @@ fn test_named_pem() {
             ),
         };
 
-    let yaml = serde_yaml::to_string(&pem_with_data).unwrap();
-    println!("NamedPem with data YAML:\n{yaml}");
-    assert!(yaml.contains("pem: inline-pem"));
-    assert!(yaml.contains("data: "));
-    assert!(yaml.contains("-----BEGIN CERTIFICATE-----"));
-    assert!(yaml.contains("-----BEGIN PRIVATE KEY-----"));
+    let json = serde_json::to_string(&pem_with_data).unwrap();
+    println!("NamedPem with data JSON:\n{json}");
+    assert!(json.contains(r#""pem":"inline-pem""#));
+    assert!(json.contains(r#""data":"#));
+    assert!(json.contains("-----BEGIN CERTIFICATE-----"));
+    assert!(json.contains("-----BEGIN PRIVATE KEY-----"));
 
-    let deserialized: NamedPem = serde_yaml::from_str(&yaml).unwrap();
+    let deserialized: NamedPem = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.pem, "inline-pem");
     match deserialized.source {
         PemSource::Data(d) => {
@@ -489,12 +627,10 @@ fn test_named_pem() {
 }
 
 #[test]
-fn test_named_pem_invalid_yaml() {
+fn test_named_pem_invalid_json() {
     // Missing pem field
-    let yaml = r#"
-        path: /etc/certs/server.pem
-        "#;
-    let result: Result<NamedPem, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"path":"/etc/certs/server.pem"}"#;
+    let result: Result<NamedPem, _> = serde_json::from_str(json);
     assert!(result.is_err());
     assert!(
         result
@@ -504,10 +640,8 @@ fn test_named_pem_invalid_yaml() {
     );
 
     // Missing source (no path or data)
-    let yaml = r#"
-        pem: my-pem
-        "#;
-    let result: Result<NamedPem, _> = serde_yaml::from_str(yaml);
+    let json = r#"{"pem":"my-pem"}"#;
+    let result: Result<NamedPem, _> = serde_json::from_str(json);
     assert!(result.is_err());
     assert!(
         result
@@ -517,12 +651,12 @@ fn test_named_pem_invalid_yaml() {
     );
 
     // Both path and data
-    let yaml = r#"
-        pem: my-pem
-        path: /etc/certs/server.pem
-        data: "-----BEGIN CERTIFICATE-----"
-        "#;
-    let result: Result<NamedPem, _> = serde_yaml::from_str(yaml);
+    let json = r#"{
+  "pem": "my-pem",
+  "path": "/etc/certs/server.pem",
+  "data": "-----BEGIN CERTIFICATE-----"
+}"#;
+    let result: Result<NamedPem, _> = serde_json::from_str(json);
     assert!(result.is_err());
     assert!(
         result
@@ -540,10 +674,10 @@ fn test_config_with_named_pems() {
         source: PemSource::Path("/etc/certs/web.pem".to_string()),
     });
 
-    let yaml = serde_yaml::to_string(&pem_config).unwrap();
-    println!("Config::NamedPem YAML:\n{yaml}");
+    let json = serde_json::to_string(&pem_config).unwrap();
+    println!("Config::NamedPem JSON:\n{json}");
 
-    let deserialized: Config = serde_yaml::from_str(&yaml).unwrap();
+    let deserialized: Config = serde_json::from_str(&json).unwrap();
     match deserialized {
         Config::NamedPem(pem) => {
             assert_eq!(pem.pem, "web-server-pem");
@@ -561,10 +695,10 @@ fn test_config_with_named_pems() {
             source: PemSource::Data("-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----".to_string()),
         });
 
-    let yaml = serde_yaml::to_string(&pem_config_data).unwrap();
-    println!("Config::NamedPem with data YAML:\n{yaml}");
+    let json = serde_json::to_string(&pem_config_data).unwrap();
+    println!("Config::NamedPem with data JSON:\n{json}");
 
-    let deserialized: Config = serde_yaml::from_str(&yaml).unwrap();
+    let deserialized: Config = serde_json::from_str(&json).unwrap();
     match deserialized {
         Config::NamedPem(pem) => {
             assert_eq!(pem.pem, "web-server-pem-data");
@@ -582,15 +716,19 @@ fn test_config_with_named_pems() {
 
 #[test]
 fn test_server_config_with_addresses_alias() {
-    let yaml = r#"
-- addresses:
-    - "127.0.0.1:22223"
-    - "172.17.0.1:22223-22225"
-  protocol:
-    type: http
-"#;
+    let json = r#"[
+  {
+    "addresses": [
+      "127.0.0.1:22223",
+      "172.17.0.1:22223-22225"
+    ],
+    "protocol": {
+      "type": "http"
+    }
+  }
+]"#;
 
-    let configs: Vec<Config> = serde_yaml::from_str(yaml).unwrap();
+    let configs: Vec<Config> = serde_json::from_str(json).unwrap();
     let Config::Server(server) = &configs[0] else {
         panic!("expected server config");
     };
@@ -599,16 +737,24 @@ fn test_server_config_with_addresses_alias() {
         "127.0.0.1:22223, 172.17.0.1:22223-22225"
     );
 
-    let serialized = serde_yaml::to_value(&configs[0]).unwrap();
-    let mapping = serialized.as_mapping().unwrap();
-    assert!(mapping.contains_key(serde_yaml::Value::String("address".to_string())));
-    assert!(!mapping.contains_key(serde_yaml::Value::String("addresses".to_string())));
+    let serialized = serde_json::to_value(&configs[0]).unwrap();
+    let mapping = serialized.as_object().unwrap();
+    assert!(mapping.contains_key("address"));
+    assert!(!mapping.contains_key("addresses"));
 }
 
 #[test]
 fn managed_tun_with_no_device_name_accepts_addresses() {
-    let config: Config = serde_yaml::from_str(
-        "auto_route: true\naddresses: [192.0.2.201/30]\nbootstrap_dns: ['203.0.113.53:53']",
+    let config: Config = serde_json::from_str(
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.201/30"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ]
+}"#,
     )
     .unwrap();
     let Config::TunServer(tun) = config else {
@@ -621,15 +767,21 @@ fn managed_tun_with_no_device_name_accepts_addresses() {
 
 #[test]
 fn test_rejects_unknown_field_in_client_config_group() {
-    let yaml = r#"
-- client_group: my-proxies
-  client_chains:
-    - address: "127.0.0.1:9090"
-      protocol:
-        type: socks
-  extra_field: "should fail"
-"#;
-    let result: Result<Vec<Config>, _> = serde_yaml::from_str(yaml);
+    let json = r#"[
+  {
+    "client_group": "my-proxies",
+    "client_chains": [
+      {
+        "address": "127.0.0.1:9090",
+        "protocol": {
+          "type": "socks"
+        }
+      }
+    ],
+    "extra_field": "should fail"
+  }
+]"#;
+    let result: Result<Vec<Config>, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -640,14 +792,19 @@ fn test_rejects_unknown_field_in_client_config_group() {
 
 #[test]
 fn test_rejects_unknown_field_in_rule_config_group() {
-    let yaml = r#"
-- rule_group: my-rules
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-  bogus_field: 42
-"#;
-    let result: Result<Vec<Config>, _> = serde_yaml::from_str(yaml);
+    let json = r#"[
+  {
+    "rule_group": "my-rules",
+    "rules": [
+      {
+        "mask": "0.0.0.0/0",
+        "action": "allow"
+      }
+    ],
+    "bogus_field": 42
+  }
+]"#;
+    let result: Result<Vec<Config>, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -663,13 +820,13 @@ fn test_example_files_load_and_validate() {
     // Get the examples directory relative to the project root
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
 
-    // Read all YAML files in the examples directory
+    // Read all JSON files in the examples directory
     let mut example_files: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
         .expect("Failed to read examples directory")
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let path = entry.path();
-            if path.extension()?.to_str()? == "yaml" {
+            if path.extension()?.to_str()? == "json" {
                 Some(path)
             } else {
                 None
@@ -680,7 +837,7 @@ fn test_example_files_load_and_validate() {
     // Sort files for consistent test output
     example_files.sort();
 
-    assert!(!example_files.is_empty(), "No example YAML files found");
+    assert!(!example_files.is_empty(), "No example JSON files found");
     println!("Found {} example files to test", example_files.len());
 
     let mut failures = Vec::new();
@@ -699,11 +856,11 @@ fn test_example_files_load_and_validate() {
             }
         };
 
-        // Parse the YAML
-        let mut configs: Vec<Config> = match serde_yaml::from_str(&content) {
+        // Parse the JSON
+        let mut configs: Vec<Config> = match crate::config::load_config_str(&content) {
             Ok(c) => c,
             Err(e) => {
-                failures.push(format!("- {file_name}: Failed to parse YAML: {e}"));
+                failures.push(format!("- {file_name}: Failed to parse JSON: {e}"));
                 continue;
             }
         };
@@ -716,7 +873,7 @@ fn test_example_files_load_and_validate() {
             failures.push(format!("- {file_name}: invalid rules: {error}"));
             continue;
         }
-        if file_name == "mixed.yaml" {
+        if file_name == "mixed.json" {
             let certificate =
                 rcgen::generate_simple_self_signed(vec!["proxy.local".into()]).unwrap();
             for config in &mut configs {

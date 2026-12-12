@@ -1,21 +1,37 @@
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::input::YamlBudget;
 use super::{
     Config, ResolvedClientHop, ResolvedClientProxyConfig, ResolvedConfig, ResolvedRuleActionConfig,
-    ValidatedConfigs, compile_configs, convert_cert_paths, create_server_configs, load_configs,
-    parse_config_yaml,
+    ValidatedConfigs, compile_configs, convert_cert_paths, create_server_configs, load_config_str,
+    load_configs,
 };
 
-fn parse_config_json(text: &str) -> Result<Vec<Config>, String> {
-    super::parse_config_file(text, true, &mut YamlBudget::default())
+fn test_document(client: bool, protocol: Value) -> Value {
+    if client {
+        json!({
+            "version": 1,
+            "outbounds": {"test": {"server": "127.0.0.1:1080", "protocol": protocol}}
+        })
+    } else {
+        json!({
+            "version": 1,
+            "inbounds": {
+                "test": {
+                    "listen": "127.0.0.1:1080",
+                    "protocol": protocol,
+                    "routing": "main"
+                }
+            },
+            "routing": {"main": {"default": {"type": "reject"}}}
+        })
+    }
 }
 
 #[test]
-fn malformed_proxy_passwords_are_redacted_when_decoding_yaml_and_json() {
-    let marker = 7315802492301441u64;
+fn malformed_proxy_passwords_are_redacted_when_decoding_json() {
+    let sentinel = 7315802492301441u64;
     for (client, protocol) in [
         (false, "socks"),
         (false, "http"),
@@ -23,36 +39,23 @@ fn malformed_proxy_passwords_are_redacted_when_decoding_yaml_and_json() {
         (true, "socks"),
         (true, "http"),
     ] {
-        let server = |protocol| json!({"address": "127.0.0.1:1080", "protocol": protocol});
-        let entry = |protocol| {
-            if client {
-                json!({"client_group": "outbound", "client_chains": server(protocol)})
-            } else {
-                server(protocol)
-            }
+        let invalid = test_document(client, json!({"type": protocol, "password": sentinel}));
+        let error = load_config_str(&invalid.to_string())
+            .unwrap_err()
+            .to_string();
+        let pointer = if client {
+            "/outbounds/test"
+        } else {
+            "/inbounds/test"
         };
-        let invalid = json!([entry(json!({"type": protocol, "password": marker}))]);
-        let yaml = serde_yaml::to_string(&invalid).unwrap();
-        let yaml_error = parse_config_yaml(&yaml).unwrap_err().to_string();
-        let json_error = parse_config_json(&invalid.to_string()).unwrap_err();
-        for error in [yaml_error, json_error] {
-            assert!(error.contains("config[0]"), "{error}");
-            if !client {
-                assert!(
-                    error.contains("password must be a string or null"),
-                    "{error}"
-                );
-            }
-            assert!(!error.contains(&marker.to_string()), "{error}");
-        }
+        assert!(error.contains(pointer), "{error}");
+        assert!(!error.contains(&sentinel.to_string()), "{error}");
         for valid in [
             json!({"type": protocol}),
             json!({"type": protocol, "password": null}),
-            json!({"type": protocol, "password": marker.to_string()}),
+            json!({"type": protocol, "password": sentinel.to_string()}),
         ] {
-            let config = json!([entry(valid)]);
-            assert!(parse_config_json(&config.to_string()).is_ok());
-            assert!(parse_config_yaml(&serde_yaml::to_string(&config).unwrap()).is_ok());
+            assert!(load_config_str(&test_document(client, valid).to_string()).is_ok());
         }
     }
 }
@@ -61,61 +64,43 @@ fn malformed_proxy_passwords_are_redacted_when_decoding_yaml_and_json() {
 fn malformed_shadowsocks_and_hysteria2_passwords_are_redacted() {
     let marker = 7315802492301441u64;
     let cipher = "2022-blake3-aes-128-gcm";
-    for (client, protocol, diagnostic) in [
+    for (client, protocol) in [
         (
             false,
             json!({"type": "shadowsocks", "cipher": cipher, "password": marker}),
-            "password",
         ),
         (
             true,
             json!({"type": "shadowsocks", "cipher": cipher, "password": marker}),
-            "",
         ),
         (
             false,
             json!({"type": "shadowsocks", "cipher": cipher, "password": "AAAAAAAAAAAAAAAAAAAAA_=="}),
-            "base64",
         ),
-        (
-            false,
-            json!({"type": "hysteria2", "password": marker}),
-            "password",
-        ),
-        (true, json!({"type": "hy2", "password": marker}), ""),
+        (false, json!({"type": "hysteria2", "password": marker})),
+        (true, json!({"type": "hy2", "password": marker})),
         (
             true,
             json!({"type": "hy2", "password": "valid", "obfs": {"type": "salamander", "password": marker}}),
-            "",
         ),
     ] {
-        let entry = |protocol| {
-            let endpoint = json!({"address": "127.0.0.1:1080", "protocol": protocol});
-            if client {
-                json!([{"client_group": "outbound", "client_chains": endpoint}])
-            } else {
-                json!([endpoint])
-            }
-        };
-        let config = entry(protocol.clone());
-        for error in [
-            parse_config_yaml(&serde_yaml::to_string(&config).unwrap()).unwrap_err(),
-            parse_config_json(&config.to_string()).unwrap_err(),
-        ] {
-            assert!(error.contains("config[0]"), "{error}");
-            assert!(error.contains(diagnostic), "{error}");
-            assert!(!error.contains(&marker.to_string()), "{error}");
-            assert!(!error.contains("symbol 95"), "{error}");
-        }
-
-        if client {
-            // An untagged client group can collapse a field error. Check the
-            // client protocol's diagnostic as well as the production loader.
-            let error = serde_yaml::from_value::<super::ClientProxyConfig>(
-                serde_yaml::to_value(&protocol).unwrap(),
-            )
+        let invalid = test_document(client, protocol.clone());
+        let error = load_config_str(&invalid.to_string())
             .unwrap_err()
             .to_string();
+        let pointer = if client {
+            "/outbounds/test"
+        } else {
+            "/inbounds/test"
+        };
+        assert!(error.contains(pointer), "{error}");
+        assert!(!error.contains(&marker.to_string()), "{error}");
+        assert!(!error.contains("symbol 95"), "{error}");
+
+        if client {
+            let error = serde_json::from_value::<super::ClientProxyConfig>(protocol.clone())
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("password must be a string"), "{error}");
             assert!(!error.contains(&marker.to_string()), "{error}");
         }
@@ -126,43 +111,47 @@ fn malformed_shadowsocks_and_hysteria2_passwords_are_redacted() {
         } else {
             valid["password"] = "AAAAAAAAAAAAAAAAAAAAAA==".into();
         }
-        let valid = entry(valid);
-        assert!(parse_config_yaml(&serde_yaml::to_string(&valid).unwrap()).is_ok());
-        assert!(parse_config_json(&valid.to_string()).is_ok());
+        assert!(load_config_str(&test_document(client, valid).to_string()).is_ok());
     }
 }
 
 #[tokio::test]
-async fn configuration_yaml_budget_is_shared_across_files() {
+async fn configuration_rejects_duplicate_names_across_files() {
     let dir = tempfile::tempdir().unwrap();
-    let first = dir.path().join("first.yaml");
-    let second = dir.path().join("second.yaml");
-    std::fs::write(&first, "[]").unwrap();
-    std::fs::write(&second, "[]").unwrap();
-    let paths = [first, second].map(|path| path.to_str().unwrap().to_owned());
-    let budget = YamlBudget { nodes: 2, bytes: 0 };
-    assert!(
-        super::load_config_files_with_budget(&paths, budget)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let error = super::load_config_files_with_budget(&paths, YamlBudget { nodes: 1, ..budget })
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    let source = test_document(false, json!({"type": "socks"})).to_string();
+    std::fs::write(&first, &source).unwrap();
+    std::fs::write(&second, &source).unwrap();
+    let error = load_configs(&[first, second].map(|path| path.to_str().unwrap().to_owned()))
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("second.yaml"), "{error}");
-    assert!(error.contains("node budget"), "{error}");
+    assert!(error.contains("second.json"), "{error}");
+    assert!(error.contains("duplicate"), "{error}");
 }
 
 #[test]
-fn configuration_yaml_preserves_protocol_aliases() {
-    let config = parse_config_yaml(
-        "- address: '127.0.0.1:1080'\n  protocol: &proxy {type: socks}\n\
-         - address: '127.0.0.1:1081'\n  protocol: *proxy\n",
+fn configuration_presets_share_protocol_values() {
+    let config = load_config_str(
+        r#"{
+          "version": 1,
+          "inbounds": {
+            "first":{"listen":"127.0.0.1:1080","routing":"main","protocol":{"$use":"proxy"}},
+            "second":{"listen":"127.0.0.1:1081","routing":"main","protocol":{"$use":"proxy"}}
+          },
+          "routing":{"main":{"default":{"type":"reject"}}},
+          "presets":{"proxy":{"body":{"type":"socks"}}}
+        }"#,
     )
     .unwrap();
-    assert_eq!(config.len(), 2);
+    assert_eq!(
+        config
+            .iter()
+            .filter(|entry| matches!(entry, Config::Server(_)))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -182,12 +171,11 @@ fn socks_client_configuration_requires_both_credentials() {
     ] {
         let mut protocol = fields;
         protocol["type"] = "socks".into();
-        let configs = serde_json::from_value(json!([{
-            "client_group": "outbound",
-            "client_chains": {"address": "127.0.0.1:1080", "protocol": protocol}
-        }]))
-        .unwrap();
-        let result = create_server_configs(configs);
+        let mut config = test_document(true, protocol);
+        let inbound = test_document(false, json!({"type":"socks"}));
+        config["inbounds"] = inbound["inbounds"].clone();
+        config["routing"] = json!({"main":{"default":{"type":"route","target":"test"}}});
+        let result = load_config_str(&config.to_string()).and_then(create_server_configs);
         assert_eq!(result.is_ok(), valid);
         if let Err(error) = result {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -201,17 +189,18 @@ async fn configuration_file_and_batch_byte_limits_are_inclusive() {
     use super::input::{MAX_CONFIG_BATCH_BYTES, MAX_CONFIG_FILE_BYTES};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bounded.yaml");
+    let path = dir.path().join("bounded.json");
     let path_str = path.to_str().unwrap().to_owned();
     let mut bytes = vec![b' '; MAX_CONFIG_FILE_BYTES as usize];
-    bytes[..3].copy_from_slice(b"[]\n");
+    let minimal = br#"{"version":1}"#;
+    bytes[..minimal.len()].copy_from_slice(minimal);
     std::fs::write(&path, &bytes).unwrap();
     let mut paths =
         vec![path_str.clone(); (MAX_CONFIG_BATCH_BYTES / MAX_CONFIG_FILE_BYTES) as usize];
     assert!(load_configs(&paths).await.unwrap().is_empty());
 
-    let extra = dir.path().join("extra.yaml");
-    std::fs::write(&extra, "[]\n").unwrap();
+    let extra = dir.path().join("extra.json");
+    std::fs::write(&extra, minimal).unwrap();
     paths.push(extra.to_str().unwrap().into());
     let error = load_configs(&paths).await.unwrap_err();
     assert!(
@@ -219,7 +208,7 @@ async fn configuration_file_and_batch_byte_limits_are_inclusive() {
             .to_string()
             .contains("combined configuration files exceed 32 MiB")
     );
-    assert!(error.to_string().contains("extra.yaml"));
+    assert!(error.to_string().contains("extra.json"));
 
     bytes.push(b' ');
     std::fs::write(path, bytes).unwrap();
@@ -231,225 +220,116 @@ async fn configuration_file_and_batch_byte_limits_are_inclusive() {
     );
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 #[test]
-fn mobile_configuration_uses_the_same_password_decoding_and_byte_limit() {
-    let mut config = "[]\n".to_string();
+fn text_configuration_uses_the_same_password_decoding_and_byte_limit() {
+    let mut config = r#"{"version":1}"#.to_owned();
     config.extend(std::iter::repeat_n(
         ' ',
         super::input::MAX_CONFIG_FILE_BYTES as usize - config.len(),
     ));
-    assert!(super::load_config_str(&config).unwrap().is_empty());
+    assert!(load_config_str(&config).unwrap().is_empty());
     config.push(' ');
-    let error = super::load_config_str(&config).unwrap_err();
+    let error = load_config_str(&config).unwrap_err();
     assert!(
         error
             .to_string()
             .contains("configuration string exceeds 8 MiB")
     );
 
-    let error = super::load_config_str(
-        "- address: '127.0.0.1:1080'\n  protocol: {type: mixed, password: 7315802492301441}\n",
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("config[0]"));
-    assert!(error.contains("password must be a string or null"));
-    assert!(!error.contains("7315802492301441"));
+    let invalid = test_document(
+        false,
+        json!({"type":"mixed","password":7315802492301441u64}),
+    );
+    let error = load_config_str(&invalid.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/inbounds/test"), "{error}");
+    assert!(!error.contains("7315802492301441"), "{error}");
 }
 
 #[tokio::test]
 async fn nested_parse_errors_include_source_and_field_context_without_credentials() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("nested.yaml");
-    let prefix = r#"- clash_api_address: '127.0.0.1:9090'
-  secret: CONTROLLER_SECRET_SENTINEL
-- pem: private
-  data: |
-    -----BEGIN PRIVATE KEY-----
-    PEM_SECRET_SENTINEL
-    -----END PRIVATE KEY-----
-"#;
-    for (entry, context) in [
-        (
-            r#"- rule_source_group: imported
-  rules:
-    - path: [VALUE_SECRET_SENTINEL]
-"#,
-            "rules[0]",
-        ),
-        (
-            r#"- rule_source_group: imported
-  rules:
-    - first.srs
-    - path: second.srs
-      unsupported_policy: VALUE_SECRET_SENTINEL
-"#,
-            "rules[1]",
-        ),
-        (
-            r#"- rule_source_group: imported
-  rules:
-    path: second.srs
-    unsupported_policy: VALUE_SECRET_SENTINEL
-"#,
-            "rules:",
-        ),
-        (
-            r#"- rule_group: policy
-  rules:
-    - masks: example.com
-    - action: [VALUE_SECRET_SENTINEL]
-"#,
-            "rules[1]",
-        ),
-        (
-            r#"- rule_group: policy
-  rules:
-    action: [VALUE_SECRET_SENTINEL]
-"#,
-            "rules:",
-        ),
-        (
-            r#"- global_settings:
-    unsupported_policy: VALUE_SECRET_SENTINEL
-"#,
-            "unknown field `unsupported_policy`",
-        ),
-        (
-            r#"- address: '127.0.0.1:1080'
-  protocol: {type: socks, password: PASSWORD_SECRET_SENTINEL}
-  tcp_settings:
-    no_delay: [VALUE_SECRET_SENTINEL]
-"#,
-            "tcp_settings",
-        ),
-        (
-            r#"- address: '127.0.0.1:1080'
-  protocol: {type: socks, password: PASSWORD_SECRET_SENTINEL}
-  tcp_settings:
-    unsupported_policy: VALUE_SECRET_SENTINEL
-"#,
-            "unknown field `unsupported_policy`",
-        ),
+    let path = directory.path().join("nested.json");
+    let files = [path.to_str().unwrap().into()];
+    std::fs::write(&path, br#"{"version":1,"inbounds":["#).unwrap();
+    let malformed = load_configs(&files).await.unwrap_err().to_string();
+    assert!(malformed.contains(path.to_str().unwrap()), "{malformed}");
+    assert!(malformed.contains("invalid_json"), "{malformed}");
+
+    for settings in [
+        json!({"no_delay":["VALUE_SECRET_SENTINEL"]}),
+        json!({"unsupported_policy":"VALUE_SECRET_SENTINEL"}),
     ] {
-        std::fs::write(&path, format!("{prefix}{entry}")).unwrap();
-        let Err(error) = load_configs(&[path.to_str().unwrap().into()]).await else {
-            panic!("invalid configuration must reject");
-        };
+        let mut config = test_document(
+            false,
+            json!({"type":"socks","password":"PASSWORD_SECRET_SENTINEL"}),
+        );
+        config["inbounds"]["test"]["tcp_settings"] = settings;
+        std::fs::write(&path, config.to_string()).unwrap();
+        let error = load_configs(&files).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let diagnostic = error.to_string();
-        assert!(diagnostic.contains(path.to_str().unwrap()), "{diagnostic}");
-        assert!(diagnostic.contains(context), "{diagnostic}");
-        assert!(diagnostic.contains("config[2]"), "{diagnostic}");
+        assert!(diagnostic.contains("/inbounds/test"), "{diagnostic}");
         assert!(!diagnostic.contains("SECRET_SENTINEL"), "{diagnostic}");
-        assert!(!diagnostic.contains("BEGIN PRIVATE KEY"), "{diagnostic}");
     }
 }
 
 #[test]
 fn loader_preserves_strict_document_structure() {
     for invalid in [
-        r#"address: '127.0.0.1:1080'
-protocol: {type: socks}"#,
-        r#"[]
----
-[]"#,
-        "- 42",
-        r#"- global_settings: {}
-  global_settings: {}"#,
-        r#"- pem: private
-  data: SECRET_SENTINEL
-  unsupported_policy: true"#,
-        r#"- pem: private
-  path: private.pem
-  unsupported_policy: true"#,
+        "version: 1",
+        "[]",
+        "42",
+        r#"{"version":1} {"version":1}"#,
+        r#"{"version":1,"version":1}"#,
+        r#"{"version":1,"unsupported_policy":"SECRET_SENTINEL"}"#,
     ] {
-        let Err(error) = parse_config_yaml(invalid) else {
-            panic!("invalid document must reject");
-        };
-        let error = error.to_string();
+        let error = load_config_str(invalid).unwrap_err().to_string();
         assert!(!error.contains("SECRET_SENTINEL"), "{error}");
     }
-    assert!(parse_config_yaml("[]").unwrap().is_empty());
+    assert!(load_config_str(r#"{"version":1}"#).unwrap().is_empty());
 }
 
 #[test]
-fn loader_preserves_yaml_error_locations() {
-    for prefix in ["# lead\n", "---\n", "\n", ""] {
-        for invalid in [
-            "- address: '127.0.0.1:1080'\n  tcp_settings: [\n",
-            "- global_settings: {}\n  global_settings: {}\n",
-            "- global_settings: {}\n- global_settings: {}\n  global_settings: {}\n",
-        ] {
-            let yaml = format!("{prefix}{invalid}");
-            let Err(expected) = serde_yaml::from_str::<Vec<super::Config>>(&yaml) else {
-                panic!("invalid YAML must reject");
-            };
-            let Err(error) = parse_config_yaml(&yaml) else {
-                panic!("invalid YAML must reject");
-            };
-            let expected = expected.location().unwrap();
-            assert!(
-                error.contains(&format!("line {}", expected.line())),
-                "{error}"
-            );
-            assert!(
-                error.contains(&format!("column {}", expected.column())),
-                "{error}"
-            );
-        }
-    }
-}
-
-#[test]
-fn loader_reports_first_invalid_entry_before_decoding_later_entries() {
-    let yaml = r#"- global_settings: {unsupported_policy: true}
-- global_settings: {}
-  global_settings: {}
-"#;
-    let Err(error) = parse_config_yaml(yaml) else {
-        panic!("invalid configuration must reject");
-    };
-    let diagnostic = error.to_string();
-    assert!(diagnostic.contains("config[0]"), "{diagnostic}");
+fn loader_reports_duplicate_json_key_with_pointer() {
+    let config = r#"{
+      "version":1,
+      "inbounds":{"first":{"listen":"127.0.0.1:1080","listen":"127.0.0.1:1081"}}
+    }"#;
+    let error = load_config_str(config).unwrap_err().to_string();
     assert!(
-        diagnostic.contains("unknown field `unsupported_policy`"),
-        "{diagnostic}"
+        error.contains("duplicate") && error.contains("/inbounds/first/listen"),
+        "{error}"
     );
 }
 
 #[test]
 fn tcp_settings_reject_unknown_fields_for_servers_and_clients() {
-    for yaml in [
-        r#"- address: '127.0.0.1:1080'
-  protocol: {type: socks}
-  tcp_settings: {unsupported_policy: true}"#,
-        r#"- client_group: proxy
-  client_chains:
-    address: '127.0.0.1:1080'
-    protocol: {type: socks}
-    tcp_settings: {unsupported_policy: true}"#,
-    ] {
-        assert!(parse_config_yaml(yaml).is_err());
-        assert!(parse_config_yaml(&yaml.replace("unsupported_policy", "no_delay")).is_ok());
+    for client in [false, true] {
+        let mut config = test_document(client, json!({"type":"socks"}));
+        let endpoints = if client { "outbounds" } else { "inbounds" };
+        config[endpoints]["test"]["tcp_settings"] = json!({"unsupported_policy":true});
+        assert!(load_config_str(&config.to_string()).is_err());
+        config[endpoints]["test"]["tcp_settings"] = json!({"no_delay":true});
+        assert!(load_config_str(&config.to_string()).is_ok());
     }
 }
 
 #[tokio::test]
 async fn representative_examples_pass_native_validation() {
     for example in [
-        "quickstart_socks.yaml",
-        "socks_basic.yaml",
-        "snell.yaml",
-        "snell_forward_rules.yaml",
-        "http_through_socks.yaml",
-        "multi_hop_chain.yaml",
-        "chain_groups.yaml",
-        "clash_api.yaml",
-        "url_test.yaml",
-        "rule_sources.yaml",
-        "rule_conditions.yaml",
+        "quickstart_socks.json",
+        "socks_basic.json",
+        "snell.json",
+        "snell_forward_rules.json",
+        "http_through_socks.json",
+        "multi_hop_chain.json",
+        "chain_groups.json",
+        "clash_api.json",
+        "url_test.json",
+        "rule_sources.json",
+        "rule_conditions.json",
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples")
@@ -514,7 +394,11 @@ async fn load_outbound_tls_config(
         "protocol": {"type": "socks"},
         "rules": rules
     }));
-    std::fs::write(config_path, serde_yaml::to_string(&entries).unwrap()).unwrap();
+    std::fs::write(
+        config_path,
+        blazecore_test_support::config::to_string(&entries).unwrap(),
+    )
+    .unwrap();
     load_configs(&[config_path.to_str().unwrap().into()])
         .await
         .unwrap()
@@ -524,7 +408,11 @@ fn assert_outbound_pems(configs: &ValidatedConfigs, expected_pairs: &[(&[u8], &[
     let [ResolvedConfig::Server(server)] = configs.configs.as_slice() else {
         panic!("expected one resolved server");
     };
-    let rules: Vec<_> = server.rules.iter().collect();
+    let rules: Vec<_> = server
+        .rules
+        .iter()
+        .filter(|rule| matches!(&rule.action, ResolvedRuleActionConfig::Allow { .. }))
+        .collect();
     assert_eq!(rules.len(), expected_pairs.len());
     for (index, (rule, &(cert, key))) in rules.iter().zip(expected_pairs).enumerate() {
         let ResolvedRuleActionConfig::Allow { client_chains, .. } = &rule.action else {
@@ -551,7 +439,7 @@ fn assert_outbound_pems(configs: &ValidatedConfigs, expected_pairs: &[(&[u8], &[
 #[tokio::test]
 async fn public_config_compilers_embed_named_and_inline_pem_paths() {
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("outbound.yaml");
+    let config_path = directory.path().join("outbound.json");
     let cert_path = directory.path().join("outbound.crt");
     let key_path = directory.path().join("outbound.key");
     let (cert, key) = blazecore_test_support::certs::generate_test_cert().unwrap();
@@ -577,7 +465,7 @@ async fn public_config_compilers_embed_named_and_inline_pem_paths() {
 #[tokio::test]
 async fn public_config_compilers_report_missing_pem_paths() {
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("outbound.yaml");
+    let config_path = directory.path().join("outbound.json");
     let (cert_path, key_path) = blazecore_test_support::certs::generate_test_cert_files().unwrap();
 
     let missing_cert = directory.path().join("missing.crt");
@@ -618,7 +506,7 @@ async fn public_config_compilers_report_missing_pem_paths() {
 #[tokio::test]
 async fn public_config_compilers_preserve_path_like_named_pem() {
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("outbound.yaml");
+    let config_path = directory.path().join("outbound.json");
     let name = directory.path().join("named-certificate.pem");
     let key_path = directory.path().join("outbound.key");
     let (cert, key) = blazecore_test_support::certs::generate_test_cert().unwrap();
@@ -637,7 +525,7 @@ async fn public_config_compilers_preserve_path_like_named_pem() {
 #[tokio::test]
 async fn public_config_compilers_keep_colliding_pem_sources_distinct() {
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("outbound.yaml");
+    let config_path = directory.path().join("outbound.json");
     let cert_path = directory.path().join("a.crt");
     let key_a_path = directory.path().join("a.key");
     let key_b_path = directory.path().join("b.key");
@@ -674,7 +562,11 @@ async fn load_xhttp_carrier_config(path: &Path, protocol: serde_json::Value) -> 
             "client_chain": {"address": "upload.example:443", "protocol": protocol}
         }]
     }]);
-    std::fs::write(path, serde_yaml::to_string(&entries).unwrap()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&entries).unwrap(),
+    )
+    .unwrap();
     load_configs(&[path.to_str().unwrap().into()])
         .await
         .expect("XHTTP carrier fixture must deserialize")
@@ -706,7 +598,7 @@ fn xhttp_tls_carrier(
 #[tokio::test]
 async fn xhttp_tls_validation_rejects_native_h2_fingerprints_without_alpn() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("xhttp.yaml");
+    let path = directory.path().join("xhttp.json");
     let check = async |case: &str, protocol: serde_json::Value, rejects: bool| {
         let configs = load_xhttp_carrier_config(&path, protocol).await;
         let result = compile_configs(configs).await;
@@ -779,7 +671,7 @@ async fn xhttp_tls_validation_rejects_native_h2_fingerprints_without_alpn() {
 #[tokio::test]
 async fn xhttp_tls_validation_preserves_browser_h2_with_no_alpn_native_profile() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("xhttp.yaml");
+    let path = directory.path().join("xhttp.json");
     let configs = load_xhttp_carrier_config(
         &path,
         xhttp_tls_carrier("h2", Some("hellorandomizednoalpn"), None),

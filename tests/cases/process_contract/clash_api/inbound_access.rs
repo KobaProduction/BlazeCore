@@ -104,7 +104,11 @@ impl Fixture {
             {"name": "managed-vmess", "address": self.vmess.to_string(),
              "protocol": {"type": "vmess", "cipher": "aes-128-gcm", "managed_users": true}}
         ]);
-        std::fs::write(&self.config, serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(
+            &self.config,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
     }
 
     async fn start(&mut self) -> Process {
@@ -250,7 +254,11 @@ async fn start_proxy_client(
         "rules":[{"mask":"0.0.0.0/0","action":"allow","client_chain":outbound}]
     }]);
     let path = directory.join("proxy-client.json");
-    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(proxy);
     let mut process = Process::start(&path, &["--no-reload"]);
     process.wait_for("Servers ready").await;
@@ -949,7 +957,11 @@ async fn managed_vless_attributes_and_revokes_reality_vision() {
             "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
         }
     }}]);
-    std::fs::write(&config, serde_json::to_vec(&decoy).unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        blazecore_test_support::config::to_string(&decoy).unwrap(),
+    )
+    .unwrap();
     drop(listener);
     let mut decoy = Process::start(&config, &["--no-reload"]);
     decoy.wait_for("Servers ready").await;

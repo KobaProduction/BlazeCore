@@ -251,8 +251,12 @@ async fn check_client_hello_profile(
     config[1]["rules"][0]["conditions"] =
         json!({"all": [{"network": "tcp"}, {"domain": [PROTECTED]}]});
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(placeholder);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

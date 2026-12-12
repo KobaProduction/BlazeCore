@@ -3,17 +3,20 @@ title: "HTTP"
 description: blazecore http configuration.
 ---
 
-**Complete example:** [http_proxy_basic.yaml](/examples/http_proxy_basic/). Adapt addresses and secrets before deployment.
+**Complete example:** [http_proxy_basic.json](/examples/http_proxy_basic/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: http
-  username: string?            # Optional authentication
-  password: string?
+```json
+{
+  "protocol": {
+    "type": "http",
+    "username": "string?",
+    "password": "string?"
+  }
+}
 ```
 
 Accepts HTTP/1.0 and HTTP/1.1 CONNECT and absolute-form forwarding, plus
@@ -36,13 +39,16 @@ NaiveProxy or XHTTP.
 
 ## Client
 
-```yaml
-protocol:
-  type: http
-  username: string?
-  password: string?
-  http_version: h1             # h1 (default) or h2
-  resolve_hostname: false      # Resolve destinations locally before CONNECT
+```json
+{
+  "protocol": {
+    "type": "http",
+    "username": "string?",
+    "password": "string?",
+    "http_version": "h1",
+    "resolve_hostname": false
+  }
+}
 ```
 
 Both versions establish TCP CONNECT tunnels. When the H2 proxy is the first and
@@ -56,4 +62,4 @@ the enclosing TLS client. The handshake must negotiate `h2`. Omitted or explicit
 `http_version: h1` preserves legacy behavior: it sends HTTP/1.1 without checking
 the negotiated ALPN. Set `alpn_protocols: [http/1.1]` on the enclosing TLS client
 when the peer requires ALPN to match the HTTP version. Cleartext H2 uses prior
-knowledge. See [examples/http2-proxy.yaml](/examples/http2-proxy/).
+knowledge. See [examples/http2-proxy.json](/examples/http2-proxy/).

@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    },
+    "socks-2": {
+      "listen": "127.0.0.1:1081",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-2"
+    },
+    "http": {
+      "listen": "127.0.0.1:1082",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http"
+    },
+    "http-2": {
+      "listen": "127.0.0.1:1083",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http-2"
+    },
+    "socks-3": {
+      "listen": "127.0.0.1:1084",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks-3"
+    },
+    "http-3": {
+      "listen": "127.0.0.1:1085",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http-3"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "socks-2": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-2-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "http": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "http-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "http-2": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "http-2-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "socks-3": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-3-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "http-3": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "us-proxies"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "socks-egress-1": {
+      "chain": [
+        {
+          "address": "proxy1.example.com:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        },
+        {
+          "address": "proxy2.example.com:443",
+          "protocol": {
+            "type": "tls",
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+            }
+          }
+        }
+      ]
+    },
+    "socks-2-egress-1": {
+      "chain": [
+        "us-proxies",
+        "exit-proxy"
+      ]
+    },
+    "socks-3-egress-1": {
+      "chain": [
+        {
+          "pool": [
+            "us-proxies",
+            {
+              "address": "backup.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        "exit-proxy"
+      ]
+    }
+  },
+  "groups": {
+    "us-proxies": {
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "address": "us1.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "address": "us2.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "eu-proxies": {
+      "client_chains": [
+        {
+          "address": "eu1.example.com:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    },
+    "exit-proxy": {
+      "client_chains": [
+        {
+          "address": "exit.example.com:443",
+          "protocol": {
+            "type": "tls",
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+            }
+          }
+        }
+      ]
+    },
+    "http-egress-1": {
+      "client_chains": [
+        {
+          "chain": [
+            "us-proxies",
+            "exit-proxy"
+          ]
+        },
+        {
+          "chain": [
+            "eu-proxies",
+            "exit-proxy"
+          ]
+        }
+      ]
+    },
+    "http-2-egress-1": {
+      "client_chains": [
+        {
+          "chain": [
+            "us-proxies",
+            "exit-proxy"
+          ]
+        },
+        {
+          "chain": [
+            "eu-proxies"
+          ]
+        }
+      ]
+    }
+  }
+}

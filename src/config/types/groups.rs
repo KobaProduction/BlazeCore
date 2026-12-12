@@ -155,9 +155,9 @@ impl ClientGroupMember {
 impl<'de> Deserialize<'de> for ClientGroupMember {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let value = serde_json::Value::deserialize(deserializer)?;
         if value
-            .as_mapping()
+            .as_object()
             .is_some_and(|map| map.contains_key("chain"))
         {
             #[derive(Deserialize)]
@@ -166,13 +166,13 @@ impl<'de> Deserialize<'de> for ClientGroupMember {
                 name: Option<String>,
                 chain: OneOrSome<ClientChainHop>,
             }
-            let fields: Fields = serde_yaml::from_value(value).map_err(D::Error::custom)?;
+            let fields: Fields = serde_json::from_value(value).map_err(D::Error::custom)?;
             Ok(Self::from_chain(
                 fields.name,
                 ClientChain { hops: fields.chain },
             ))
         } else {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(|chain| Self::from_chain(None, chain))
                 .map_err(D::Error::custom)
         }
@@ -390,8 +390,8 @@ mod group_type_tests {
                     "JSON {raw}"
                 );
                 assert_eq!(
-                    serde_yaml::from_str::<ClientConfigGroup>(
-                        &serde_yaml::to_string(&raw).unwrap()
+                    serde_json::from_str::<ClientConfigGroup>(
+                        &serde_json::to_string(&raw).unwrap()
                     )
                     .is_err(),
                     rejected,
@@ -541,12 +541,12 @@ fn policy_rules<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<OneOrSome<RuleConfig>, D::Error> {
     use serde::de::Error;
-    use serde_yaml::Value;
+    use serde_json::Value;
 
     let value = Value::deserialize(deserializer)?;
-    let is_list = value.is_sequence();
+    let is_list = value.is_array();
     let values = match value {
-        Value::Sequence(values) => values,
+        Value::Array(values) => values,
         value => vec![value],
     };
     if values.is_empty() {
@@ -562,11 +562,11 @@ fn policy_rules<'de, D: serde::Deserializer<'de>>(
             }
         };
         let policy = if value.is_string() {
-            Err(serde_yaml::Error::custom(
+            Err(serde_json::Error::custom(
                 "action-free file sources moved to rule_source_group; rule_group requires policy objects",
             ))
         } else {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
         };
         policies.push(policy.map_err(context)?);
     }
@@ -763,20 +763,21 @@ pub enum Config {
     NamedPem(NamedPem),
 }
 
+#[cfg(test)]
 impl<'de> serde::de::Deserialize<'de> for Config {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::de::Deserializer<'de>,
     {
         use serde::de::Error;
-        use serde_yaml::Value;
+        use serde_json::Value;
 
         // First deserialize to a generic Value to inspect the structure
         let value = Value::deserialize(deserializer)?;
 
         // Check if it's a mapping (as all our configs should be)
-        let map = value.as_mapping().ok_or_else(|| {
-            Error::custom("Expected a YAML mapping for Config, but found a different type")
+        let map = value.as_object().ok_or_else(|| {
+            Error::custom("Expected a JSON object for Config, but found a different type")
         })?;
 
         if map.contains_key("rule_cache_dir") {
@@ -792,7 +793,7 @@ impl<'de> serde::de::Deserialize<'de> for Config {
                 global_settings: Option<GlobalSettings>,
             }
             let legacy = map.contains_key("global_limits");
-            let entry = serde_yaml::from_value::<GlobalSettingsEntry>(value)
+            let entry = serde_json::from_value::<GlobalSettingsEntry>(value)
                 .map_err(|e| Error::custom(format!("invalid global settings: {e}")))?;
             if legacy {
                 log::warn!(
@@ -804,24 +805,24 @@ impl<'de> serde::de::Deserialize<'de> for Config {
             ));
         }
         if map.contains_key("clash_api_address") || map.contains_key("clash_api_path") {
-            return serde_yaml::from_value(value)
+            return serde_json::from_value(value)
                 .map(Config::ClashApi)
                 .map_err(Error::custom);
         }
         if map.contains_key("cache_file_path") {
-            return serde_yaml::from_value(value)
+            return serde_json::from_value(value)
                 .map(Config::CacheFile)
                 .map_err(Error::custom);
         }
 
         // Look for discriminating fields
-        let has_client_group = map.contains_key(Value::String("client_group".to_string()));
-        let has_rule_group = map.contains_key(Value::String("rule_group".to_string()));
-        let has_dns_group = map.contains_key(Value::String("dns_group".to_string()));
-        let has_address = map.contains_key(Value::String("address".to_string()));
-        let has_addresses = map.contains_key(Value::String("addresses".to_string()));
-        let has_path_field = map.contains_key(Value::String("path".to_string()));
-        let has_pem = map.contains_key(Value::String("pem".to_string()));
+        let has_client_group = map.contains_key("client_group");
+        let has_rule_group = map.contains_key("rule_group");
+        let has_dns_group = map.contains_key("dns_group");
+        let has_address = map.contains_key("address");
+        let has_addresses = map.contains_key("addresses");
+        let has_path_field = map.contains_key("path");
+        let has_pem = map.contains_key("pem");
 
         // These fields identify TUN, including managed profiles with an unnamed adapter.
         let is_tun_config = ["device_name", "device_fd", "auto_route"]
@@ -829,19 +830,19 @@ impl<'de> serde::de::Deserialize<'de> for Config {
             .any(|key| map.contains_key(key));
 
         // Try to determine which variant based on fields
-        if map.contains_key(Value::String("rule_set".to_string())) {
+        if map.contains_key("rule_set") {
             Err(Error::custom(
                 "rule_set was replaced by rule_source_group with file paths in rules",
             ))
         } else if map.contains_key("certificate_source") {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::CertificateSource)
                 .map_err(|e| {
                     Error::custom(format!("invalid certificate source configuration: {e}"))
                 })
         } else if has_pem {
             // NamedPem (pem field is unique to NamedPem)
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::NamedPem)
                 .map_err(|e| Error::custom(format!("invalid named PEM config: {e}")))
         } else if has_client_group
@@ -861,43 +862,40 @@ impl<'de> serde::de::Deserialize<'de> for Config {
                 || map.contains_key("tcp_inspection_max_bytes")
                 || map.contains_key("tcp_reject_before_dial"))
         {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::DirectOutbound)
                 .map_err(|e| Error::custom(format!("invalid profiled Direct outbound: {e}")))
         } else if has_client_group {
             // ClientConfigGroup
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::ClientConfigGroup)
                 .map_err(|e| Error::custom(format!("invalid client config group: {e}")))
         } else if map.contains_key("rule_source_group") {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::RuleSourceGroup)
                 .map_err(|e| Error::custom(format!("invalid rule source group: {e}")))
         } else if has_rule_group {
             // RuleConfigGroup
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::RuleConfigGroup)
                 .map_err(|e| Error::custom(format!("invalid rule config group: {e}")))
         } else if has_dns_group {
             // DnsConfigGroup
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::DnsConfigGroup)
                 .map_err(|e| Error::custom(format!("invalid DNS config group: {e}")))
         } else if is_tun_config {
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::TunServer)
                 .map_err(|e| Error::custom(format!("invalid TUN config: {e}")))
         } else if has_address || has_addresses || has_path_field || map.contains_key("protocol") {
             // ServerConfig - its custom deserializer validates unknown fields
-            serde_yaml::from_value(value)
+            serde_json::from_value(value)
                 .map(Config::Server)
                 .map_err(|e| Error::custom(format!("invalid server config: {e}")))
         } else {
             // Provide a helpful error message listing what fields we found
-            let found_fields: Vec<String> = map
-                .keys()
-                .filter_map(|k| k.as_str().map(|s| s.to_string()))
-                .collect();
+            let found_fields: Vec<String> = map.keys().cloned().collect();
 
             Err(Error::custom(format!(
                 "Unable to determine config type. Found fields: {found_fields:?}. Expected one of:\n\

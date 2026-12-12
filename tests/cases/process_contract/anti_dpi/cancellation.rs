@@ -139,9 +139,13 @@ async fn anti_dpi_cancelling_http3_probe_releases_socks_outbound_socket() {
         .each_ref()
         .map(|socket| socket.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("stand.yaml");
+    let path = dir.path().join("stand.json");
     let config = stand(listeners, silent.local_addr().unwrap(), echo.local_addr());
-    std::fs::write(&path, config.to_string()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservations);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

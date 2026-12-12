@@ -2808,7 +2808,7 @@ fn loopback_listeners(path: &str, address: &str) -> io::Result<Vec<u16>> {
         .collect())
 }
 
-const PROCESS_TEST_CONFIG: &str = "/run/process-test.yaml";
+const PROCESS_TEST_CONFIG: &str = "/run/process-test.json";
 
 async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
     let mut config = serde_json::to_value(configuration(redirect))?;
@@ -2897,7 +2897,7 @@ async fn check_process_recovery(
 fn write_process_test_config(config: &serde_json::Value) -> io::Result<()> {
     std::fs::write(
         PROCESS_TEST_CONFIG,
-        serde_yaml::to_string(&vec![config]).map_err(io::Error::other)?,
+        blazecore_test_support::config::to_string(&vec![config]).map_err(io::Error::other)?,
     )
 }
 
@@ -3042,7 +3042,7 @@ impl RecoveryProcess {
         // The invalid descriptor fails only after the managed candidate has started.
         std::fs::write(
             PROCESS_TEST_CONFIG,
-            serde_yaml::to_string(&[
+            blazecore_test_support::config::to_string(&[
                 candidate.clone(),
                 json!({"device_fd": -1, "rules": "allow-all-direct"}),
             ])

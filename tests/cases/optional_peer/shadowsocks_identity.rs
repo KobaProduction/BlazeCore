@@ -121,7 +121,7 @@ async fn xray_single_key_multiuser_and_ordered_identity_relay() -> TestResult {
                 eprintln!("{method}: {label}");
                 let (_, entry) = ports.get_localhost_listener_port();
                 let config = [client_config(entry, server, method, &password)];
-                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_json::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
                 check_tcp(entry, Shutdown::BeforeReply).await?;
             }
@@ -139,7 +139,7 @@ async fn xray_single_key_multiuser_and_ordered_identity_relay() -> TestResult {
                 let target = TcpListener::bind("0.0.0.0:0").await?;
                 let (_, entry) = ports.get_localhost_listener_port();
                 let config = [client_config(entry, server, method, &password)];
-                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_json::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
                 let attempt = async {
                     let mut stream = support::connect(entry, &format!("127.0.0.1:{}", target.local_addr()?.port())).await?;
@@ -183,7 +183,7 @@ async fn shadowsocks_rust_multiuser_both_aes_ciphers() -> TestResult {
                 client_config(entry, server, method, &format!("{server_key}:{user_key}")),
                 client_config(second_entry, server, method, &format!("{server_key}:{second_user}")),
             ];
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&configs)?)?;
             ports.wait_for_all_ports().await?;
             tokio::try_join!(
                 check_tcp(entry, Shutdown::BeforeReply),
@@ -240,7 +240,7 @@ async fn check_singbox_tcp_and_udp(through_http: bool) -> TestResult {
                 );
             }
             configs.push(config);
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&configs)?)?;
             ports.wait_for_all_ports().await?;
             // sing-box 1.14.1 also truncates early-half-close replies without identity headers.
             check_tcp(entry, Shutdown::AfterReply).await?;

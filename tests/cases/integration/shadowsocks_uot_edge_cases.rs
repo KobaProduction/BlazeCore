@@ -73,13 +73,16 @@ async fn start_uot_fixture(
     let destination = echo.local_addr();
 
     let blazecore_config = format!(
-        r#"
-- address: "{blazecore_ip}:{blazecore_port}"
-  protocol:
-    type: shadowsocks
-    cipher: {method}
-    password: "{TEST_PASSWORD}"
-"#
+        r#"[
+  {{
+    "address": "{blazecore_ip}:{blazecore_port}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "{method}",
+      "password": "{TEST_PASSWORD}"
+    }}
+  }}
+]"#
     );
     let route = if connect_mode {
         r#""route": {

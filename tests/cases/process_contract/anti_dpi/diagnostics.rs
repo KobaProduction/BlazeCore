@@ -249,8 +249,12 @@ async fn anti_dpi_connection_notes_are_opt_in_and_describe_execution() {
             enabled,
         );
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
-        std::fs::write(&path, config.to_string()).unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         drop((proxy_reservation, controller_reservation));
         let mut process = Process::start(&path, &["--no-reload"]);
         process.wait_for("Servers ready").await;
@@ -350,7 +354,7 @@ async fn anti_dpi_connections_report_udp_repeats_before_and_after_flow_close() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -417,7 +421,7 @@ async fn anti_dpi_tls_record_headers_are_excluded_from_logical_upload() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -655,7 +659,7 @@ async fn anti_dpi_coalesces_fragmented_tls_client_hello_and_preserves_trusted_ht
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(proxy_reservation);
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -714,7 +718,7 @@ async fn anti_dpi_short_tcp_half_close_reports_unreached_write_boundary() {
         }]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -786,7 +790,7 @@ async fn anti_dpi_connections_report_tcp_write_boundaries_before_and_after_flow_
         }]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -873,7 +877,7 @@ pub(super) async fn assert_profiled_shutdown(signal: impl FnOnce(&mut Process)) 
     );
     global["global_settings"]["reload_grace_secs"] = json!(60);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &json!([global, listener]));
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -999,7 +1003,7 @@ async fn anti_dpi_named_direct_selects_tcp_profiles_by_validated_protocol() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1093,7 +1097,7 @@ async fn anti_dpi_tcp_protocol_reject_stops_unmatched_streams_without_falling_th
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1253,7 +1257,7 @@ async fn anti_dpi_named_direct_bounds_tcp_inspection_and_preserves_allowed_paylo
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1329,7 +1333,7 @@ async fn anti_dpi_named_direct_can_reject_tcp_before_dialing() {
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1425,7 +1429,7 @@ async fn anti_dpi_named_direct_rejects_unclassified_tcp_after_inspection_timeout
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1490,7 +1494,7 @@ async fn outbound_capabilities_controller_is_authenticated_read_only_and_shared(
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -1561,7 +1565,7 @@ async fn anti_dpi_get_rules_reports_configured_profiles_before_traffic_and_after
         scalar_outbound,
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &[]);
@@ -1676,7 +1680,7 @@ async fn anti_dpi_get_rules_reports_effective_udp_repeat_budgets_by_protocol() {
         ]}
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((proxy_reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);

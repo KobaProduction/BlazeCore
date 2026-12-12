@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "inbounds": {
+    "mixed": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "mixed"
+      },
+      "routing": "mixed"
+    },
+    "mixed-2": {
+      "listen": "0.0.0.0:1081",
+      "protocol": {
+        "type": "mixed"
+      },
+      "routing": "mixed-2"
+    }
+  },
+  "outbounds": {
+    "mixed-egress-1": {
+      "server": "hy2.example.com:443",
+      "protocol": {
+        "type": "hysteria2",
+        "password": "your-password"
+      }
+    },
+    "mixed-2-egress-1": {
+      "server": "tuic.example.com:443",
+      "protocol": {
+        "type": "tuic",
+        "uuid": "01234567-89ab-4def-8123-456789abcdef",
+        "password": "your-password",
+        "udp_relay_mode": "native"
+      }
+    }
+  },
+  "routing": {
+    "mixed": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "mixed-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "mixed-2": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "mixed-2-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

@@ -16,9 +16,16 @@ async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
     let (client_ip, client_port) = ports.get_localhost_listener_port();
     let tcp_echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let _server = start_blazecore_server(&format!(
-        "- address: '{server_ip}:{server_port}'\n  protocol:\n    type: snell\n    cipher: {cipher}\n    password: snell-peer-test\n"
-    ))?;
+    let core = serde_json::json!({
+        "version":1,
+        "inbounds":{"snell":{
+            "listen":format!("{server_ip}:{server_port}"),
+            "protocol":{"type":"snell","cipher":cipher,"password":"snell-peer-test"},
+            "routing":"main"
+        }},
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}}
+    });
+    let _server = start_blazecore_server(&core.to_string())?;
     let _client = start_mihomo_server(&format!(
         "mixed-port: {client_port}\nmode: rule\nproxies:\n  - name: snell\n    type: snell\n    server: {server_ip}\n    port: {server_port}\n    psk: snell-peer-test\n    version: {version}\n    udp: {}\nrules:\n  - MATCH,snell\n", version == 3
     ))

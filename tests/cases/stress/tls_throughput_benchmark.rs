@@ -94,20 +94,26 @@ async fn benchmark_blazecore(size: usize) -> TestResult<BenchmarkResult> {
     let mut ports = common::port_helper::PortHelper::new();
     let (proxy_ip, proxy_port) = ports.get_listener_port();
     let config = format!(
-        r#"
-- address: "{proxy_ip}:{proxy_port}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: portforward
-          target: "{}"
-"#,
-        AsRef::<Path>::as_ref(&cert_path).display(),
-        AsRef::<Path>::as_ref(&key_path).display(),
+        r#"[
+  {{
+    "address": "{proxy_ip}:{proxy_port}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "portforward",
+            "target": "{}"
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         echo.local_addr(),
     );
     let (_blazecore, _config) = start_blazecore_server(&config)?;

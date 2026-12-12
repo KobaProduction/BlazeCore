@@ -170,7 +170,7 @@ mod tests {
             json!({"clash_api_address":"[::1]:9090", "secret":"test"}),
             json!({"address":"[::1]:9090", "protocol":{"type":"socks"}, "rules":"allow-all-direct"}),
         ] {
-            let configs = serde_yaml::from_str(
+            let configs = serde_json::from_str(
                 &json!([
                     {"clash_api_address":"0.0.0.0:9090", "secret":"test"}, second
                 ])
@@ -187,7 +187,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cache = directory.path().join("cache.db");
         for socket in [cache.clone(), lock_path(&cache)] {
-            let configs = serde_yaml::from_str(
+            let configs = serde_json::from_str(
                 &serde_json::json!([
                     {"cache_file_path":cache},
                     {"path":socket,"protocol":{"type":"socks"},"rules":"allow-all-direct"}
@@ -212,7 +212,7 @@ mod tests {
             directory.path().join("proxy.lock"),
             directory.path().join("missing/proxy.sock"),
         ] {
-            let configs = serde_yaml::from_str(
+            let configs = serde_json::from_str(
                 &serde_json::json!([
                     {"cache_file_path":directory.path().join("cache.db")},
                     {"path":socket,"protocol":{"type":"socks"},"rules":"allow-all-direct"}

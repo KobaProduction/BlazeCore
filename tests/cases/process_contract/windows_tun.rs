@@ -15,14 +15,15 @@ use windows_sys::Win32::{
 use super::Process;
 
 const CAPTURE_ADDRESS: &str = "198.51.100.211:0";
-const PROFILE: &str = "\
-- auto_route: true
-  auto_dns: false
-  addresses: [192.0.2.181/30]
-  route_address: [198.51.100.211/32]
-  bootstrap_dns: ['203.0.113.53:53']
-  rules: block-all
-";
+const PROFILE: &str = r#"{
+    "version":1,
+    "inbounds":{"managed":{
+        "tun":{"auto_route":true,"auto_dns":false,"addresses":["192.0.2.181/30"],
+               "route_address":["198.51.100.211/32"],"bootstrap_dns":["203.0.113.53:53"]},
+        "routing":"block"
+    }},
+    "routing":{"block":{"default":{"type":"reject"}}}
+}"#;
 
 #[test]
 fn managed_profile_passes_cli_check() -> anyhow::Result<()> {
@@ -71,7 +72,7 @@ async fn service_owns_capture_at_cli_readiness_and_after_restart() -> anyhow::Re
 }
 
 fn write_profile(directory: &Path) -> io::Result<std::path::PathBuf> {
-    let path = directory.join("tun.yaml");
+    let path = directory.join("tun.json");
     std::fs::write(&path, PROFILE)?;
     Ok(path)
 }

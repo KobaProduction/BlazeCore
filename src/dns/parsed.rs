@@ -646,30 +646,30 @@ mod tests {
     fn test_ip_strategy_serde() {
         // Test deserialization
         assert_eq!(
-            serde_yaml::from_str::<IpStrategy>("ipv4_only").unwrap(),
+            serde_json::from_str::<IpStrategy>(r#""ipv4_only""#).unwrap(),
             IpStrategy::Ipv4Only
         );
         assert_eq!(
-            serde_yaml::from_str::<IpStrategy>("ipv6_only").unwrap(),
+            serde_json::from_str::<IpStrategy>(r#""ipv6_only""#).unwrap(),
             IpStrategy::Ipv6Only
         );
         assert_eq!(
-            serde_yaml::from_str::<IpStrategy>("ipv4_and_ipv6").unwrap(),
+            serde_json::from_str::<IpStrategy>(r#""ipv4_and_ipv6""#).unwrap(),
             IpStrategy::Ipv4AndIpv6
         );
         assert_eq!(
-            serde_yaml::from_str::<IpStrategy>("ipv4_then_ipv6").unwrap(),
+            serde_json::from_str::<IpStrategy>(r#""ipv4_then_ipv6""#).unwrap(),
             IpStrategy::Ipv4ThenIpv6
         );
         assert_eq!(
-            serde_yaml::from_str::<IpStrategy>("ipv6_then_ipv4").unwrap(),
+            serde_json::from_str::<IpStrategy>(r#""ipv6_then_ipv4""#).unwrap(),
             IpStrategy::Ipv6ThenIpv4
         );
     }
 
     #[test]
     fn test_ip_strategy_serde_invalid() {
-        let result = serde_yaml::from_str::<IpStrategy>("invalid");
+        let result = serde_json::from_str::<IpStrategy>(r#""invalid""#);
         assert!(result.is_err());
     }
 

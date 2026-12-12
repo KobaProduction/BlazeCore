@@ -46,28 +46,27 @@ async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let destination = echo.local_addr();
-    let udp_setting = udp_enabled
-        .map(|enabled| format!("          udp_enabled: {enabled}\n"))
-        .unwrap_or_default();
-
     let (cert_path, key_path) = generate_test_cert_files()?;
-    let blazecore_config = format!(
-        r#"- address: "{blazecore_ip}:{blazecore_port}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: anytls
-{udp_setting}          users:
-            - name: testuser
-              password: "{PASSWORD}"
-"#,
-        AsRef::<Path>::as_ref(&cert_path).display(),
-        AsRef::<Path>::as_ref(&key_path).display(),
-    );
+    let mut protocol = serde_json::json!({
+        "type":"anytls",
+        "users":[{"name":"testuser","password":PASSWORD}]
+    });
+    if let Some(enabled) = udp_enabled {
+        protocol["udp_enabled"] = enabled.into();
+    }
+    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
+        "address": format!("{blazecore_ip}:{blazecore_port}"),
+        "protocol": {
+            "type":"tls",
+            "tls_targets":{
+                "test.local":{
+                    "cert":AsRef::<Path>::as_ref(&cert_path),
+                    "key":AsRef::<Path>::as_ref(&key_path),
+                    "protocol":protocol
+                }
+            }
+        }
+    }]))?;
     let singbox_config = format!(
         r#"{{
   "log": {{ "level": "debug" }},

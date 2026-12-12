@@ -186,24 +186,23 @@ impl<'de> Deserialize<'de> for ClientChain {
                 A: serde::de::MapAccess<'de>,
             {
                 use serde::de::Error;
-                use serde_yaml::Value;
+                use serde_json::Value;
 
                 // First deserialize as a generic Value to inspect keys
                 let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
 
                 let mapping = match &value {
-                    Value::Mapping(m) => m,
+                    Value::Object(m) => m,
                     _ => {
                         return Err(Error::custom("expected a mapping"));
                     }
                 };
 
                 // Check if this has a 'chain' key
-                let chain_key = Value::String("chain".to_string());
-                if let Some(chain_value) = mapping.get(&chain_key) {
+                if let Some(chain_value) = mapping.get("chain") {
                     // { chain: [...] } syntax
                     let hops: OneOrSome<ClientChainHop> =
-                        serde_yaml::from_value(chain_value.clone()).map_err(|e| {
+                        serde_json::from_value(chain_value.clone()).map_err(|e| {
                             Error::custom(format!(
                                 "Invalid 'chain' value: {}. Expected an array of hops.",
                                 e
@@ -215,7 +214,7 @@ impl<'de> Deserialize<'de> for ClientChain {
                 }
 
                 // Otherwise, treat as a single inline ClientConfig hop
-                let proxy: ClientConfig = serde_yaml::from_value(value).map_err(|e| {
+                let proxy: ClientConfig = serde_json::from_value(value).map_err(|e| {
                     Error::custom(format!(
                         "Invalid chain. Expected one of:\n\
                          - An array of hops: [hop1, hop2, ...]\n\
@@ -446,7 +445,7 @@ impl<C: Serialize, A: Serialize> Serialize for RuleRecord<C, A> {
         match &self.criteria.expression {
             Expression::Legacy(masks) => map.serialize_entry("masks", masks)?,
             expression => {
-                // Direct YAML enum serialization emits tags, not predicate mappings.
+                // Rule expressions are serialized as predicate objects.
                 map.serialize_entry(
                     "conditions",
                     &serde_json::to_value(expression).map_err(serde::ser::Error::custom)?,
@@ -546,24 +545,23 @@ impl<'de> serde::de::Deserialize<'de> for ClientChainHop {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                use serde_yaml::Value;
+                use serde_json::Value;
 
                 // First deserialize as a generic Value to inspect keys
                 let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
 
                 let map = match &value {
-                    Value::Mapping(m) => m,
+                    Value::Object(m) => m,
                     _ => {
                         return Err(Error::custom("expected a mapping"));
                     }
                 };
 
                 // Check if this is a pool (has "pool" key)
-                let pool_key = Value::String("pool".to_string());
-                if let Some(pool_value) = map.get(&pool_key) {
+                if let Some(pool_value) = map.get("pool") {
                     // pool: [...] syntax - can contain group refs and/or inline configs
                     let selections: OneOrSome<ConfigSelection<ClientConfig>> =
-                        serde_yaml::from_value(pool_value.clone()).map_err(|e| {
+                        serde_json::from_value(pool_value.clone()).map_err(|e| {
                             Error::custom(format!(
                                 "Invalid pool in chain hop: {}. \
                                  Expected a list of proxy configurations and/or group references.",
@@ -576,7 +574,7 @@ impl<'de> serde::de::Deserialize<'de> for ClientChainHop {
                 }
 
                 // Otherwise, treat as single inline proxy config
-                let proxy: ClientConfig = serde_yaml::from_value(value).map_err(|e| {
+                let proxy: ClientConfig = serde_json::from_value(value).map_err(|e| {
                     Error::custom(format!(
                         "Invalid chain hop. Expected one of:\n\
                          - A string referencing a named client_group\n\

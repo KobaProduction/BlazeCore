@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "inbounds": {
+    "http": {
+      "listen": "127.0.0.1:8080",
+      "transport": "tcp",
+      "protocol": {
+        "type": "http",
+        "username": "secretuser",
+        "password": "secretpass"
+      },
+      "routing": "http"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "http-egress-2": {
+      "server": "127.0.0.1:1234",
+      "protocol": {
+        "type": "socks",
+        "username": "socksuser",
+        "password": "sockspass"
+      }
+    }
+  },
+  "routing": {
+    "http": {
+      "rules": [
+        {
+          "match": "192.168.0.0/16",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "http-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

@@ -50,11 +50,13 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
     let clock = Arc::new(RuntimeClock::default());
     let (_peer, tun) = UnixDatagram::pair().unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let config = format!(
-        "- global_settings: {{ntp: {{server: '{}', timeout_secs: 30}}}}\n- device_fd: {}\n",
-        socket.local_addr().unwrap(),
-        tun.as_raw_fd(),
-    );
+    let mut document = serde_json::json!({
+        "version":1,
+        "inbounds":{"device":{"tun":{"device_fd":tun.as_raw_fd()},"routing":"main"}},
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}},
+        "settings":{"ntp":{"server":socket.local_addr().unwrap(),"timeout_secs":30}}
+    });
+    let config = document.to_string();
     let (shutdown, receiver) = oneshot::channel();
     let source = config.clone();
     let active_clock = clock.clone();
@@ -92,10 +94,12 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         }
     });
     let directory = tempfile::tempdir().unwrap();
-    let invalid = format!(
-        "{config}- path: '{}'\n  protocol: {{type: http}}\n",
-        directory.path().join("missing/listener.sock").display()
-    );
+    let mut invalid = document.clone();
+    invalid["inbounds"]["socket"] = serde_json::json!({
+        "path":directory.path().join("missing/listener.sock"),
+        "protocol":{"type":"http"},"routing":"main"
+    });
+    let invalid = invalid.to_string();
     let (_shutdown, receiver) = oneshot::channel();
     assert!(
         start_with_clock(&invalid, receiver, clock.clone())
@@ -131,7 +135,8 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         }
         assert_system_clock(&clock);
     }
-    let disabled = format!("- device_fd: {}\n", tun.as_raw_fd());
+    document.as_object_mut().unwrap().remove("settings");
+    let disabled = document.to_string();
     let (shutdown, receiver) = oneshot::channel();
     let disabled_clock = clock.clone();
     let task =

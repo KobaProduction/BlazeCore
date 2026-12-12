@@ -15,8 +15,13 @@ description: "blazecore tls 密钥交换配置。"
 
 需要混合交换而无需经典回退：
 
-```yaml
-key_exchange_groups: [X25519MLKEM768, SecP256r1MLKEM768]
+```json
+{
+  "key_exchange_groups": [
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768"
+  ]
+}
 ```
 
 仅混合列表强制 TLS 1.3 并禁用早期应用程序数据。 TLS 1.3 恢复保持启用状态，并且仍然使用允许的混合组执行新的交换。仅提供经典组或 TLS 1.2 的对等点无法连接。对于具有显式经典回退的机会混合交换，请使用混合列表，例如 `[X25519MLKEM768, X25519, SecP256r1]`。
