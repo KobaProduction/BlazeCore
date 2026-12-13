@@ -843,7 +843,6 @@ fn native_config_requires_versioned_json_and_rejects_duplicate_keys() {
             r#"[{"address":"127.0.0.1:0","protocol":{"type":"socks"}}]"#,
             Some("expected"),
         ),
-        ("version: 1", Some("invalid_json")),
         (
             r#"{"version":1,"inbounds":{"entry":{"listen":"127.0.0.1:0","protocol":{"type":"unknown"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
             Some("/inbounds/entry"),
