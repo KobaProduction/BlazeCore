@@ -52,7 +52,7 @@ async fn large_server_scheme_interoperates_in_both_directions()
                     "outbounds": [{"type": "direct"}]
                 }))
             };
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
             let _sing = start_singbox_server_with_binary(&sing.to_string(), &sing_binary, &[("GOMAXPROCS", "1")])?;
             ports.wait_for_all_ports().await?;
             for _ in 0..3 {

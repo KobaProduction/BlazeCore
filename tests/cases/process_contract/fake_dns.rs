@@ -30,7 +30,7 @@ async fn query(port: u16, name: &str) -> Ipv4Addr {
 async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let state = directory.path().join("fake.json");
         let port = available_address().port();
         let mut config = json!([
@@ -39,7 +39,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
             {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
              "dns":{"servers":"shared"}}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let checked = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args(["check", "-t", "1"])
             .arg(&path)
@@ -59,7 +59,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
             }}),
             json!({"path":directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}),
         ]);
-        std::fs::write(&path, failed.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&failed).unwrap()).unwrap();
         process.signal(libc::SIGHUP);
         process.wait_for("Reload rejected; previous servers restored").await;
         assert_eq!(query(port, "stable.example.").await, stable);
@@ -67,7 +67,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
         failed.as_array_mut().unwrap().pop();
         config = failed;
         config[0]["fake_ip"]["https_records"] = "suppress".into();
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         process.signal(libc::SIGHUP);
         process.wait_for("Servers ready").await;
         assert_eq!(query(port, "stable.example.").await, stable);
@@ -100,7 +100,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
 async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let state = directory.path().join("fake.json");
         let port = available_address().port();
         let config = json!([
@@ -109,7 +109,11 @@ async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
             {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
              "dns":{"servers":"shared"}}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         let mut process = Process::start(&path, &["--no-reload"]);
         process.wait_for("Servers ready").await;
         let stable = query(port, "stable.example.").await;

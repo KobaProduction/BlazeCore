@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "inbounds": {
+    "shadowsocks": {
+      "listen": "0.0.0.0:8388",
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "aes-128-gcm",
+        "password": "mypassword123",
+        "udp_enabled": true
+      },
+      "routing": "direct"
+    },
+    "shadowsocks-2": {
+      "listen": "0.0.0.0:8389",
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "chacha20-ietf-poly1305",
+        "password": "anotherpassword456"
+      },
+      "routing": "direct"
+    },
+    "shadowsocks-3": {
+      "listen": "0.0.0.0:8393",
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "aes-256-gcm",
+        "password": "tcponlypassword",
+        "udp_enabled": false
+      },
+      "routing": "direct"
+    },
+    "shadowsocks-4": {
+      "listen": "0.0.0.0:8390",
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "2022-blake3-aes-256-gcm",
+        "password": "N5tp51JibWA9kIPEUoDHzyyjfgkDYToOERh+u9L47fk="
+      },
+      "routing": "direct"
+    },
+    "shadowsocks-5": {
+      "listen": "0.0.0.0:8391",
+      "transport": "quic",
+      "quic_settings": {
+        "cert": "cert.pem",
+        "key": "key.pem"
+      },
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "aes-256-gcm",
+        "password": "securepassword789"
+      },
+      "routing": "direct"
+    },
+    "shadowsocks-6": {
+      "listen": "0.0.0.0:8392",
+      "protocol": {
+        "type": "shadowsocks",
+        "cipher": "chacha20-ietf-poly1305",
+        "password": "routingpassword"
+      },
+      "routing": "shadowsocks-6"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "shadowsocks-6-egress-2": {
+      "server": "upstream.proxy.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "shadowsocks-6": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "shadowsocks-6-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

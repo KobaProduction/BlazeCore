@@ -3,7 +3,7 @@ title: "Reality"
 description: "blazecore reality 配置。"
 ---
 
-**完整示例：** [reality_basic.yaml](/zh-cn/examples/reality_basic/)。在部署之前调整地址和机密。
+**完整示例：** [reality_basic.json](/zh-cn/examples/reality_basic/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
@@ -17,17 +17,22 @@ description: "blazecore reality 配置。"
 
 有关完整文件，请参阅[基本客户端](/zh-cn/examples/reality_client/) 和 [Vision 客户端](/zh-cn/examples/reality_vision_client/) 示例。
 
-```yaml
-protocol:
-  type: reality
-  fingerprint: firefox         # Optional TCP ClientHello profile
-  public_key: string           # Server's X25519 public key (base64url)
-  mldsa65_verify: string?      # Optional pinned 1952-byte ML-DSA-65 key (unpadded base64url)
-  short_id: string             # Your client ID (hex, 0-16 chars)
-  sni_hostname: string         # SNI to send (must match server's reality_targets key)
-  cipher_suites: [string]      # Optional TLS 1.3 cipher suites
-  vision: false                # Enable Vision (requires VLESS inner protocol)
-  protocol: ClientProxyConfig  # Inner protocol (typically VLESS)
+```json
+{
+  "protocol": {
+    "type": "reality",
+    "fingerprint": "firefox",
+    "public_key": "string",
+    "mldsa65_verify": "string?",
+    "short_id": "string",
+    "sni_hostname": "string",
+    "cipher_suites": [
+      "string"
+    ],
+    "vision": false,
+    "protocol": "ClientProxyConfig"
+  }
+}
 ```
 
 **Reality 密码套件：** 有效值为 `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256`。如果未指定，则提供/支持所有三个。

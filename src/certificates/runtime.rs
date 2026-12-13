@@ -466,10 +466,11 @@ mod tests {
             ("[::]:18443", "[::1]:18443", true),
             ("127.0.0.1:18443", "127.0.0.1:18444", false),
         ] {
-            let configs: Vec<ResolvedConfig> = crate::config::test_support::from_yaml(&format!(
-                "- address: '{bound}'\n  protocol: {{type: socks}}\n"
-            ))
-            .unwrap();
+            let configs: Vec<ResolvedConfig> =
+                crate::config::test_support::from_json(serde_json::json!([
+                    {"address":bound,"protocol":{"type":"socks"}}
+                ]))
+                .unwrap();
             assert_eq!(
                 retiring_proxy_covers(&configs, requested.parse().unwrap()),
                 covered
@@ -482,9 +483,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reserved.local_addr().unwrap();
-        let mut validated = crate::config::create_server_configs(serde_yaml::from_str(&format!(
-            "- certificate_source: managed\n  type: acme\n  domains: [proxy.test]\n  directory_url: http://127.0.0.1:9/directory\n  state_dir: '{}'\n  challenge: {{type: http01, listen: ['{address}']}}\n", directory.path().join("state").display()
-        )).unwrap()).unwrap();
+        let mut validated = crate::config::create_server_configs(serde_json::from_value(serde_json::json!([{
+            "certificate_source":"managed","type":"acme","domains":["proxy.test"],
+            "directory_url":"http://127.0.0.1:9/directory","state_dir":directory.path().join("state"),
+            "challenge":{"type":"http01","listen":[address]}
+        }])).unwrap()).unwrap();
         let error = Registry::prepare(&mut validated, None).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(
@@ -493,10 +496,11 @@ mod tests {
                 .contains(&format!("managed HTTP-01 bind at {address}"))
         );
 
-        let retiring: Vec<ResolvedConfig> = crate::config::test_support::from_yaml(&format!(
-            "- address: '{address}'\n  protocol: {{type: socks}}\n"
-        ))
-        .unwrap();
+        let retiring: Vec<ResolvedConfig> =
+            crate::config::test_support::from_json(serde_json::json!([
+                {"address":address,"protocol":{"type":"socks"}}
+            ]))
+            .unwrap();
         let mut registry = Registry::prepare_with_retiring(&mut validated, None, &retiring)
             .await
             .unwrap();
@@ -513,32 +517,15 @@ mod tests {
     }
 
     fn config(dir: &std::path::Path) -> ValidatedConfigs {
-        crate::config::create_server_configs(
-            serde_yaml::from_str(&format!(
-                r#"
-- certificate_source: shared
-  type: files
-  cert: '{}'
-  key: '{}'
-- address: 127.0.0.1:18443
-  protocol:
-    type: tls
-    default_tls_target:
-      certificate_source: shared
-      protocol: {{ type: socks }}
-- address: 127.0.0.1:18444
-  protocol:
-    type: tls
-    default_tls_target:
-      certificate_source: shared
-      protocol: {{ type: socks }}
-"#,
-                dir.join("cert.pem").display(),
-                dir.join("key.pem").display()
-            ))
-            .unwrap(),
-        )
-        .unwrap()
+        let tls = serde_json::json!({
+            "type":"tls","default_tls_target":{"certificate_source":"shared","protocol":{"type":"socks"}}
+        });
+        let value = serde_json::json!([
+            {"certificate_source":"shared","type":"files","cert":dir.join("cert.pem"),"key":dir.join("key.pem")},
+            {"address":"127.0.0.1:18443","protocol":tls},
+            {"address":"127.0.0.1:18444","protocol":tls}
+        ]);
+        crate::config::create_server_configs(serde_json::from_value(value).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -557,7 +544,7 @@ mod tests {
             }]);
             for _ in 0..2 {
                 let mut validated = crate::config::create_server_configs(
-                    serde_yaml::from_value(serde_yaml::to_value(&configs).unwrap()).unwrap(),
+                    serde_json::from_value(serde_json::to_value(&configs).unwrap()).unwrap(),
                 )
                 .unwrap();
                 let mut registry = Registry::prepare(&mut validated, None).await.unwrap();
@@ -708,7 +695,7 @@ mod tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let make = || {
-            crate::config::create_server_configs(serde_yaml::from_value(serde_yaml::to_value(
+            crate::config::create_server_configs(serde_json::from_value(serde_json::to_value(
                 serde_json::json!([{
                     "certificate_source": "managed", "type": "acme", "domains": ["proxy.test"],
                     "directory_url": "http://127.0.0.1:9/directory", "state_dir": directory.path().join("state"),
@@ -749,22 +736,13 @@ mod tests {
             let address = reserved.local_addr().unwrap();
             drop(reserved);
             let make = |contacts: &str, state: &str| {
-                crate::config::create_server_configs(
-                    serde_yaml::from_str(&format!(
-                        r#"
-- certificate_source: managed
-  type: acme
-  domains: [proxy.test]
-  directory_url: http://127.0.0.1:9/directory
-  state_dir: '{}'
-  contacts: [{contacts}]
-  challenge: {{type: http01, listen: ['{address}']}}
-"#,
-                        directory.path().join(state).display()
-                    ))
-                    .unwrap(),
-                )
-                .unwrap()
+                let contacts: Vec<_> = (!contacts.is_empty()).then_some(contacts).into_iter().collect();
+                let value = serde_json::json!([{
+                    "certificate_source":"managed","type":"acme","domains":["proxy.test"],
+                    "directory_url":"http://127.0.0.1:9/directory","state_dir":directory.path().join(state),
+                    "contacts":contacts,"challenge":{"type":"http01","listen":[address]}
+                }]);
+                crate::config::create_server_configs(serde_json::from_value(value).unwrap()).unwrap()
             };
             let mut validated = make("", "state");
             let mut old = Registry::prepare(&mut validated, None).await.unwrap();

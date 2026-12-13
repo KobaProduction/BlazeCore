@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "all": [
+              {
+                "masks": [
+                  "example.com",
+                  "192.0.2.0/24"
+                ]
+              },
+              {
+                "destination_port": [
+                  80,
+                  443
+                ]
+              },
+              {
+                "not": {
+                  "domain": [
+                    "private.example.com"
+                  ]
+                }
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

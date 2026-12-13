@@ -107,9 +107,9 @@ fn server_names_and_public_keys_have_separate_stable_identities() {
     );
     let expected = validated.wireguard_endpoints[1].id.clone();
     named["protocol"]["private_key"] = json!(key(44));
-    let protocol: ServerProxyConfig = serde_yaml::from_str(&named["protocol"].to_string()).unwrap();
-    let roundtrip = serde_yaml::to_string(&protocol).unwrap();
-    let ServerProxyConfig::Wireguard(protocol) = serde_yaml::from_str(&roundtrip).unwrap() else {
+    let protocol: ServerProxyConfig = serde_json::from_str(&named["protocol"].to_string()).unwrap();
+    let roundtrip = serde_json::to_string(&protocol).unwrap();
+    let ServerProxyConfig::Wireguard(protocol) = serde_json::from_str(&roundtrip).unwrap() else {
         panic!("expected WireGuard protocol");
     };
     assert_eq!(protocol.server_id(), expected);
@@ -395,12 +395,12 @@ fn servers_parse_literal_binds_and_reject_duplicates_and_implicit_policy() {
 
 #[test]
 fn empty_rule_groups_are_rejected_during_deserialization() {
-    let error = serde_yaml::from_str::<super::super::groups::RuleConfigGroup>(
-        "rule_group: empty\nrules: []\n",
-    )
-    .unwrap_err();
+    let source = r#"{"version":1,"rule_sets":{"empty":{"type":"rules","rules":[]}}}"#;
+    let error = crate::config::load_config_str(source).unwrap_err();
     assert!(
-        error.to_string().contains("rule group cannot be empty"),
+        error
+            .to_string()
+            .contains("invalid_routing_policy at /rule_sets/empty"),
         "{error}"
     );
 }
@@ -444,11 +444,11 @@ fn proxied_servers_roundtrip_without_a_listener_and_require_return_mappings() {
     config["protocol"]["peers"][0]["endpoint"] = json!("peer.example:51820");
     config["protocol"]["peers"][0]["persistent_keepalive"] = json!(25);
     let raw: Vec<Config> =
-        serde_yaml::from_str(&serde_yaml::to_string(&json!([config])).unwrap()).unwrap();
-    let serialized = serde_yaml::to_value(raw).unwrap();
-    assert!(serialized[0].as_mapping().unwrap().get("address").is_none());
+        serde_json::from_str(&serde_json::to_string(&json!([config])).unwrap()).unwrap();
+    let serialized = serde_json::to_value(raw).unwrap();
+    assert!(serialized[0].as_object().unwrap().get("address").is_none());
     let validated =
-        super::super::create_server_configs(serde_yaml::from_value(serialized).unwrap()).unwrap();
+        super::super::create_server_configs(serde_json::from_value(serialized).unwrap()).unwrap();
     assert!(validated.wireguard_endpoints[0].listen.is_none());
     for (pointer, value) in [
         ("/protocol/peers/0/endpoint", Value::Null),
@@ -668,7 +668,7 @@ fn wireguard_backend_policy_preserves_both_providers_in_one_config() {
 
 fn validate(values: Value) -> io::Result<ValidatedConfigs> {
     super::super::create_server_configs(
-        serde_yaml::from_str(&serde_yaml::to_string(&values).unwrap()).map_err(io::Error::other)?,
+        serde_json::from_str(&serde_json::to_string(&values).unwrap()).map_err(io::Error::other)?,
     )
 }
 
@@ -1187,8 +1187,9 @@ fn discarded_dns_groups_keep_normalized_catalog_leaves() {
 
 #[test]
 fn old_endpoint_forms_and_client_peer_lists_are_rejected() {
-    let parse =
-        |value: Value| super::super::parse_config_yaml(&serde_yaml::to_string(&value).unwrap());
+    let parse = |value: Value| {
+        super::super::load_config_str(&blazecore_test_support::config::to_string(&value).unwrap())
+    };
     let group = |client| json!([{"client_group":"current","client_chains":[client]}]);
     parse(group(client())).expect("current WireGuard client schema");
 

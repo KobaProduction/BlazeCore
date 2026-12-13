@@ -31,8 +31,8 @@ fn hostname_masks_serialize_without_cidr_bits() {
     for input in ["example.com", "example.com:443"] {
         let mask = NetLocationMask::from(input).unwrap();
         assert_eq!(mask.to_string(), input);
-        let encoded = serde_yaml::to_string(&mask).unwrap();
-        let decoded: NetLocationMask = serde_yaml::from_str(&encoded).unwrap();
+        let encoded = serde_json::to_string(&mask).unwrap();
+        let decoded: NetLocationMask = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.to_string(), input);
     }
 }
@@ -64,7 +64,8 @@ fn test_bracketed_ipv6_locations() {
             expected
         );
         assert_eq!(
-            serde_yaml::from_str::<NetLocation>(&format!("'{authority}'")).unwrap(),
+            serde_json::from_str::<NetLocation>(&serde_json::to_string(&authority).unwrap())
+                .unwrap(),
             expected
         );
         assert!(NetLocation::from_str(&bracketed, None).is_err());
@@ -120,11 +121,11 @@ fn test_bracketed_ipv6_rejects_invalid_addresses() {
 #[test]
 fn test_netlocation_serialization() {
     let net_loc = NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
-    let yaml_str = serde_yaml::to_string(&net_loc).expect("Failed to serialize NetLocation");
-    println!("NetLocation YAML: {yaml_str}");
+    let json_str = serde_json::to_string(&net_loc).expect("Failed to serialize NetLocation");
+    println!("NetLocation JSON: {json_str}");
 
     let deserialized: NetLocation =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize NetLocation");
+        serde_json::from_str(&json_str).expect("Failed to deserialize NetLocation");
     assert_eq!(deserialized.port(), 8080);
 }
 
@@ -173,8 +174,8 @@ fn test_address_mask_values_and_actual_config_codec() {
     let address_mask = parse_address_mask("192.168.0.0/16").unwrap();
     assert_eq!(address_mask.to_string(), "192.168.0.0/16");
     let mask = NetLocationMask::from("192.168.0.0/16").unwrap();
-    let encoded = serde_yaml::to_string(&mask).unwrap();
-    let decoded: NetLocationMask = serde_yaml::from_str(&encoded).unwrap();
+    let encoded = serde_json::to_string(&mask).unwrap();
+    let decoded: NetLocationMask = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.to_string(), mask.to_string());
 }
 
@@ -182,18 +183,18 @@ fn test_address_mask_values_and_actual_config_codec() {
 fn test_netlocationmask_serialization() {
     let net_location_mask =
         NetLocationMask::from("192.168.0.0/16:80").expect("Failed to create NetLocationMask");
-    let yaml_str =
-        serde_yaml::to_string(&net_location_mask).expect("Failed to serialize NetLocationMask");
-    println!("NetLocationMask YAML: {yaml_str}");
+    let json_str =
+        serde_json::to_string(&net_location_mask).expect("Failed to serialize NetLocationMask");
+    println!("NetLocationMask JSON: {json_str}");
 
     let deserialized: NetLocationMask =
-        serde_yaml::from_str(&yaml_str).expect("Failed to deserialize NetLocationMask");
+        serde_json::from_str(&json_str).expect("Failed to deserialize NetLocationMask");
 
     assert_eq!(net_location_mask.to_string(), deserialized.to_string());
 }
 
 #[test]
-fn actual_location_codecs_preserve_json_yaml_and_optional_values() {
+fn actual_location_codec_preserves_json_and_optional_values() {
     for input in ["127.0.0.1:80", "example.test:443", "[::1]:443"] {
         let location = NetLocation::from_str(input, None).unwrap();
         let expected = format!("\"{location}\"");
@@ -202,11 +203,6 @@ fn actual_location_codecs_preserve_json_yaml_and_optional_values() {
         assert_eq!(decoded, location);
         let optional: Option<NetLocation> = serde_json::from_str(&expected).unwrap();
         assert_eq!(optional.as_ref(), Some(&location));
-        let yaml = serde_yaml::to_string(&location).unwrap();
-        assert_eq!(
-            serde_yaml::from_str::<NetLocation>(&yaml).unwrap(),
-            location
-        );
     }
     assert!(
         serde_json::from_str::<Option<NetLocation>>("null")

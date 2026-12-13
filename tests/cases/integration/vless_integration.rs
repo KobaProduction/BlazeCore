@@ -29,7 +29,16 @@ async fn fixed_target_udp_preserves_empty_reply_and_keeps_connection_open()
     let mut ports = PortHelper::new();
     let (_, proxy_port) = ports.get_localhost_listener_port();
     let config = format!(
-        "- address: '0.0.0.0:{proxy_port}'\n  protocol:\n    type: vless\n    user_id: '{TEST_UUID}'\n    udp_enabled: true\n"
+        r#"[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{TEST_UUID}",
+      "udp_enabled": true
+    }}
+  }}
+]"#
     );
     let (_process, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
@@ -298,24 +307,30 @@ async fn test_blazecore_vless_tls_vision_small_http_upload()
 
     // blazecore VLESS+VISION server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -416,24 +431,30 @@ async fn test_blazecore_vless_tls_vision_large_http_upload()
 
     // blazecore VLESS+VISION server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -551,24 +572,30 @@ async fn test_blazecore_vless_tls_vision_small_https_tls13_upload()
 
     // blazecore VLESS+VISION server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -680,24 +707,30 @@ async fn test_blazecore_vless_tls_vision_large_https_tls13_upload()
 
     // blazecore VLESS+VISION server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -833,42 +866,55 @@ async fn test_blazecore_vless_tls_vision_proxy_chain_to_https()
     // 1. Vision VLESS server (intermediate proxy) - this has a client_proxy to #2
     // 2. Non-Vision VLESS server (routes to local HTTPS)
     let blazecore_config = format!(
-        r#"
-# Non-Vision VLESS server that proxies to the local HTTPS server
-- address: "{}:{}"
-  protocol:
-    type: vless
-    user_id: "{}"
-
-# Vision VLESS server (intermediate proxy) with client_proxy to non-Vision VLESS
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxies:
-        - address: "{}:{}"
-          protocol:
-            type: vless
-            user_id: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{}"
+    }}
+  }},
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxies": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{}"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         non_vision_vless_ip,
         non_vision_vless_port,
         TEST_UUID,
         vision_vless_ip,
         vision_vless_port,
-        AsRef::<Path>::as_ref(&vision_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vision_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_key)),
         TEST_UUID,
         non_vision_vless_ip,
         non_vision_vless_port,
@@ -1015,34 +1061,40 @@ async fn test_blazecore_vless_tls_vision_server_with_singbox_detour_chain()
     // 1. Non-Vision VLESS server - intermediate proxy to target
     // 2. Vision VLESS server - entry point from sing-box
     let blazecore_config = format!(
-        r#"
-# Non-Vision VLESS server (intermediate) - proxies to target
-- address: "{}:{}"
-  protocol:
-    type: vless
-    user_id: "{}"
-
-# Vision VLESS server - entry point from sing-box
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{}"
+    }}
+  }},
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         non_vision_vless_ip,
         non_vision_vless_port,
         TEST_UUID,
         vision_vless_ip,
         vision_vless_port,
-        AsRef::<Path>::as_ref(&vision_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vision_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_key)),
         TEST_UUID
     );
 
@@ -1188,32 +1240,38 @@ async fn test_blazecore_vless_tls_vision_server_with_http_detour_chain()
     // 1. HTTP proxy server - intermediate proxy to target
     // 2. Vision VLESS server - entry point from sing-box
     let blazecore_config = format!(
-        r#"
-# HTTP proxy server (intermediate) - proxies to target
-- address: "{}:{}"
-  protocol:
-    type: http
-
-# Vision VLESS server - entry point from sing-box
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "http"
+    }}
+  }},
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         http_proxy_ip,
         http_proxy_port,
         vision_vless_ip,
         vision_vless_port,
-        AsRef::<Path>::as_ref(&vision_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vision_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vision_key)),
         TEST_UUID
     );
 

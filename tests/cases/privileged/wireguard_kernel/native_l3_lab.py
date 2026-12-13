@@ -110,7 +110,11 @@ def prepare(ns, work, name, interfaces, local_routes):
         prefix_route(ns, "-6" if ":" in route["prefix"] else "-4", 176, route["prefix"],
                      route["device_name"], route.get("gateway"))
     config = work / (name+".json")
-    config.write_text(json.dumps([dict(global_settings=dict(linux_wireguard=dict(protected_table=176, local_routes=local_routes, local_sources=[dict(device_name="lan",prefixes=[r["prefix"] for r in local_routes if r["device_name"]=="lan"])] if any(r["device_name"]=="lan" for r in local_routes) else [], interfaces=interfaces)))]))
+    lan_prefixes = [route["prefix"] for route in local_routes if route["device_name"] == "lan"]
+    linux = dict(protected_table=176, local_routes=local_routes,
+                 local_sources=[dict(device_name="lan", prefixes=lan_prefixes)] if lan_prefixes else [],
+                 interfaces=interfaces)
+    config.write_text(json.dumps(dict(version=1, settings=dict(linux_wireguard=linux))))
     return config
 
 
@@ -267,7 +271,8 @@ def preflight(binary,shape):
         if shape=="conflict":
             ip(0,"link","set","native0","down");command(0,"wg","set","native0","listen-port","0","fwmark","0")
             interface["initial_state"]="down_empty"
-            config.write_text(json.dumps([dict(global_settings=dict(linux_wireguard=dict(protected_table=176,interfaces=[interface])))]))
+            linux = dict(protected_table=176, interfaces=[interface])
+            config.write_text(json.dumps(dict(version=1, settings=dict(linux_wireguard=linux))))
             foreign=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);foreign.bind(("127.0.0.1",51820))
         if shape=="ambiguous":
             foreign=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);foreign.bind(("0.0.0.0",51820))
@@ -404,28 +409,28 @@ def start_mixed_hub(binary, work, native, native_site, userspace_site, private, 
         routes = [dict(prefix=prefix, device_name=device) for prefix in portable_prefixes]
         routes.append(dict(prefix="192.0.2.3/32", device_name="wan", output_only=True))
         config = prepare(0, work, "hub", native, routes)
-        nodes = json.loads(config.read_text())
-        linux = nodes[0]["global_settings"]["linux_wireguard"]
+        document = json.loads(config.read_text())
+        linux = document["settings"]["linux_wireguard"]
         linux["packet_bridge"] = dict(device_name=device, mtu=1408)
         linux["local_sources"] = [dict(device_name=device, prefixes=portable_prefixes)]
-        allow_fib = [dict(masks=["0.0.0.0/0", "::/0"], action="allow")]
-        nodes += [
-            dict(stack="raw_ip", device_name=device, mtu=1408,
-                 source_prefixes=native_site, rules=allow_fib),
-            dict(address="192.0.2.1:51821", rules=allow_fib,
-                 protocol=dict(type="wireguard", traffic="raw_ip", backend="require_userspace",
-                               wireguard_name="hub-userspace", private_key=private, mtu=1408,
-                               addresses=["10.89.0.1/32", "fd89::1/128"],
-                               peers=[dict(public_key=city_public, allowed_ips=portable_prefixes)])),
-        ]
+        tun = dict(stack="raw_ip", device_name=device, mtu=1408, source_prefixes=native_site)
+        protocol = dict(type="wireguard", traffic="raw_ip", backend="require_userspace",
+                        wireguard_name="hub-userspace", private_key=private, mtu=1408,
+                        addresses=["10.89.0.1/32", "fd89::1/128"],
+                        peers=[dict(public_key=city_public, allowed_ips=portable_prefixes)])
+        document["inbounds"] = {
+            "bridge": {"tun": tun, "routing": "fib"},
+            "userspace": {"listen": "192.0.2.1:51821", "protocol": protocol, "routing": "fib"},
+        }
+        document["routing"] = {"fib": {"default": {"type": "route", "target": "direct"}}}
         if shape.startswith("bridge-awg"):
-            nodes[-1]["protocol"]["amnezia"] = AWG_PROFILE
+            protocol["amnezia"] = AWG_PROFILE
             # The persistent hub bridge remains available for the core to open by name.
             os.close(tun_fd)
             tun_fd = None
         else:
-            nodes[-2]["device_fd"] = tun_fd
-        config.write_text(json.dumps(nodes))
+            tun["device_fd"] = tun_fd
+        config.write_text(json.dumps(document))
         return start(0, binary, config, work, "hub", tun_fd)
     finally:
         if tun_fd is not None:
@@ -448,13 +453,19 @@ def start_awg_city(ns, binary, work, private, hub_public, site):
                         addresses=["10.88.0.3/32", "fd88::3/128"],
                         allowed_ips=["0.0.0.0/0", "::/0"], persistent_keepalive=1,
                         mtu=1408, amnezia=AWG_PROFILE)
-        rule = dict(masks=["0.0.0.0/0", "::/0"], action="allow",
-                    client_chain=dict(address="192.0.2.1:51821", protocol=protocol))
         config = work / "city2.json"
-        config.write_text(json.dumps([
-            dict(stack="raw_ip", device_name="city-awg", device_fd=tun_fd,
-                 mtu=1408, source_prefixes=site, rules=[rule])
-        ]))
+        config.write_text(json.dumps({
+            "version": 1,
+            "inbounds": {
+                "city": {
+                    "tun": dict(stack="raw_ip", device_name="city-awg", device_fd=tun_fd,
+                                mtu=1408, source_prefixes=site),
+                    "routing": "main",
+                }
+            },
+            "outbounds": {"hub": {"server": "192.0.2.1:51821", "protocol": protocol}},
+            "routing": {"main": {"default": {"type": "route", "target": "hub"}}},
+        }))
         return start(ns, binary, config, work, "city2", tun_fd)
     finally:
         os.close(tun_fd)

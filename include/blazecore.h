@@ -121,7 +121,7 @@ int blazecore_init(const char *log_level);
  * Start the blazecore VPN service.
  *
  * # Arguments
- * * `config_yaml` - YAML configuration string (must include device_fd in TUN config)
+ * * `config_json` - Version 1 JSON configuration string (must include device_fd in TUN config)
  * * `protect_callback` - Required callback to protect sockets from VPN routing. NULL returns -1.
  *
  * # Returns
@@ -129,9 +129,9 @@ int blazecore_init(const char *log_level);
  * * -1 on error
  *
  * # Safety
- * `config_yaml` must be a valid null-terminated C string.
+ * `config_json` must be a valid null-terminated C string.
  */
-long blazecore_start(const char *config_yaml, ProtectSocketCallback protect_callback);
+long blazecore_start(const char *config_json, ProtectSocketCallback protect_callback);
 
 /**
  * Stop the blazecore VPN service.
@@ -180,7 +180,7 @@ int blazecore_set_log_file(const char *path);
 
 /**
  * Start an Apple packet-flow session. Pass IP packets from NEPacketTunnelFlow.
- * Use one TUN entry in config_yaml with no device_fd. Returns a positive
+ * Use one TUN entry in config_json with no device_fd. Returns a positive
  * handle on success or -1 on immediate failure. The protect and write
  * callbacks are required.
  *
@@ -189,10 +189,10 @@ int blazecore_set_log_file(const char *path);
  * callbacks must return promptly and must not call start or stop.
  *
  * # Safety
- * config_yaml must be a valid NUL-terminated string. The callback context
+ * config_json must be a valid NUL-terminated string. The callback context
  * must remain valid until release runs.
  */
-long blazecore_start_packet_flow(const char *config_yaml,
+long blazecore_start_packet_flow(const char *config_json,
                                  ProtectSocketCallback protect_callback,
                                  PacketFlowWriteCallback write,
                                  PacketFlowReleaseCallback release,

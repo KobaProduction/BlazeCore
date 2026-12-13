@@ -68,22 +68,30 @@ async fn test_vless_server_to_ss_client_cross_protocol() -> Result<(), Box<dyn s
 
     // Start blazecore with VLESS server that chains to SS client
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: vless
-    user_id: "{}"
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: aes-256-gcm
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{}"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
         VLESS_UUID,
@@ -183,22 +191,30 @@ async fn test_ss_server_to_vless_client_cross_protocol() -> Result<(), Box<dyn s
 
     // Start blazecore with SS server that chains to VLESS client
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: vless
-          user_id: "{}"
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         TEST_PASSWORD,
@@ -297,24 +313,32 @@ async fn test_ss_to_ss_chain() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start blazecore SS server that chains to sing-box SS
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: aes-256-gcm
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss1_ip,
         blazecore_ss1_port,
         password1,

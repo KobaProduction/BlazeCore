@@ -86,7 +86,7 @@ async fn exercise(xray: bool) -> Result<(), Box<dyn std::error::Error>> {
                     "outbounds": [{"type": "direct"}]
                 }).to_string())?
             };
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
             ports.wait_for_all_ports().await?;
             let target = VlessDestination::Ip(([127, 0, 0, 1], echo.local_addr().port()).into());
             let mut client = VlessUdpClient::connect(TcpStream::connect(("127.0.0.1", blazecore_port)).await?, parse_uuid(UUID)?, target).await?;

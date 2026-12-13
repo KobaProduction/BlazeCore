@@ -3,19 +3,23 @@ title: "Trojan"
 description: blazecore trojan configuration.
 ---
 
-**Complete example:** [trojan_basic.yaml](/examples/trojan_basic/). Adapt addresses and secrets before deployment.
+**Complete example:** [trojan_basic.json](/examples/trojan_basic/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: trojan
-  password: string
-  shadowsocks:                 # Optional encryption layer
-    cipher: string
-    password: string
+```json
+{
+  "protocol": {
+    "type": "trojan",
+    "password": "string",
+    "shadowsocks": {
+      "cipher": "string",
+      "password": "string"
+    }
+  }
+}
 ```
 
 For live access through the [local management API](/operations/management-api/),
@@ -24,16 +28,21 @@ its issued Trojan password. The optional `shadowsocks` layer uses its own settin
 
 ## Client
 
-```yaml
-protocol:
-  type: trojan
-  password: string
-  shadowsocks:                 # Optional
-    cipher: string
-    password: string
-  h2mux:                         # Optional multiplexing; see H2MUX
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
-    padding: false
+```json
+{
+  "protocol": {
+    "type": "trojan",
+    "password": "string",
+    "shadowsocks": {
+      "cipher": "string",
+      "password": "string"
+    },
+    "h2mux": {
+      "max_connections": 4,
+      "min_streams": 4,
+      "max_streams": 0,
+      "padding": false
+    }
+  }
+}
 ```

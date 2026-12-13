@@ -22,9 +22,9 @@ Release-сборка добавляет -Release, явный target — -Target 
 
 Build не добавляет binary в PATH. Пример проверки локального loopback-config построенным Windows amd64 debug binary из корня checkout:
 
-    .\downstream\artifacts\x86_64-pc-windows-msvc\debug\blazecore.exe check examples/quickstart_socks.yaml
+    .\downstream\artifacts\x86_64-pc-windows-msvc\debug\blazecore.exe check examples/quickstart_socks.json
 
-После успешной валидации тот же binary запускается с examples/quickstart_socks.yaml без подкоманды check; для других targets используется соответствующий путь artifacts. Запуск proxy не доказывает VPN Connected и не настраивает системный туннель. Фактическая готовность платформы указана в [platforms](../docs/platforms.md).
+После успешной валидации тот же binary запускается с examples/quickstart_socks.json без подкоманды check; для других targets используется соответствующий путь artifacts. Запуск proxy не доказывает VPN Connected и не настраивает системный туннель. Фактическая готовность платформы указана в [platforms](../docs/platforms.md).
 
 ## Релизы GitHub
 

@@ -3,16 +3,20 @@ title: "QUIC Socket Buffers"
 description: blazecore quic socket buffers configuration.
 ---
 
-`global_settings.quic_socket_buffer` requests the UDP receive and send buffer size
+`settings.quic_socket_buffer` requests the UDP receive and send buffer size
 for each QUIC listener, outbound QUIC proxy endpoint and DNS-over-HTTP/3 socket.
 It defaults to **8388608 bytes (8 MiB)**; allowed values are 65536 through
 16777216 bytes. This is per socket, not per QUIC connection, and is separate
 from QUIC flow-control windows and userspace buffer admission limits. Ordinary
 UDP forwarding sockets keep their existing buffer sizes.
 
-```yaml
-- global_settings:
-    quic_socket_buffer: 8388608
+```json
+{
+  "version": 1,
+  "settings": {
+    "quic_socket_buffer": 8388608
+  }
+}
 ```
 
 Requests are best-effort: if the OS clamps or rejects the size, startup continues

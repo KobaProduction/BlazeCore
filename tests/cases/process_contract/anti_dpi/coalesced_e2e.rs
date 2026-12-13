@@ -186,7 +186,7 @@ async fn anti_dpi_coalesced_v1_initial_delivers_accepted_early_data_once_over_so
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
+    let path = directory.path().join("stand.json");
     replace_config(&path, &stand);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);

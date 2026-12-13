@@ -8,16 +8,45 @@ BlazeCore owns the access, revocation, and accounting rules. The caller decides 
 subjects are entitled to access and supplies the corresponding grants. A subject keeps
 its identity and traffic totals when its protocol credential changes.
 
-```yaml
-- clash_api_path: /run/blazecore/admin.sock
-  secret: replace-with-a-long-random-secret
-  management_api: true
-
-- name: managed-vless
-  address: "127.0.0.1:8443"
-  protocol:
-    type: vless
-    managed_users: true
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "managed-vless": {
+      "listen": "127.0.0.1:8443",
+      "protocol": {
+        "type": "vless",
+        "managed_users": true
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "management": {
+    "listeners": {
+      "controller": {
+        "path": "/run/blazecore/admin.sock",
+        "secret": "replace-with-a-long-random-secret",
+        "management_api": true
+      }
+    }
+  }
+}
 ```
 
 The socket requires an owner-only directory and has mode `0600`. Every request uses
@@ -41,7 +70,8 @@ Admission belongs to the inner proxy protocol. TLS, REALITY, and XHTTP carry its
 authenticated session. XHTTP over QUIC uses the same grants as XHTTP over TCP.
 [WireGuard and AmneziaWG](/protocols/wireguard/) authenticate configured peer
 public keys and enforce allowed IP ranges. Add, remove, or rotate peer keys
-in the server configuration and apply it through `/v1/runtime/reload`.
+through [runtime configuration edits](#edit-the-running-configuration) or
+apply updated source files through `/v1/runtime/reload`.
 Activation recreates the tunnel endpoints, so existing peers reconnect.
 The subject snapshots apply to managed proxy sessions. WireGuard diagnostics
 report peer handshake age and tunnel counters separately.
@@ -152,3 +182,57 @@ A successful response carries the applied `epoch` and `generation`. Stale reques
 return HTTP 409. Invalid or rolled-back candidates return HTTP 422. After a timeout
 or interrupted response, read `GET /v1/runtime` to determine the applied generation.
 Changes to the management listener require a restart.
+
+### Edit the running configuration
+
+`PATCH /v1/runtime/config` accepts the current `epoch` and `generation`
+from `GET /v1/runtime`, plus an ordered `changes` array. Use the private
+management socket and the same bearer authentication as for reload. Each change
+uses `set` with a `value`, or `remove`. Paths use JSON Pointer escaping
+(`~0` for `~` and `~1` for `/`). A set inserts or replaces an object field,
+replaces an existing array entry, or appends with `-`. A remove deletes an
+existing field or array entry. A request can contain up to 256 changes in 64 KiB.
+
+The API accepts these paths in the expanded JSON v1 configuration.
+
+- WireGuard and AmneziaWG protocol fields on existing inbounds and outbounds,
+  including peers and `amnezia`. The protocol `type` stays fixed. An inbound's
+  `listen` and an outbound's `server` are also editable. Inline WireGuard hops
+  under `chains` and `groups` expose their protocol fields and `address`.
+- Named profiles under `/settings/anti_dpi_profiles`, their bindings on Direct
+  outbounds, and `anti_dpi` or `anti_dpi_auto` on routing rules and rule sets.
+
+This request switches an existing routing rule to another configured profile:
+
+```json
+{
+  "epoch": "epoch-from-runtime",
+  "generation": 4,
+  "changes": [
+    {
+      "op": "set",
+      "path": "/routing/egress/rules/0/anti_dpi",
+      "value": "alternate"
+    }
+  ]
+}
+```
+
+All changes pass through normal configuration validation and activation as one
+candidate. A successful response contains the same `epoch` and the new
+`generation`. Stale requests return HTTP 409. Invalid edits and rejected
+activations return HTTP 422. Responses contain no configuration values. If the
+response times out, query `GET /v1/runtime` before submitting another edit.
+
+The process keeps successful edits in memory and leaves the source files in
+place. Later edits build on the current generation. A successful explicit
+`POST /v1/runtime/reload`, a changed file configuration, or a process restart
+restores file-based settings. A dependency-only reload with unchanged
+configuration keeps the running edits. Editing one expanded instance of a
+preset changes that instance. To make changes permanent, save them in the
+source JSON.
+
+The process remains running during activation. Replaced WireGuard and
+AmneziaWG tunnels reconnect, and retained TCP flows drain according to the
+[reload lifecycle](/operations/reload/). Operator-provisioned kernel profiles
+continue to follow the platform-specific restart requirements.

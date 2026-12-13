@@ -7,15 +7,15 @@ use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerCo
 fn firefox_alias_selects_a_pinned_version() {
     for name in ["firefox", "firefox-148", "hellofirefox_148"] {
         assert_eq!(
-            serde_yaml::from_str::<TlsFingerprint>(name).unwrap(),
+            serde_json::from_str::<TlsFingerprint>(&serde_json::to_string(name).unwrap()).unwrap(),
             TlsFingerprint::parse("firefox-148").unwrap()
         );
     }
     assert_eq!(
-        serde_yaml::from_str::<TlsFingerprint>("HelloFirefox_120").unwrap(),
+        serde_json::from_str::<TlsFingerprint>(r#""HelloFirefox_120""#).unwrap(),
         TlsFingerprint::parse("firefox-120").unwrap()
     );
-    assert!(serde_yaml::from_str::<TlsFingerprint>("firefox-161").is_err());
+    assert!(serde_json::from_str::<TlsFingerprint>(r#""firefox-161""#).is_err());
 }
 
 #[test]

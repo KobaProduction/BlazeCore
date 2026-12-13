@@ -96,8 +96,8 @@ fn resolved_client_protocol_serialization_matches_source_bytes() {
         let source: crate::config::ClientProxyConfig = serde_json::from_value(protocol).unwrap();
         let resolved = ResolvedClientProxyConfig::inline(source.clone());
         assert_eq!(
-            serde_yaml::to_string(&source).unwrap(),
-            serde_yaml::to_string(&resolved).unwrap()
+            serde_json::to_string(&source).unwrap(),
+            serde_json::to_string(&resolved).unwrap()
         );
         assert_eq!(
             serde_json::to_string(&source).unwrap(),
@@ -132,8 +132,8 @@ fn resolved_server_protocol_serialization_matches_source_bytes() {
         let source: crate::config::ServerProxyConfig = serde_json::from_value(protocol).unwrap();
         let resolved = ResolvedServerProxyConfig::inline(source.clone());
         assert_eq!(
-            serde_yaml::to_string(&source).unwrap(),
-            serde_yaml::to_string(&resolved).unwrap()
+            serde_json::to_string(&source).unwrap(),
+            serde_json::to_string(&resolved).unwrap()
         );
         assert_eq!(
             serde_json::to_string(&source).unwrap(),
@@ -417,15 +417,15 @@ fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles()
     let source: crate::config::ClientConfig = serde_json::from_value(source).unwrap();
     let mut resolved = crate::config::test_support::client(source.clone());
     assert_eq!(
-        serde_yaml::to_value(&source).unwrap(),
-        serde_yaml::to_value(&resolved).unwrap()
+        serde_json::to_value(&source).unwrap(),
+        serde_json::to_value(&resolved).unwrap()
     );
-    let before = serde_yaml::to_value(&resolved).unwrap();
+    let before = serde_json::to_value(&resolved).unwrap();
     let ResolvedClientProxyConfig::Wireguard(config) = &mut resolved.protocol else {
         panic!("expected WireGuard")
     };
     config.endpoint_id = "generation-local".into();
-    assert_eq!(before, serde_yaml::to_value(&resolved).unwrap());
+    assert_eq!(before, serde_json::to_value(&resolved).unwrap());
     let ResolvedClientProxyConfig::Wireguard(config) = &mut resolved.protocol else {
         panic!("expected WireGuard")
     };
@@ -440,5 +440,5 @@ fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles()
             ],
         }))),
     });
-    assert_ne!(before, serde_yaml::to_value(&resolved).unwrap());
+    assert_ne!(before, serde_json::to_value(&resolved).unwrap());
 }

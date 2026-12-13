@@ -150,17 +150,26 @@ async function main() {
   const port = reservation.address().port;
   reservation.close();
   await once(reservation, 'close');
-  const config = [
-    { global_settings: { reload_grace_secs: 60 } },
-    { rule_source_group: 'imported', rules: [
+  const listener = {
+    listen: `0.0.0.0:${port}`,
+    protocol: { type: 'forward', target: `127.0.0.1:${echoes[0].address().port}` },
+    routing: 'main',
+  };
+  const config = {
+    version: 1,
+    settings: { reload_grace_secs: 60 },
+    rule_sets: { imported: { type: 'sources', rules: [
       { path: path.resolve(domains), format: 'mihomo_yaml', behavior: 'domain' },
       path.resolve(cn),
       path.resolve(us),
-    ] },
-    { address: `0.0.0.0:${port}`, protocol: { type: 'forward', target: `127.0.0.1:${echoes[0].address().port}` },
-      rules: [{ masks: { rule_source_group: 'imported' }, action: 'block' },
-        { masks: { any_destination: true }, action: 'allow' }] },
-  ];
+    ] } },
+    inbounds: { listener },
+    outbounds: { direct: { protocol: { type: 'direct' } } },
+    routing: { main: {
+      rules: [{ match: { rule_source_group: 'imported' }, action: { type: 'reject' } }],
+      default: { type: 'route', target: 'direct' },
+    } },
+  };
   const configPath = path.join(directory, 'reload.json');
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
   const child = spawn(binary, ['-t', String(workers), '--no-reload', configPath], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -238,7 +247,7 @@ async function main() {
       const target = generation % 2;
       let loaded = {};
       if (generation) {
-        config.at(-1).protocol.target = `127.0.0.1:${echoes[target].address().port}`;
+        listener.protocol.target = `127.0.0.1:${echoes[target].address().port}`;
         fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
         started = performance.now();
         child.kill('SIGHUP');

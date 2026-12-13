@@ -44,7 +44,7 @@ async fn anti_dpi_startup_rejects_explicitly_incompatible_rule_transports() {
         {"address": address, "protocol": {"type": "socks"}, "sniff": false, "rules": []},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let mismatches = [
         (
             json!({"conditions": {"network": "udp"}, "anti_dpi": "split", "client_chain": "direct"}),
@@ -124,8 +124,12 @@ async fn anti_dpi_rejects_udp_with_a_tcp_profile_without_falling_through() {
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -197,7 +201,7 @@ async fn anti_dpi_tcp_reports_refused_direct_dial_without_falling_through() {
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);

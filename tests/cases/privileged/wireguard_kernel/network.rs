@@ -20,7 +20,7 @@ fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()>
                     ],
                 });
                 let (_process, _config) = start_blazecore_server(
-                    &serde_yaml::to_string(&json!([config::client(kernel.port()?), tun,])).unwrap(),
+                    &serde_json::to_string(&json!([config::client(kernel.port()?), tun,])).unwrap(),
                 )?;
                 timeout(Duration::from_secs(10), async {
                     loop {
@@ -132,7 +132,7 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                 }
                 drop(reservation);
                 let (_process, _config) = start_blazecore_server(
-                    &serde_yaml::to_string(&json!([endpoint, socks])).unwrap(),
+                    &serde_json::to_string(&json!([endpoint, socks])).unwrap(),
                 )?;
                 ports.wait_for_all_ports().await?;
                 for ipv6 in [false, true] {

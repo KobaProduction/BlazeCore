@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "inbounds": {
+    "hysteria2": {
+      "listen": "[::]:443",
+      "transport": "quic",
+      "quic_settings": {
+        "cert": "cert.pem",
+        "key": "key.pem",
+        "alpn_protocols": [
+          "h3"
+        ]
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "supersecret",
+        "udp_enabled": true
+      },
+      "routing": "direct"
+    },
+    "hysteria2-2": {
+      "listen": "0.0.0.0:8443",
+      "transport": "quic",
+      "quic_settings": {
+        "cert": "cert.pem",
+        "key": "key.pem",
+        "alpn_protocols": [
+          "h3"
+        ]
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "supersecret"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}

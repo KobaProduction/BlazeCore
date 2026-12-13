@@ -404,7 +404,7 @@ async fn run_case(
         blazecore_config.extend(outer_servers);
     }
     drop(reservation);
-    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore_config).unwrap())?;
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore_config).unwrap())?;
     ports.wait_for_all_ports().await?;
     if detour {
         // Inbound tests need the initiated association before the kernel sends its first flow.
@@ -681,7 +681,7 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
                 socks["rules"] = json!("allow-all-direct");
                 drop(reservation);
                 let _blazecore = start_blazecore_server(
-                    &serde_yaml::to_string(&json!([endpoint, socks])).unwrap(),
+                    &serde_json::to_string(&json!([endpoint, socks])).unwrap(),
                 )?;
                 ports.wait_for_all_ports().await?;
                 let source_port = {
@@ -763,7 +763,7 @@ fn detoured_client_configs(
     peer_host: &str,
 ) -> io::Result<(String, String)> {
     let protocol = vless_protocol();
-    let outer_config = serde_yaml::to_string(&json!([{
+    let outer_config = serde_json::to_string(&json!([{
         "address": format!("0.0.0.0:{outer_port}"), "protocol": protocol,
         "rules": [{"masks": format!("{peer_host}/32"), "action": "allow", "override_address": "127.0.0.1:0"}],
     }])).unwrap();
@@ -774,7 +774,7 @@ fn detoured_client_configs(
     client["client_chains"][0]["protocol"]["persistent_keepalive"] = json!(1);
     client["client_chains"][0]["protocol"]["peer_client_chain"] =
         json!([{"address": format!("127.0.0.1:{outer_port}"), "protocol": protocol}]);
-    let client_config = serde_yaml::to_string(&json!([client, config::socks(socks_port)])).unwrap();
+    let client_config = serde_json::to_string(&json!([client, config::socks(socks_port)])).unwrap();
     Ok((client_config, outer_config))
 }
 
@@ -975,7 +975,7 @@ async fn run_multi_peer_case() -> io::Result<()> {
         "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
     });
     let _blazecore =
-        start_blazecore_server(&serde_yaml::to_string(&json!([endpoint, outer])).unwrap())?;
+        start_blazecore_server(&serde_json::to_string(&json!([endpoint, outer])).unwrap())?;
     ports.wait_for_all_ports().await?;
     tokio::try_join!(first.wait_for_handshake(), second.wait_for_handshake())?;
     for ipv6 in [false, true] {

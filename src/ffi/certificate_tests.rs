@@ -32,7 +32,7 @@ fn managed_http01_config(
             "certificate_source": "managed", "protocol": {"type": "socks"}
         }}}
     }));
-    serde_json::to_string(&configs).unwrap()
+    blazecore_test_support::config::to_string(&configs).unwrap()
 }
 
 #[tokio::test]
@@ -173,7 +173,7 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
             let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = reserved.local_addr().unwrap();
             drop(reserved);
-            let config = serde_json::to_string(&serde_json::json!([
+            let config = blazecore_test_support::config::to_string(&serde_json::json!([
                 {"certificate_source":"shared", "type":"files", "cert":cert_path, "key":key_path},
                 {"device_fd":tun.as_raw_fd(), "packet_information":false, "rules":["block-all"]},
                 {"address":address.to_string(), "protocol":{"type":"tls", "default_tls_target":{

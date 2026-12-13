@@ -327,7 +327,7 @@ async fn check_http3_auto(name: Option<&str>) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut config = config(proxy, &authority, &ca);
     if let Some(name) = name {

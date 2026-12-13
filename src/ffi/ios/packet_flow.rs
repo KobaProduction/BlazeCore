@@ -49,7 +49,7 @@ impl Drop for Callbacks {
 }
 
 /// Start an Apple packet-flow session. Pass IP packets from NEPacketTunnelFlow.
-/// Use one TUN entry in config_yaml with no device_fd. Returns a positive
+/// Use one TUN entry in config_json with no device_fd. Returns a positive
 /// handle on success or -1 on immediate failure. The protect and write
 /// callbacks are required.
 ///
@@ -58,11 +58,11 @@ impl Drop for Callbacks {
 /// callbacks must return promptly and must not call start or stop.
 ///
 /// # Safety
-/// config_yaml must be a valid NUL-terminated string. The callback context
+/// config_json must be a valid NUL-terminated string. The callback context
 /// must remain valid until release runs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn blazecore_start_packet_flow(
-    config_yaml: *const c_char,
+    config_json: *const c_char,
     protect_callback: ProtectSocketCallback,
     write: PacketFlowWriteCallback,
     release: PacketFlowReleaseCallback,
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
     };
     unsafe {
         start_apple(
-            config_yaml,
+            config_json,
             AppleSocketProtector(protect_callback),
             TunnelSource::PacketFlow(device),
             Some(input),

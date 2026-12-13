@@ -297,7 +297,7 @@ mod config {
     }
     fn compile(value: Value) -> std::io::Result<crate::config::ValidatedConfigs> {
         crate::config::create_server_configs(
-            serde_yaml::from_value(serde_yaml::to_value(value).unwrap()).unwrap(),
+            serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap(),
         )
     }
     #[test]

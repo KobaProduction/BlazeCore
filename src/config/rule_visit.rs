@@ -119,10 +119,14 @@ mod tests {
 
     #[test]
     fn generated_defaults_are_compiled_during_validation() {
-        for rules in ["[]", "block-all", "allow-all-direct"] {
-            let configs = serde_yaml::from_str(&format!(
-                "- address: '127.0.0.1:1080'\n  protocol: {{type: socks}}\n  rules: {rules}\n"
-            ))
+        for rules in [
+            serde_json::json!([]),
+            serde_json::json!("block-all"),
+            serde_json::json!("allow-all-direct"),
+        ] {
+            let configs = serde_json::from_value(serde_json::json!([{
+                "address":"127.0.0.1:1080","protocol":{"type":"socks"},"rules":rules
+            }]))
             .unwrap();
             let validated = crate::config::create_server_configs(configs).unwrap();
             let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
@@ -144,11 +148,38 @@ mod tests {
 
     #[test]
     fn group_predicates_are_shared_before_listener_expansion() {
-        let configs = serde_yaml::from_str(
-            "\
-- rule_group: shared\n  rules: [{masks: {domain_suffix: [example.com]}, action: block}]\n\
-- address: '127.0.0.1:1080'\n  protocol: {type: socks}\n  rules: shared\n\
-- address: '127.0.0.1:1081'\n  protocol: {type: socks}\n  rules: shared\n",
+        let configs = serde_json::from_str(
+            r#"
+[
+  {
+    "rule_group": "shared",
+    "rules": [
+      {
+        "masks": {
+          "domain_suffix": [
+            "example.com"
+          ]
+        },
+        "action": "block"
+      }
+    ]
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": "shared"
+  },
+  {
+    "address": "127.0.0.1:1081",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": "shared"
+  }
+]
+"#,
         )
         .unwrap();
         let validated = crate::config::create_server_configs(configs).unwrap();

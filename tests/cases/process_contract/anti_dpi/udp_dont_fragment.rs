@@ -73,7 +73,7 @@ async fn named_direct_udp_sets_ipv4_df_and_ttl_in_loopback_capture() {
         listener(selected, "df-direct"),
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((ordinary_listener, selected_listener));
     let mut process = Process::start(&path, &["--no-reload"]);

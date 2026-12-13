@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/local/bin/blazecore /etc/blazecore/desktop.yaml
+ExecStart=/usr/local/bin/blazecore /etc/blazecore/desktop.json
 ExecStopPost=/usr/local/bin/blazecore cleanup-tun
 Restart=on-failure
 RestartSec=2

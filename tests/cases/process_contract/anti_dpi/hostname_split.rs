@@ -95,10 +95,14 @@ async fn check_tcp_write_profile(
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     std::fs::write(
         &path,
-        config(proxy_addr, gateway.local_addr().unwrap()).to_string(),
+        blazecore_test_support::config::to_string(&config(
+            proxy_addr,
+            gateway.local_addr().unwrap(),
+        ))
+        .unwrap(),
     )
     .unwrap();
     drop(reservation);
@@ -194,8 +198,12 @@ async fn anti_dpi_hostname_pipeline_delays_at_the_trimmed_host_boundary() {
         "tcp_hostname_split": {"points": ["middle"], "inter_write_delay_ms": 100},
     });
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("config.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -234,7 +242,7 @@ async fn anti_dpi_hostname_pipeline_delays_at_http_method_and_host_header_points
         },
     });
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -282,7 +290,7 @@ async fn anti_dpi_named_direct_http_pipeline_delays_at_request_target_points() {
         json!({"client_group": "target-direct", "client_chain": "direct", "anti_dpi": "video"}),
     );
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -325,7 +333,7 @@ async fn anti_dpi_http_pipeline_delays_at_right_indexed_dns_labels() {
         },
     });
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -430,7 +438,7 @@ async fn anti_dpi_named_direct_tcp_inspection_timeout_is_scoped_to_the_selected_
         },
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((reservation, controller_reservation));
     let mut proxy = Process::start(&path, &["--no-reload"]);
@@ -517,7 +525,7 @@ async fn anti_dpi_client_hello_chunk_preserves_https_with_and_without_sni() {
 fn anti_dpi_hostname_split_requires_nodelay() {
     let address = SocketAddr::from(([127, 0, 0, 1], 1080));
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     for mut invalid in [config(address, address), pipeline_config(address, address)] {
         invalid[1]["rules"][0]["client_chain"] =
             json!({"protocol": {"type": "direct"}, "tcp_settings": {"no_delay": false}});

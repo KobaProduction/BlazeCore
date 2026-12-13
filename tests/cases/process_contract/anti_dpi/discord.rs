@@ -65,8 +65,12 @@ async fn anti_dpi_discord_discovery_selects_and_retains_socks_udp_route() {
         ],
     }]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("stand.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -210,8 +214,12 @@ async fn check_discovery_loss_on(loopback: IpAddr) {
     let profiled = selected.local_addr().unwrap();
     let config = discovery_loss_config(baseline, profiled, origin_addr);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("stand.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop((ordinary, selected));
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
@@ -240,8 +248,12 @@ async fn anti_dpi_probe_discord_discovery_compares_loss_over_socks() {
         .unwrap()
         .push(json!({"clash_api_address": controller, "secret": SECRET}));
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("stand.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop((ordinary, selected, controller_reservation));
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;

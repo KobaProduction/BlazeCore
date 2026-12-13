@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "inbounds": {
+    "mixed": {
+      "listen": "0.0.0.0:7890",
+      "protocol": {
+        "type": "mixed"
+      },
+      "routing": "direct"
+    },
+    "mixed-2": {
+      "listen": "0.0.0.0:7891",
+      "protocol": {
+        "type": "mixed",
+        "username": "myuser",
+        "password": "mypassword"
+      },
+      "routing": "direct"
+    },
+    "mixed-3": {
+      "listen": "0.0.0.0:7892",
+      "protocol": {
+        "type": "mixed",
+        "udp_enabled": false
+      },
+      "routing": "direct"
+    },
+    "mixed-4": {
+      "listen": "0.0.0.0:7893",
+      "protocol": {
+        "type": "mixed",
+        "username": "admin",
+        "password": "secure123",
+        "udp_enabled": true
+      },
+      "routing": "mixed-4"
+    },
+    "tls": {
+      "listen": "0.0.0.0:7894",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "proxy.local": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "mixed",
+              "username": "secure_user",
+              "password": "secure_pass"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "mixed-4-egress-3": {
+      "server": "upstream.proxy.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "mixed-4": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "subdomains": [
+              "doubleclick.net",
+              "googlesyndication.com"
+            ]
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "mixed-4-egress-3"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

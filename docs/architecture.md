@@ -34,6 +34,10 @@ Application обращается к domain и чистому matching. Инфр�
 | Composition root | Выбор адаптеров, features, лимитов и доступных возможностей на каждой платформе |
 
 Граница клиентского приложения предусматривает порт, за которым скрывается инфраструктурный адаптер BlazeCore. Формат конфигурации, FFI и API операционных систем остаются за этой границей. Версионированный контракт конфигурации и lifecycle должен иметь одного владельца и тесты совместимости.
+[Канонический JSON и пресеты](configuration-json.md) задают схему и границы
+компиляции для CLI, FFI, управляющего API и Blazer. Редактирование
+действующего WireGuard, AmneziaWG и anti-DPI описывает
+[контракт управляющего API](src/content/docs/operations/management-api.md#edit-the-running-configuration).
 
 Стек TUN принимает IP-пакеты через [порт `PacketIo`](../src/ip_stack/packet_io.rs).
 [Адаптер smoltcp](../src/ip_stack/direct_device.rs) управляет буферами, проверками

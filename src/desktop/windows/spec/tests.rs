@@ -2,13 +2,25 @@ use super::*;
 
 fn spec(yaml: &str) -> io::Result<Spec> {
     let tun: crate::config::ResolvedTunConfig =
-        crate::config::test_support::from_yaml(yaml).unwrap();
+        crate::config::test_support::from_json_str(yaml).unwrap();
     Spec::new(&tun)
 }
 
 #[test]
 fn defaults_cover_both_configured_families_through_split_prefixes() {
-    let spec = spec("auto_route: true\naddresses: [192.0.2.1/30, '2001:db8::1/64']\nbootstrap_dns: ['203.0.113.53:53']").unwrap();
+    let spec = spec(
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/30",
+    "2001:db8::1/64"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ]
+}"#,
+    )
+    .unwrap();
     for prefix in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
         assert!(spec.routes.contains(&prefix.parse().unwrap()));
     }
@@ -21,7 +33,27 @@ fn defaults_cover_both_configured_families_through_split_prefixes() {
 
 #[test]
 fn splits_routes_around_exclusions_and_canonicalizes_prefixes() {
-    let spec = spec("auto_route: true\nauto_dns: false\naddresses: [192.0.2.1/30]\nbootstrap_dns: ['203.0.113.53:53']\nroute_address: [198.51.100.1/24, 198.51.100.0/24]\nroute_exclude_address: [198.51.100.24/30, 198.51.100.24/29]").unwrap();
+    let spec = spec(
+        r#"{
+  "auto_route": true,
+  "auto_dns": false,
+  "addresses": [
+    "192.0.2.1/30"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ],
+  "route_address": [
+    "198.51.100.1/24",
+    "198.51.100.0/24"
+  ],
+  "route_exclude_address": [
+    "198.51.100.24/30",
+    "198.51.100.24/29"
+  ]
+}"#,
+    )
+    .unwrap();
     for suffix in 0..=255 {
         let address = std::net::Ipv4Addr::new(198, 51, 100, suffix).into();
         assert_eq!(
@@ -40,11 +72,54 @@ fn splits_routes_around_exclusions_and_canonicalizes_prefixes() {
 #[test]
 fn rejects_missing_egress_bootstrap_and_invalid_dns_peers() {
     for yaml in [
-        "auto_route: true\naddresses: [192.0.2.1/30]",
-        "auto_route: true\naddresses: [192.0.2.1/31]\nbootstrap_dns: ['203.0.113.53:53']",
-        "auto_route: true\naddresses: [192.0.2.1/30]\nbootstrap_dns: ['192.0.2.2:53']",
-        "auto_route: true\naddresses: [192.0.2.1/30]\nbootstrap_dns: ['203.0.113.53:53']\nroute_address: ['::/0']",
-        "auto_route: true\naddresses: [192.0.2.1/30]\nbootstrap_dns: ['203.0.113.53:53']\nroute_exclude_address: [192.0.2.2/32]",
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/30"
+  ]
+}"#,
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/31"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ]
+}"#,
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/30"
+  ],
+  "bootstrap_dns": [
+    "192.0.2.2:53"
+  ]
+}"#,
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/30"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ],
+  "route_address": [
+    "::/0"
+  ]
+}"#,
+        r#"{
+  "auto_route": true,
+  "addresses": [
+    "192.0.2.1/30"
+  ],
+  "bootstrap_dns": [
+    "203.0.113.53:53"
+  ],
+  "route_exclude_address": [
+    "192.0.2.2/32"
+  ]
+}"#,
     ] {
         assert_eq!(spec(yaml).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }

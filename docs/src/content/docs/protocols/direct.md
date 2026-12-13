@@ -5,7 +5,10 @@ description: blazecore direct configuration.
 
 ## Client
 
-```yaml
-protocol:
-  type: direct
+```json
+{
+  "protocol": {
+    "type": "direct"
+  }
+}
 ```

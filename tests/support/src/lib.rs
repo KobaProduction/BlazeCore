@@ -1,6 +1,7 @@
 //! Test helper modules
 
 pub mod certs;
+pub mod config;
 pub mod curl;
 pub mod isolated;
 #[cfg(target_os = "linux")]

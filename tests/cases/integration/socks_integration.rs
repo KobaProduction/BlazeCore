@@ -77,21 +77,22 @@ async fn echo_through_socks_inbound(
     Ok(())
 }
 
-/// SOCKS listener that sends every connection through `protocol`, an inline YAML mapping.
-fn socks_chain_listener(inbound_port: u16, upstream_port: u16, protocol: &str) -> String {
-    format!(
-        r#"
-- address: "127.0.0.1:{inbound_port}"
-  protocol:
-    type: socks
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        address: "127.0.0.1:{upstream_port}"
-        protocol: {protocol}
-"#
-    )
+/// SOCKS listener that routes every connection through the requested outbound.
+fn socks_chain_document(
+    inbound_port: u16,
+    upstream_port: u16,
+    protocol: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "version":1,
+        "inbounds":{"entry":{"listen":format!("127.0.0.1:{inbound_port}"),
+                             "protocol":{"type":"socks"},"routing":"main"}},
+        "outbounds":{"upstream":{"server":format!("127.0.0.1:{upstream_port}"),"protocol":protocol}},
+        "routing":{
+            "main":{"default":{"type":"route","target":"upstream"}},
+            "direct":{"default":{"type":"route","target":"direct"}}
+        }
+    })
 }
 
 #[cfg(feature = "optional-peer-tests")]
@@ -119,12 +120,13 @@ async fn test_blazecore_socks_client_with_auth_to_singbox() -> Result<(), Box<dy
   "route": {{ "final": "direct" }}
 }}"#
     ))?;
+    let config = socks_chain_document(
+        inbound_port,
+        singbox_port,
+        serde_json::json!({"type":"socks","username":"user","password":"pass"}),
+    );
     let (_blazecore, _blazecore_config) =
-        common::test_fixture::start_blazecore_server(&socks_chain_listener(
-            inbound_port,
-            singbox_port,
-            "{ type: socks, username: user, password: pass }",
-        ))?;
+        common::test_fixture::start_blazecore_server(&config.to_string())?;
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
@@ -141,21 +143,13 @@ async fn test_blazecore_socks_to_socks_with_auth() -> Result<(), Box<dyn std::er
     let (_, inbound_port) = ports.get_localhost_listener_port();
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = common::test_servers::start_tcp_stream_echo_server("127.0.0.1", echo_port).await?;
-    let config = format!(
-        r#"
-- address: "127.0.0.1:{server_port}"
-  protocol:
-    type: socks
-    username: user
-    password: pass
-{}"#,
-        socks_chain_listener(
-            inbound_port,
-            server_port,
-            "{ type: socks, username: user, password: pass }",
-        )
-    );
-    let (_blazecore, _blazecore_config) = common::test_fixture::start_blazecore_server(&config)?;
+    let protocol = serde_json::json!({"type":"socks","username":"user","password":"pass"});
+    let mut config = socks_chain_document(inbound_port, server_port, protocol.clone());
+    config["inbounds"]["upstream"] = serde_json::json!({
+        "listen":format!("127.0.0.1:{server_port}"), "protocol":protocol, "routing":"direct"
+    });
+    let (_blazecore, _blazecore_config) =
+        common::test_fixture::start_blazecore_server(&config.to_string())?;
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
@@ -170,39 +164,45 @@ async fn test_blazecore_socks_to_socks_with_auth() -> Result<(), Box<dyn std::er
 #[tokio::test]
 async fn test_blazecore_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Error>> {
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
-    for credentials in ["", ", username: user, password: pass"] {
+    for authenticated in [false, true] {
         let mut ports = common::port_helper::PortHelper::new();
         let (_, server_port) = ports.get_localhost_listener_port();
         let (_, inbound_port) = ports.get_localhost_listener_port();
         let (_, echo_port) = ports.get_localhost_listener_port();
         let _echo =
             common::test_servers::start_tcp_stream_echo_server("127.0.0.1", echo_port).await?;
-        let socks = format!("{{ type: socks{credentials} }}");
-        let config = format!(
-            r#"
-- address: "127.0.0.1:{server_port}"
-  protocol:
-    type: tls
-    shadowtls_targets:
-      "test.local":
-        password: "shadowtls-pass"
-        handshake:
-          cert: "{}"
-          key: "{}"
-        protocol: {socks}
-{}"#,
-            cert_path.display(),
-            key_path.display(),
-            socks_chain_listener(
-                inbound_port,
-                server_port,
-                &format!(
-                    "{{ type: shadowtls, password: shadowtls-pass, sni_hostname: test.local, protocol: {socks} }}"
-                ),
-            )
+        let mut socks = serde_json::json!({"type":"socks"});
+        if authenticated {
+            socks["username"] = "user".into();
+            socks["password"] = "pass".into();
+        }
+        let mut config = socks_chain_document(
+            inbound_port,
+            server_port,
+            serde_json::json!({
+                "type":"shadowtls","password":"shadowtls-pass","sni_hostname":"test.local",
+                "protocol":socks
+            }),
         );
+        config["inbounds"]["upstream"] = serde_json::json!({
+            "listen":format!("127.0.0.1:{server_port}"),
+            "routing":"direct",
+            "protocol":{
+                "type":"tls",
+                "shadowtls_targets":{
+                    "test.local":{
+                        "password":"shadowtls-pass",
+                        "handshake":{
+                            "cert":AsRef::<std::path::Path>::as_ref(&cert_path),
+                            "key":AsRef::<std::path::Path>::as_ref(&key_path)
+                        },
+                        "protocol":socks
+                    }
+                }
+            }
+        });
         let (_blazecore, _blazecore_config) =
-            common::test_fixture::start_blazecore_server(&config)?;
+            common::test_fixture::start_blazecore_server(&config.to_string())?;
         ports.wait_for_all_ports().await?;
 
         tokio::time::timeout(

@@ -9,7 +9,7 @@
 //! Resolved output cannot be parsed as configuration.
 //! ```compile_fail
 //! use blazecore::config::resolved::ResolvedClientConfig;
-//! let _: ResolvedClientConfig = serde_yaml::from_str("{}").unwrap();
+//! let _: ResolvedClientConfig = serde_json::from_str("{}").unwrap();
 //! ```
 //!
 //! Automatic profile rules cannot reintroduce unchecked settings after compilation.
@@ -55,8 +55,8 @@
 //! let _: ClientConfig = ClientConfig::default();
 //! let _: ResolvedClientConfig = ResolvedClientConfig::default();
 //! let _: ClientChain = ClientChain::default();
-//! fn parse_source(yaml: &str) -> Result<ClientConfig, serde_yaml::Error> {
-//!     serde_yaml::from_str(yaml)
+//! fn parse_source(json: &str) -> Result<ClientConfig, serde_json::Error> {
+//!     serde_json::from_str(json)
 //! }
 //! fn replace_carrier(client: &mut ResolvedWireguardClientConfig, route: ResolvedClientChain) {
 //!     client.peer_client_chain = Some(route);

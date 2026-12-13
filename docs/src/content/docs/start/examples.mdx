@@ -1,11 +1,11 @@
 ---
 title: Configuration examples
-description: Complete YAML configurations, included directly from the blazecore source tree.
+description: "Complete JSON configurations, included directly from the blazecore source tree."
 ---
 
 import { examples } from '../../../data/examples';
 
-Each example has its own page with the complete, copyable YAML file. Change
+Each example has its own page with the complete, copyable JSON file. Change
 addresses, credentials, certificates, and other deployment-specific values
 before using it. Run `blazecore check` after adapting the configuration.
 
@@ -19,7 +19,7 @@ before using it. Run `blazecore check` after adapting the configuration.
 
 ## Validation
 
-Rust tests check YAML decoding and rule compilation for all these files. A
+Rust tests check JSON decoding and rule compilation for all these files. A
 curated subset listed in `src/config/tests.rs` also passes native preparation
 checks with repository fixtures. Parsing or preparation does not prove that
 sockets, routes, external peers, or platform-specific features work on the

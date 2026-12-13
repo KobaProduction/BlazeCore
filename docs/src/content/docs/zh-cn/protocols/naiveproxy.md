@@ -3,23 +3,29 @@ title: "NaiveProxy"
 description: "blazecore naiveproxy 配置。"
 ---
 
-**完整示例：** [naiveproxy.yaml](/zh-cn/examples/naiveproxy/)。在部署之前调整地址和机密。
+**完整示例：** [naiveproxy.json](/zh-cn/examples/naiveproxy/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: naiveproxy             # Aliases: naive
-  users:                       # One or more users
-    - name: string?            # Optional display name
-      username: string         # Basic Auth username
-      password: string         # Basic Auth password
-  padding: true                # Default: true (enables padding protocol)
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  fallback: string?            # Optional path to serve static files for probe resistance
+```json
+{
+  "protocol": {
+    "type": "naiveproxy",
+    "users": [
+      {
+        "name": "string?",
+        "username": "string",
+        "password": "string"
+      }
+    ],
+    "padding": true,
+    "udp_enabled": true,
+    "fallback": "string?"
+  }
+}
 ```
 
 NaiveProxy 实现 HTTP/2 CONNECT，并带有填充以抵抗审查。应在 TLS 内与 `alpn_protocols: ["h2"]` 一起使用。
@@ -27,7 +33,7 @@ NaiveProxy 实现 HTTP/2 CONNECT，并带有填充以抵抗审查。应在 TLS �
 如需[实时管理访问权限](/zh-cn/operations/management-api/)，请用 `managed_users: true` 替代 `users`。每条 CONNECT 隧道使用各自的 Basic 凭据进行授权。撤销会关闭该主体的隧道，其他主体仍可使用同一 HTTP/2 连接。可选的 `fallback` 提供只读 HTTP 请求服务。
 
 HTTP/2 服务端默认每条连接最多允许 1024 个并发流。可通过
-`global_settings.max_streams_per_connection` 设置其他上限。HTTP/2 握手须在 60 秒内完成。
+`settings.max_streams_per_connection` 设置其他上限。HTTP/2 握手须在 60 秒内完成。
 
 将 `fallback` 设置为目录。GET 和 HEAD 提供该目录下的普通文件，包括目录中的
 `index.html`，并支持目标仍在根目录内的符号链接。请由管理员控制配置的根目录及其父目录。
@@ -42,12 +48,15 @@ Linux 需要内核支持以指定目录为根打开文件，较旧内核则需�
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: naiveproxy             # Aliases: naive
-  username: string             # Basic Auth username
-  password: string             # Basic Auth password
-  padding: true                # Default: true (enables padding protocol)
+```json
+{
+  "protocol": {
+    "type": "naiveproxy",
+    "username": "string",
+    "password": "string",
+    "padding": true
+  }
+}
 ```
 
 NaiveProxy 保留其自己的 HTTP/2 客户端传输策略，独立于标准 HTTP 代理上的 `http_version: h2`：256 KiB 流和连接接收窗口、H2 库的 16 MiB 响应标头解码限制，并且无定期 HTTP/2 PING 看门狗。对等流限制和超时仍然适用。特别是，Caddy v2.11.7 默认设置一分钟的 request-body 空闲超时，这可以结束安静的 CONNECT 隧道；连接级 PING 不会重置该超时。

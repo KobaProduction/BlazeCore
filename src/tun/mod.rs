@@ -371,7 +371,8 @@ mod tests {
 
     #[cfg(unix)]
     fn compiled_config(yaml: &str) -> ResolvedTunConfig {
-        let mut config: ResolvedTunConfig = crate::config::test_support::from_yaml(yaml).unwrap();
+        let mut config: ResolvedTunConfig =
+            crate::config::test_support::from_json_str(yaml).unwrap();
         for rule in config.rules.iter_mut() {
             rule.compile(&mut crate::rules::Compiler::default())
                 .unwrap();
@@ -383,7 +384,7 @@ mod tests {
     async fn startup_acknowledges_initialization_and_returns_errors() {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let invalid = compiled_config("resource_limits: {tcp_buffer_size: 0}");
+        let invalid = compiled_config(r#"{"resource_limits":{"tcp_buffer_size":0}}"#);
         assert_eq!(
             start_tun_server(invalid, resolver.clone(), &resources)
                 .await
@@ -393,7 +394,7 @@ mod tests {
         );
         let (_peer, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let task = start_tun_server_with_owned_fd(
-            compiled_config("packet_information: false"),
+            compiled_config(r#"{"packet_information":false}"#),
             device.into(),
             resolver,
             &resources,
@@ -464,7 +465,7 @@ mod tests {
             if fail_before_start {
                 peer.take();
             }
-            let config = compiled_config("packet_information: false");
+            let config = compiled_config(r#"{"packet_information":false}"#);
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let started =
                 start_tun_server_with_owned_fd(config, tun.into(), resolver, &resources).await;
@@ -488,11 +489,12 @@ mod tests {
         let resources = crate::resources::test_support::new_scope(Default::default());
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let rule: crate::config::ResolvedRuleConfig = crate::config::test_support::from_yaml(&format!(
-            "masks: '0.0.0.0/0'\nclient_proxy:\n  address: '{}'\n  protocol:\n    type: socks\n",
-            proxy.local_addr().unwrap()
-        ))
-        .unwrap();
+        let rule: crate::config::ResolvedRuleConfig =
+            crate::config::test_support::from_json(serde_json::json!({
+                "masks":"0.0.0.0/0",
+                "client_chain":{"address":proxy.local_addr().unwrap(),"protocol":{"type":"socks"}}
+            }))
+            .unwrap();
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let selector = Arc::new(
             crate::tcp::tcp_client_handler_factory::create_test_selector(
@@ -662,7 +664,7 @@ mod tests {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let (_peer, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let config = compiled_config(&format!(
-            "device_fd: {}\nsegmentation_offload: true\n",
+            r#"{{"device_fd":{},"segmentation_offload":true}}"#,
             device.as_raw_fd()
         ));
         let result = start_tun_server(
@@ -687,7 +689,7 @@ mod tests {
     async fn startup_propagates_device_creation_failure() {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let config = compiled_config(&format!(
-            "device_name: {}\nsegmentation_offload: true\n",
+            r#"{{"device_name":"{}","segmentation_offload":true}}"#,
             "x".repeat(libc::IFNAMSIZ + 1)
         ));
         let result = start_tun_server(
@@ -715,7 +717,7 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let fd = device.as_raw_fd();
         let handle = start_tun_server_with_owned_fd(
-            compiled_config("packet_information: false"),
+            compiled_config(r#"{"packet_information":false}"#),
             device.into(),
             Arc::new(crate::resolver::NativeResolver::new()),
             &resources,
@@ -742,7 +744,8 @@ mod tests {
         for run in [false, true] {
             let (mut peer, device) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let mut config = compiled_config("rules: [{masks: '0.0.0.0/0', action: block}]");
+            let mut config =
+                compiled_config(r#"{"rules":[{"masks":"0.0.0.0/0","action":"block"}]}"#);
             config.rules.iter_mut().next().unwrap().criteria.compiled = None;
             let startup = start_tun_server_with_owned_fd(
                 config,

@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "geo-reddit-selected"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "a1-selected-nl": {
+      "chain": [
+        "a1-selected",
+        "nl-hop"
+      ]
+    }
+  },
+  "groups": {
+    "a1-selected": {
+      "type": "selector",
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "edge-a",
+              "address": "edge-a.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "edge-b",
+              "address": "edge-b.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "nl-hop": {
+      "client_chains": [
+        {
+          "address": "nl.example.com:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    },
+    "geo-reddit-selected": {
+      "type": "selector",
+      "default": "a1-selected-nl",
+      "client_chains": [
+        {
+          "chain": [
+            "a1-selected"
+          ]
+        },
+        {
+          "chain": [
+            "a1-selected-nl"
+          ]
+        },
+        {
+          "chain": [
+            "direct"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -7,8 +7,8 @@ fn reduced_linux_rejects_flow_tun_during_config_validation() {
         serde_json::json!({"device_fd": 7}),
         serde_json::json!({"stack": "flow", "device_name": "bc-test", "auto_route": true}),
     ] {
-        let config = serde_yaml::to_value(profile).unwrap();
-        let configs = vec![serde_yaml::from_value(config).unwrap()];
+        let config = serde_json::to_value(profile).unwrap();
+        let configs = vec![serde_json::from_value(config).unwrap()];
         let error = create_server_configs(configs).err().unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("flow-stack Cargo feature"));
@@ -23,13 +23,13 @@ fn reduced_linux_rejects_flow_tun_during_config_validation() {
 #[test]
 fn reduced_linux_rejects_wireguard_flow_consumer_during_config_validation() {
     let client = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
-    let config = serde_yaml::to_value(serde_json::json!({
+    let config = serde_json::to_value(serde_json::json!({
         "address": "127.0.0.1:0",
         "protocol": {"type": "socks"},
         "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": client}],
     }))
     .unwrap();
-    let configs = vec![serde_yaml::from_value(config).unwrap()];
+    let configs = vec![serde_json::from_value(config).unwrap()];
     let error = create_server_configs(configs).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     assert!(error.to_string().contains("flow-stack Cargo feature"));
@@ -194,88 +194,93 @@ use crate::config::composition;
 use crate::config::pem::convert_cert_paths;
 use crate::dns::IpStrategy;
 
+fn server_auth(kind: &str, mut fields: serde_json::Value) -> std::io::Result<()> {
+    fields["type"] = kind.into();
+    let protocol: ServerProxyConfig =
+        serde_json::from_value(fields).map_err(std::io::Error::other)?;
+    validate_server_auth(&protocol)
+}
+
 #[test]
 fn tuic_requires_either_a_static_pair_or_managed_users() {
-    let uuid = "uuid: 550e8400-e29b-41d4-a716-446655440000";
+    use serde_json::json;
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
     for (fields, valid) in [
-        ("managed_users: true".to_owned(), true),
-        (format!("{uuid}\npassword: fixture"), true),
+        (json!({"managed_users":true}), true),
+        (json!({"uuid":uuid,"password":"fixture"}), true),
         (
-            format!("{uuid}\npassword: fixture\nmanaged_users: true"),
+            json!({"uuid":uuid,"password":"fixture","managed_users":true}),
             false,
         ),
-        (format!("{uuid}\nmanaged_users: true"), false),
-        (format!("{uuid}\npassword: ''"), false),
-        (uuid.to_owned(), false),
-        ("password: fixture".into(), false),
-        ("managed_users: true\nmanaged_user: true".into(), false),
+        (json!({"uuid":uuid,"managed_users":true}), false),
+        (json!({"uuid":uuid,"password":""}), false),
+        (json!({"uuid":uuid}), false),
+        (json!({"password":"fixture"}), false),
+        (json!({"managed_users":true,"managed_user":true}), false),
     ] {
-        let result = serde_yaml::from_str::<ServerProxyConfig>(&format!("type: tuic\n{fields}"))
-            .map_err(std::io::Error::other)
-            .and_then(|protocol| validate_server_auth(&protocol));
+        let result = server_auth("tuic", fields.clone());
         assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
     }
 }
 
 #[test]
 fn managed_hysteria2_requires_one_source_of_credentials() {
+    use serde_json::json;
     for (fields, valid) in [
-        ("managed_users: true", true),
-        ("password: fixture", true),
-        ("managed_users: true\npassword: fixture", false),
-        ("managed_users: false", false),
-        ("password: ''", false),
-        ("managed_users: true\nmanaged_user: true", false),
+        (json!({"managed_users":true}), true),
+        (json!({"password":"fixture"}), true),
+        (json!({"managed_users":true,"password":"fixture"}), false),
+        (json!({"managed_users":false}), false),
+        (json!({"password":""}), false),
+        (json!({"managed_users":true,"managed_user":true}), false),
     ] {
-        let result =
-            serde_yaml::from_str::<ServerProxyConfig>(&format!("type: hysteria2\n{fields}"))
-                .map_err(std::io::Error::other)
-                .and_then(|protocol| validate_server_auth(&protocol));
+        let result = server_auth("hysteria2", fields.clone());
         assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
     }
 }
 
 #[test]
 fn managed_naiveproxy_requires_one_source_of_credentials() {
+    use serde_json::json;
     for (fields, valid) in [
-        ("managed_users: true\nfallback: /srv/public", true),
-        ("user: {username: fixture, password: fixture}", true),
+        (json!({"managed_users":true,"fallback":"/srv/public"}), true),
         (
-            "users: [{username: fixture, password: fixture}]\nmanaged_users: true",
+            json!({"user":{"username":"fixture","password":"fixture"}}),
+            true,
+        ),
+        (
+            json!({"users":[{"username":"fixture","password":"fixture"}],"managed_users":true}),
             false,
         ),
-        ("users: []", false),
-        ("managed_users: false", false),
-        ("managed_users: true\nmanaged_user: true", false),
+        (json!({"users":[]}), false),
+        (json!({"managed_users":false}), false),
+        (json!({"managed_users":true,"managed_user":true}), false),
     ] {
-        let result =
-            serde_yaml::from_str::<ServerProxyConfig>(&format!("type: naiveproxy\n{fields}"))
-                .map_err(std::io::Error::other)
-                .and_then(|protocol| validate_server_auth(&protocol));
+        let result = server_auth("naiveproxy", fields.clone());
         assert_eq!(result.is_ok(), valid, "{fields}: {result:?}");
     }
 }
 
 #[test]
 fn managed_anytls_requires_exclusive_authentication() {
+    use serde_json::json;
     for (fields, message) in [
-        ("managed_users: true", None),
-        ("user: {password: fixture}", None),
+        (json!({"managed_users":true}), None),
+        (json!({"user":{"password":"fixture"}}), None),
         (
-            "users: [{password: fixture}]\nmanaged_users: true",
+            json!({"users":[{"password":"fixture"}],"managed_users":true}),
             Some("requires exactly one of users or managed_users"),
         ),
         (
-            "managed_users: false",
+            json!({"managed_users":false}),
             Some("requires exactly one of users or managed_users"),
         ),
         (
-            "managed_users: true\nfallback: '127.0.0.1:8080'",
+            json!({"managed_users":true,"fallback":"127.0.0.1:8080"}),
             Some("does not support authentication fallback"),
         ),
     ] {
-        let protocol = serde_yaml::from_str(&format!("type: anytls\n{fields}")).unwrap();
-        let result = validate_server_auth(&protocol);
+        let result = server_auth("anytls", fields);
         match message {
             Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
             None => result.unwrap(),
@@ -431,8 +436,8 @@ fn websocket_early_data_validation_reaches_clients_and_every_server_target() {
                     handler.map(|_| ()),
                 )
             };
-            let yaml = serde_yaml::to_string(&config).unwrap();
-            let validated = create_server_configs(serde_yaml::from_str(&yaml).unwrap()).map(|_| ());
+            let yaml = serde_json::to_string(&config).unwrap();
+            let validated = create_server_configs(serde_json::from_str(&yaml).unwrap()).map(|_| ());
             for (stage, result) in [("preparation", validated), ("factory", factory_result)] {
                 if let Some(expected) = expected {
                     assert_eq!(
@@ -793,19 +798,29 @@ fn sudoku_mask_outer_prefix_preserves_tls_alpn_validation() {
 
 #[test]
 fn invalid_xhttp_capacity_in_a_udp_pool_is_rejected_during_compilation() {
-    let configs = serde_yaml::from_str(
-        "
-- client_group: pool
-  client_proxies:
-    - direct
-    - address: unresolvable.invalid:443
-      protocol:
-        type: xhttp
-        mode: packet-up
-        http_version: h1
-        pool: {max_h1_connections: 1}
-        protocol: {type: socks}
-",
+    let configs = serde_json::from_str(
+        r#"[
+  {
+    "client_group": "pool",
+    "client_proxies": [
+      "direct",
+      {
+        "address": "unresolvable.invalid:443",
+        "protocol": {
+          "type": "xhttp",
+          "mode": "packet-up",
+          "http_version": "h1",
+          "pool": {
+            "max_h1_connections": 1
+          },
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      }
+    ]
+  }
+]"#,
     )
     .unwrap();
     let error = create_server_configs(configs).err().unwrap();
@@ -1736,8 +1751,8 @@ async fn test_nested_groups_resolve() {
 #[tokio::test]
 async fn test_empty_config() {
     let original: Vec<Config> = vec![];
-    let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize");
-    let deserialized: Vec<Config> = serde_yaml::from_str(&yaml_str).expect("Failed to deserialize");
+    let yaml_str = serde_json::to_string(&original).expect("Failed to serialize");
+    let deserialized: Vec<Config> = serde_json::from_str(&yaml_str).expect("Failed to deserialize");
 
     assert_eq!(deserialized.len(), 0);
     assert!(validate_configs_test(deserialized).await.is_ok());
@@ -1797,68 +1812,64 @@ async fn test_recursive_certificate_embedding() {
         tokio::fs::write(&path, content).await.unwrap();
     }
 
-    let quoted_cert_path = |filename| serde_json::to_string(&cert_dir.join(filename)).unwrap();
-    let config_yaml = format!(
-        r#"
-- address: "0.0.0.0:443"
-  transport: quic
-  quic_settings:
-    cert: {quic_cert}
-    key: {quic_key}
-  protocol:
-    type: tls
-    sni_targets:
-      "example.com":
-        cert: {server_cert}
-        key: {server_key}
-        client_ca_certs:
-          - {client_ca}
-        protocol:
-          type: websocket
-          targets:
-            - matching_path: "/ws"
-              protocol:
-                type: vmess
-                cipher: any
-                user_id: "123e4567-e89b-42d3-a456-426614174000"
-    shadowtls_targets:
-      "shadow.com":
-        password: "shadowpass"
-        handshake:
-          cert: {shadow_cert}
-          key: {shadow_key}
-        protocol:
-          type: socks
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "proxy.example.com:443"
-          transport: quic
-          quic_settings:
-            cert: {client_quic_cert}
-            key: {client_quic_key}
-          protocol:
-            type: tls
-            cert: {client_cert}
-            key: {client_key}
-            protocol:
-              type: http
-"#,
-        quic_cert = quoted_cert_path("quic.crt"),
-        quic_key = quoted_cert_path("quic.key"),
-        server_cert = quoted_cert_path("server.crt"),
-        server_key = quoted_cert_path("server.key"),
-        client_ca = quoted_cert_path("ca.crt"),
-        shadow_cert = quoted_cert_path("shadow.crt"),
-        shadow_key = quoted_cert_path("shadow.key"),
-        client_quic_cert = quoted_cert_path("client-quic.crt"),
-        client_quic_key = quoted_cert_path("client-quic.key"),
-        client_cert = quoted_cert_path("client.crt"),
-        client_key = quoted_cert_path("client.key"),
-    );
-
-    let configs: Vec<Config> = serde_yaml::from_str(&config_yaml).unwrap();
+    let cert_path = |filename: &str| cert_dir.join(filename);
+    let config = serde_json::json!({
+        "version": 1,
+        "inbounds": {
+            "entry": {
+                "listen": "0.0.0.0:443",
+                "transport": "quic",
+                "quic_settings": {"cert": cert_path("quic.crt"), "key": cert_path("quic.key")},
+                "protocol": {
+                    "type": "tls",
+                    "tls_targets": {
+                        "example.com": {
+                            "cert": cert_path("server.crt"),
+                            "key": cert_path("server.key"),
+                            "client_ca_certs": [cert_path("ca.crt")],
+                            "protocol": {
+                                "type": "websocket",
+                                "targets": [{
+                                    "matching_path": "/ws",
+                                    "protocol": {
+                                        "type": "vmess",
+                                        "cipher": "any",
+                                        "user_id": "123e4567-e89b-42d3-a456-426614174000"
+                                    }
+                                }]
+                            }
+                        }
+                    },
+                    "shadowtls_targets": {
+                        "shadow.com": {
+                            "password": "shadowpass",
+                            "handshake": {"cert": cert_path("shadow.crt"), "key": cert_path("shadow.key")},
+                            "protocol": {"type": "socks"}
+                        }
+                    }
+                },
+                "routing": "main"
+            }
+        },
+        "outbounds": {
+            "edge": {
+                "server": "proxy.example.com:443",
+                "transport": "quic",
+                "quic_settings": {"cert": cert_path("client-quic.crt"), "key": cert_path("client-quic.key")},
+                "protocol": {
+                    "type": "tls",
+                    "cert": cert_path("client.crt"),
+                    "key": cert_path("client.key"),
+                    "protocol": {"type": "http"}
+                }
+            }
+        },
+        "routing": {"main": {
+            "rules": [{"match": "0.0.0.0/0", "action": {"type": "route", "target": "edge"}}],
+            "default": {"type": "reject"}
+        }}
+    });
+    let configs = crate::config::load_config_str(&config.to_string()).unwrap();
     let (converted_configs, load_count) = convert_cert_paths(configs).await.unwrap();
 
     assert_eq!(load_count, 11);
@@ -2061,22 +2072,31 @@ fn test_three_hop_direct_first_then_proxies_allowed() {
 
 #[tokio::test]
 async fn test_tun_config_parsing() {
-    let yaml = r#"
-- device_name: "tun0"
-  address: "10.0.0.1"
-  netmask: "255.255.255.0"
-  mtu: 1400
-  tcp_enabled: true
-  udp_enabled: true
-  icmp_enabled: false
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - protocol:
-            type: direct
-"#;
-    let configs: Vec<Config> = serde_yaml::from_str(yaml).unwrap();
+    let yaml = r#"[
+  {
+    "device_name": "tun0",
+    "address": "10.0.0.1",
+    "netmask": "255.255.255.0",
+    "mtu": 1400,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "icmp_enabled": false,
+    "rules": [
+      {
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {
+            "protocol": {
+              "type": "direct"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]"#;
+    let configs: Vec<Config> = serde_json::from_str(yaml).unwrap();
     assert_eq!(configs.len(), 1);
 
     match &configs[0] {
@@ -2107,7 +2127,7 @@ fn tun_dns_interception_override_roundtrips() {
         let tun: TunConfig = serde_json::from_value(yaml).unwrap();
         assert_eq!(tun.dns_hijack, value);
         let restored: TunConfig =
-            serde_yaml::from_str(&serde_yaml::to_string(&tun).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&tun).unwrap()).unwrap();
         assert_eq!(restored.dns_hijack, value);
     }
 }
@@ -2156,36 +2176,30 @@ fn tun_adjacent_dns_addresses_preserve_family_and_check_overflow() {
 
 #[tokio::test]
 async fn test_tun_config_with_device_fd() {
-    let yaml = r#"
-- device_fd: 42
-  mtu: 1500
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - protocol:
-            type: direct
-"#;
-    let configs: Vec<Config> = serde_yaml::from_str(yaml).unwrap();
-    assert_eq!(configs.len(), 1);
-
-    match &configs[0] {
-        Config::TunServer(tun) => {
-            assert_eq!(tun.device_fd, Some(42));
-            assert_eq!(tun.device_name, None);
-            assert_eq!(tun.mtu, 1500);
-        }
-        _ => panic!("Expected TunServer config"),
-    }
+    let configs = crate::config::load_config_str(
+        r#"{"version":1,"inbounds":{"device":{"tun":{"device_fd":42,"mtu":1500},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#,
+    ).unwrap();
+    let mut tuns = configs.iter().filter_map(|config| match config {
+        Config::TunServer(tun) => Some(tun),
+        _ => None,
+    });
+    let tun = tuns.next().expect("expected named TUN inbound");
+    assert!(tuns.next().is_none());
+    assert_eq!(tun.name.as_deref(), Some("device"));
+    assert_eq!(tun.device_fd, Some(42));
+    assert_eq!(tun.device_name, None);
+    assert_eq!(tun.mtu, 1500);
 }
 
 #[tokio::test]
 async fn test_tun_config_defaults() {
-    let yaml = r#"
-- device_name: "tun0"
-  address: "10.0.0.1"
-"#;
-    let configs: Vec<Config> = serde_yaml::from_str(yaml).unwrap();
+    let yaml = r#"[
+  {
+    "device_name": "tun0",
+    "address": "10.0.0.1"
+  }
+]"#;
+    let configs: Vec<Config> = serde_json::from_str(yaml).unwrap();
     assert_eq!(configs.len(), 1);
 
     match &configs[0] {
@@ -2317,9 +2331,23 @@ fn test_dns_native_cache_only_accepts_system_specs() {
     ] {
         for seconds in [0, 7] {
             let yaml = format!(
-                "- dns_group: native\n  dns_servers: [{{url: '{url}', native_cache_secs: {seconds}}}]\n- dns_group: composed\n  dns_servers: native\n"
+                r#"[
+  {{
+    "dns_group": "native",
+    "dns_servers": [
+      {{
+        "url": "{url}",
+        "native_cache_secs": {seconds}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "composed",
+    "dns_servers": "native"
+  }}
+]"#
             );
-            let result = create_server_configs(serde_yaml::from_str(&yaml).unwrap());
+            let result = create_server_configs(serde_json::from_str(&yaml).unwrap());
             if url == "system" {
                 let config = result.unwrap();
                 assert_eq!(config.dns_groups.len(), 2);
@@ -2341,7 +2369,7 @@ fn test_dns_native_cache_only_accepts_system_specs() {
 #[test]
 fn test_dns_tuning_example_validates() {
     create_server_configs(
-        serde_yaml::from_str(include_str!("../../../examples/dns_tuning.yaml")).unwrap(),
+        crate::config::load_config_str(include_str!("../../../examples/dns_tuning.json")).unwrap(),
     )
     .unwrap();
 }

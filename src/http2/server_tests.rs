@@ -967,8 +967,12 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
                 started: Arc::new(tokio::sync::Notify::new()),
                 dropped: Arc::new(tokio::sync::Notify::new()),
             });
-            let rule = crate::config::test_support::from_yaml(
-                "masks: sniff.example\naction: allow\noverride_address: pending.test:443",
+            let rule = crate::config::test_support::from_json_str(
+                r#"{
+  "masks": "sniff.example",
+  "action": "allow",
+  "override_address": "pending.test:443"
+}"#,
             )
             .unwrap();
             let selector = Arc::new(
@@ -1043,8 +1047,12 @@ async fn concurrent_streams_keep_independent_http_host_routes() {
         for name in ["a.invalid", "b.invalid"] {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             rules.push(
-                crate::config::test_support::from_yaml(&format!(
-                    "masks: {name}\naction: allow\noverride_address: 127.0.0.1:{}",
+                crate::config::test_support::from_json_str(&format!(
+                    r#"{{
+  "masks": "{name}",
+  "action": "allow",
+  "override_address": "127.0.0.1:{}"
+}}"#,
                     listener.local_addr().unwrap().port(),
                 ))
                 .unwrap(),

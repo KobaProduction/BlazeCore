@@ -94,27 +94,27 @@ mod tests {
         for yaml in [
             "[]",
             "null",
-            "[X25519, X25519]",
-            "[SecP384r1MLKEM1024]",
-            "[MLKEM768]",
-            "[typo]",
+            r#"["X25519","X25519"]"#,
+            r#"["SecP384r1MLKEM1024"]"#,
+            r#"["MLKEM768"]"#,
+            r#"["typo"]"#,
         ] {
             assert!(
-                serde_yaml::from_str::<TlsKeyExchangeGroups>(yaml).is_err(),
+                serde_json::from_str::<TlsKeyExchangeGroups>(yaml).is_err(),
                 "{yaml}"
             );
         }
         for (yaml, strict) in [
-            ("[X25519MLKEM768]", true),
-            ("[SecP256r1MLKEM768, X25519MLKEM768]", true),
-            ("[X25519MLKEM768, X25519]", false),
-            ("[SecP256r1, SecP384r1]", false),
+            (r#"["X25519MLKEM768"]"#, true),
+            (r#"["SecP256r1MLKEM768","X25519MLKEM768"]"#, true),
+            (r#"["X25519MLKEM768","X25519"]"#, false),
+            (r#"["SecP256r1","SecP384r1"]"#, false),
         ] {
-            let groups: TlsKeyExchangeGroups = serde_yaml::from_str(yaml).unwrap();
+            let groups: TlsKeyExchangeGroups = serde_json::from_str(yaml).unwrap();
             assert_eq!(groups.requires_hybrid(), strict);
             assert_eq!(
                 groups,
-                serde_yaml::from_str(&serde_yaml::to_string(&groups).unwrap()).unwrap()
+                serde_json::from_str(&serde_json::to_string(&groups).unwrap()).unwrap()
             );
             assert_eq!(groups.validate_vision(true).is_err(), strict);
             assert_eq!(groups.validate_zero_rtt(true).is_err(), strict);
@@ -124,28 +124,35 @@ mod tests {
 
     #[test]
     fn ordinary_tls_and_quic_share_the_allowlist() {
-        for field in ["", "key_exchange_groups: [SecP256r1MLKEM768]\n"] {
-            let strict = !field.is_empty();
-            let client: ClientProxyConfig =
-                serde_yaml::from_str(&format!("type: tls\n{field}protocol: {{type: socks}}\n"))
-                    .unwrap();
+        for strict in [false, true] {
+            use serde_json::{Value, json};
+            let add_groups = |mut value: Value| {
+                if strict {
+                    value["key_exchange_groups"] = json!(["SecP256r1MLKEM768"]);
+                }
+                value
+            };
+            let client: ClientProxyConfig = serde_json::from_value(add_groups(json!({
+                "type":"tls","protocol":{"type":"socks"}
+            })))
+            .unwrap();
             let ClientProxyConfig::Tls(tls) = &client else {
                 panic!()
             };
             assert_eq!(tls.key_exchange_groups.requires_hybrid(), strict);
-            let serialized = serde_yaml::to_string(&client).unwrap();
+            let serialized = serde_json::to_string(&client).unwrap();
             assert_eq!(serialized.contains("key_exchange_groups"), strict);
-            assert!(serde_yaml::from_str::<ClientProxyConfig>(&serialized).is_ok());
-            let server: TlsServerConfig = serde_yaml::from_str(&format!(
-                "{field}cert: cert\nkey: key\nprotocol: {{type: socks}}\n"
-            ))
+            assert!(serde_json::from_str::<ClientProxyConfig>(&serialized).is_ok());
+            let server: TlsServerConfig = serde_json::from_value(add_groups(json!({
+                "cert":"cert","key":"key","protocol":{"type":"socks"}
+            })))
             .unwrap();
             assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
             let client: ClientQuicConfig =
-                serde_yaml::from_str(&format!("verify: true\n{field}")).unwrap();
+                serde_json::from_value(add_groups(json!({"verify":true}))).unwrap();
             assert_eq!(client.key_exchange_groups.requires_hybrid(), strict);
             let server: ServerQuicConfig =
-                serde_yaml::from_str(&format!("cert: cert\nkey: key\n{field}")).unwrap();
+                serde_json::from_value(add_groups(json!({"cert":"cert","key":"key"}))).unwrap();
             assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
         }
     }
@@ -153,13 +160,49 @@ mod tests {
     #[test]
     fn shadowtls_cannot_silently_ignore_allowlists() {
         for yaml in [
-            "type: shadowtls\npassword: password\nkey_exchange_groups: [X25519MLKEM768]\nprotocol: {type: socks}",
-            "type: tls\nshadowtls_password: password\nkey_exchange_groups: [X25519MLKEM768]\nprotocol: {type: socks}",
+            r#"
+{
+  "type": "shadowtls",
+  "password": "password",
+  "key_exchange_groups": [
+    "X25519MLKEM768"
+  ],
+  "protocol": {
+    "type": "socks"
+  }
+}
+"#,
+            r#"
+{
+  "type": "tls",
+  "shadowtls_password": "password",
+  "key_exchange_groups": [
+    "X25519MLKEM768"
+  ],
+  "protocol": {
+    "type": "socks"
+  }
+}
+"#,
         ] {
-            assert!(serde_yaml::from_str::<ClientProxyConfig>(yaml).is_err());
+            assert!(serde_json::from_str::<ClientProxyConfig>(yaml).is_err());
         }
-        let yaml = "password: password\nkey_exchange_groups: [X25519MLKEM768]\nhandshake: {cert: cert, key: key}\nprotocol: {type: socks}";
-        assert!(serde_yaml::from_str::<crate::config::ShadowTlsServerConfig>(yaml).is_err());
+        let yaml = r#"
+{
+  "password": "password",
+  "key_exchange_groups": [
+    "X25519MLKEM768"
+  ],
+  "handshake": {
+    "cert": "cert",
+    "key": "key"
+  },
+  "protocol": {
+    "type": "socks"
+  }
+}
+"#;
+        assert!(serde_json::from_str::<crate::config::ShadowTlsServerConfig>(yaml).is_err());
     }
 }
 /// Selects the outbound TLS ClientHello profile. Unset uses native Rustls.

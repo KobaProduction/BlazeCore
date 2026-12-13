@@ -9,28 +9,70 @@ description: "blazecore 规则系统配置。"
 
 ### Direct 路由的 Anti-DPI 配置
 
-在 `global_settings.anti_dpi_profiles` 中定义命名配置，并在允许规则中用 `anti_dpi` 选用。该规则的每个备选路由都必须只有一跳 Direct。入站监听器使用共享路由流程，在选定规则之前可检查流量开头，识别协议或主机名。选定的 Direct 出站在转发时应用该配置。
+在 `settings.anti_dpi_profiles` 中定义命名配置，并在路由规则中用 `anti_dpi` 选用。该规则的每个备选路由都必须只有一跳 Direct。入站监听器使用共享路由流程，在选定规则之前可检查流量开头，识别协议或主机名。选定的 Direct 出站在转发时应用该配置。
 设置 `sniff: false` 时，如果根据已知目的地信息即可选定普通 TCP 路由，该路由无需等待其他规则的配置检查流量开头。若 TLS、HTTP 和未分类 TCP 的裁决相同，TCP 协议规则可按已知主机名、IP 地址或端口直接判定匹配或不匹配。前面的规则一旦可以选定，便不等待后面的协议规则。若选路首先需要 DNS 解析，监听器仍可能先检查流量再解析。
 如果已知目的地信息足以选定带配置的 Direct 路由，SOCKS CONNECT 会先返回建连结果，再等待配置所需的前缀字节。选路所需的前缀检查仍在选择出站之前进行。
 应按目标流量选择配置，并为 UDP 制定明确策略。如果允许规则只匹配与单个配置不相容的传输协议，配置校验会拒绝该规则。如果规则可以匹配两种传输协议，选定后发现传输协议不匹配时，会终止连接尝试。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-split: {strategy: tls_record_split}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions:
-        all:
-          - protocol: tls
-          - domain_suffix: [example.org]
-      anti_dpi: tls-split
-    - conditions: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "protocol": "tls"
+              },
+              {
+                "domain_suffix": [
+                  "example.org"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi": "tls-split"
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-split": {
+        "strategy": "tls_record_split"
+      }
+    }
+  }
+}
 ```
 
-要让多条允许规则共享配置，使用 `client_group`、`anti_dpi` 和 `client_chain` 定义命名 Direct 出站。最后一项可以写为 `direct`，也可以写成带套接字设置的单个内联 Direct 客户端。规则只能有一个路由备选项，并且只能把该名称作为其中的唯一一跳。采用此形式时，将 `anti_dpi` 配置在命名出站上。允许规则均可引用这些名称，包括通过 `rule_group` 共享的规则。
+在 `outbounds` 中定义命名 Direct 出站，并在出站上设置 `anti_dpi`。以该名称作为路由动作的 `target`，可让多条规则共享同一配置。
 
 命名 Direct 出站可以绑定一个配置名，也可以同时填写 `tcp` 和 `udp`，为两种传输协议分别选择配置。填写单个配置名时，仍遵守该配置的传输协议要求。命名 Direct 出站还可使用 `anti_dpi: {tcp: {tls: tls-split, http: http-host}}`。可填写一个或两个 TCP 协议分支，每个分支可指定 TCP 配置，或设置为 `{action: pass}` 或 `{action: reject}`。至少一个分支必须指定配置。用可选的 `udp` 项添加 UDP 配置。省略时，UDP 会在建连前被拒绝。
 
@@ -42,23 +84,77 @@ description: "blazecore 规则系统配置。"
 
 BlazeCore 能提前确定选定路由时，命名 Direct 出站可以限制其配置触发的 TCP 前缀检查。可选项 `tcp_inspection_timeout_ms` 接受 1 至 300 毫秒，默认 300。可选项 `tcp_inspection_max_bytes` 接受 1 至 65,536 字节，默认 65,536。这两项都要求 TCP 绑定需要检查前缀。BlazeCore 只检查限制内的字节。如果策略允许该流，其他已缓冲的字节仍会保留以供转发。延迟检查的 SOCKS 在发送成功回复后开始等待。如果选路本身需要查看前缀，则采用默认选路限制。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-split: {strategy: tls_record_split}
-      quic-repeat: {strategy: quic_initial_repeat}
-- client_group: protected-direct
-  anti_dpi: {tcp: tls-split, udp: quic-repeat}
-  client_chain: direct
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {domain_suffix: [one.example]}
-      client_chain: protected-direct
-    - conditions: {domain_suffix: [two.example]}
-      client_chain: protected-direct
-    - conditions: {any_destination: true}
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "protected-direct": {
+      "protocol": {
+        "type": "direct"
+      },
+      "anti_dpi": {
+        "tcp": "tls-split",
+        "udp": "quic-repeat"
+      }
+    },
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "domain_suffix": [
+              "one.example"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "protected-direct"
+          }
+        },
+        {
+          "match": {
+            "domain_suffix": [
+              "two.example"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "protected-direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-split": {
+        "strategy": "tls_record_split"
+      },
+      "quic-repeat": {
+        "strategy": "quic_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 <a id="automatic-outbound-profile-selection"></a>
@@ -67,21 +163,76 @@ BlazeCore 能提前确定选定路由时，命名 Direct 出站可以限制其�
 
 在只有一跳 Direct 的 TCP 允许规则上设置 `anti_dpi_auto`。按优先顺序列出一至四个现有 TCP 配置，并填写允许目标上的 HTTPS 探测 URL。该 URL 固定主机和端口。端点应由你控制，并返回带响应体的成功响应。私有端点可以通过可选的 `ca_pem` 指定已配置的 CA。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-small: {strategy: tls_record_split, record_split_offsets: [4]}
-      tls-large: {strategy: tls_record_split, record_split_offsets: [12]}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {all: [{network: tcp}, {domain: [owned.example]}]}
-      client_chain: direct
-      anti_dpi_auto:
-        target: https://owned.example/health
-        profiles: [tls-small, tls-large]
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "network": "tcp"
+              },
+              {
+                "domain": [
+                  "owned.example"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi_auto": {
+            "target": "https://owned.example/health",
+            "profiles": [
+              "tls-small",
+              "tls-large"
+            ]
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-small": {
+        "strategy": "tls_record_split",
+        "record_split_offsets": [
+          4
+        ]
+      },
+      "tls-large": {
+        "strategy": "tls_record_split",
+        "record_split_offsets": [
+          12
+        ]
+      }
+    }
+  }
+}
 ```
 
 BlazeCore 依次用每个候选配置尝试一次有界的 HTTPS 交换，采用第一个确实作用于 ClientHello 且收到经过证书验证的响应的配置。每次尝试连接首个符合条件的解析地址。启用网络观察器时，只要地址和出站网络仍符合条件，已验证的配置可复用最多 300 秒。若一轮探测用尽所有候选，则另有 10 秒重试间隔。在此期间，路由会拒绝连接。如果配置了 `fallback_profile` 且地址仍符合条件，也可使用该备用配置。备用配置沿用同一 Direct 跳点和获准访问的目的地。每条用户连接只发送一次。
@@ -100,87 +251,188 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 这两项 TCP 设置可以单独使用、组合使用，也可加上支持 TCP 的 `anti_dpi` 绑定。如果命名出站仅设置套接字选项而不绑定配置，规则可以指定自己的 Anti-DPI 配置。
 
-```yaml
-- client_group: direct-small-mss
-  client_chain: direct
-  max_segment_size: 536
-  receive_window_clamp: 8192
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {all: [{network: tcp}, {domain: [example.org]}]}
-      client_chain: direct-small-mss
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct-small-mss": {
+      "protocol": {
+        "type": "direct"
+      },
+      "max_segment_size": 536,
+      "receive_window_clamp": 8192
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "network": "tcp"
+              },
+              {
+                "domain": [
+                  "example.org"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct-small-mss"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 在 Windows 和 Linux 上，`udp_dont_fragment: true` 将命名 Direct 出站的原生 UDP 套接字设为路径 MTU 发现模式并禁止分片。它适用于选定的 IPv4 或 IPv6 目的地，包括 IPv4 映射地址。内核可能拒绝大于已知路径 MTU 的数据报。BlazeCore 在首次发送之前设置此选项，也包括协议准入后才按需打开的套接字。如果内核拒绝此项，套接字设置会失败。它适用于普通 Direct UDP，也适用于由所选 UDP 配置发送的副本。省略或设置为 `false` 时保留系统默认值。其他平台在配置校验时拒绝 `true`。TCP 和入站套接字保持原有行为。
 
-```yaml
-- client_group: direct-udp-no-fragments
-  client_chain: direct
-  udp_dont_fragment: true
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-no-fragments": {
+      "protocol": {
+        "type": "direct"
+      },
+      "udp_dont_fragment": true
+    }
+  }
+}
 ```
 
 在 Windows 和 Linux 上，`udp_allow_ipv4_fragmentation: true` 允许内核对命名 Direct 路由上超过出站 MTU 的 UDP 数据报分片。该选项使用路由现有的 UDP 套接字，对原始数据报和 UDP 配置发送的副本均生效。它要求 `ip_family: ipv4_only`，并且与 `udp_dont_fragment: true` 冲突。如何分片与重组由操作系统的 IP 协议栈决定。在其他设置均有效的 Direct 配置中，省略此项或设置为 `false` 会保留套接字默认的 MTU 模式。
 
-```yaml
-- client_group: direct-udp-fragmentation
-  client_chain: direct
-  ip_family: ipv4_only
-  udp_allow_ipv4_fragmentation: true
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-fragmentation": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv4_only",
+      "udp_allow_ipv4_fragmentation": true
+    }
+  }
+}
 ```
 
 在 Windows 和 Linux 上，命名 Direct 出站可以把 `udp_ipv4_option_padding_bytes` 设置为 4 至 40 之间的 4 的倍数。出站要求 `ip_family: ipv4_only`。内核会在该套接字发出的 UDP 报文的 IPv4 头部内添加指定数量的空操作（NOP）选项，包括由 UDP 配置发送的副本。该选项会增加报文大小，从而缩小路径 MTU 内可用的 UDP 有效载荷空间。启用分片时，后续分片包含哪些选项由内核决定。如果套接字提供程序拒绝该选项，套接字设置会失败。
 
-```yaml
-- client_group: direct-udp-ipv4-options
-  client_chain: direct
-  ip_family: ipv4_only
-  udp_ipv4_option_padding_bytes: 8
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-ipv4-options": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv4_only",
+      "udp_ipv4_option_padding_bytes": 8
+    }
+  }
+}
 ```
 
 在 Windows 和 Linux 上，命名 Direct 出站可将 `udp_hop_limit` 设置为 1 至 255 的整数。BlazeCore 在选定的 UDP 套接字首次发送之前设置 IPv4 TTL 或 IPv6 单播跳数上限，配置生成的副本也适用。IPv4 映射目的地采用 IPv4 TTL。省略此项则保留系统默认值。该设置可单独使用，也可与 `udp_dont_fragment` 和支持 UDP 的 `anti_dpi` 绑定一起使用。它只作用于出站 UDP，并拒绝组播和 IPv4 受限广播目的地。
 
 将 `udp_hop_limit_datagrams` 设置为 1 至 65535 的整数，仅对同一套接字上的前若干次成功发送使用配置的跳数上限。此项要求设置 `udp_hop_limit`。成功发送的配置副本也计入上限。达到次数后，BlazeCore 会在下次发送前恢复套接字打开时读取的跳数上限。省略次数时，配置的上限在套接字整个生命周期内生效。
 
-```yaml
-- client_group: direct-udp-hop-limit
-  client_chain: direct
-  udp_hop_limit: 37
-  udp_hop_limit_datagrams: 2
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-udp-hop-limit": {
+      "protocol": {
+        "type": "direct"
+      },
+      "udp_hop_limit": 37,
+      "udp_hop_limit_datagrams": 2
+    }
+  }
+}
 ```
 
 在 Windows 和 Linux 上，`tcp_hop_limit` 接受 1 至 255 的整数。BlazeCore 在连接各原生 TCP 候选套接字之前设置 IPv4 TTL 或 IPv6 单播跳数上限。IPv4 映射候选地址使用原生 IPv4 套接字。如果设置套接字选项失败，连接设置也会失败。省略时保留系统默认值。此项可单独使用，也可与支持 TCP 的 `anti_dpi` 绑定及其他 Direct 套接字选项一起使用。UDP 和入站套接字保持原有设置。
 
-```yaml
-- client_group: direct-tcp-hop-limit
-  client_chain: direct
-  tcp_hop_limit: 37
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-hop-limit": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_hop_limit": 37
+    }
+  }
+}
 ```
 
 在 Linux 上，可将命名 Direct 出站的 `tcp_user_timeout_ms` 设置为不超过 2,147,483,647 的正整数。BlazeCore 会在建连之前对每个原生出站 TCP 套接字设置 `TCP_USER_TIMEOUT`。对于已建立的连接，如果发出的数据迟迟未获确认，或零接收窗口阻止队列中的数据发送，Linux 可以关闭套接字并返回 `ETIMEDOUT`。报错时机由 Linux TCP 定时器决定。应用的建连时限和保活探测间隔仍独立配置。省略此项会保留系统默认值。
 
-```yaml
-- client_group: direct-tcp-bounded-stall
-  client_chain: direct
-  tcp_user_timeout_ms: 1500
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-bounded-stall": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_user_timeout_ms": 1500
+    }
+  }
+}
 ```
 
 在 Linux 上，可将命名 Direct 出站的 `tcp_notsent_lowat_bytes` 设置为不超过 4,294,967,295 的正整数。BlazeCore 在原生出站 TCP 套接字上设置 `TCP_NOTSENT_LOWAT`。未发送的数据积累时，Linux 使用该阈值限制何时报告可写。内核可能分批入队，因此队列可以超过该阈值。省略时采用网络命名空间的系统默认值。如果还需要限制停滞的流可以保留排队数据的时间，请单独设置 `tcp_user_timeout_ms`。
 
-```yaml
-- client_group: direct-tcp-backpressure
-  client_chain: direct
-  tcp_notsent_lowat_bytes: 4096
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-tcp-backpressure": {
+      "protocol": {
+        "type": "direct"
+      },
+      "tcp_notsent_lowat_bytes": 4096
+    }
+  }
+}
 ```
 
 命名 Direct 出站可以通过 `ip_family` 将 TCP 和 UDP 限制为 `ipv4_only` 或 `ipv6_only`。该设置在选路之后作用于实际出站目的地。若此阶段需要解析主机名，BlazeCore 只保留指定地址族的候选地址，并保持解析器返回的顺序。UDP 对原生发送使用首个允许的候选地址。如果 SOCKS 回复要求提供 IP 地址，也使用同一个地址。IP 字面量或先前已固定的地址如果与地址族不相容，则直接失败，不重新查找或回退到其他路由。IPv4 映射 IPv6 地址按 IPv4 计算。省略 `ip_family` 时保留普通地址选择行为。
 
-```yaml
-- client_group: direct-ipv6
-  client_chain: direct
-  ip_family: ipv6_only
+```json
+{
+  "version": 1,
+  "outbounds": {
+    "direct-ipv6": {
+      "protocol": {
+        "type": "direct"
+      },
+      "ip_family": "ipv6_only"
+    }
+  }
+}
 ```
 
 `tls_record_split` 拆分承载首个明文 TLS ClientHello 的第一条记录，保留握手字节和端到端证书验证。使用 `record_split_offsets` 指定一至八个严格递增的偏移量，从记录有效载荷起始处算起，取值范围为 1 至 16383。达到或超过原记录长度的偏移量会被跳过。刷新或关闭时，不完整的前缀将原样转发。选定该配置后会拒绝 UDP。
@@ -201,21 +453,33 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 `tls_client_hello_record_version` 设置已验证的 TLS ClientHello 首条记录中的旧版版本字段。将 `record_version` 设为 `tls10`（0x0301）或 `tls12`（0x0303）。ClientHello 字节和版本协商保持不变。此配置支持分片的 ClientHello，没有 SNI 或设置 `sniff: false` 时也可使用。后续记录保留原头部。如果首条记录还含有 ClientHello 之后的字节，则整条记录原样转发。[RFC 8446 §5.1](https://www.rfc-editor.org/rfc/rfc8446#section-5.1)
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-legacy-record-version:
-        strategy: tls_client_hello_record_version
-        record_version: tls12
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-legacy-record-version": {
+        "strategy": "tls_client_hello_record_version",
+        "record_version": "tls12"
+      }
+    }
+  }
+}
 ```
 
 `tls_client_hello_coalesce` 将承载首个已验证 ClientHello 的连续 TLS Handshake 记录合并为一条出站记录。原记录的头部版本必须相同，且最后一条记录必须正好结束在 ClientHello 边界。合并结果保留原记录版本、全部 ClientHello 字节和后续记录。如果 ClientHello 超过 16,384 字节的明文记录限制，或在路由的 TCP 检查预算内无法收集完整，则原样转发。该配置在没有 SNI 或设置 `sniff: false` 时也能工作。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-coalesce:
-        strategy: tls_client_hello_coalesce
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-coalesce": {
+        "strategy": "tls_client_hello_coalesce"
+      }
+    }
+  }
+}
 ```
 
 `tcp_write_split` 在现有 Direct TCP 套接字上，将最初的写入限制在指定的字节边界处，保留字节流和 TLS 记录。将 `first_write_bytes` 设为 1 至 65535 的正整数。若需更多边界，可通过 `additional_write_boundaries` 加上最多七个严格递增且位于首个边界之后的偏移量。所有偏移量都是从流起点算起的绝对字节数。所有备选路由都必须启用 TCP_NODELAY。TCP 分段边界仍由操作系统和网络决定。
@@ -224,14 +488,23 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 要对各个边界分别设置暂停，用 `inter_write_delays_ms` 提供一至八个 0 至 100 的值。例如，`[10, 0, 20]` 表示第一个边界后暂停 10 毫秒，第二个边界后立即继续，第三个边界后暂停 20 毫秒。列表按已预处理的流中解析出的不同边界，从小到大依次应用。无法解析的标记和重复位置不占用列表项。缺少的列表项视为零延迟，多余项无效。写入步骤只能选用这个列表或 `inter_write_delay_ms`。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      initial-write:
-        strategy: tcp_write_split
-        first_write_bytes: 32
-        additional_write_boundaries: [64, 128]
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "initial-write": {
+        "strategy": "tcp_write_split",
+        "first_write_bytes": 32,
+        "additional_write_boundaries": [
+          64,
+          128
+        ],
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `tcp_hostname_split` 使用一个由不同 `points` 组成的非空列表。`start`、`middle` 和 `end` 指向已验证 HTTP/1.x `Host` 字段或可见 TLS SNI 中的 DNS 名称。如果 TLS 的 SNI 可见，还可使用 `sni_extension_data_start`。标记 `dns_label_start:<n>`、`dns_label_middle:<n>` 和 `dns_label_end:<n>` 用于定位同一主机名中的某个 DNS 标签。标签索引 `n` 的范围为 1 至 127，从右往左计数。在 `www.example.co.uk.` 中，索引 1 选择 `uk`，索引 3 选择 `example`。结尾的根域点会被忽略。索引由配置明确指定，不受公共后缀规则影响。单字节标签的中点就是其末尾。不存在的标签会被跳过。例如，`dns_label_end:3-1` 选择第三个标签结束位置前一个字节的位置。
@@ -241,25 +514,45 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 对绝对形式的 `http://` 或 `https://` 请求目标，仅当其中以 ASCII 表示的 DNS authority 与唯一有效的 `Host` 字段一致时，才提供这些配置位置。比较时忽略 DNS 名称的大小写，未指定端口则采用协议方案的默认端口。显式端口必须非零，两处 authority 的 DNS 名称必须一致地保留或省略结尾的点。目标标记对 URI 的原始字节计数，包括查询字符串。URI 不为路由提供主机名提示。[RFC 9112 §3.2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.2)
 任意标记均可附加绝对值为 1 至 65535 的带符号字节偏移量，例如 `start+1` 或 `end-2`。每个相对位置都必须位于首个 HTTP 请求头部或首个 TLS ClientHello 内。TLS 的偏移量先按握手字节计数，再换算为 TCP 流中的位置。可选的 `write_offsets` 是从 TCP 流开头算起、逐项递增的正整数字节数。这些选项合计最多可指定八个边界。缺失或越界的标记会被跳过，有效位置会排序并去重。现有的有界检查即使在 `sniff: false` 下也能定位主机名。配置保留字节流及所有 TLS 记录头。`TCP_NODELAY` 的要求与 `tcp_write_split` 相同。若无法解析任何主机名标记，已配置的 `write_offsets` 仍可触发暂停。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      by-hostname:
-        strategy: tcp_hostname_split
-        points: [start-1, start+1, middle, end-2]
-        write_offsets: [1, 32]
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "by-hostname": {
+        "strategy": "tcp_hostname_split",
+        "points": [
+          "start-1",
+          "start+1",
+          "middle",
+          "end-2"
+        ],
+        "write_offsets": [
+          1,
+          32
+        ],
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `tcp_client_hello_chunk` 将最初的 TCP 写入限制在 `chunk_bytes` 的倍数处，该项必填，接受 1 至 65535 的整数。它最多设置八个边界，且都严格位于首个已验证 TLS ClientHello 结束位置之前。字节计数包括出站流上的 TLS 记录头。如果流水线预处理了记录，边界基于预处理后的流。没有 SNI 的 TLS 也符合条件，即使使用 `sniff: false`。在该模式下，路由仍按配置的目的地匹配。没有已验证的 ClientHello 时，不添加写入边界或暂停。最后一个边界及该处可能配置的暂停结束后，恢复正常写入。必须启用 TCP_NODELAY。记录预处理及部分写入可能使单次写入更短。TCP 分段大小取决于操作系统和网络。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-chunks:
-        strategy: tcp_client_hello_chunk
-        chunk_bytes: 64
-        inter_write_delay_ms: 10
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-chunks": {
+        "strategy": "tcp_client_hello_chunk",
+        "chunk_bytes": 64,
+        "inter_write_delay_ms": 10
+      }
+    }
+  }
+}
 ```
 
 `http_host_case` 对首个明文 HTTP/1.x 请求的 `Host` 字段设置格式。将 `host_spelling` 设为 `Host` 的一种大小写形式，或用 `mix_domain_case: true` 按 DNS 名称中字节的位置交替使用大小写。设置 `move_host_space_to_user_agent: true`，可将 `Host` 冒号后紧接的一个 ASCII 空格移到同一请求头部唯一且非空的 `User-Agent` 行末，接在该行原有尾随空白之后。单独移动该空格不会改变请求头部的长度。如果 `User-Agent` 字段缺失、为空或重复，或者 `Host` 冒号后紧接制表符或 authority，则跳过移动。移动操作先于可选的点、制表符和字段填充执行，且不能与 `trim_host_ows` 同时使用。
@@ -270,45 +563,96 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 现有的有界检查必须找到完整的首个请求头部，且其中有一个有效的 DNS `Host` 字段。如果请求是 CONNECT，已包含 `X-Padding`、`Upgrade`、`Transfer-Encoding` 或 `Trailer` 字段，或者 `Connection` 字段列出了 `X-Padding` 或 `Upgrade`，则跳过填充。填充还必须满足最多 128 个字段且请求头部不超过 64 KiB 的限制。这些限制不影响其他 Host 格式设置。请求目标、端口、请求体和之后的请求都保留原始字节。对于绝对形式目标，URI 的 authority 必须与该字段匹配。其他输入原样转发。此配置采用有界 TCP 检查。设置 `sniff: false` 时，Host 值不作为选路提示。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      http-format:
-        strategy: http_host_case
-        host_spelling: hOsT
-        mix_domain_case: true
-        trim_host_ows: true
-        host_trailing_dot: true
-        host_trailing_tab: true
-        host_padding_bytes: 32
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "http-format": {
+        "strategy": "http_host_case",
+        "host_spelling": "hOsT",
+        "mix_domain_case": true,
+        "trim_host_ows": true,
+        "host_trailing_dot": true,
+        "host_trailing_tab": true,
+        "host_padding_bytes": 32
+      }
+    }
+  }
+}
 ```
 
 `tcp_pipeline` 先执行一个 `prepare` 步骤（`tls_record_split`、`tls_client_hello_coalesce`、`tls_client_hello_record_version` 或 `http_host_case`），再执行一个写入步骤，只能从 `tcp_write_split`、`tcp_hostname_split` 或 `tcp_client_hello_chunk` 中选择。绝对写入偏移量从预处理后的流起点计数。主机名标记也使用预处理后的流位置，计入 TLS 记录头和 HTTP Host 字段的变化。如果没有可解析的主机名标记，已配置的绝对偏移量仍然有效。即使没有写入边界，也会运行预处理步骤。所有备选路由都必须启用 TCP_NODELAY。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      tls-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [2, 4, 14], record_version: tls12}
-        tcp_write_split:
-          first_write_bytes: 5
-          additional_write_boundaries: [9, 64]
-          inter_write_delay_ms: 10
-      tls-hostname-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [2, 4]}
-        tcp_hostname_split:
-          points: [sni_extension_data_start+1, end-2]
-          write_offsets: [7]
-      tls-chunk-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_record_split, record_split_offsets: [4]}
-        tcp_client_hello_chunk: {chunk_bytes: 64}
-      tls-version-pipeline:
-        strategy: tcp_pipeline
-        prepare: {strategy: tls_client_hello_record_version, record_version: tls12}
-        tcp_client_hello_chunk: {chunk_bytes: 64}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "tls-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            2,
+            4,
+            14
+          ],
+          "record_version": "tls12"
+        },
+        "tcp_write_split": {
+          "first_write_bytes": 5,
+          "additional_write_boundaries": [
+            9,
+            64
+          ],
+          "inter_write_delay_ms": 10
+        }
+      },
+      "tls-hostname-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            2,
+            4
+          ]
+        },
+        "tcp_hostname_split": {
+          "points": [
+            "sni_extension_data_start+1",
+            "end-2"
+          ],
+          "write_offsets": [
+            7
+          ]
+        }
+      },
+      "tls-chunk-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_record_split",
+          "record_split_offsets": [
+            4
+          ]
+        },
+        "tcp_client_hello_chunk": {
+          "chunk_bytes": 64
+        }
+      },
+      "tls-version-pipeline": {
+        "strategy": "tcp_pipeline",
+        "prepare": {
+          "strategy": "tls_client_hello_record_version",
+          "record_version": "tls12"
+        },
+        "tcp_client_hello_chunk": {
+          "chunk_bytes": 64
+        }
+      }
+    }
+  }
+}
 ```
 
 `quic_initial_repeat` 是用于首个 QUIC ClientHello 的 UDP 配置。每个符合条件的原始数据报发送后，配置可以在同一 Direct 套接字上发送字节完全相同的副本。符合复制条件的数据报包含独立的 QUIC v1 或 v2 Initial，并且报文保护和 ClientHello 字节有效。如果数据报以 Initial 开头，且后面只有带长度字段、连接 ID 和版本均匹配的 0-RTT 或 Handshake 报文，也可用于收集 Initial 的 CRYPTO 字节，包括 Retry 之后的情况。
@@ -324,10 +668,17 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 符合条件且不含令牌的 QUIC v1 或 v2 批次还可以识别选定对端的版本协商回复。回复须以相反顺序回显旧的连接 ID，并通告另一个受支持的版本，且不能包含原始版本。该回复仅作未经身份验证的提示。配置可跟踪一次独立发起且不含令牌的 Initial，要求使用通告的版本及新的目的连接 ID。发送副本仍需满足原有的报文保护与 ClientHello 检查。QUIC 端点负责选择版本并验证任何降级。原套接字和复制限制在重新开始后继续生效，也覆盖随后的 Retry。收到正常回复或通过校验的 Retry 时，当前批次的版本选择结束。
 首次尝试发送副本遇忙或失败时，即停止复制该原始数据报。可使用 `protocol: quic` 将规则限定为 QUIC。发送副本遇忙或失败，不影响该路由上已成功接受的原始发送。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      quic-repeat: {strategy: quic_initial_repeat}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "quic-repeat": {
+        "strategy": "quic_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 `quic_initial_reorder` 是针对客户端首个 QUIC 报文批次和匹配 Retry 后一个后续批次的 UDP 配置。`max_initial_datagrams` 将每个批次限制为 2 至 4 个独立的 Initial 数据报，默认为 2。`hold_ms` 从首个数据报起为整批设定一个截止时间，范围为 1 至 100 毫秒，默认为 20。每个符合条件的数据报不得超过 4096 字节。如果独立通过验证的报文提供了完整且不超过 4096 字节的 ClientHello 的连续片段，BlazeCore 会反转它们的顺序。
@@ -341,25 +692,69 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 每个数据报通过选定的套接字按原字节发送一次。超时、收到不符合条件的后续数据报，或达到数据报数量上限但 ClientHello 尚不完整时，暂存数据报会按到达顺序发出。之后的流量按普通方式转发。能放入一个数据报的完整 ClientHello 及合并报文流量均按到达顺序转发。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      quic-reorder: {strategy: quic_initial_reorder, hold_ms: 20, max_initial_datagrams: 4}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "quic-reorder": {
+        "strategy": "quic_initial_reorder",
+        "hold_ms": 20,
+        "max_initial_datagrams": 4
+      }
+    }
+  }
+}
 ```
 
 `discord_discovery_repeat` 是 Discord 语音 IP Discovery 的 UDP 配置，检查每个 Direct UDP 流中首个被接受发送的数据报。如果该数据报是 74 字节的 IP Discovery 请求，配置按 `repeat_copies`（默认为 1）尝试在同一套接字上发送一或两个字节完全相同的副本。首次尝试发送副本遇忙或失败时，即停止复制。Discovery 响应及之后的 UDP 流量均原样转发。服务端可能分别回复原始数据报和每个副本。语音身份验证及媒体交换仍由 Discord 客户端和服务端负责。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      voice-discovery: {strategy: discord_discovery_repeat}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - conditions: {protocol: discord}
-      anti_dpi: voice-discovery
-    - conditions: {any_destination: true}
-      action: block
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "protocol": "discord"
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          },
+          "anti_dpi": "voice-discovery"
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "settings": {
+    "anti_dpi_profiles": {
+      "voice-discovery": {
+        "strategy": "discord_discovery_repeat"
+      }
+    }
+  }
+}
 ```
 
 `stun_binding_repeat` 检查 Direct UDP 流中首个被接受发送的数据报。对于标准 STUN Binding Request，在同一套接字上按 `repeat_copies`（默认为 1）尝试发送一或两个字节完全相同的副本。请求须包含 STUN 魔数、有效的属性封装，且总长不超过 1200 字节。支持的属性涵盖基本发现和非提名 ICE 检查，包括 SOFTWARE、USERNAME、MESSAGE-INTEGRITY、完整长度的 MESSAGE-INTEGRITY-SHA256、PRIORITY、ICE-CONTROLLED、ICE-CONTROLLING，以及作为最后一项的 FINGERPRINT。完整性和指纹的值由 STUN 对端验证。如果包含其他属性，例如提名和改变响应去向的请求，则不能复制该数据报。首次发送副本遇忙或失败时就停止尝试。原始数据报的发送以及后续数据报和响应的转发照常进行。对端可能逐个回复副本。
@@ -377,20 +772,40 @@ HTTP/3 规则默认使用 QUIC v1。如果调用方和探测端点都使用 QUIC
 
 在 Linux 和 Windows 上，可将 `repeat_hop_limit` 设为 1 至 255 的整数，为每个可选副本设置 IPv4 TTL 或 IPv6 跳数上限。它适用于所有 UDP 复制策略，包括 QUIC 和 `udp_initial_repeat` 的两个分支，无论是否设置发送间隔。副本与原始数据报使用相同的出站套接字、有效载荷和目的地。原始数据报和后续数据报使用正常的套接字值。如果套接字设置了 `udp_hop_limit_datagrams`，每个成功发送的副本仍计为一次被接受的发送。无法应用覆盖值的副本会被跳过，包括发往组播或 IPv4 受限广播地址的副本。在 Windows 上，如果恢复 IPv4 TTL 失败，则关闭受影响的出站套接字。其他平台的构建会拒绝该设置。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      stun-repeat: {strategy: stun_binding_repeat}
-      wireguard-repeat: {strategy: wireguard_initiation_repeat}
-      dtls-repeat: {strategy: dtls_client_hello_repeat, max_initial_datagrams: 3, repeat_after_cookie: true}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "stun-repeat": {
+        "strategy": "stun_binding_repeat"
+      },
+      "wireguard-repeat": {
+        "strategy": "wireguard_initiation_repeat"
+      },
+      "dtls-repeat": {
+        "strategy": "dtls_client_hello_repeat",
+        "max_initial_datagrams": 3,
+        "repeat_after_cookie": true
+      }
+    }
+  }
+}
 ```
 
 `udp_initial_repeat` 在一个 Direct 出站上同时提供 QUIC Initial 和 Discord IP Discovery 处理。它根据每个流首个成功发送的数据报，选择 Discord IP Discovery 的一次性复制或受限的 QUIC ClientHello 窗口。首个数据报与两者均不匹配时，后续便不能复制。之后的数据报不能切换已选择的处理方式。`max_initial_datagrams`、`repeat_window_ms` 和 `max_repeat_payload_bytes` 只适用于 QUIC。`repeat_copies` 和 `repeat_delay_ms` 对选中的任一协议均生效。在 Linux 和 Windows 上，`repeat_hop_limit` 也是如此。启用发送间隔时，Discord 分支可在原始发送被接受后的 300 毫秒内发送排队的副本。该配置可在命名 Direct 出站的 `anti_dpi` 映射中作为 UDP 配置。
 
-```yaml
-- global_settings:
-    anti_dpi_profiles:
-      udp-startup: {strategy: udp_initial_repeat}
+```json
+{
+  "version": 1,
+  "settings": {
+    "anti_dpi_profiles": {
+      "udp-startup": {
+        "strategy": "udp_initial_repeat"
+      }
+    }
+  }
+}
 ```
 
 命名 Direct 出站可以通过 `anti_dpi: {udp: {quic: quic-repeat, discord: voice-discovery, stun: stun-repeat, wireguard: wireguard-repeat, dtls: dtls-repeat, unmatched: reject}}` 为 UDP 流选择配置。填写一个或多个协议条目。每个条目指定相应的单协议策略，或设置 `{action: pass}` 或 `{action: reject}`。`quic` 条目可指定 `quic_initial_repeat` 或 `quic_initial_reorder` 配置。重排序配置使用自己的 `hold_ms` 设置。至少一个条目必须指定配置。引用配置的条目保留该配置定义的 `repeat_copies`、`repeat_delay_ms` 以及窗口或有效载荷预算。可选的 `tcp` 条目可以是 TCP 配置名称或 TCP 协议映射。缺少 `tcp` 时会在建连之前拒绝 TCP。QUIC 分支保留其引用配置定义的限制。
@@ -419,15 +834,39 @@ UDP 映射检查每个活跃目的地的第一个数据报。QUIC 分支识别�
 
 如果规则同时使用 `protocol: quic` 和域名谓词，`sniff: true` 会让发往 IP 地址的流通过可见 ClientHello SNI 匹配域名谓词。SOCKS 和 XUDP 使用的共享 UDP 路由器，以及 TUN 和 WireGuard 使用的报文路径，都能从同一 QUIC 连接的前四个数据报中收集最多 4 KiB 的 ClientHello。最多等待 300 毫秒，选定路由后，按到达顺序原样转发保留的数据报。固定目的地 UDP 模式只检查首个数据报。由客户端提供的主机名仍按通常规则优先。没有可用 SNI 时，按原目的地匹配。
 
-```yaml
-rules:
-  - conditions:
-      all:
-        - network: udp
-        - protocol: [stun, dtls]
-    client_chain: calls
-  - conditions: {any_destination: true}
-    client_chain: main
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "all": [
+          {
+            "network": "udp"
+          },
+          {
+            "protocol": [
+              "stun",
+              "dtls"
+            ]
+          }
+        ]
+      },
+      "action": {
+        "type": "route",
+        "target": "calls"
+      }
+    },
+    {
+      "match": {
+        "any_destination": true
+      },
+      "action": {
+        "type": "route",
+        "target": "main"
+      }
+    }
+  ]
+}
 ```
 
 客户端组必须预先定义。完整配置见 [UDP 协议路由示例](/zh-cn/examples/udp_protocol_routing/)。监听器的规则含有 UDP 协议谓词时会进行识别，也包括规则源组中的谓词。识别无需 `sniff: true`、主机名规则、IP 字面量目标或标准 STUN 端口。`sniff` 设置决定能否按上述方式使用可见的 QUIC 主机名。本地 DNS 拦截仍优先于路由规则。
@@ -467,113 +906,142 @@ SNI和主机是客户端控制的，不是经过身份验证的身份或域防�
 
 以下为示意结构（匹配字段必须且只能选择一个）：
 
-```yaml
-rules:
-  - conditions: Expression   # Or masks: Expression (mask is also accepted)
-    no_resolve: boolean?      # Default false; known IPs still participate
-    action: allow | block     # Default allow
-    # For action: allow
-    override_address: string?  # Optional address override
-    client_chain: ClientChain | [ClientChain]  # Proxy chain(s) for routing
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "masks": [
+          "192.0.2.0/24"
+        ]
+      },
+      "no_resolve": false,
+      "action": {
+        "type": "route",
+        "target": "upstream",
+        "override_address": "example.net:443"
+      }
+    }
+  ]
+}
 ```
 
-`conditions` 是通用匹配表达式。顶层 `masks` 及其别名 `mask` 仍完整支持字符串、列表、类型化谓词、规则源和布尔表达式，不产生弃用警告。同一条规则不能同时指定这些字段。平铺的 `path`/`url` 规则源也是受支持的简写，但不能与上述匹配字段组合。省略所有匹配字段会报错，不会自动匹配所有目标；请显式使用 `{any_destination: true}`。
+`match` 接受掩码、类型化谓词、规则来源和布尔表达式。使用 `{"any_destination": true}` 匹配任意目标。
 
 在表达式内，`masks` 是地址叶子，接受单个掩码字符串或非空字符串列表（OR）。它使用与顶层地址掩码相同的 IP/CIDR、主机名和可选端口语法。其他谓词通过显式 `all`（AND）、`any`（OR）和 `not` 组合；同一对象不能包含多个谓词键。
 
-```yaml
-rules:
-  - masks: [example.com, "192.0.2.0/24"]
-    action: allow
-  - conditions:
-      all:
-        - masks: [example.net, "198.51.100.0/24"]
-        - destination_port: [443]
-    action: allow
-  - conditions: {any_destination: true}
-    action: block
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": [
+            "example.com",
+            "192.0.2.0/24"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "all": [
+              {
+                "masks": [
+                  "example.net",
+                  "198.51.100.0/24"
+                ]
+              },
+              {
+                "destination_port": [
+                  443
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any_destination": true
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  }
+}
 ```
 
-两种顶层形式使用同一匹配引擎，保持首个匹配规则优先、DNS 行为和规则源发现机制不变。`action`、`client_chain`、`override_address` 和 `no_resolve` 仍属于规则级选项，而不是谓词。`network` 和应用层 `protocol` 属于匹配谓词。
+匹配引擎按顺序采用首条匹配规则，并遵循配置的 DNS 行为。设置规则的 `no_resolve`
+可控制匹配时的解析行为。在路由动作中设置 `override_address` 可修改目的地址。
+在 `match` 中用 `network` 和应用层 `protocol` 匹配传输协议和应用层协议。
 
-配置序列化将纯地址表达式输出为顶层 `masks`，保留标量或列表形式。其他表达式输出为 `conditions`，其中地址叶子显式包装在 `masks` 中。不保留输入字段的拼写，但匹配行为保持不变。现有配置无需迁移。请参阅完整的 [conditions 示例](/zh-cn/examples/rule_conditions/)。
+完整示例见[规则条件](/zh-cn/examples/rule_conditions/)。
 
 <a id="client-chains"></a>
+
 ### 客户端链
 
-客户端链定义流量如何通过上游代理路由。每条链都是一系列“跃点”——流量按顺序通过的代理。
+在 `chains` 中用 `chain` 定义有序跳点，在 `groups` 中用 `client_chains`
+定义备选路径。路由动作的 `target` 引用出站、代理链或组。
+DNS 上游和 ShadowTLS 握手可以使用独立的 `client_chain` 设置。
 
-在规则、客户端组和 DNS 服务器选项中，`client_chain` 与 `client_chains` 是完全等价的别名。结构由字段值决定，而不是由字段名的单复数决定：`[a, b]` 和 `{chain: [a, b]}` 都表示顺序跃点。备选路径使用 `[{chain: [a]}, {chain: [b]}]`。嵌套列表（`[[a], [b]]`）也表示备选链；建议使用显式包装以便阅读。
-
-DNS 以前将普通列表解释为备选路径，现在将 `[a, b]` 解释为顺序路径，与路由保持一致，不提供兼容模式或警告。DNS 备选路径必须使用显式链包装或命名组。系统 DNS 仍不接受客户端链；UDP/H3 DNS 仍要求仅含直连的路径。
-
-```yaml
-# Single proxy (simplest form)
-client_chain: my-proxy-group           # Reference a named group
-client_chain:                          # Or inline config
-  address: "proxy.example.com:1080"
-  protocol:
-    type: socks
-
-# Multi-hop chain (traffic goes: client -> hop1 -> hop2 -> target)
-client_chain:
-  chain:
-    - first-proxy-group
-    - second-proxy-group
-
-# Multiple chains (round-robin selection)
-client_chains:
-  - chain: [us-proxy-group]            # Chain 1: single hop
-  - chain: [proxy1, proxy2]            # Chain 2: multi-hop
-
-# Load balancing at a hop (pool)
-client_chain:
-  chain:
-    - pool: [us-proxies, eu-proxies]   # Round-robin between pool members
-    - final-proxy
+```json
+{
+  "chains": {
+    "pooled": {
+      "chain": [{ "pool": ["us-proxy", "eu-proxy"] }, "final-proxy"]
+    }
+  },
+  "groups": {
+    "alternatives": {
+      "client_chains": [
+        { "chain": ["us-proxy"] },
+        { "chain": ["eu-proxy", "final-proxy"] }
+      ]
+    }
+  }
+}
 ```
 
 <a id="legacy-proxy-fields"></a>
-### 旧版代理字段
 
-`client_proxy` 和 `client_proxies` 仍可用于规则、客户端组和 ShadowTLS 远程握手，但会产生弃用警告。原有行为保持不变：旧版列表表示备选项，而不是顺序跃点。使用 `RUST_LOG=warn` 或更详细的日志级别可查看这些警告。
+### 嵌套传输的代理字段
 
-单个 `client_proxy: upstream` 可改为 `client_chain: upstream`。对于列表，仅更改字段名会改变行为。以下片段假设组 `a` 和 `b` 已在其他位置定义：
-
-```yaml
-# Old rule: client_proxies: [a, b]
-# Equivalent rule, retaining one-hop round-robin alternatives:
-client_chain:
-  chain:
-    - pool: [a, b]
-
-# Old group: client_proxies: [a, b]
-# Equivalent group, retaining separate policy members:
-client_group: outbound
-client_chains:
-  - chain: [a]
-  - chain: [b]
-```
-
-对于 ShadowTLS 远程握手，使用 `client_chain: [{pool: [a, b]}]` 替换旧版代理列表。不要同时指定旧版和新版字段。
+旧版 `client_proxy` 和 `client_proxies` 可出现在嵌套传输配置中。
+使用 `{"client_chain":[{"pool":["a","b"]}]}` 保留旧代理列表的单跳备选行为。
 
 ### 掩码语法
-```yaml
-# IP/CIDR masks
-masks: "0.0.0.0/0"             # Any destination, including hostnames and IPv6
-masks: "::/0"                  # Same legacy universal predicate
-masks: "192.168.0.0/16"        # Subnet
-masks: "10.0.0.1:80"           # Specific IP and port
+IP/CIDR masks
+Hostname masks
+Multiple masks
 
-# Hostname masks
-masks: { subdomains: [google.com] } # Descendants, excluding the apex
-masks: "example.com"           # Name and all descendants
-
-# Multiple masks
-masks:
-  - "192.168.0.0/16"
-  - "10.0.0.0/8"
-  - "internal.com"
+```json
+{
+  "match": [
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "internal.com"
+  ]
+}
 ```
 
 ### 内置规则组
@@ -582,19 +1050,57 @@ masks:
 
 ### 类型化目标谓词
 
-`conditions` 和 `masks` 接受旧字符串、类型化谓词、文件源和无操作组引用。列表使用 OR 将其条目组合起来。谓词对象包含一个运算符：`all`、`any`、`not` 或叶子。相同的形式在 `all`/`any`/`not` 内递归工作；字符串始终保留旧掩码，而不是组名称或路径。类型化叶子内的列表是替代方案。
+`match` 接受地址掩码字符串、类型化谓词、文件源和无操作组引用。列表使用 OR 将其条目组合起来。谓词对象包含一个运算符：`all`、`any`、`not` 或叶子。相同的形式在 `all`/`any`/`not` 内递归工作；字符串始终保留旧掩码，而不是组名称或路径。类型化叶子内的列表是替代方案。
 
 将混合的旧版掩码和导入的组保留在一个 OR 列表中：将它们拆分为单独的策略可以更改排序的 DNS 评估。
 
-```yaml
-rules:
-  - conditions:
-      all:
-        - domain_suffix: [example.com]
-        - destination_port: [443]
-    action: allow
-  - conditions: { any_destination: true }
-    action: block
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": {
+            "all": [
+              {
+                "domain_suffix": [
+                  "example.com"
+                ]
+              },
+              {
+                "destination_port": [
+                  443
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any_destination": true
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  }
+}
 ```
 
 叶子：`masks`（地址简写）、`domain`（精确）、`domain_suffix`（顶点和后代）、`subdomains`（仅限后代）、`domain_pattern`（`*` 匹配一个标签）、`domain_keyword`、`domain_regex`、`ip_cidr`、`destination_port`、 `destination_port_range`（包括`"8000:9000"`）、`network`、`protocol` 和 `any_destination: true`。本机域文字和关键字不区分大小写。正则表达式是非锚定的并且区分大小写，除非它们启用大小写折叠；不支持反向引用、环视和非 ASCII 模式。键入的端口为 1-65535。空集不匹配任何内容；空的 `all`/`any` 节点及空的 `masks` 列表将被拒绝。
@@ -610,44 +1116,136 @@ rules:
 
 声明一个包含匹配表达式和文件路径的无操作 `rule_source_group`，或者在 `conditions`/`masks` 下或与 `action` 一起加载内联文件。在重新加载停止现有监听器之前，在验证期间读取和编译源，包括 `--dry-run`。无效来源拒绝该候选人。自动重新加载监视导入的文件和配置。可解析的被拒绝的候选者会监视其源路径，因此创建或修复丢失的文件可以恢复，而无需再次进行配置编辑。活动源将持续受到监视，直至替代源激活。 `--no-reload` 禁用自动完全重新加载； SIGHUP 仍会重新加载，并且实时服务器证书轮换仍保持启用状态。已建立的连接将保留其原始规则，直至耗尽。新的路由缓存属于新的配置；假DNS池单独保存。
 
-```yaml
-- rule_source_group: blocked
-  rules:
-    - lists/domains.srs
-    - path: lists/addresses.json
-      format: singbox_json
-    - domain_suffix: [ads.example, tracking.example]
-    - all:
-        - domain_suffix: [restricted.example]
-        - destination_port: [443]
-
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  rules:
-    - masks: {rule_source_group: blocked}
-      action: block
-    - masks: {path: lists/extra.srs}
-      action: block
-    - path: lists/another.srs
-      action: block
-    - masks:
-        - "192.168.0.0/16"
-        - "internal.example"
-        - path: lists/direct.txt
-          behavior: domain
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": {
+            "rule_source_group": "blocked"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "path": "lists/extra.srs"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "path": "lists/another.srs"
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": [
+            "192.168.0.0/16",
+            "internal.example",
+            {
+              "path": "lists/direct.txt",
+              "behavior": "domain"
+            }
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "rule_sets": {
+    "blocked": {
+      "type": "sources",
+      "rules": [
+        "lists/domains.srs",
+        {
+          "path": "lists/addresses.json",
+          "format": "singbox_json"
+        },
+        {
+          "domain_suffix": [
+            "ads.example",
+            "tracking.example"
+          ]
+        },
+        {
+          "all": [
+            {
+              "domain_suffix": [
+                "restricted.example"
+              ]
+            },
+            {
+              "destination_port": [
+                443
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 源和组也由类型化谓词组成：
 
-```yaml
-rules:
-  - masks:
-      all:
-        - rule_source_group: blocked
-        - destination_port: [443]
-        - not: {path: lists/exceptions.srs}
-    action: block
+```json
+{
+  "rules": [
+    {
+      "match": {
+        "all": [
+          {
+            "rule_source_group": "blocked"
+          },
+          {
+            "destination_port": [
+              443
+            ]
+          },
+          {
+            "not": {
+              "path": "lists/exceptions.srs"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "reject"
+      }
+    }
+  ]
+}
 ```
 
 源组或它们的条目在一起，包括本机谓词、`all`、`any`、`not`、源组引用和文件源。源是组 `rules` 内的路径字符串，或者是具有 `path` 和可选 `format`、`behavior`、`code` 和 `attributes` 的对象。`conditions`/`masks` 下的内联源需要对象形式；掩码字符串始终是 IP/CIDR/主机名。例如，`masks: blocked` 匹配该主机名，而不是上面的组。任何文件系统或名称存在启发式都不会改变这一点。
@@ -669,27 +1267,70 @@ Mihomo 提供程序使用 `format: mihomo_yaml`（`payload` 字符串列表）�
 X 射线地理数据使用显式 `format: geosite_dat` 或 `format: geoip_dat`，以及所需的不区分大小写的 `code: CN` 类别选择器。 GeoSite 可以选择接受 `attributes: [ads]`：每个列出的属性必须在域上具有 true 布尔值。与 Xray 的关键存在过滤器不同，假、整数和仅关键属性不满足此过滤器。内联 `@` 选择器和其他选择语法将被拒绝。 GeoIP 支持 `reverse_match` 和单独的 IPv4/IPv6 成员资格。加载器扫描protobuf帧，而不解码未选择的类别体；所选条目拒绝未知字段/枚举和不支持的正则表达式语法。 DAT 与 sing-geoip 版本中的 MMDB `.db` 文件无关。
 
 ### 规则示例
-```yaml
-rules:
-  # Direct connection for local networks
-  - masks: ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
-    action: allow
-    client_chain:
-      protocol:
-        type: direct
+Direct connection for local networks
+Block specific domains
+Route through upstream proxy
 
-  # Block specific domains
-  - masks:
-      any:
-        - subdomains: [ads.example.com]
-        - domain_suffix: [tracking.example.com]
-    action: block
-
-  # Route through upstream proxy
-  - masks: "0.0.0.0/0"
-    action: allow
-    client_chain:
-      address: "proxy.example.com:1080"
-      protocol:
-        type: socks
+```json
+{
+  "routing": {
+    "main": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "any": [
+              {
+                "subdomains": [
+                  "ads.example.com"
+                ]
+              },
+              {
+                "domain_suffix": [
+                  "tracking.example.com"
+                ]
+              }
+            ]
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "egress-3"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "egress-3": {
+      "server": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  }
+}
 ```

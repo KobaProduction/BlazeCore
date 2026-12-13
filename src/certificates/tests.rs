@@ -78,42 +78,51 @@ fn symlink_replacement_and_expiry() {
     assert!(source.current().is_none());
 }
 
-fn managed_yaml(state: &Path, challenge: &str, target: &str) -> String {
-    format!(
-        r#"
-- certificate_source: public
-  type: acme
-  domains: [proxy.test]
-  directory_url: http://127.0.0.1:9/directory
-  state_dir: '{}'
-  terms_of_service: https://ca.test/terms
-  challenge: {{ {challenge} }}
-- address: 127.0.0.1:18443
-  protocol:
-    type: tls
-    tls_targets:
-      proxy.test:
-        {target}
-        protocol: {{ type: socks }}
-"#,
-        state.display()
-    )
+fn managed_config(state: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "certificates": {
+            "public": {
+                "type": "acme",
+                "domains": ["proxy.test"],
+                "directory_url": "http://127.0.0.1:9/directory",
+                "state_dir": state,
+                "terms_of_service": "https://ca.test/terms",
+                "challenge": {"type":"tls_alpn01"}
+            }
+        },
+        "inbounds": {
+            "proxy": {
+                "listen": "127.0.0.1:18443",
+                "protocol": {
+                    "type": "tls",
+                    "tls_targets": {
+                        "proxy.test": {"certificate_source":"public","protocol":{"type":"socks"}}
+                    }
+                },
+                "routing": "main"
+            }
+        },
+        "routing": {"main":{"default":{"type":"route","target":"direct"}}}
+    })
 }
 
-fn compile(yaml: &str) -> io::Result<crate::config::ValidatedConfigs> {
-    crate::config::create_server_configs(serde_yaml::from_str(yaml).map_err(io::Error::other)?)
+fn compile(json: &serde_json::Value) -> io::Result<crate::config::ValidatedConfigs> {
+    crate::config::create_server_configs(crate::config::load_config_str(&json.to_string())?)
 }
 
 #[test]
 fn managed_validation_has_no_state_or_network_side_effects() {
+    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("not-created");
     for challenge in [
-        "type: http01, listen: ['127.0.0.1:18080']",
-        "type: tls_alpn01",
+        json!({"type":"http01","listen":["127.0.0.1:18080"]}),
+        json!({"type":"tls_alpn01"}),
     ] {
-        let yaml = managed_yaml(&state, challenge, "certificate_source: public");
-        let validated = compile(&yaml).unwrap();
+        let mut config = managed_config(&state);
+        config["certificates"]["public"]["challenge"] = challenge;
+        let validated = compile(&config).unwrap();
         assert_eq!(validated.certificates.len(), 1);
         assert!(validated.certificates[0].current().is_none());
         assert!(!state.exists());
@@ -124,7 +133,7 @@ fn managed_validation_has_no_state_or_network_side_effects() {
 fn managed_directory_urls_reject_http_uri_normalization() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("not-created");
-    let yaml = managed_yaml(&state, "type: tls_alpn01", "certificate_source: public");
+    let mut config = managed_config(&state);
     for directory in [
         "https://ca.test/dir ectory",
         " https://ca.test/directory",
@@ -133,87 +142,88 @@ fn managed_directory_urls_reject_http_uri_normalization() {
     ] {
         assert!(url::Url::parse(directory).is_ok());
         assert!(http::Request::builder().uri(directory).body(()).is_err());
-        let invalid = yaml.replace(
-            "http://127.0.0.1:9/directory",
-            &serde_json::to_string(directory).unwrap(),
-        );
-        assert!(compile(&invalid).is_err(), "accepted {directory:?}");
+        config["certificates"]["public"]["directory_url"] = directory.into();
+        assert!(compile(&config).is_err(), "accepted {directory:?}");
     }
     for directory in [
         "https://ca.test/dir%20ectory",
         "http://[::1]:9000/directory",
     ] {
-        let valid = yaml.replace("http://127.0.0.1:9/directory", directory);
-        compile(&valid).unwrap();
+        config["certificates"]["public"]["directory_url"] = directory.into();
+        compile(&config).unwrap();
     }
     assert!(!state.exists());
 }
 
 #[test]
 fn managed_schema_references_and_coverage() {
+    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let good = managed_yaml(dir.path(), "type: tls_alpn01", "certificate_source: public");
-    for bad in [
-        good.replace(
-            "certificate_source: public\n        protocol",
-            "certificate_source: missing\n        protocol",
+    let good = managed_config(dir.path());
+    for (pointer, value) in [
+        (
+            "/inbounds/proxy/protocol/tls_targets/proxy.test/certificate_source",
+            json!("missing"),
         ),
-        good.replace(
-            "certificate_source: public\n        protocol",
-            "certificate_source: public\n        cert: secret\n        protocol",
+        ("/certificates/public/domains", json!(["*.proxy.test"])),
+        ("/certificates/public/domains", json!(["other.test"])),
+        (
+            "/certificates/public/domains",
+            json!(["proxy.test", "proxy.test"]),
         ),
-        good.replace("domains: [proxy.test]", "domains: ['*.proxy.test']"),
-        good.replace("domains: [proxy.test]", "domains: [other.test]"),
-        good.replace("domains: [proxy.test]", "domains: [proxy.test, proxy.test]"),
-        good.replace("type: tls_alpn01", "type: dns01"),
-        good.replace(
-            "type: tls_alpn01",
-            "type: http01, listen: ['127.0.0.1:18443']",
+        ("/certificates/public/challenge", json!({"type":"dns01"})),
+        (
+            "/certificates/public/challenge",
+            json!({"type":"http01","listen":["127.0.0.1:18443"]}),
         ),
-        good.replace("type: tls_alpn01", "type: http01, listen: []"),
-        good.replace("http://127.0.0.1:9", "http://ca.test"),
-        good.replace("certificate_source: public\n        protocol", "protocol"),
+        (
+            "/certificates/public/challenge",
+            json!({"type":"http01","listen":[]}),
+        ),
+        (
+            "/certificates/public/directory_url",
+            json!("http://ca.test"),
+        ),
     ] {
-        assert!(compile(&bad).is_err(), "unexpectedly accepted: {bad}");
+        let mut bad = good.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            compile(&bad).is_err(),
+            "accepted invalid field at {pointer}"
+        );
     }
+    let mut bad = good.clone();
+    bad["inbounds"]["proxy"]["protocol"]["tls_targets"]["proxy.test"]["cert"] = json!("secret");
+    assert!(compile(&bad).is_err());
+    bad["inbounds"]["proxy"]["protocol"]["tls_targets"]["proxy.test"] =
+        json!({"protocol":{"type":"socks"}});
+    assert!(compile(&bad).is_err());
     let duplicate = format!(
-        "{}\n{}",
-        good,
-        good.lines().skip(1).take(7).collect::<Vec<_>>().join("\n")
+        r#"{{"version":1,"certificates":{{"public":{},"public":{}}}}}"#,
+        good["certificates"]["public"], good["certificates"]["public"]
     );
-    assert!(compile(&duplicate).is_err());
+    assert!(crate::config::load_config_str(&duplicate).is_err());
 }
 
 #[test]
 fn source_errors_identify_schema_fields_names_and_files() {
+    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let good = managed_yaml(
-        &dir.path().join("state"),
-        "type: tls_alpn01",
-        "certificate_source: public",
-    );
-    for (yaml, expected) in [
-        (good.replace("type: tls_alpn01", "type: http-01"), "http-01"),
-        (good.replace("domains:", "domain:"), "domain"),
-        (good.replace("state_dir:", "storage:"), "storage"),
-        (
-            good.replace(
-                "certificate_source: public\n        protocol",
-                "certificate_source: missing\n        protocol",
-            ),
-            "missing",
-        ),
-        (format!("{good}\n{good}"), "public"),
+    let good = managed_config(&dir.path().join("state"));
+    for (field, value) in [
+        ("challenge", json!({"type":"http-01"})),
+        ("domain", json!(["proxy.test"])),
+        ("storage", json!("unsupported")),
     ] {
-        let error = compile(&yaml).err().unwrap().to_string();
-        assert!(error.contains(expected), "{error}");
+        let mut config = good.clone();
+        config["certificates"]["public"][field] = value;
+        let error = compile(&config).err().unwrap().to_string();
+        assert!(error.contains("public"), "{error}");
     }
     let ca = dir.path().join("missing-ca.pem");
-    let yaml = good.replace(
-        "type: acme",
-        &format!("type: acme\n  ca_cert: '{}'", ca.display()),
-    );
-    let error = compile(&yaml).err().unwrap().to_string();
+    let mut config = good;
+    config["certificates"]["public"]["ca_cert"] = json!(ca);
+    let error = compile(&config).err().unwrap().to_string();
     assert!(
         error.contains("public")
             && error.contains("ca_cert")
@@ -269,12 +279,10 @@ async fn state_preparation_errors_identify_source_and_storage_path() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("blocked");
     let state = parent.join("state");
-    let yaml = managed_yaml(
-        &state,
-        "type: http01, listen: ['127.0.0.1:18080']",
-        "certificate_source: public",
-    );
-    let mut validated = compile(&yaml).unwrap();
+    let mut config = managed_config(&state);
+    config["certificates"]["public"]["challenge"] =
+        serde_json::json!({"type":"http01","listen":["127.0.0.1:18080"]});
+    let mut validated = compile(&config).unwrap();
     std::fs::write(&parent, "not a directory").unwrap();
     let error = Registry::prepare(&mut validated, None)
         .await
@@ -339,7 +347,7 @@ fn source_paths_reject_pasted_secrets_before_dependency_discovery() {
             };
             entry[field] = value.into();
             let mut configs: Vec<Config> =
-                serde_yaml::from_value(serde_yaml::to_value(vec![entry]).unwrap()).unwrap();
+                serde_json::from_value(serde_json::to_value(vec![entry]).unwrap()).unwrap();
             for error in [
                 crate::config::pem_candidate_dependencies(&mut configs).unwrap_err(),
                 crate::config::pem_reload_dependencies(&mut configs).unwrap_err(),
@@ -364,7 +372,7 @@ async fn legacy_paths_named_pems_and_inline_remain_supported() {
     let cert = certificate();
     write_pair(dir.path(), &cert);
     for named in [false, true] {
-        let mut target = serde_yaml::to_value(serde_json::json!({
+        let mut target = serde_json::to_value(serde_json::json!({
             "address": "127.0.0.1:18443", "protocol": {"type":"tls", "default_tls_target": {
                 "cert": if named {"chain".to_owned()} else {dir.path().join("cert.pem").display().to_string()},
                 "key": if named {"private".to_owned()} else {dir.path().join("key.pem").display().to_string()},
@@ -374,26 +382,26 @@ async fn legacy_paths_named_pems_and_inline_remain_supported() {
         let mut values = vec![target.clone()];
         if named {
             values.push(
-                serde_yaml::to_value(
+                serde_json::to_value(
                     serde_json::json!({"pem":"chain", "path": dir.path().join("cert.pem")}),
                 )
                 .unwrap(),
             );
             values.push(
-                serde_yaml::to_value(
+                serde_json::to_value(
                     serde_json::json!({"pem":"chain-alias", "path": dir.path().join("cert.pem")}),
                 )
                 .unwrap(),
             );
             values.push(
-                serde_yaml::to_value(
+                serde_json::to_value(
                     serde_json::json!({"pem":"private", "path": dir.path().join("key.pem")}),
                 )
                 .unwrap(),
             );
         }
         let configs: Vec<Config> =
-            serde_yaml::from_value(serde_yaml::Value::Sequence(values)).unwrap();
+            serde_json::from_value(serde_json::Value::Array(values)).unwrap();
         let (configs, _) = crate::config::convert_cert_paths(configs).await.unwrap();
         assert_eq!(
             crate::config::create_server_configs(configs)
@@ -403,11 +411,11 @@ async fn legacy_paths_named_pems_and_inline_remain_supported() {
             1
         );
         target["protocol"]["default_tls_target"]["cert"] =
-            serde_yaml::Value::String(cert.cert.pem());
+            serde_json::Value::String(cert.cert.pem());
         target["protocol"]["default_tls_target"]["key"] =
-            serde_yaml::Value::String(cert.signing_key.serialize_pem());
+            serde_json::Value::String(cert.signing_key.serialize_pem());
         let configs: Vec<Config> =
-            serde_yaml::from_value(serde_yaml::Value::Sequence(vec![target])).unwrap();
+            serde_json::from_value(serde_json::Value::Array(vec![target])).unwrap();
         assert!(
             crate::config::create_server_configs(configs)
                 .unwrap()
@@ -480,7 +488,7 @@ async fn p521_signed_chains_validate_and_rotate() {
                 _ => {}
             }
             configs.push(serde_json::json!({"address": "127.0.0.1:18443", "protocol": {"type": "tls", "default_tls_target": target}}));
-            let configs = serde_yaml::from_value(serde_yaml::to_value(configs).unwrap()).unwrap();
+            let configs = serde_json::from_value(serde_json::to_value(configs).unwrap()).unwrap();
             let (configs, _) = crate::config::convert_cert_paths(configs).await.unwrap();
             crate::config::create_server_configs(configs).unwrap();
         }

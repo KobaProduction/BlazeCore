@@ -178,7 +178,7 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
 /// # Arguments
 /// * `unowned` - JNI environment
 /// * `_class` - Java class (unused)
-/// * `config_yaml` - YAML configuration string (includes TUN config with device_fd and optional Server configs like mixed)
+/// * `config_json` - Version 1 JSON with a TUN inbound containing device_fd and optional socket inbounds
 /// * `protect_callback` - Java object with protect(int fd) method
 ///
 /// # Returns
@@ -188,28 +188,29 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
 pub extern "system" fn Java_com_blazecore_BlazeCoreNative_start<'local>(
     unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
-    config_yaml: JString<'local>,
+    config_json: JString<'local>,
     protect_callback: JObject<'local>,
 ) -> jlong {
-    start_android(unowned, config_yaml, protect_callback, None)
+    start_android(unowned, config_json, protect_callback, None)
 }
 
 /// Start with a descriptor borrowed from the Android VPN service.
-/// BlazeCore duplicates it before this call returns.
+/// Pass version 1 JSON with one TUN inbound and omit device_fd from its tun options.
+/// BlazeCore duplicates the descriptor before this call returns.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_blazecore_BlazeCoreNative_startWithFd<'local>(
     unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
-    config_yaml: JString<'local>,
+    config_json: JString<'local>,
     fd: jint,
     protect_callback: JObject<'local>,
 ) -> jlong {
-    start_android(unowned, config_yaml, protect_callback, Some(fd))
+    start_android(unowned, config_json, protect_callback, Some(fd))
 }
 
 fn start_android<'local>(
     mut unowned: EnvUnowned<'local>,
-    config_yaml: JString<'local>,
+    config_json: JString<'local>,
     protect_callback: JObject<'local>,
     fd: Option<jint>,
 ) -> jlong {
@@ -222,7 +223,7 @@ fn start_android<'local>(
         .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
             let length = env
                 .call_method(
-                    &config_yaml,
+                    &config_json,
                     jni::jni_str!("length"),
                     jni::jni_sig!("()I"),
                     &[],
@@ -231,7 +232,7 @@ fn start_android<'local>(
             // String.length() counts UTF-16 code units. A UTF-8 String
             // takes at least that many bytes.
             common::check_config_size(length as usize)?;
-            let config_str = config_yaml.try_to_string(env)?;
+            let config_str = config_json.try_to_string(env)?;
             common::check_config_size(config_str.len())?;
             let callback_ref = env.new_global_ref(protect_callback)?;
             let jvm = env.get_java_vm()?;

@@ -12,21 +12,27 @@ validation. Native UDP and QUIC hops reject masks anywhere in their
 protocol tree, including inside XHTTP. UDP/XUDP forwarded inside a supported
 TCP proxy stream remains supported.
 
-```yaml
-# Outbound example: wire -> Sudoku -> TLS -> VLESS
-address: proxy.example:443
-transport: tcp
-protocol:
-  type: sudoku_mask
-  password: "shared-mask-password"  # Default: empty; exact bytes, not trimmed
-  ascii: prefer_entropy             # Default; also entropy, prefer_ascii, ascii
-  padding_min: 0                    # Default: 0 percent
-  padding_max: 0                    # Default: 0 percent
-  protocol:
-    type: tls
-    protocol:
-      type: vless
-      user_id: "550e8400-e29b-41d4-a716-446655440000"
+Outbound example: wire -> Sudoku -> TLS -> VLESS
+
+```json
+{
+  "server": "proxy.example:443",
+  "transport": "tcp",
+  "protocol": {
+    "type": "sudoku_mask",
+    "password": "shared-mask-password",
+    "ascii": "prefer_entropy",
+    "padding_min": 0,
+    "padding_max": 0,
+    "protocol": {
+      "type": "tls",
+      "protocol": {
+        "type": "vless",
+        "user_id": "550e8400-e29b-41d4-a716-446655440000"
+      }
+    }
+  }
+}
 ```
 
 For an inbound, use the same mask options around the usual server protocol

@@ -105,7 +105,7 @@ async fn native_caddy_whole_path_prefixes_reuse_separate_sessions()
                 }]}
             ]}
         ]);
-        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+        let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
         let scenario = async {
             ports.wait_for_all_ports().await?;
             let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
@@ -172,7 +172,7 @@ async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::E
             "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
             "protocol": {"type": "naiveproxy", "username": "user", "password": "pass"}
         }))]);
-        let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+        let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
         let scenario = async {
             ports.wait_for_all_ports().await?;
             let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;

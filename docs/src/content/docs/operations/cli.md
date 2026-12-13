@@ -4,9 +4,11 @@ description: blazecore command line configuration.
 ---
 
 ```bash
-blazecore [OPTIONS] <config.yaml> [config.yaml...]
+blazecore run [OPTIONS] --config <config.json> [--config <config.json> ...]
+blazecore [OPTIONS] <config.json> [config.json...]
 
 OPTIONS:
+  -c, --config PATH    Load a JSON v1 configuration file (repeatable)
   -t, --threads NUM    Worker threads (default: CPU count)
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
@@ -16,7 +18,8 @@ OPTIONS:
   --version            Print version, target, and compiler
 
 COMMANDS:
-  check <config.yaml>                            Alias for --dry-run
+  run --config <config.json>                     Start BlazeCore
+  check --config <config.json>                   Validate configuration and exit
   version                                        Alias for --version
   outbound-capabilities                          Print outbound support as JSON
   probe-anti-dpi [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <baseline-socks> <strategy-socks> [ca-pem]
@@ -37,7 +40,7 @@ COMMANDS:
 `generate-vless-encryption` accepts repeated `--auth x25519|mlkem768`,
 `--mode native|xorpub|random`, `--rtt 0rtt|1rtt`, and
 `--lifetime 600s|N-Ms|0s`. See [VLESS encryption](/protocols/vless-encryption/).
-On Unix, a numeric `device_fd` in YAML is duplicated by default. To transfer an
+On Unix, a numeric `device_fd` in JSON is duplicated by default. To transfer an
 inherited descriptor to the standalone process, pass `--inherit-tun-fd FD`
 before the configuration paths and keep the same number in `device_fd`. Repeat
 the option for descriptors that a later reload may use. The launcher must
@@ -435,8 +438,8 @@ enable tendns resolution in BlazeCore; runtime activation is not available yet.
 
 ### Configuration Diagnostics
 
-See the [configuration model](/start/configuration-model/#file-formats) for
-YAML and strict JSON formats, validation, and generation rules.
+See the [configuration model](/start/configuration-model/) for
+the version 1 JSON document and validation rules.
 
 The [Local Management API](/operations/management-api/) can request reloads on
 an opted-in Unix socket.
@@ -444,29 +447,19 @@ an opted-in Unix socket.
 Check the same set of files that will be used at startup:
 
 ```bash
-blazecore check groups.yaml listeners.yaml
+blazecore check --config groups.json --config listeners.json
 ```
 
-Configuration decoding failures identify the input file and the entry's
-zero-based `config[N]` index. Rule-group decoding also identifies `rules[N]`
-(or `rules` for a single object). For example, an unsupported field in the second
-rule source of the third entry reports `config[2]`, `rules[1]`, and the unknown
-field. YAML syntax and duplicate-key errors retain the parser's original
-diagnostic and line/column information when available, rather than adding an
-entry prefix. For `config[N]` decoding errors, a trailing line/column (if any)
-marks the start of the file's top-level list, not entry N or the failing field;
-use the `config[N]` and `rules[N]` paths for that context.
+Configuration errors identify the source file and the JSON path when available. Resolve syntax and duplicate-key errors before addressing protocol, certificate, or named-reference errors.
 
 Errors during certificate loading and semantic validation name the input file
 set, not an inferred single culprit: group references can span files. Checks use
 the native validation path, including graph and transport-composition checks.
-Named PEM entries accept only `pem` and exactly one of `path` or `data`; unknown
-fields are rejected rather than ignored. TCP settings likewise reject unknown
-fields; their only current field is `no_delay` (default `true`).
+Define named PEM material under `certificates` with `"type": "pem"` and exactly
+one of `path` or `data`. PEM entries and TCP settings reject unknown fields.
+The TCP setting `no_delay` defaults to `true`.
 
-Diagnostics do not include full YAML excerpts. They are not a redacted config
-export: user-defined names, paths, and some invalid values can appear in errors.
-Review diagnostics before sharing them. No normalized-config output is provided.
+Diagnostics can contain user-defined names and paths. Review them before sharing.
 
 Offline regression coverage runs native preparation checks for a curated subset
 of examples listed in `src/config/tests.rs`. Other examples may need

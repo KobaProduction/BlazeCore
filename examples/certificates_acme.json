@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "proxy.example.com": {
+            "certificate_source": "public",
+            "protocol": {
+              "type": "trojan",
+              "password": "replace-with-a-strong-password"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "hysteria2": {
+      "listen": "0.0.0.0:8443",
+      "transport": "quic",
+      "quic_settings": {
+        "certificate_source": "public"
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "replace-with-a-strong-password"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "certificates": {
+    "public": {
+      "type": "acme",
+      "domains": [
+        "proxy.example.com"
+      ],
+      "directory_url": "https://acme-staging-v02.api.letsencrypt.org/directory",
+      "state_dir": "/var/lib/blazecore/acme/staging-public",
+      "contacts": [
+        "mailto:operator@example.com"
+      ],
+      "terms_of_service": "https://example.invalid/replace-with-accepted-ca-terms-url",
+      "challenge": {
+        "type": "http01",
+        "listen": [
+          "0.0.0.0:8080"
+        ]
+      }
+    }
+  }
+}

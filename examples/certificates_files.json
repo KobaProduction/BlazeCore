@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "proxy.example.com": {
+            "certificate_source": "public",
+            "protocol": {
+              "type": "trojan",
+              "password": "replace-with-a-strong-password"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "hysteria2": {
+      "listen": "0.0.0.0:8443",
+      "transport": "quic",
+      "quic_settings": {
+        "certificate_source": "public"
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "replace-with-a-strong-password"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "certificates": {
+    "public": {
+      "type": "files",
+      "cert": "/etc/blazecore/certs/fullchain.pem",
+      "key": "/etc/blazecore/certs/privkey.pem"
+    }
+  }
+}

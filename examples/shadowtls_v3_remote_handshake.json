@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "127.0.0.1:44300",
+      "transport": "tcp",
+      "protocol": {
+        "type": "tls",
+        "shadowtls_targets": {
+          "example.com": {
+            "password": "shadowtls-password",
+            "handshake": {
+              "address": "example.com:443",
+              "client_proxies": [
+                {
+                  "protocol": {
+                    "type": "direct"
+                  }
+                },
+                {
+                  "address": "127.0.0.1:5555",
+                  "protocol": {
+                    "type": "socks",
+                    "username": "internal-socks-user",
+                    "password": "internal-socks-pass"
+                  }
+                }
+              ]
+            },
+            "protocol": {
+              "type": "socks",
+              "username": "socks-user",
+              "password": "socks-pass"
+            }
+          },
+          "google.com": {
+            "password": "shadowtls-password2",
+            "handshake": {
+              "address": "google.com:443"
+            },
+            "protocol": {
+              "type": "socks",
+              "username": "google-socks-user",
+              "password": "google-socks-pass"
+            }
+          }
+        },
+        "tls_targets": {
+          "example2.com": {
+            "key": "private_key.pem",
+            "cert": "cert.pem",
+            "protocol": {
+              "type": "http",
+              "username": "https-user",
+              "password": "https-password"
+            }
+          }
+        },
+        "default_tls_target": {
+          "key": "default_key.pem",
+          "cert": "default_cert.pem",
+          "protocol": {
+            "type": "socks",
+            "username": "default-socks-user",
+            "password": "default-socks-pass"
+          }
+        }
+      },
+      "routing": "tls"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "tls": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

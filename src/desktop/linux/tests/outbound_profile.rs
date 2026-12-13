@@ -84,37 +84,35 @@ impl Fixture {
     pub(super) fn write_config(&self, path: &str, base: &Value, profiled: bool) -> io::Result<()> {
         let mut tun = base.clone();
         let mut route = json!({
-            "conditions": {"all": [
+            "match": {"all": [
                 {"protocol": "http"}, {"domain": [HOST]},
                 {"destination_port": [self.tcp.local_addr()?.port()]},
             ]},
-            "client_chain": "direct",
+            "action":{"type":"route","target":"direct"},
         });
         let mut rules = Vec::new();
         if profiled {
             route["anti_dpi"] = json!("peer-host");
             rules.push(json!({
-                "conditions": {"all": [
+                "match": {"all": [
                     {"network": "udp"}, {"protocol": "quic"}, {"ip_cidr": [format!("{PEER}/32")]},
                     {"destination_port": [self.configured_h3.endpoint.local_addr()?.port()]},
                 ]},
-                "client_chain": "direct", "anti_dpi": "peer-quic",
+                "action":{"type":"route","target":"direct"}, "anti_dpi": "peer-quic",
             }));
         }
-        rules.extend([route, json!("allow-all-direct")]);
+        rules.push(route);
         tun["sniff"] = json!(true);
-        tun["rules"] = json!(rules);
-        let config = json!([
-            {"global_settings": {"anti_dpi_profiles": {
-                "peer-host": {"strategy": "http_host_case", "host_spelling": "hOsT"},
-                "peer-quic": {"strategy": "quic_initial_repeat", "max_initial_datagrams": 1, "repeat_copies": 1},
-            }}},
-            tun,
-        ]);
-        std::fs::write(
-            path,
-            serde_yaml::to_string(&config).map_err(io::Error::other)?,
-        )
+        let config = json!({
+            "version":1,
+            "settings":{"anti_dpi_profiles":{
+                "peer-host":{"strategy":"http_host_case","host_spelling":"hOsT"},
+                "peer-quic":{"strategy":"quic_initial_repeat","max_initial_datagrams":1,"repeat_copies":1}
+            }},
+            "inbounds":{"capture":{"tun":tun,"routing":"main"}},
+            "routing":{"main":{"rules":rules,"default":{"type":"route","target":"direct"}}}
+        });
+        std::fs::write(path, config.to_string())
     }
 
     pub(super) async fn exchange(&self, profiled: bool) -> io::Result<()> {
@@ -186,11 +184,11 @@ pub(super) async fn automatic_http3() -> io::Result<()> {
     let mut tun = serde_json::to_value(configuration(false))?;
     tun["sniff"] = json!(true);
     tun["rules"] = json!([{
-        "conditions": {"all": [
+        "match": {"all": [
             {"network": "udp"}, {"protocol": "quic"}, {"ip_cidr": [format!("{PEER}/32")]},
             {"destination_port": [target.port()]},
         ]},
-        "client_chain": "direct",
+        "action":{"type":"route","target":"direct"},
         "anti_dpi_auto": {
             "target": format!("https://{target}{PROBE_PATH}"),
             "transport": "http3",

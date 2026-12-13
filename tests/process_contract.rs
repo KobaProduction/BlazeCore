@@ -99,7 +99,7 @@ async fn wireguard_outer_chain_reload_retains_invalid_candidates_and_releases_on
 fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let server = wireguard_support::server(occupied.local_addr().unwrap().port());
     let mut endpoint = wireguard_support::client(51820);
@@ -127,7 +127,11 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
                     json!("blazecore-missing-interface");
             }
             let config = json!([server, endpoint]);
-            std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                blazecore_test_support::config::to_string(&config).unwrap(),
+            )
+            .unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
                 .arg(&path)
@@ -141,7 +145,11 @@ fn wireguard_check_validates_outer_udp_without_dns_or_listeners() {
         }
         let mut invalid = wireguard_support::server(51820);
         invalid["protocol"]["addresses"] = json!(["255.255.255.255/32"]);
-        std::fs::write(&path, serde_yaml::to_string(&json!([invalid])).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&json!([invalid])).unwrap(),
+        )
+        .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
             .args([mode, "-t", "1"])
             .arg(&path)
@@ -160,7 +168,7 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     use serde_json::json;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let mut ports = blazecore_test_support::port_helper::PortHelper::new();
@@ -171,7 +179,11 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     let mut socks = wireguard_support::socks(entry);
     socks["rules"][0]["client_chain"] = json!([{"pool": ["wg", "copy"]}]);
     let mut configs = json!([wireguard_support::server(port), first, second, socks]);
-    std::fs::write(&path, serde_yaml::to_string(&configs).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&configs).unwrap(),
+    )
+    .unwrap();
     drop(socket);
     let mut process = Process::start(&path, &["--no-reload"]);
     process.wait_for("Servers ready").await;
@@ -185,7 +197,11 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
 
     configs[2]["client_chains"][0]["protocol"]["pre_shared_key"] =
         json!(wireguard_support::key(44));
-    std::fs::write(&path, serde_yaml::to_string(&configs).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&configs).unwrap(),
+    )
+    .unwrap();
     process.signal(libc::SIGHUP);
     process
         .wait_for("conflicting WireGuard client settings")
@@ -211,8 +227,8 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
     use serde_json::json;
 
     let directory = tempfile::tempdir()?;
-    let server_path = directory.path().join("server.yaml");
-    let client_path = directory.path().join("client.yaml");
+    let server_path = directory.path().join("server.json");
+    let client_path = directory.path().join("client.json");
     let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
     let port = reservation.local_addr()?.port();
     let mut ports = PortHelper::new();
@@ -232,8 +248,14 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
     ]);
     server_config[0]["protocol"]["amnezia"] = profile(100);
     client_config[0]["client_chains"][0]["protocol"]["amnezia"] = profile(100);
-    std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap())?;
-    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    std::fs::write(
+        &server_path,
+        blazecore_test_support::config::to_string(&server_config).unwrap(),
+    )?;
+    std::fs::write(
+        &client_path,
+        blazecore_test_support::config::to_string(&client_config).unwrap(),
+    )?;
     drop(reservation);
 
     let mut server = Process::start(&server_path, &["--no-reload"]);
@@ -244,7 +266,10 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
     echo.check(entry, None).await?;
 
     server_config[0]["protocol"]["amnezia"] = profile(200);
-    std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap())?;
+    std::fs::write(
+        &server_path,
+        blazecore_test_support::config::to_string(&server_config).unwrap(),
+    )?;
     server.signal(libc::SIGHUP);
     server.wait_for("Servers ready").await;
     let association = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
@@ -259,7 +284,10 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
     drop(association);
 
     client_config[0]["client_chains"][0]["protocol"]["amnezia"] = profile(200);
-    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    std::fs::write(
+        &client_path,
+        blazecore_test_support::config::to_string(&client_config).unwrap(),
+    )?;
     client.signal(libc::SIGHUP);
     client.wait_for("Servers ready").await;
     echo.check(entry, None).await?;
@@ -275,16 +303,16 @@ async fn amnezia_profile_reload_replaces_both_tunnel_backends() -> io::Result<()
 #[cfg(all(unix, feature = "wireguard"))]
 async fn wireguard_reload(detour: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let server_path = directory.path().join("server.yaml");
-    let client_path = directory.path().join("client.yaml");
+    let server_path = directory.path().join("server.json");
+    let client_path = directory.path().join("client.json");
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let mut ports = blazecore_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
     let (mut servers, mut client_configs) =
         wireguard_reload_configurations(&mut ports, port, entry, detour);
-    let server_config = serde_yaml::to_string(&servers).unwrap();
-    let client_config = serde_yaml::to_string(&client_configs).unwrap();
+    let server_config = blazecore_test_support::config::to_string(&servers).unwrap();
+    let client_config = blazecore_test_support::config::to_string(&client_configs).unwrap();
     let (mut server, mut client) = start_wireguard_reload_processes(
         &server_path,
         &server_config,
@@ -311,7 +339,11 @@ async fn wireguard_reload(detour: bool) {
 
     servers[0]["protocol"]["peers"][0]["public_key"] =
         serde_json::json!(wireguard_support::public(44));
-    std::fs::write(&server_path, serde_yaml::to_string(&servers).unwrap()).unwrap();
+    std::fs::write(
+        &server_path,
+        blazecore_test_support::config::to_string(&servers).unwrap(),
+    )
+    .unwrap();
     server.signal(libc::SIGHUP);
     server.wait_for("Servers ready").await;
     check_revoked_wireguard_flows(&udp, &mut old_stream, echo.udp()).await;
@@ -387,10 +419,14 @@ async fn check_wireguard_rotated_client(
     echo: &EchoTargets,
     entry: u16,
 ) {
-    let mut rotated: serde_json::Value = serde_yaml::from_str(client_config).unwrap();
-    rotated[0]["client_chains"][0]["protocol"]["private_key"] =
+    let mut rotated: serde_json::Value = serde_json::from_str(client_config).unwrap();
+    rotated["outbounds"]["wg"]["protocol"]["private_key"] =
         serde_json::json!(wireguard_support::key(44));
-    std::fs::write(client_path, serde_yaml::to_string(&rotated).unwrap()).unwrap();
+    std::fs::write(
+        client_path,
+        blazecore_test_support::config::to_string(&rotated).unwrap(),
+    )
+    .unwrap();
     client.signal(libc::SIGHUP);
     client.wait_for("Servers ready").await;
     echo.check(entry, None).await.unwrap();
@@ -413,7 +449,7 @@ async fn check_wireguard_client_reload(
     } else {
         client_configs[1]["rules"][0]["client_chain"] = json!("missing");
     }
-    let invalid = serde_yaml::to_string(client_configs).unwrap();
+    let invalid = blazecore_test_support::config::to_string(client_configs).unwrap();
     assert_ne!(invalid, client_config);
     std::fs::write(client_path, invalid).unwrap();
     client.signal(libc::SIGHUP);
@@ -544,14 +580,18 @@ async fn check_fresh_revoked_wireguard_flows(
 async fn wireguard_partial_startup_releases_previously_started_endpoint() {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let second = wireguard_support::server(occupied.local_addr().unwrap().port());
     std::fs::write(
         &path,
-        serde_yaml::to_string(&json!([wireguard_support::server(port), second])).unwrap(),
+        blazecore_test_support::config::to_string(&json!([
+            wireguard_support::server(port),
+            second
+        ]))
+        .unwrap(),
     )
     .unwrap();
     drop(socket);
@@ -716,7 +756,10 @@ fn vless_encryption_rejects_invalid_startup_without_credentials_in_diagnostics()
         let config = directory.path().join("invalid.json");
         std::fs::write(
             &config,
-            serde_json::to_vec(&json!([{"address": address, "protocol": protocol}])).unwrap(),
+            blazecore_test_support::config::to_string(
+                &json!([{"address": address, "protocol": protocol}]),
+            )
+            .unwrap(),
         )
         .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
@@ -748,21 +791,35 @@ fn vless_wrong_side_credentials_fail_check_and_startup() {
         .unwrap();
     for server in [false, true] {
         let address = available_address();
-        let mut protocol = json!({
+        let protocol = json!({
             "type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000",
         });
-        protocol[if server { "encryption" } else { "decryption" }] =
-            json!("private-key-must-not-appear");
-        let config = if server {
-            json!([{"address": address, "protocol": protocol}])
+        let mut config = json!({
+            "version": 1,
+            "inbounds": {"test": {
+                "listen": address, "protocol": {"type": "socks"}, "routing": "main",
+            }},
+            "routing": {"main": {"default": {"type": "route", "target": "direct"}}},
+        });
+        let (section, field) = if server {
+            config["inbounds"]["test"]["protocol"] = protocol;
+            ("inbounds", "encryption")
         } else {
-            json!([{"address": address, "protocol": {"type": "socks"},
-                "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": {
-                    "address": "127.0.0.1:443", "protocol": protocol,
-                }}],
-            }])
+            config["outbounds"] =
+                json!({"test": {"server": "127.0.0.1:443", "protocol": protocol}});
+            config["routing"]["main"]["default"]["target"] = json!("test");
+            ("outbounds", "decryption")
         };
-        let path = directory.path().join("invalid.json");
+        let path = directory.path().join("credentials.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let valid = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+            .arg("check")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(valid.status.success(), "{valid:?}");
+
+        config[section]["test"]["protocol"][field] = json!("private-key-must-not-appear");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         for operation in ["check", "--no-reload"] {
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
@@ -777,12 +834,9 @@ fn vless_wrong_side_credentials_fail_check_and_startup() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                diagnostic.contains("Could not parse config file"),
+                diagnostic.contains(&format!("invalid_config_field at /{section}/test")),
                 "{diagnostic}"
             );
-            if server {
-                assert!(diagnostic.contains("VLESS server uses decryption, not encryption"));
-            }
             assert!(
                 !diagnostic.contains("private-key-must-not-appear"),
                 "{diagnostic}"
@@ -912,10 +966,10 @@ impl Drop for Process {
 #[test]
 fn windows_tun_config_check_accepts_a_core_owned_device() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("tun.yaml");
+    let path = directory.path().join("tun.json");
     std::fs::write(
         &path,
-        "- device_name: 'BlazeCore test'\n  address: 192.0.2.17\n  netmask: 255.255.255.240\n",
+        r#"{"version":1,"inbounds":{"tun":{"tun":{"device_name":"BlazeCore test","address":"192.0.2.17","netmask":"255.255.255.240"},"routing":"direct"}},"routing":{"direct":{"default":{"type":"route","target":"direct"}}}}"#,
     )
     .unwrap();
     let check = || {
@@ -933,7 +987,7 @@ fn windows_tun_config_check_accepts_a_core_owned_device() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Configuration valid"));
 
-    std::fs::write(&path, "- address: 192.0.2.17\n  device_fd: 12\n").unwrap();
+    std::fs::write(&path, r#"{"version":1,"inbounds":{"tun":{"tun":{"address":"192.0.2.17","device_fd":12},"routing":"direct"}},"routing":{"direct":{"default":{"type":"route","target":"direct"}}}}"#).unwrap();
     let output = check();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("creates its own device"));
@@ -943,7 +997,7 @@ fn windows_tun_config_check_accepts_a_core_owned_device() {
 #[tokio::test]
 async fn coverage_process_graceful_stop() {
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.yaml");
+    let config = directory.path().join("config.json");
     std::fs::write(&config, forward(available_address(), available_address())).unwrap();
     let mut process = Process::start(&config, &["--no-reload"]);
     process.wait_for("Servers ready").await;
@@ -995,11 +1049,50 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     use std::os::fd::OwnedFd;
     for fail_at_startup in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let address = available_address();
-        std::fs::write(&path, format!(
-            "- address: '{address}'\n  protocol: {{type: socks}}\n  rules: allow-all-direct\n- device_fd: 0\n  rules: allow-all-direct\n"
-        )).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        "allow-all-direct"
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }},
+    "fixture-policy-2": {{
+      "rules": [
+        "allow-all-direct"
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }},
+    "inbound-0001": {{
+      "tun": {{
+        "device_fd": 0
+      }},
+      "routing": "fixture-policy-2"
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
         let (peer, tun) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut peer = Some(peer);
         if fail_at_startup {
@@ -1032,7 +1125,31 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
 #[cfg(unix)]
 fn forward(address: SocketAddr, target: SocketAddr) -> String {
     format!(
-        "- global_settings: {{reload_grace_secs: 2}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{target}'\n"
+        r#"{{
+  "version": 1,
+  "settings": {{
+    "reload_grace_secs": 2
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "forward",
+        "target": "{target}"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#
     )
 }
 
@@ -1082,7 +1199,7 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
     let mut configs: Vec<_> = protocols
         .iter()
         .map(|protocol| {
-            serde_yaml::to_string(&json!([{
+            blazecore_test_support::config::to_string(&json!([{
                 "address": address.to_string(), "protocol": {"type": "http"},
                 "rules": [{"masks": "0.0.0.0/0", "client_proxy": {
                     "address": "127.0.0.1:443", "protocol": protocol
@@ -1110,7 +1227,7 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
     for chain in invalid_chains {
         for protocol in handshake_protocols(chain) {
             configs.push(
-                serde_yaml::to_string(&json!([{
+                blazecore_test_support::config::to_string(&json!([{
                     "address": address.to_string(), "protocol": protocol
                 }]))
                 .unwrap(),
@@ -1118,8 +1235,10 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
         }
     }
     configs.push(
-        serde_yaml::to_string(&json!([{"address": address.to_string(), "protocol": padding}]))
-            .unwrap(),
+        blazecore_test_support::config::to_string(
+            &json!([{"address": address.to_string(), "protocol": padding}]),
+        )
+        .unwrap(),
     );
     configs.extend(invalid_server_protocol_configs(address));
     configs.extend(invalid_server_auth_configs(address));
@@ -1199,7 +1318,7 @@ fn invalid_server_auth_configs(address: SocketAddr) -> Vec<String> {
     }
     configs
         .into_iter()
-        .map(|config| serde_yaml::to_string(&config).unwrap())
+        .map(|config| blazecore_test_support::config::to_string(&config).unwrap())
         .collect()
 }
 
@@ -1241,7 +1360,7 @@ fn invalid_server_protocol_configs(address: SocketAddr) -> Vec<String> {
     protocols
         .into_iter()
         .map(|protocol| {
-            serde_yaml::to_string(&json!([{
+            blazecore_test_support::config::to_string(&json!([{
                 "address": address.to_string(), "protocol": protocol
             }]))
             .unwrap()
@@ -1269,7 +1388,7 @@ fn handshake_protocols(chain: serde_json::Value) -> [serde_json::Value; 2] {
 async fn handshake_chains_expand_groups_and_load_certificates() {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let cert_path = directory.path().join("client.pem");
     let key_path = directory.path().join("client.key");
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -1285,7 +1404,11 @@ async fn handshake_chains_expand_groups_and_load_certificates() {
                 {"client_group": "fallback", "client_chains": [{"chain": [client.clone()]}, {"chain": [client.clone()]}]},
                 {"address": available_address().to_string(), "protocol": protocol}
             ]);
-            std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                blazecore_test_support::config::to_string(&config).unwrap(),
+            )
+            .unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args(["check", "-t", "1"])
                 .arg(&path)
@@ -1305,7 +1428,7 @@ async fn handshake_chains_expand_groups_and_load_certificates() {
 #[test]
 fn check_rejects_invalid_protocol_constructor_settings() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     for config in invalid_protocol_configs(available_address()) {
         std::fs::write(&path, config).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
@@ -1323,7 +1446,7 @@ fn check_rejects_invalid_protocol_constructor_settings() {
 #[test]
 fn startup_rejects_invalid_server_protocols_without_panics_or_credentials() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     for config in invalid_server_protocol_configs(available_address())
         .into_iter()
         .chain(invalid_server_auth_configs(available_address()))
@@ -1344,22 +1467,44 @@ fn startup_rejects_invalid_server_protocols_without_panics_or_credentials() {
 #[tokio::test]
 async fn check_alias_and_validation_exit_codes() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let valid = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         occupied.local_addr().unwrap()
     );
-    let empty_dns = format!("{valid}  dns: {{servers: []}}\n");
+    let mut empty_dns: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    empty_dns["dns"] = serde_json::json!({"default": {"servers": []}});
+    let empty_dns = empty_dns.to_string();
     for option in ["--dry-run", "check"] {
         for (config, expected) in [
             (valid.as_str(), 0),
             (empty_dns.as_str(), 0),
             (
-                "- address: '127.0.0.1:1'\n  transport: udp\n  protocol: {type: http}\n",
+                r#"{"version":1,"inbounds":{"listener":{"listen":"127.0.0.1:1","transport":"udp","protocol":{"type":"http"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#,
                 1,
             ),
-            ("not: [valid", 1),
+            (r#"{"version":1,"inbounds":["#, 1),
         ] {
             std::fs::write(&path, config).unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
@@ -1421,8 +1566,12 @@ async fn unsupported_quic_allowlists_fail_validation_and_start() {
             {"client_group": "guarded", "client_chains": [guarded_proxy]},
             {"address": "0.0.0.0:0", "protocol": {"type": "http"}, "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": chain}]}
         ]);
-        let config_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(config_file.path(), serde_yaml::to_string(&config).unwrap()).unwrap();
+        let config_file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        std::fs::write(
+            config_file.path(),
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         for mode in ["--dry-run", "--no-reload"] {
             let mut process = Process::start(config_file.path(), &[mode]);
             process.wait_for("QUIC key_exchange_groups").await;
@@ -1434,16 +1583,73 @@ async fn unsupported_quic_allowlists_fail_validation_and_start() {
 #[tokio::test]
 async fn initial_partial_bind_failure_exits_and_releases_addresses() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let first = available_address();
     for config in [
         format!(
-            "- address: ['{first}', '{}']\n  protocol: {{type: http}}\n",
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": [
+        "{first}",
+        "{0}"
+      ],
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
             occupied.local_addr().unwrap()
         ),
         format!(
-            "- address: '{first}'\n  protocol: {{type: http}}\n- address: '{}'\n  protocol: {{type: http}}\n",
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }},
+    "fixture-policy-2": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{first}",
+      "routing": "fixture-policy-1"
+    }},
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-2"
+    }}
+  }}
+}}"#,
             occupied.local_addr().unwrap()
         ),
     ] {
@@ -1458,7 +1664,7 @@ async fn initial_partial_bind_failure_exits_and_releases_addresses() {
 #[tokio::test]
 async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
@@ -1471,7 +1677,7 @@ async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     roundtrip(&mut existing).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mismatched_identity = serde_yaml::to_string(&serde_json::json!([{
+    let mismatched_identity = blazecore_test_support::config::to_string(&serde_json::json!([{
         "address": address.to_string(),
         "protocol": {"type": "tls", "tls_targets": {"localhost": {
             "cert": cert.cert.pem(),
@@ -1481,18 +1687,82 @@ async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     }]))
     .unwrap();
     let mut invalid_configs = vec![
-        "invalid: [yaml".to_owned(),
+        r#"{"version":1,"inbounds":["#.to_owned(),
         format!(
-            "- address: '{address}'\n  protocol:\n    type: tls\n    tls_targets:\n      localhost:\n        cert: absent.pem\n        key: absent.key\n        protocol: {{type: http}}\n"
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "localhost": {{
+            "cert": "absent.pem",
+            "key": "absent.key",
+            "protocol": {{
+              "type": "http"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#
         ),
         format!(
-            "- address: '{address}'\n  protocol:\n    type: tls\n    tls_targets:\n      localhost:\n        cert: '-----BEGIN CERTIFICATE-----bad'\n        key: '-----BEGIN PRIVATE KEY-----bad'\n        protocol: {{type: http}}\n"
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "localhost": {{
+            "cert": "-----BEGIN CERTIFICATE-----bad",
+            "key": "-----BEGIN PRIVATE KEY-----bad",
+            "protocol": {{
+              "type": "http"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#
         ),
         mismatched_identity,
     ];
     invalid_configs.extend(invalid_protocol_configs(address));
     if cfg!(target_os = "linux") {
-        invalid_configs.push(format!("{valid}\n- dns_group: failing\n  dns_servers:\n    - url: udp://127.0.0.1\n      client_chain:\n        address: '127.0.0.1:443'\n        transport: quic\n        bind_interface: blazecore-missing-interface\n        protocol: {{type: socks}}\n"));
+        let mut failing: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        failing["dns"]["groups"]["failing"] = serde_json::json!({
+            "servers":[{"url":"udp://127.0.0.1",
+                        "client_chain":{"address":"127.0.0.1:443","transport":"quic",
+                                        "bind_interface":"blazecore-missing-interface","protocol":{"type":"socks"}}}]
+        });
+        invalid_configs.push(failing.to_string());
     }
     for invalid in invalid_configs {
         std::fs::write(&path, invalid).unwrap();
@@ -1527,14 +1797,39 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
     let config = |max_connections: usize| {
         format!(
-            "- global_settings: {{max_connections: {max_connections}, reload_grace_secs: 60}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{}'\n",
+            r#"{{
+  "version": 1,
+  "settings": {{
+    "max_connections": {max_connections},
+    "reload_grace_secs": 60
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "forward",
+        "target": "{0}"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
             echo.local_addr()
         )
     };
@@ -1546,22 +1841,23 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
     assert_rejected(address).await;
 
     // A rejected candidate's larger budget is never applied.
-    std::fs::write(&path, config(2).replace("type: forward", "type: unknown")).unwrap();
+    std::fs::write(
+        &path,
+        config(2).replace(r#""type": "forward""#, r#""type": "unknown""#),
+    )
+    .unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("Reload rejected").await;
     assert_rejected(address).await;
     roundtrip(&mut draining).await;
 
     // Activation applies the candidate cap, then fails after starting its TCP listener.
-    std::fs::write(
-        &path,
-        format!(
-            "{}- path: '{}'\n  protocol: {{type: http}}\n",
-            config(2),
-            directory.path().join("missing/listener.sock").display(),
-        ),
-    )
-    .unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_str(&config(2)).unwrap();
+    invalid["inbounds"]["socket"] = serde_json::json!({
+        "path":directory.path().join("missing/listener.sock"),
+        "protocol":{"type":"http"},"routing":"fixture-policy-1"
+    });
+    std::fs::write(&path, invalid.to_string()).unwrap();
     child.signal(libc::SIGHUP);
     child
         .wait_for("Reload rejected; previous servers restored")
@@ -1606,9 +1902,29 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
 #[tokio::test]
 async fn shutdown_interrupts_watcher_debounce() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let config = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         available_address()
     );
     std::fs::write(&path, &config).unwrap();
@@ -1630,9 +1946,29 @@ async fn shutdown_interrupts_watcher_debounce() {
 #[tokio::test]
 async fn sighup_completes_pending_file_reload_without_waiting_for_debounce() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let config = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         available_address()
     );
     std::fs::write(&path, &config).unwrap();
@@ -1661,7 +1997,7 @@ async fn sighup_completes_pending_file_reload_without_waiting_for_debounce() {
 #[tokio::test]
 async fn atomic_replace_keeps_serving_through_debounce() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
@@ -1670,7 +2006,7 @@ async fn atomic_replace_keeps_serving_through_debounce() {
     std::fs::write(&path, &valid).unwrap();
     let mut child = Process::start(&path, &[]);
     child.wait_for("Servers ready").await;
-    let replacement = directory.path().join("replacement.yaml");
+    let replacement = directory.path().join("replacement.json");
     std::fs::write(&replacement, &valid).unwrap();
     std::fs::rename(replacement, &path).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1686,17 +2022,37 @@ async fn atomic_replace_keeps_serving_through_debounce() {
 async fn hard_link_updates_trigger_reload() {
     let directory = tempfile::tempdir().unwrap();
     let aliases = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let config = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         available_address()
     );
     std::fs::write(&path, &config).unwrap();
     let mut child = Process::start(&path, &[]);
     child.wait_for("Servers ready").await;
     for alias in [
-        directory.path().join("alias.yaml"),
-        aliases.path().join("alias.yaml"),
+        directory.path().join("alias.json"),
+        aliases.path().join("alias.json"),
     ] {
         std::fs::hard_link(&path, &alias).unwrap();
         std::fs::write(&alias, &config).unwrap();
@@ -1711,7 +2067,7 @@ async fn hard_link_updates_trigger_reload() {
 async fn quic_reload_readiness_excludes_retired_sockets() {
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     drop(socket);
@@ -1724,7 +2080,11 @@ async fn quic_reload_readiness_excludes_retired_sockets() {
         "quic_settings": {"cert": certificate.cert.pem(), "key": certificate.signing_key.serialize_pem(), "num_endpoints": 2},
         "protocol": {"type": "forward", "target": echo.local_addr().to_string()}
     }]);
-    std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
     child.wait_for("Servers ready").await;
     let mut roots = rustls::RootCertStore::empty();
@@ -1775,11 +2135,31 @@ async fn quic_reload_readiness_excludes_retired_sockets() {
 async fn symlink_targets_remain_watched_after_retargeting() {
     let directory = tempfile::tempdir().unwrap();
     let targets = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    let first = targets.path().join("first.yaml");
-    let second = targets.path().join("second.yaml");
+    let path = directory.path().join("config.json");
+    let first = targets.path().join("first.json");
+    let second = targets.path().join("second.json");
     let config = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         available_address()
     );
     std::fs::write(&first, &config).unwrap();
@@ -1789,7 +2169,7 @@ async fn symlink_targets_remain_watched_after_retargeting() {
     child.wait_for("Servers ready").await;
     std::fs::write(&first, &config).unwrap();
     child.wait_for("Servers ready").await;
-    let link = directory.path().join("replacement.yaml");
+    let link = directory.path().join("replacement.json");
     std::os::unix::fs::symlink(&second, &link).unwrap();
     std::fs::rename(link, &path).unwrap();
     child.wait_for("Servers ready").await;
@@ -1799,16 +2179,16 @@ async fn symlink_targets_remain_watched_after_retargeting() {
     child.wait_for("Reload rejected").await;
     std::fs::write(&second, &config).unwrap();
     child.wait_for("Servers ready").await;
-    let missing = targets.path().join("missing.yaml");
-    let link = directory.path().join("replacement.yaml");
+    let missing = targets.path().join("missing.json");
+    let link = directory.path().join("replacement.json");
     std::os::unix::fs::symlink(&missing, &link).unwrap();
     std::fs::rename(link, &path).unwrap();
     child.wait_for("Reload rejected").await;
     std::fs::write(&missing, &config).unwrap();
     child.wait_for("Servers ready").await;
     let missing_directory = targets.path().join("missing-directory");
-    let nested = missing_directory.join("config.yaml");
-    let link = directory.path().join("replacement.yaml");
+    let nested = missing_directory.join("config.json");
+    let link = directory.path().join("replacement.json");
     std::os::unix::fs::symlink(&nested, &link).unwrap();
     std::fs::rename(link, &path).unwrap();
     child.wait_for("Reload rejected").await;
@@ -1839,9 +2219,29 @@ async fn config_watch_directories_need_only_traverse_permission() {
     std::fs::create_dir_all(&config_dir).unwrap();
     let alias = directory.path().join("alias");
     std::os::unix::fs::symlink(&config_dir, &alias).unwrap();
-    let path = alias.join("config.yaml");
+    let path = alias.join("config.json");
     let config = format!(
-        "- address: '{}'\n  protocol: {{type: http}}\n",
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         available_address()
     );
     std::fs::write(&path, &config).unwrap();
@@ -1862,7 +2262,7 @@ async fn config_watch_directories_need_only_traverse_permission() {
 #[tokio::test]
 async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
@@ -1872,7 +2272,12 @@ async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
     std::fs::write(&path, &valid).unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
     child.wait_for("Servers ready").await;
-    std::fs::write(&path, format!("{valid}\n- dns_group: pending\n  dns_servers:\n    - url: https://pending.test/dns-query\n      bootstrap_url: udp://{}\n", blackhole.local_addr().unwrap())).unwrap();
+    let mut pending: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    pending["dns"]["groups"]["pending"] = serde_json::json!({
+        "servers":[{"url":"https://pending.test/dns-query",
+                    "bootstrap_url":format!("udp://{}", blackhole.local_addr().unwrap())}]
+    });
+    std::fs::write(&path, pending.to_string()).unwrap();
     child.signal(libc::SIGHUP);
     timeout(Duration::from_secs(3), blackhole.recv(&mut [0; 512]))
         .await
@@ -1893,7 +2298,7 @@ async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
 #[tokio::test]
 async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
@@ -1907,14 +2312,15 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
     child.wait_for("Servers ready").await;
     let mut retained = TcpStream::connect(address).await.unwrap();
     roundtrip(&mut retained).await;
-    std::fs::write(
-        &path,
-        format!(
-            "{config}- address: '{candidate_address}'\n  protocol: {{type: http}}\n- address: '{}'\n  protocol: {{type: http}}\n",
-            occupied.local_addr().unwrap()
-        ),
-    )
-    .unwrap();
+    let mut candidate: serde_json::Value = serde_json::from_str(&config).unwrap();
+    let http = |address: SocketAddr| {
+        serde_json::json!({
+            "listen":address, "protocol":{"type":"http"}, "routing":"fixture-policy-1"
+        })
+    };
+    candidate["inbounds"]["candidate"] = http(candidate_address);
+    candidate["inbounds"]["occupied"] = http(occupied.local_addr().unwrap());
+    std::fs::write(&path, candidate.to_string()).unwrap();
     drop(candidate_reservation);
     child.signal(libc::SIGHUP);
     child
@@ -1923,11 +2329,11 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
     roundtrip(&mut retained).await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     drop(std::net::TcpListener::bind(candidate_address).unwrap());
-    std::fs::write(
-        &path,
-        format!("{config}- address: '{candidate_address}'\n  protocol: {{type: http}}\n"),
-    )
-    .unwrap();
+    candidate["inbounds"]
+        .as_object_mut()
+        .unwrap()
+        .remove("occupied");
+    std::fs::write(&path, candidate.to_string()).unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("Servers ready").await;
     roundtrip(&mut retained).await;
@@ -1946,14 +2352,14 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
 async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listeners() {
     for cancel in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let echo =
             blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
                 .await
                 .unwrap();
         let address = available_address();
         let live = forward(address, echo.local_addr())
-            .replace("reload_grace_secs: 2", "reload_grace_secs: 60");
+            .replace(r#""reload_grace_secs": 2"#, r#""reload_grace_secs": 60"#);
         std::fs::write(&path, &live).unwrap();
         let mut child = Process::start(&path, &["--no-reload"]);
         child.wait_for("Servers ready").await;
@@ -1967,16 +2373,15 @@ async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listen
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let quic = |address: SocketAddr| {
             serde_json::json!({
-                "address": address.to_string(), "transport":"quic",
+                "listen": address.to_string(), "transport":"quic",
                 "quic_settings":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "num_endpoints":1},
-                "protocol":{"type":"forward", "target":echo.local_addr().to_string()}
+                "protocol":{"type":"forward", "target":echo.local_addr().to_string()},
+                "routing":"fixture-policy-1"
             })
         };
-        let mut candidate: serde_json::Value = serde_yaml::from_str(&live).unwrap();
-        candidate
-            .as_array_mut()
-            .unwrap()
-            .extend([quic(partial), quic(blocked)]);
+        let mut candidate: serde_json::Value = serde_json::from_str(&live).unwrap();
+        candidate["inbounds"]["partial"] = quic(partial);
+        candidate["inbounds"]["rejected"] = quic(blocked);
         std::fs::write(&path, candidate.to_string()).unwrap();
         child.signal(libc::SIGHUP);
         if cancel {
@@ -1988,7 +2393,10 @@ async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listen
             roundtrip(&mut retained).await;
             roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
             drop(std::net::UdpSocket::bind(partial).unwrap());
-            candidate.as_array_mut().unwrap().pop();
+            candidate["inbounds"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rejected");
             std::fs::write(&path, candidate.to_string()).unwrap();
             child.signal(libc::SIGHUP);
             child.wait_for("Servers ready").await;
@@ -2019,15 +2427,17 @@ async fn candidate_only_tun_descriptor_survives_rejected_reload() {
 async fn check_descriptor_tun_reload(initially_enabled: bool) {
     use std::os::fd::OwnedFd;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
     let address = available_address();
-    let config = format!(
-        "{}- device_fd: 0\n  rules: allow-all-direct\n",
-        forward(address, echo.local_addr())
-    );
+    let mut config: serde_json::Value =
+        serde_json::from_str(&forward(address, echo.local_addr())).unwrap();
+    config["inbounds"]["device"] = serde_json::json!({
+        "tun":{"device_fd":0},"routing":"fixture-policy-1"
+    });
+    let config = config.to_string();
     let initial = if initially_enabled {
         config.clone()
     } else {
@@ -2071,11 +2481,11 @@ async fn check_failed_tun_activation_retains_descriptor(
     peer: &mut std::os::unix::net::UnixStream,
 ) {
     // Proxy entries start first; a second TUN forces failure after descriptor adoption.
-    std::fs::write(
-        path,
-        format!("{config}- device_fd: -1\n  rules: allow-all-direct\n"),
-    )
-    .unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_str(config).unwrap();
+    invalid["inbounds"]["invalid-device"] = serde_json::json!({
+        "tun":{"device_fd":-1},"routing":"fixture-policy-1"
+    });
+    std::fs::write(path, invalid.to_string()).unwrap();
     child.signal(libc::SIGHUP);
     child
         .wait_for("Reload rejected; previous servers restored")
@@ -2129,12 +2539,32 @@ async fn rollback_failure_is_reported_and_partial_services_are_stopped() {
     let parent = directory.path().join("old");
     std::fs::create_dir(&parent).unwrap();
     let socket = parent.join("listener.sock");
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     std::fs::write(
         &path,
         format!(
-            "- path: '{}'\n  protocol: {{type: socks}}\n",
-            socket.display()
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "path": {0},
+      "protocol": {{
+        "type": "socks"
+      }},
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
+            serde_json::json!(socket)
         ),
     )
     .unwrap();
@@ -2143,7 +2573,48 @@ async fn rollback_failure_is_reported_and_partial_services_are_stopped() {
     std::fs::remove_file(&socket).unwrap();
     std::fs::remove_dir(parent).unwrap();
     let partial = available_address();
-    std::fs::write(&path, format!("- address: '{partial}'\n  protocol: {{type: socks}}\n- path: '{}'\n  protocol: {{type: socks}}\n", directory.path().join("missing/listener.sock").display())).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }},
+    "fixture-policy-2": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "listen": "{partial}",
+      "routing": "fixture-policy-1"
+    }},
+    "inbound-0001": {{
+      "path": {0},
+      "protocol": {{
+        "type": "socks"
+      }},
+      "routing": "fixture-policy-2"
+    }}
+  }}
+}}"#,
+            serde_json::json!(directory.path().join("missing/listener.sock"))
+        ),
+    )
+    .unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("rollback failed").await;
     assert_eq!(child.exit().await.code(), Some(1));

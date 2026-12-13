@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "inbounds": {
+    "local-socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks",
+        "username": "example",
+        "password": "replace-with-a-proxy-password"
+      },
+      "routing": "local-socks"
+    }
+  },
+  "routing": {
+    "local-socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "outbound"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "groups": {
+    "outbound": {
+      "type": "selector",
+      "default": "us-east",
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "us-east",
+              "address": "us.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "eu-west",
+              "address": "eu.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "management": {
+    "listeners": {
+      "controller": {
+        "listen": "0.0.0.0:9090",
+        "secret": "replace-with-a-strong-controller-secret",
+        "cors_origins": [
+          "https://board.zash.run"
+        ]
+      }
+    },
+    "cache_file_path": "./cache.db"
+  }
+}

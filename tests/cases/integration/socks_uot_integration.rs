@@ -44,11 +44,14 @@ async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start blazecore SOCKS server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -120,11 +123,14 @@ async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -179,11 +185,14 @@ async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error:
     let _echo_server2 = start_udp_echo_server(&udp_echo_ip2, udp_echo_port2).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -241,11 +250,14 @@ async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -314,11 +326,14 @@ async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -372,11 +387,14 @@ async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -424,11 +442,14 @@ async fn test_socks_uot_config_parses() -> Result<(), Box<dyn std::error::Error>
     let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
 

@@ -6,7 +6,10 @@ description: "blazecore直接配置。"
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: direct
+```json
+{
+  "protocol": {
+    "type": "direct"
+  }
+}
 ```

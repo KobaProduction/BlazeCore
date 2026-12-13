@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:443",
+      "transport": "tcp",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "cert.pem",
+          "key": "key.pem",
+          "protocol": {
+            "type": "ws",
+            "targets": [
+              {
+                "matching_path": "/vmess",
+                "matching_headers": {
+                  "X-Secret-Key": "secret"
+                },
+                "protocol": {
+                  "type": "vmess",
+                  "cipher": "any",
+                  "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4"
+                }
+              },
+              {
+                "matching_path": "/shadowsocks",
+                "protocol": {
+                  "type": "shadowsocks",
+                  "cipher": "2022-blake3-aes-256-gcm",
+                  "password": "Hax8btYlNao5qcaN/l/NUl9JgbwapfqG5QyAtH+aKPg="
+                }
+              }
+            ]
+          }
+        }
+      },
+      "routing": "tls"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "tls": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

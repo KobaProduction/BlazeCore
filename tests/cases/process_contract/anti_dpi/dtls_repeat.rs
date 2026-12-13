@@ -182,7 +182,7 @@ async fn anti_dpi_dtls_repeats_only_the_complete_first_client_hello() {
     let mapped = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_dtls_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         &[(fixed.local_addr().unwrap(), "hello")],
         mapped.local_addr().unwrap(),
         json!({"hello": {"strategy": "dtls_client_hello_repeat"}}),
@@ -253,7 +253,7 @@ async fn anti_dpi_dtls_opt_in_repeats_each_fragment_only_after_the_first_hello_i
     let enabled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_dtls_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         &[(default.local_addr().unwrap(), "hello")],
         enabled.local_addr().unwrap(),
         json!({
@@ -418,7 +418,7 @@ async fn anti_dpi_dtls_repeats_only_the_opted_in_client_hello_matching_the_cooki
     let enabled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_dtls_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         &[(default.local_addr().unwrap(), "hello")],
         enabled.local_addr().unwrap(),
         json!({
@@ -485,7 +485,7 @@ async fn anti_dpi_dtls_repeats_reordered_unique_fragments_after_each_complete_he
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_dtls_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         &[(fixed.local_addr().unwrap(), "hello")],
         origin.local_addr().unwrap(),
         json!({
@@ -614,7 +614,7 @@ async fn anti_dpi_dtls_repeats_grouped_records_once_per_datagram_before_and_afte
     let default = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (proxy, _process) = start_dtls_proxy(
-        &directory.path().join("config.yaml"),
+        &directory.path().join("config.json"),
         &[
             (fixed.local_addr().unwrap(), "grouped"),
             (default.local_addr().unwrap(), "default"),

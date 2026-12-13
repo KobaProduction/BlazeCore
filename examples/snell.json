@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "inbounds": {
+    "snell": {
+      "listen": "127.0.0.1:55555",
+      "transport": "tcp",
+      "protocol": {
+        "type": "snell",
+        "cipher": "aes-128-gcm",
+        "password": "secretpass"
+      },
+      "routing": "snell"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "snell": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

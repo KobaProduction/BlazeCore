@@ -21,7 +21,10 @@ pub(crate) mod composition;
 mod composition_tests;
 mod fake_dns;
 pub(crate) mod input;
+mod json_document;
 pub(crate) mod linux_wireguard;
+mod presets;
+pub(crate) mod runtime_edit;
 pub use linux_wireguard::{
     LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardPacketBridge,
 };
@@ -80,44 +83,8 @@ pub(crate) use validate::{
     validate_resolved_client_vision_protocol, validate_resolved_server_vision,
 };
 
-#[cfg(test)]
-fn parse_config_yaml(config_str: &str) -> Result<Vec<Config>, String> {
-    parse_config_file(config_str, false, &mut input::YamlBudget::default())
-}
-
-fn decode_config_list<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Config>, D::Error> {
-    use serde::de::{Error, SeqAccess, Visitor};
-
-    struct ConfigList;
-
-    impl<'de> Visitor<'de> for ConfigList {
-        type Value = Vec<Config>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a sequence of BlazeCore configuration entries")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut configs = Vec::new();
-            // Preserve decoder locations and reject duplicate map keys in both formats.
-            while let Some(value) = seq.next_element::<serde_yaml::Value>()? {
-                let config = serde_yaml::from_value(value).map_err(|error| {
-                    A::Error::custom(format!("config[{}]: {error}", configs.len()))
-                })?;
-                configs.push(config);
-            }
-            Ok(configs)
-        }
-    }
-
-    deserializer.deserialize_seq(ConfigList)
-}
-
-/// Loads configuration files from the provided paths.
+/// Loads and combines strict JSON v1 configuration documents from disk.
 ///
-/// Reads YAML or strict `.json` files and returns the combined list of configs.
 /// File-backed PEMs are prepared by [`create_server_configs`] or [`compile_configs`].
 pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
     let mut configs = load_config_files(args).await?;
@@ -127,77 +94,97 @@ pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
 }
 
 pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Config>> {
-    load_config_files_with_budget(args, input::YamlBudget::default()).await
+    load_config_candidate(args, false)
+        .await
+        .map(|candidate| candidate.configs)
 }
 
-async fn load_config_files_with_budget(
-    args: &[String],
-    mut yaml_budget: input::YamlBudget,
-) -> std::io::Result<Vec<Config>> {
-    let mut all_configs = vec![];
-    let mut remaining = input::MAX_CONFIG_BATCH_BYTES;
-    for config_filename in args {
-        let config_bytes = match input::read_config(config_filename, remaining).await {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Could not read config file {config_filename}: {e}"),
-                ));
-            }
-        };
-        remaining -= config_bytes.len() as u64;
+pub(crate) struct ConfigCandidate {
+    pub configs: Vec<Config>,
+    pub source: Option<std::sync::Arc<ConfigSource>>,
+}
 
-        let config_str = match String::from_utf8(config_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Could not parse config file {config_filename} as UTF8: {e}"),
-                ));
-            }
-        };
+pub(crate) use json_document::Source as ConfigSource;
 
-        let is_json = std::path::Path::new(config_filename)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
-        let (parsed, updated_budget) = tokio::task::spawn_blocking(move || {
-            let parsed = parse_config_file(&config_str, is_json, &mut yaml_budget);
-            (parsed, yaml_budget)
+impl ConfigCandidate {
+    fn new(source: ConfigSource, retain: bool) -> std::io::Result<Self> {
+        let configs = source.compile().map_err(invalid_document)?;
+        let source = (retain
+            && configs
+                .iter()
+                .any(|config| matches!(config, Config::ClashApi(config) if config.management_api)))
+        .then(|| std::sync::Arc::new(source));
+        Ok(Self { configs, source })
+    }
+
+    pub(crate) async fn edited(
+        source: std::sync::Arc<ConfigSource>,
+        changes: Vec<runtime_edit::Edit>,
+    ) -> std::io::Result<Self> {
+        blocking_compile(move || {
+            let mut source = (*source).clone();
+            source.edit(changes)?;
+            Self::new(source, true)
         })
         .await
-        .map_err(std::io::Error::other)?;
-        yaml_budget = updated_budget;
-        let mut configs = match parsed {
-            Ok(c) => c,
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Could not parse config file {config_filename}: {e}"),
-                ));
-            }
-        };
-        crate::rule_set::anchor(&mut configs, std::path::Path::new(config_filename))?;
-        all_configs.append(&mut configs)
     }
 
-    Ok(all_configs)
+    pub(crate) async fn from_active_source(
+        source: std::sync::Arc<ConfigSource>,
+    ) -> std::io::Result<Self> {
+        blocking_compile(move || {
+            let configs = source.compile().map_err(invalid_document)?;
+            Ok(Self {
+                configs,
+                source: Some(source),
+            })
+        })
+        .await
+    }
 }
 
-fn parse_config_file(
-    input: &str,
-    is_json: bool,
-    yaml_budget: &mut input::YamlBudget,
-) -> Result<Vec<Config>, String> {
-    if !is_json {
-        input::check_yaml(input, yaml_budget)?;
-        return decode_config_list(serde_yaml::Deserializer::from_str(input))
-            .map_err(|error| error.to_string());
+pub(crate) async fn load_config_candidate(
+    args: &[String],
+    retain: bool,
+) -> std::io::Result<ConfigCandidate> {
+    let mut batch = json_document::Batch::default();
+    let mut remaining = input::MAX_CONFIG_BATCH_BYTES;
+    for filename in args {
+        let path = std::path::Path::new(filename);
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+        {
+            return Err(invalid_document(format!(
+                "Unsupported configuration file extension in {filename}. Expected JSON v1"
+            )));
+        }
+        let bytes = input::read_config(filename, remaining)
+            .await
+            .map_err(|error| {
+                invalid_document(format!("Could not read config file {filename}: {error}"))
+            })?;
+        remaining -= bytes.len() as u64;
+        let filename = filename.clone();
+        batch = blocking_compile(move || {
+            let path = std::path::Path::new(&filename);
+            let source = std::str::from_utf8(&bytes)
+                .map_err(|_| invalid_document(format!("Config file {filename} must be UTF-8")))?;
+            batch.add(source, Some(path)).map_err(|error| {
+                invalid_document(format!("Could not parse config file {filename}: {error}"))
+            })?;
+            Ok(batch)
+        })
+        .await?;
     }
-    let mut json = serde_json::Deserializer::from_str(input);
-    let configs = decode_config_list(&mut json).map_err(|error| error.to_string())?;
-    json.end().map_err(|error| error.to_string())?;
-    Ok(configs)
+    blocking_compile(move || {
+        ConfigCandidate::new(batch.resolve().map_err(invalid_document)?, retain)
+    })
+    .await
+}
+
+fn invalid_document(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
 
 /// Prepares file-backed PEMs asynchronously and validates configs on a blocking worker.
@@ -303,15 +290,11 @@ pub(crate) async fn blocking_compile<T: Send + 'static>(
 )]
 pub fn load_config_str(config_str: &str) -> std::io::Result<Vec<Config>> {
     if config_str.len() as u64 > input::MAX_CONFIG_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "configuration string exceeds 8 MiB",
+        return Err(invalid_document(
+            "configuration string exceeds 8 MiB".to_owned(),
         ));
     }
-    parse_config_file(config_str, false, &mut input::YamlBudget::default()).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Could not parse config string as config YAML: {e}"),
-        )
-    })
+    let mut batch = json_document::Batch::default();
+    batch.add(config_str, None).map_err(invalid_document)?;
+    batch.compile().map_err(invalid_document)
 }

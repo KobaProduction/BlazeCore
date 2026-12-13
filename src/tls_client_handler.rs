@@ -281,19 +281,19 @@ mod tests {
                         "localhost",
                         if nested || xhttp { None } else { Some("localhost") },
                     ),
-                    ("localhost:443", "sni_hostname: null", "localhost", None),
+                    ("localhost:443", "null", "localhost", None),
                     ("127.0.0.1:443", "", "127.0.0.1", None),
-                    ("127.0.0.1:443", "sni_hostname: null", "127.0.0.1", None),
-                    ("[::1]:443", "sni_hostname: null", "::1", None),
+                    ("127.0.0.1:443", "null", "127.0.0.1", None),
+                    ("[::1]:443", "null", "::1", None),
                     (
                         "localhost:443",
-                        "sni_hostname: override.test",
+                        "override.test",
                         "override.test",
                         Some("override.test"),
                     ),
                     (
                         "127.0.0.1:443",
-                        "sni_hostname: override.test",
+                        "override.test",
                         "override.test",
                         Some("override.test"),
                     ),
@@ -323,25 +323,28 @@ mod tests {
                             names: names.clone(),
                         });
                         let hop = NetLocation::from_str(hop, None).unwrap();
+                        use serde_json::json;
                         let protocol = if udp {
-                            "{type: vless, user_id: '00000000-0000-4000-8000-000000000000', udp_enabled: true}"
+                            json!({"type":"vless","user_id":"00000000-0000-4000-8000-000000000000","udp_enabled":true})
                         } else {
-                            "{type: noop}"
+                            json!({"type":"noop"})
                         };
-                        let yaml = format!("type: tls\nverify: true\ntls_buffer_size: 1024\n{sni}\nprotocol: {protocol}");
-                        let yaml = if nested {
-                            format!(
-                                "type: tls\nverify: true\nsni_hostname: outer.test\nprotocol:\n{}",
-                                yaml.lines()
-                                    .map(|line| format!("  {line}\n"))
-                                    .collect::<String>()
-                            )
-                        } else {
-                            yaml
-                        };
+                        let mut config = json!({
+                            "type":"tls","verify":true,"tls_buffer_size":1024,"protocol":protocol
+                        });
+                        match sni {
+                            "" => {}
+                            "null" => config["sni_hostname"] = serde_json::Value::Null,
+                            name => config["sni_hostname"] = json!(name),
+                        }
+                        if nested {
+                            config = json!({
+                                "type":"tls","verify":true,"sni_hostname":"outer.test","protocol":config
+                            });
+                        }
                         let handler = crate::rustls_config_util::with_test_roots(roots, || {
                             let protocol: crate::config::ClientProxyConfig =
-                                serde_yaml::from_str(&yaml).unwrap();
+                                serde_json::from_value(config.clone()).unwrap();
                             let resolver = Arc::new(crate::resolver::NativeResolver::new());
                             if xhttp {
                                 let config = crate::config::test_support::from_json(serde_json::json!({
@@ -355,7 +358,7 @@ mod tests {
                                     .1
                             } else {
                                 create_tcp_client_handler(
-                                    crate::config::test_support::from_yaml(&yaml).unwrap(),
+                                    crate::config::test_support::from_json(config).unwrap(),
                                     &hop,
                                     resolver,
                                 ).unwrap()

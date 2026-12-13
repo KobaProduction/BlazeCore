@@ -36,9 +36,18 @@ async fn ephemeral_tcp_activation_does_not_cache_automatic_ports() {
 async fn tcp_preparation_defers_reported_http_overlap_before_binding() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
-    let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
+    let config = format!(
+        r#"[
+  {{
+    "address": "{address}",
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#
+    );
     let configs =
-        crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_str(&config).unwrap()).unwrap();
     drop(reservation);
     for retiring in [
         address,
@@ -56,9 +65,18 @@ async fn tcp_preparation_defers_live_automatic_ports_without_retaining_them() {
     let mut previous = TcpListeners::default();
     let live = previous.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = live.local_addr().unwrap();
-    let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
+    let config = format!(
+        r#"[
+  {{
+    "address": "{address}",
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#
+    );
     let configs =
-        crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_str(&config).unwrap()).unwrap();
     let next = TcpListeners::prepare(&configs.configs, &previous, &[]).unwrap();
     assert!(
         next.sockets.is_empty(),
@@ -89,9 +107,18 @@ async fn tcp_preparation_defers_ipv4_mapped_listener_transitions() {
                 .bind(SocketAddr::new(old_ip.parse().unwrap(), port))
                 .unwrap();
             let address = SocketAddr::new(new_ip.parse().unwrap(), port);
-            let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
+            let config = format!(
+                r#"[
+  {{
+    "address": "{address}",
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#
+            );
             let configs =
-                crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap())
+                crate::config::create_server_configs(serde_json::from_str(&config).unwrap())
                     .unwrap();
             let mut next = TcpListeners::prepare(&configs.configs, &previous, &[]).unwrap();
             assert!(next.sockets.is_empty(), "mapped address was prebound");
@@ -635,8 +662,16 @@ async fn protocol_response_precedes_chained_greeting() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let rule = crate::config::test_support::from_yaml(&format!(
-        "masks: '0.0.0.0/0'\nclient_proxy:\n  address: '{}'\n  protocol: {{type: socks}}\n",
+    let rule = crate::config::test_support::from_json_str(&format!(
+        r#"{{
+  "masks": "0.0.0.0/0",
+  "client_proxy": {{
+    "address": "{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+}}"#,
         listener.local_addr().unwrap()
     ))
     .unwrap();
@@ -1064,22 +1099,46 @@ async fn socks_connect_bound(
 
 #[tokio::test]
 async fn socks_direct_connect_reports_bound_address_from_mixed_selector() {
-    let config = r"
-- client_group: choose
-  type: selector
-  default: DIRECT
-  client_chains:
-    - chain:
-        - name: upstream
-          address: 127.0.0.1:8000
-          protocol: {type: socks}
-    - chain: [direct]
-- address: 127.0.0.1:1080
-  protocol: {type: socks}
-  rules: [{mask: 0.0.0.0/0, action: allow, client_chain: choose}]
-";
+    let config = r#"[
+  {
+    "client_group": "choose",
+    "type": "selector",
+    "default": "DIRECT",
+    "client_chains": [
+      {
+        "chain": [
+          {
+            "name": "upstream",
+            "address": "127.0.0.1:8000",
+            "protocol": {
+              "type": "socks"
+            }
+          }
+        ]
+      },
+      {
+        "chain": [
+          "direct"
+        ]
+      }
+    ]
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "rules": [
+      {
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": "choose"
+      }
+    ]
+  }
+]"#;
     let mut validated =
-        crate::config::create_server_configs(serde_yaml::from_str(config).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_str(config).unwrap()).unwrap();
     let crate::config::ResolvedConfig::Server(server) = validated.configs.remove(0) else {
         panic!("expected one SOCKS server");
     };
@@ -1360,9 +1419,21 @@ async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports()
     drop(reservation);
     for port in [address.port(), 0] {
         let address = SocketAddr::new(address.ip(), port);
-        let config = format!("- address: ['{address}', '{address}']\n  protocol: {{type: http}}\n");
+        let config = format!(
+            r#"[
+  {{
+    "address": [
+      "{address}",
+      "{address}"
+    ],
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#
+        );
         let configs =
-            crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+            crate::config::create_server_configs(serde_json::from_str(&config).unwrap()).unwrap();
         let result = start_servers(
             configs.configs.into_iter().next().unwrap(),
             Arc::new(crate::resolver::NativeResolver::new()),
@@ -1392,11 +1463,21 @@ async fn tcp_bind_failure_releases_all_prepared_listeners() {
     let first_addr = first.local_addr().unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let config = format!(
-        "- address: ['{first_addr}', '{}']\n  protocol:\n    type: http\n",
+        r#"[
+  {{
+    "address": [
+      "{first_addr}",
+      "{}"
+    ],
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]"#,
         occupied.local_addr().unwrap()
     );
     let configs =
-        crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+        crate::config::create_server_configs(serde_json::from_str(&config).unwrap()).unwrap();
     drop(first);
     let error = start_servers(
         configs.configs.into_iter().next().unwrap(),

@@ -41,7 +41,7 @@ async fn tls_server_named_and_default_targets_enforce_groups() -> io::Result<()>
                     protocol["tls_targets"] = serde_json::json!({"localhost": target});
                 }
                 let config = serde_json::json!([{"address": format!("0.0.0.0:{port}"), "protocol": protocol}]);
-                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_json::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 for peer_group in [group, "X25519"] {
                     let provider = provider(peer_group);
@@ -122,7 +122,7 @@ async fn tls_client_enforces_groups() -> io::Result<()> {
                             "sni_hostname": "localhost", "key_exchange_groups": [group], "protocol": {"type": "portforward"}}
                     }]}]
                 }]);
-                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config).unwrap())?;
+                let _blazecore = start_blazecore_server(&serde_json::to_string(&config).unwrap())?;
                 ports.wait_for_all_ports().await?;
                 let client = async {
                     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -221,7 +221,7 @@ async fn hybrid_quic_and_tls_udp_over_tcp() -> Result<(), Box<dyn std::error::Er
                     "address": format!("0.0.0.0:{client_port}"), "protocol": {"type": "socks"},
                     "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [outbound]}]
                 }]);
-                let _blazecore = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
+                let _blazecore = start_blazecore_server(&serde_json::to_string(&config)?)?;
                 ports.wait_for_all_ports().await?;
                 let association = blazecore_test_support::socks5::Socks5UdpAssociation::connect(
                     "127.0.0.1",

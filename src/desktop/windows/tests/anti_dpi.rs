@@ -32,7 +32,7 @@ fn profile_configs(quic: SocketAddr, control: SocketAddr) -> io::Result<Vec<Conf
             ],
         },
     ]);
-    crate::config::load_config_str(&config.to_string())
+    crate::config::load_config_str(&blazecore_test_support::config::to_string(&config)?)
 }
 
 async fn recv_exact(

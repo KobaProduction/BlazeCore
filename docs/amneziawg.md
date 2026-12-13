@@ -21,20 +21,24 @@ may route to a separate plain WG endpoint or another AWG endpoint. Use
 Add the same wire-format settings to both sides of the tunnel. This fragment
 shows where the profile belongs inside a WireGuard configuration.
 
-```yaml
-protocol:
-  type: wireguard
-  amnezia:
-    version: "3.1"
-    s1: 12
-    s2: 12
-    s3: 12
-    s4: 12
-    h1: "101-110"
-    h2: "201-210"
-    h3: 301
-    h4: "401-410"
-    random_trailers: true
+```json
+{
+  "protocol": {
+    "type": "wireguard",
+    "amnezia": {
+      "version": "3.1",
+      "s1": 12,
+      "s2": 12,
+      "s3": 12,
+      "s4": 12,
+      "h1": "101-110",
+      "h2": "201-210",
+      "h3": 301,
+      "h4": "401-410",
+      "random_trailers": true
+    }
+  }
+}
 ```
 
 | Field | Meaning |

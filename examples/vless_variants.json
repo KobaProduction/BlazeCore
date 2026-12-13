@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "inbounds": {
+    "vless": {
+      "listen": "0.0.0.0:16823",
+      "protocol": {
+        "type": "vless",
+        "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+      },
+      "routing": "direct"
+    },
+    "tls": {
+      "listen": "0.0.0.0:443",
+      "protocol": {
+        "type": "tls",
+        "sni_targets": {
+          "vless.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "websocket",
+              "targets": [
+                {
+                  "matching_path": "/vless",
+                  "protocol": {
+                    "type": "vless",
+                    "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "vless-2": {
+      "listen": "0.0.0.0:4443",
+      "transport": "quic",
+      "quic_settings": {
+        "cert": "cert.pem",
+        "key": "key.pem",
+        "alpn_protocols": [
+          "h3"
+        ]
+      },
+      "protocol": {
+        "type": "vless",
+        "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+      },
+      "routing": "direct"
+    },
+    "vless-3": {
+      "listen": "0.0.0.0:16824",
+      "protocol": {
+        "type": "vless",
+        "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+      },
+      "routing": "vless-3"
+    },
+    "tls-2": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "reality_targets": {
+          "www.cloudflare.com": {
+            "private_key": "YOUR_PRIVATE_KEY_HERE",
+            "short_ids": [
+              "0123456789abcdef",
+              ""
+            ],
+            "dest": "www.cloudflare.com:443",
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "udp_enabled": true
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-3": {
+      "listen": "0.0.0.0:9443",
+      "protocol": {
+        "type": "tls",
+        "reality_targets": {
+          "www.google.com": {
+            "private_key": "YOUR_PRIVATE_KEY_HERE",
+            "short_ids": [
+              "0123456789abcdef"
+            ],
+            "dest": "www.google.com:443",
+            "vision": true,
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "udp_enabled": true
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-4": {
+      "listen": "0.0.0.0:10443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "vless.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "vision": true,
+            "alpn_protocols": [
+              "http/1.1"
+            ],
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "udp_enabled": true
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-5": {
+      "listen": "0.0.0.0:11443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "secure.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "fallback": "127.0.0.1:80"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "vless-3-egress-2": {
+      "server": "proxy.example.com:1080",
+      "protocol": {
+        "type": "socks"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "vless-3": {
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "vless-3-egress-2"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

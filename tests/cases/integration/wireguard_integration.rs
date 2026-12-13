@@ -63,7 +63,7 @@ async fn amnezia_inbound_routes_through_wireguard_outbound() -> std::io::Result<
         ];
         let _processes = configs
             .iter()
-            .map(|config| start_blazecore_server(&serde_yaml::to_string(config).unwrap()))
+            .map(|config| start_blazecore_server(&serde_json::to_string(config).unwrap()))
             .collect::<std::io::Result<Vec<_>>>()?;
         ports.wait_for_all_ports().await?;
         for ipv6 in [false, true] {
@@ -132,7 +132,7 @@ async fn amnezia_peers_keep_replies_separate_and_reject_unknown_keys() -> std::i
     ];
     let _processes = configs
         .iter()
-        .map(|config| start_blazecore_server(&serde_yaml::to_string(config).unwrap()))
+        .map(|config| start_blazecore_server(&serde_json::to_string(config).unwrap()))
         .collect::<io::Result<Vec<_>>>()?;
     ports.wait_for_all_ports().await?;
     let echo = EchoTargets::new(false).await?;
@@ -178,7 +178,7 @@ async fn packet_tunnel_server_client_tcp_udp_and_stream_chain(
              "rules": inbound_rules}
         ]);
         drop(reservation);
-        let _server = start_blazecore_server(&serde_yaml::to_string(&server).unwrap())?;
+        let _server = start_blazecore_server(&serde_json::to_string(&server).unwrap())?;
         for chain in [false, true] {
             let (_, entry) = ports.get_localhost_listener_port();
             let mut entry_config = config::socks(entry);
@@ -189,7 +189,7 @@ async fn packet_tunnel_server_client_tcp_udp_and_stream_chain(
                     .push(json!({"address": format!("127.0.0.1:{proxy}"), "protocol": protocol}));
             }
             let _client = start_blazecore_server(
-                &serde_yaml::to_string(&json!([outbound, entry_config])).unwrap(),
+                &serde_json::to_string(&json!([outbound, entry_config])).unwrap(),
             )?;
             ports.wait_for_all_ports().await?;
             for ipv6 in [false, true] {

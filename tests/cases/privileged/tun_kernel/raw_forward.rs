@@ -213,9 +213,12 @@ async fn client_case(
 
     let device = open_raw_tun(TUN)?;
     configure_tun(family)?;
-    let path = dir.join("client.yaml");
+    let path = dir.join("client.json");
     let config = raw_config(family, provider);
-    fs::write(&path, serde_yaml::to_string(&config).unwrap())?;
+    fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )?;
     let (mut core, core_log) = start_core(&path, dir, device)?;
     wait_for_log(&mut core, &core_log, "Servers ready").await?;
 
@@ -430,12 +433,15 @@ fn start_peer(
     family: &Family,
     provider: Provider,
 ) -> io::Result<(ProcessGuard, PathBuf)> {
-    let path = dir.join("peer.yaml");
+    let path = dir.join("peer.json");
     let mut server = crate::wireguard_support::server(PEER_PORT);
     server["address"] = json!(family.peer_endpoint().to_string());
     server["rules"] = json!([{"masks": [family.protected_cidr], "action": "allow"}]);
     provider.apply(&mut server["protocol"]);
-    fs::write(&path, serde_yaml::to_string(&[server]).unwrap())?;
+    fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&[server]).unwrap(),
+    )?;
     let binary = match std::env::var_os("BLAZECORE_RAW_TEST_PEER_BIN") {
         Some(path) => {
             let path = PathBuf::from(path);
@@ -556,7 +562,10 @@ async fn reject_shared_flow(
         .as_array_mut()
         .unwrap()
         .push(crate::wireguard_support::socks(1080));
-    fs::write(path, serde_yaml::to_string(&config).unwrap())?;
+    fs::write(
+        path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )?;
     signal(core, libc::SIGHUP)?;
     wait_for_log(core, log, "Reload rejected; current servers retained").await?;
     wait_for_log(

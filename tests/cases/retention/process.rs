@@ -134,7 +134,11 @@ async fn exercise() {
     for cycle in 0..12 {
         reject_partial_start(&paths, &config, &occupied, &baseline, &resources).await;
 
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         let mut prepared = prepare_retention(&paths, None, &resources).await.unwrap();
         let mut running = RunningServers::default();
         running.start(&mut prepared).await.unwrap();
@@ -168,7 +172,11 @@ async fn reject_partial_start(
     invalid.as_array_mut().unwrap().push(serde_json::json!({
         "address": occupied.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}
     }));
-    std::fs::write(&paths[0], invalid.to_string()).unwrap();
+    std::fs::write(
+        &paths[0],
+        blazecore_test_support::config::to_string(&invalid).unwrap(),
+    )
+    .unwrap();
     let mut prepared = prepare_retention(paths, None, resources).await.unwrap();
     let mut running = RunningServers::default();
     assert_eq!(

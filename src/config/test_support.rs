@@ -18,8 +18,8 @@ pub(crate) fn from_json<T: Inline>(value: serde_json::Value) -> Result<T, serde_
     serde_json::from_value(value).map(T::inline)
 }
 
-pub(crate) fn from_yaml<T: Inline>(value: &str) -> Result<T, serde_yaml::Error> {
-    serde_yaml::from_str(value).map(T::inline)
+pub(crate) fn from_json_str<T: Inline>(value: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(value).map(T::inline)
 }
 
 /// Use an owned adapter for tests that validate TUN configuration on Windows.

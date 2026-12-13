@@ -71,7 +71,7 @@ async fn anti_dpi_profile_reload_updates_new_flows_and_retains_established_flows
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config(proxy_addr, origin_addr, "hOsT"));
     drop(reservation);
     let mut process = Process::start(&path, &[]);
@@ -89,4 +89,89 @@ async fn anti_dpi_profile_reload_updates_new_flows_and_retains_established_flows
     process.wait_for("Servers ready").await;
     drop(open_flow(proxy_addr, &origin, "HOST").await);
     exchange(&mut client, &mut upstream).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_config_edit_switches_disables_and_restores_anti_dpi_for_new_flows() {
+    use crate::clash_api::runtime_config::{AdminFixture, set};
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = reservation.local_addr().unwrap();
+    let document = blazecore_test_support::config::document(&config(
+        proxy,
+        origin.local_addr().unwrap(),
+        "hOsT",
+    ));
+    let inbound = document["inbounds"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let routing = inbound["routing"].as_str().unwrap();
+    let binding = format!("/routing/{routing}/rules/0/anti_dpi");
+    drop(reservation);
+
+    let mut fixture = AdminFixture::start(document).await;
+    let original = fixture.runtime().await;
+    let (mut client, mut upstream) = open_flow(proxy, &origin, "hOsT").await;
+
+    let invalid = json!([
+        set(
+            "/settings/anti_dpi_profiles/host-case/host_spelling",
+            "HOST"
+        ),
+        set(&binding, "unknown-profile"),
+    ]);
+    assert_eq!(fixture.edit(&original, invalid).await.0, 422);
+    assert_eq!(fixture.runtime().await, original);
+    drop(open_flow(proxy, &origin, "hOsT").await);
+
+    let switched = fixture
+        .apply(
+            &original,
+            json!([
+                set(
+                    "/settings/anti_dpi_profiles/new~1case~0",
+                    json!({
+                        "strategy": "http_host_case", "host_spelling": "HOST"
+                    })
+                ),
+                set(&binding, "new/case~"),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        fixture
+            .edit(&original, json!([set(&binding, "host-case")]))
+            .await
+            .0,
+        409
+    );
+    drop(open_flow(proxy, &origin, "HOST").await);
+    exchange(&mut client, &mut upstream).await;
+
+    fixture.process.wait_for("Servers ready").await;
+    fixture.process.signal(libc::SIGHUP);
+    fixture.process.wait_for("Servers ready").await;
+    drop(open_flow(proxy, &origin, "HOST").await);
+    let after_signal = fixture.runtime().await;
+    assert_eq!(after_signal["epoch"], switched["epoch"]);
+
+    fixture
+        .apply(
+            &after_signal,
+            json!([
+                {"op": "remove", "path": binding},
+                {"op": "remove", "path": "/settings/anti_dpi_profiles/new~1case~0"},
+            ]),
+        )
+        .await;
+    drop(open_flow(proxy, &origin, "Host").await);
+    fixture.assert_file_unchanged();
+
+    fixture.reset().await;
+    drop(open_flow(proxy, &origin, "hOsT").await);
 }

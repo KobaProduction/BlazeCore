@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "settings": {
+    "ntp": {
+      "server": "time.cloudflare.com:123",
+      "interval_secs": 1800,
+      "timeout_secs": 5
+    }
+  }
+}

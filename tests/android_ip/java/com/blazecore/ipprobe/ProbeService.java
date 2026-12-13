@@ -82,7 +82,7 @@ public final class ProbeService extends VpnService {
                 .addAddress("10.77.0.2", 32).addAddress("fd77::2", 128).addRoute("0.0.0.0", 0).addRoute("::", 0).establish();
             if (tunnel == null) throw new IllegalStateException("VPN establish returned null");
             BlazeCoreNative.init("debug");
-            long started = BlazeCoreNative.startWithFd(settings.getString("yaml"), tunnel.getFd(), new Protector(this));
+            long started = BlazeCoreNative.startWithFd(settings.getString("config"), tunnel.getFd(), new Protector(this));
             if (started <= 0) throw new IllegalStateException("JNI startup rejected configuration");
             handle = started;
             Log.i(TAG, "STARTED " + BlazeCoreNative.getVersion() + " handle=" + handle);

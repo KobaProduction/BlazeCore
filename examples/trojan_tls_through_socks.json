@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "127.0.0.1:15555",
+      "transport": "tcp",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "cert.pem",
+          "key": "key.pem",
+          "protocol": {
+            "type": "trojan",
+            "password": "helloworld"
+          }
+        }
+      },
+      "routing": "tls"
+    }
+  },
+  "outbounds": {
+    "tls-egress-1": {
+      "server": "127.0.0.1:15556",
+      "protocol": {
+        "type": "socks",
+        "username": "username",
+        "password": "password"
+      }
+    },
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "tls": {
+      "rules": [
+        {
+          "match": "example.com",
+          "action": {
+            "type": "route",
+            "target": "tls-egress-1"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

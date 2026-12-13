@@ -30,4 +30,4 @@ COPY licenses/ /usr/share/doc/blazecore/licenses/
 WORKDIR /etc/blazecore
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/blazecore"]
-CMD ["/etc/blazecore/config.yaml"]
+CMD ["/etc/blazecore/config.json"]

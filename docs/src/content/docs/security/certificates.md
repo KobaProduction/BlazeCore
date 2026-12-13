@@ -7,25 +7,63 @@ Ordinary TLS targets and QUIC listeners can share a named certificate source.
 Use `certificate_source` instead of `cert` and `key`; combining them is an error.
 Existing inline certificates, file paths, and named PEMs remain supported.
 
-```yaml
-- certificate_source: public
-  type: files
-  cert: /etc/blazecore/certs/fullchain.pem
-  key: /etc/blazecore/certs/privkey.pem
-
-- address: "0.0.0.0:443"
-  protocol:
-    type: tls
-    tls_targets:
-      proxy.example.com:
-        certificate_source: public
-        protocol: {type: trojan, password: change-me}
-
-- address: "0.0.0.0:443"
-  transport: quic
-  quic_settings:
-    certificate_source: public
-  protocol: {type: hysteria2, password: change-me}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "proxy.example.com": {
+            "certificate_source": "public",
+            "protocol": {
+              "type": "trojan",
+              "password": "change-me"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "hysteria2": {
+      "listen": "0.0.0.0:443",
+      "transport": "quic",
+      "quic_settings": {
+        "certificate_source": "public"
+      },
+      "protocol": {
+        "type": "hysteria2",
+        "password": "change-me"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "certificates": {
+    "public": {
+      "type": "files",
+      "cert": "/etc/blazecore/certs/fullchain.pem",
+      "key": "/etc/blazecore/certs/privkey.pem"
+    }
+  }
+}
 ```
 
 There is one runtime worker per source, not per listener. File sources use the
@@ -76,18 +114,32 @@ across rotation or expiration. Existing TCP and QUIC sessions are not retired.
 ACME uses `instant-acme` and explicitly configured domains. Start with your CA's
 staging directory. No certificate is issued during `--dry-run`.
 
-```yaml
-- certificate_source: public
-  type: acme
-  domains: [proxy.example.com]
-  directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
-  state_dir: /var/lib/blazecore/acme/public
-  contacts: [mailto:operator@example.com]
-  # Read the CA's terms, then set this to its exact meta.termsOfService URL.
-  terms_of_service: https://example.invalid/replace-with-accepted-ca-terms-url
-  challenge:
-    type: http01
-    listen: ["0.0.0.0:8080"]
+Read the CA's terms, then set this to its exact meta.termsOfService URL.
+
+```json
+{
+  "version": 1,
+  "certificates": {
+    "public": {
+      "type": "acme",
+      "domains": [
+        "proxy.example.com"
+      ],
+      "directory_url": "https://acme-staging-v02.api.letsencrypt.org/directory",
+      "state_dir": "/var/lib/blazecore/acme/public",
+      "contacts": [
+        "mailto:operator@example.com"
+      ],
+      "terms_of_service": "https://example.invalid/replace-with-accepted-ca-terms-url",
+      "challenge": {
+        "type": "http01",
+        "listen": [
+          "0.0.0.0:8080"
+        ]
+      }
+    }
+  }
+}
 ```
 
 Reference `public` from TLS or QUIC as in the file-source example. Domains must
@@ -120,8 +172,12 @@ HTTP-01 requirements:
 
 For TLS-ALPN-01, replace the `challenge` mapping with:
 
-```yaml
-  challenge: {type: tls_alpn01}
+```json
+{
+  "challenge": {
+    "type": "tls_alpn01"
+  }
+}
 ```
 
 The CA must reach public TCP port 443, forwarded to an existing outermost blazecore

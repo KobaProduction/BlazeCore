@@ -11,14 +11,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[tokio::test]
 async fn static_hosts_check_and_dry_run_reject_tun_collisions_without_fake_dns() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     for (ip, valid) in [("192.0.2.1", true), ("10.233.0.1", false)] {
         let config = json!([
             {"device_name": "hostscheck0", "address": "10.233.0.1",
              "netmask": "255.255.255.0", "dns_hijack": true,
              "dns": {"servers": "udp://192.0.2.53", "hosts": {"proxy.test": ip}}}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(
+            &path,
+            blazecore_test_support::config::to_string(&config).unwrap(),
+        )
+        .unwrap();
         for mode in ["check", "--dry-run"] {
             let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"))
                 .args([mode, "-t", "1"])
@@ -44,7 +48,7 @@ async fn static_hosts_check_and_dry_run_reject_tun_collisions_without_fake_dns()
 async fn static_hosts_preserve_proxy_sni_credentials_and_remote_destination_resolution() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let cert = rcgen::generate_simple_self_signed(vec!["proxy.invalid".into()]).unwrap();
         let fingerprint: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.cert.der())
             .as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
@@ -73,7 +77,7 @@ async fn static_hosts_preserve_proxy_sni_credentials_and_remote_destination_reso
              }}},
              "dns": {"servers": dns, "hosts": {"destination.invalid": "127.0.0.1"}}}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let mut process = Process::start(&path, &["--no-reload"]);
         process.wait_for("Servers ready").await;
         let mut stream = tokio::net::TcpStream::connect(front).await.unwrap();
@@ -97,7 +101,7 @@ async fn static_hosts_preserve_proxy_sni_credentials_and_remote_destination_reso
 async fn static_hosts_drive_ip_routing_without_upstream_queries() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
             .await.unwrap();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -112,7 +116,7 @@ async fn static_hosts_drive_ip_routing_without_upstream_queries() {
                  {"mask": "0.0.0.0/0", "override_address": format!("127.0.0.1:{}", echo.local_addr().port())}
              ]}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let mut process = Process::start(&path, &["--no-reload"]);
         process.wait_for("Servers ready").await;
         let mut stream = tokio::net::TcpStream::connect(front).await.unwrap();
@@ -121,7 +125,7 @@ async fn static_hosts_drive_ip_routing_without_upstream_queries() {
         drop(stream);
 
         config[0]["dns"]["hosts"]["destination.invalid"] = json!("198.51.100.1");
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         process.signal(libc::SIGHUP);
         process.wait_for("Servers ready").await;
         let mut stream = tokio::net::TcpStream::connect(front).await.unwrap();
@@ -157,7 +161,7 @@ async fn query(port: u16, kind: RecordType) -> Message {
 async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.yaml");
+        let path = directory.path().join("config.json");
         let port = available_address().port();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let mut config = json!([
@@ -165,13 +169,13 @@ async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates
              "fake_ip": true, "hosts": {"static.invalid": ["192.0.2.1", "192.0.2.2"]}},
             {"address": format!("0.0.0.0:{port}"), "protocol": {"type": "socks", "udp_enabled": true}, "dns": {"servers": "shared"}}
         ]);
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         let mut process = Process::start(&path, &["--no-reload"]);
         process.wait_for("Servers ready").await;
         assert_eq!(query(port, RecordType::A).await.answers.len(), 2);
         assert!(query(port, RecordType::AAAA).await.answers.is_empty());
         config[0]["hosts"]["static.invalid"] = json!("192.0.2.3");
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         process.signal(libc::SIGHUP);
         process.wait_for("Servers ready").await;
         let updated = query(port, RecordType::A).await;
@@ -180,7 +184,7 @@ async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates
         assert_eq!(ip.0.to_string(), "192.0.2.3");
 
         config[0]["hosts"]["static.invalid"] = json!("198.18.0.5");
-        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
         process.signal(libc::SIGHUP);
         process.wait_for("Reload rejected").await;
         assert_eq!(query(port, RecordType::A).await.answers, updated.answers);

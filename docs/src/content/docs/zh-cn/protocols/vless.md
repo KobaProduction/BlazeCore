@@ -3,19 +3,22 @@ title: "VLESS"
 description: "blazecore vless 配置。"
 ---
 
-**完整示例：** [vless_over_tls.yaml](/zh-cn/examples/vless_over_tls/)。在部署之前调整地址和机密。
+**完整示例：** [vless_over_tls.json](/zh-cn/examples/vless_over_tls/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
 <a id="server"></a>
 ## 服务端
 
-```yaml
-protocol:
-  type: vless
-  user_id: string              # UUID
-  udp_enabled: true            # Default: true (enables XUDP)
-  fallback: string?            # Optional fallback destination for failed auth (e.g., "127.0.0.1:80")
+```json
+{
+  "protocol": {
+    "type": "vless",
+    "user_id": "string",
+    "udp_enabled": true,
+    "fallback": "string?"
+  }
+}
 ```
 
 若要通过[本地管理 API](/zh-cn/operations/management-api/)实时管理访问权限，设置 `managed_users: true` 并省略 `user_id` 和 `fallback`。客户端继续在 `user_id` 中使用获发的 VLESS 凭据 UUID。
@@ -24,15 +27,19 @@ protocol:
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: vless
-  user_id: string
-  h2mux:                         # Optional multiplexing
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
-    padding: false
+```json
+{
+  "protocol": {
+    "type": "vless",
+    "user_id": "string",
+    "h2mux": {
+      "max_connections": 4,
+      "min_streams": 4,
+      "max_streams": 0,
+      "padding": false
+    }
+  }
+}
 ```
 
 ## 相关设置

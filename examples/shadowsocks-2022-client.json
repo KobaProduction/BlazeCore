@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "socks-egress-1": {
+      "chain": [
+        {
+          "address": "ss.example.com:8388",
+          "protocol": {
+            "type": "shadowsocks",
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": "EREREREREREREREREREREQ==:MzMzMzMzMzMzMzMzMzMzMw=="
+          }
+        }
+      ]
+    }
+  }
+}

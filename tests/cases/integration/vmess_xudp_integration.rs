@@ -40,14 +40,17 @@ async fn test_blazecore_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::
 
     // blazecore VMess server with XUDP enabled
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: vmess
-    user_id: "{}"
-    cipher: chacha20-poly1305
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "vmess",
+      "user_id": "{}",
+      "cipher": "chacha20-poly1305",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_vmess_ip, blazecore_vmess_port, TEST_UUID
     );
 

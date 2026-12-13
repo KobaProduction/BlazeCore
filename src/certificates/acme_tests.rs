@@ -2343,8 +2343,8 @@ fn cached_identity_validation_is_read_only() {
         if changed {
             candidate.domains = vec!["other.test".into()];
         }
-        let configs = serde_yaml::from_value(
-            serde_yaml::to_value(vec![crate::config::Config::CertificateSource(
+        let configs = serde_json::from_value(
+            serde_json::to_value(vec![crate::config::Config::CertificateSource(
                 super::super::NamedSource {
                     certificate_source: "managed".into(),
                     source: super::super::SourceConfig::Acme(candidate),

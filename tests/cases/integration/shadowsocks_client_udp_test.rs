@@ -76,24 +76,32 @@ async fn test_blazecore_ss_client_uot_v1() -> Result<(), Box<dyn std::error::Err
 
     // Start blazecore with SS server that chains to SS client
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: aes-256-gcm
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         password_hop1,
@@ -192,24 +200,32 @@ async fn test_blazecore_ss_client_udp_disabled() -> Result<(), Box<dyn std::erro
 
     // Start blazecore with SS server -> SS client (udp_enabled: false)
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: aes-256-gcm
-          password: "{}"
-          udp_enabled: false
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": false
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         password_hop1,
@@ -301,24 +317,32 @@ async fn test_blazecore_ss_client_multiple_packets() -> Result<(), Box<dyn std::
 
     // Start blazecore with SS server -> SS client
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: aes-256-gcm
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         password_hop1,
@@ -411,24 +435,32 @@ async fn test_blazecore_ss_client_chacha20() -> Result<(), Box<dyn std::error::E
 
     // Start blazecore with SS server (aes-256-gcm) -> SS client (chacha20)
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: chacha20-ietf-poly1305
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "chacha20-ietf-poly1305",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         password_hop1,
@@ -516,24 +548,32 @@ async fn test_blazecore_ss_client_2022_blake3() -> Result<(), Box<dyn std::error
 
     // Start blazecore with SS server (aes-256-gcm) -> SS client (2022-blake3)
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-256-gcm
-    password: "{}"
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{}:{}"
-        protocol:
-          type: shadowsocks
-          cipher: 2022-blake3-aes-256-gcm
-          password: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{}:{}",
+          "protocol": {{
+            "type": "shadowsocks",
+            "cipher": "2022-blake3-aes-256-gcm",
+            "password": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }}
+]"#,
         blazecore_ss_ip,
         blazecore_ss_port,
         password_hop1,

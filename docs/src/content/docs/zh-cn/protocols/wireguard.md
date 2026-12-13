@@ -3,7 +3,7 @@ title: "WireGuard"
 description: "blazecore wireguard 配置。"
 ---
 
-**完整示例：** [wireguard_server.yaml](/zh-cn/examples/wireguard_server/)。在部署之前调整地址和机密。
+**完整示例：** [wireguard_server.json](/zh-cn/examples/wireguard_server/)。在部署之前调整地址和机密。
 
 WireGuard 在普通客户端和服务器配置中使用 `protocol: {type: wireguard}`。在 Unix 和 Windows 上，默认启用的 `wireguard` Cargo 特性通过用户态 GotaTun 设备和 smoltcp 协议栈提供标准 WireGuard。添加 `amnezia` 映射会选择独立的 `amneziawg` 特性。如果所选后端未启用，配置验证将返回 `Unsupported`。
 
@@ -39,31 +39,43 @@ Link-local 保持端口作用域。原生 OS-FIB 配置保留独立的平台适�
 
 ## Linux 预配置 WireGuard 接口
 
-`global_settings.linux_wireguard` 连接到一个已存在的 Linux WireGuard 接口，
+`settings.linux_wireguard` 连接到一个已存在的 Linux WireGuard 接口，
 仅支持单个固定的标准 WireGuard 对端。运行时要求内核已注册 WireGuard family，
 且进程在接口所属网络命名空间中具备 `CAP_NET_ADMIN`。
 默认的 `initial_state: down_empty` 要求接口在启动前处于关闭状态，且 WireGuard 配置为空。
 名称、别名、地址、MTU 和路由须与预设一致。
 
-```yaml
-- global_settings:
-    linux_wireguard:
-      device_name: "wg-operator"
-      device_alias: "operator-managed-wg"
-      backend: require_native
-      private_key: "<client-private-key>"
-      listen_port: 51820
-      mtu: 1408
-      addresses: ["10.77.0.2/32"]
-      routes: ["198.51.100.0/24"]
-      underlay_device: "eth0"
-      underlay_prefix: "192.0.2.0/30"
-      underlay_mark: 0x4262
-      underlay_table: 177
-      peer:
-        public_key: "<peer-public-key>"
-        endpoint: "192.0.2.2:51820"
-        allowed_ips: ["198.51.100.0/24"]
+```json
+{
+  "version": 1,
+  "settings": {
+    "linux_wireguard": {
+      "device_name": "wg-operator",
+      "device_alias": "operator-managed-wg",
+      "backend": "require_native",
+      "private_key": "<client-private-key>",
+      "listen_port": 51820,
+      "mtu": 1408,
+      "addresses": [
+        "10.77.0.2/32"
+      ],
+      "routes": [
+        "198.51.100.0/24"
+      ],
+      "underlay_device": "eth0",
+      "underlay_prefix": "192.0.2.0/30",
+      "underlay_mark": 16994,
+      "underlay_table": 177,
+      "peer": {
+        "public_key": "<peer-public-key>",
+        "endpoint": "192.0.2.2:51820",
+        "allowed_ips": [
+          "198.51.100.0/24"
+        ]
+      }
+    }
+  }
+}
 ```
 
 请在 BlazeCore 将要运行的独立网络命名空间中创建 WireGuard 或 AmneziaWG 接口，并将接口
@@ -130,50 +142,86 @@ BlazeCore 在启用前和运行期间核对整形参数，关闭时清除自己�
 
 ## Windows 预配置 WireGuardNT 适配器
 
-`global_settings.windows_wireguard` 使用预配置的 WireGuardNT 1.1 适配器和
+`settings.windows_wireguard` 使用预配置的 WireGuardNT 1.1 适配器和
 `BlazeCoreNativeGuard` Windows 服务。启动普通 BlazeCore 进程前，先安装规定版本的官方 SDK
 和服务。服务管理适配器的启用和 WFP 策略。适配器处于关闭状态时，在 Windows 中配置密钥、
 IP 地址、路由、MTU 和转发。
 
-```yaml
-- global_settings:
-    windows_wireguard:
-      interfaces:
-        - role: server
-          backend: require_native
-          adapter_name: "OperatorWireGuard"
-          adapter_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          underlay_guid: "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df"
-          underlay_prefix: "192.0.2.0/24"
-          mtu: 1408
-          addresses: ["10.77.0.1/32", "fd77::1/128"]
-          routes: ["10.10.0.0/24", "10.20.0.0/24", "fd10::/64", "fd20::/64"]
-          listen_port: 51820
-          public_key: "<adapter-public-key>"
-          peers:
-            - public_key: "<site-a-public-key>"
-              endpoint: "192.0.2.2:51820"
-              allowed_ips: ["10.10.0.0/24", "fd10::/64"]
-            - public_key: "<site-b-public-key>"
-              endpoint: "192.0.2.3:51820"
-              allowed_ips: ["10.20.0.0/24", "fd20::/64"]
-      forwarding:
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "10.10.0.0/24"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "10.20.0.0/24"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "10.20.0.0/24"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "10.10.0.0/24"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "fd10::/64"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "fd20::/64"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "fd20::/64"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "fd10::/64"
+```json
+{
+  "version": 1,
+  "settings": {
+    "windows_wireguard": {
+      "interfaces": [
+        {
+          "role": "server",
+          "backend": "require_native",
+          "adapter_name": "OperatorWireGuard",
+          "adapter_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "underlay_guid": "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df",
+          "underlay_prefix": "192.0.2.0/24",
+          "mtu": 1408,
+          "addresses": [
+            "10.77.0.1/32",
+            "fd77::1/128"
+          ],
+          "routes": [
+            "10.10.0.0/24",
+            "10.20.0.0/24",
+            "fd10::/64",
+            "fd20::/64"
+          ],
+          "listen_port": 51820,
+          "public_key": "<adapter-public-key>",
+          "peers": [
+            {
+              "public_key": "<site-a-public-key>",
+              "endpoint": "192.0.2.2:51820",
+              "allowed_ips": [
+                "10.10.0.0/24",
+                "fd10::/64"
+              ]
+            },
+            {
+              "public_key": "<site-b-public-key>",
+              "endpoint": "192.0.2.3:51820",
+              "allowed_ips": [
+                "10.20.0.0/24",
+                "fd20::/64"
+              ]
+            }
+          ]
+        }
+      ],
+      "forwarding": [
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "10.10.0.0/24",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "10.20.0.0/24"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "10.20.0.0/24",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "10.10.0.0/24"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "fd10::/64",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "fd20::/64"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "fd20::/64",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "fd10::/64"
+        }
+      ]
+    }
+  }
+}
 ```
 
 请替换示例中的标识和公钥，并在适配器中配置私钥。为每个端点配置一条精确的底层主机路由，
@@ -203,43 +251,95 @@ WireGuard 默认为 32 MiB TCP 内存预算、256 个 TCP 连接、1,024 个 UDP
 
 客户端有一个远程对等点。它的普通 `address` 标识该对等点； `public_key`、可选的 `pre_shared_key`、`allowed_ips` 和 `persistent_keepalive` 直接属于 `protocol`，而不是 `peers` 列表：
 
-```yaml
-- client_group: vpn
-  client_chains:
-    - address: "vpn.example:51820"
-      protocol:
-        type: wireguard
-        private_key: "<client-private-key>"
-        public_key: "<server-public-key>"
-        addresses: ["10.77.0.2/32"]
-        allowed_ips: ["0.0.0.0/0"]
-        persistent_keepalive: 25
+```json
+{
+  "version": 1,
+  "groups": {
+    "vpn": {
+      "client_chains": [
+        {
+          "address": "vpn.example:51820",
+          "protocol": {
+            "type": "wireguard",
+            "private_key": "<client-private-key>",
+            "public_key": "<server-public-key>",
+            "addresses": [
+              "10.77.0.2/32"
+            ],
+            "allowed_ips": [
+              "0.0.0.0/0"
+            ],
+            "persistent_keepalive": 25
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 省略的客户端`allowed_ips`默认为`["0.0.0.0/0", "::/0"]`；明确的空列表拒绝。 `addresses` 仍然是必需的。没有本地隧道地址的地址族的路由无法关闭。这些设置不会安装主机路由。对于多个上游，配置单独的客户端或组池。
 
 服务器有一个非空的 `protocol.peers` 列表。每个对等点都需要 `public_key` 和显式非空 `allowed_ips`。可选字段为 `pre_shared_key`、`endpoint: "host:port"` 和 `persistent_keepalive`（以秒为单位）（零将禁用它）。对于向直接侦听服务器发起的对等点，省略 `endpoint`：
 
-```yaml
-- address: "0.0.0.0:51820"
-  protocol:
-    type: wireguard
-    wireguard_name: gateway
-    private_key: "<server-private-key>"
-    addresses: ["10.77.0.1/32"]
-    peers:
-      - public_key: "<client-public-key>"
-        allowed_ips: ["10.77.0.2/32"]
-  rules:
-    - masks: ["192.168.10.0/24"]
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "wireguard": {
+      "listen": "0.0.0.0:51820",
+      "protocol": {
+        "type": "wireguard",
+        "wireguard_name": "gateway",
+        "private_key": "<server-private-key>",
+        "addresses": [
+          "10.77.0.1/32"
+        ],
+        "peers": [
+          {
+            "public_key": "<client-public-key>",
+            "allowed_ips": [
+              "10.77.0.2/32"
+            ]
+          }
+        ]
+      },
+      "routing": "wireguard"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "wireguard": {
+      "rules": [
+        {
+          "match": [
+            "192.168.10.0/24"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 对等主机名在准备期间解析，并在重新加载时刷新。直接模式选择与绑定套接字兼容的地址。
 经过身份验证的 WireGuard 漫游也可以更新活动对等地址。
 
 如果 Android 或 iOS 配置中的对等地址使用主机名，请将
-`global_settings.wireguard_bootstrap_dns` 设置为 UDP DNS 服务器的字面量套接字地址，
+`dns.bootstrap` 设置为 UDP DNS 服务器的字面量套接字地址，
 例如测试网络中的 `192.0.2.53:53`。BlazeCore 通过 VPN 的套接字保护 API 发送查询。
 应用报告网络变化后，BlazeCore 重新构建引导解析器。如果新结果不再包含直接对等方
 之前使用的配置地址，BlazeCore 会更新该地址。TUN 和路由在更新期间继续运行。
@@ -253,33 +353,51 @@ WireGuard 默认为 32 MiB TCP 内存预算、256 个 TCP 连接、1,024 个 UDP
 
 使用第一跳的客户端组，或将完整的客户端配置内联：
 
-```yaml
-client_chain:
-  - vpn
-  - address: "10.77.0.10:1080"
-    protocol: {type: socks}
+```json
+{
+  "chains": {
+    "vpn-through-socks": {
+      "chain": [
+        "vpn",
+        {
+          "address": "10.77.0.10:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 第二跳是可选的。 WireGuard 不能出现在 TLS/WebSocket 内部或后面的跃点。丢失的路由、地址族、故障端点或不可用的对等点永远不会导致直接回退。
 
 要将代理**置于** WireGuard 之前，请在其协议内配置 `peer_client_chain`：
 
-```yaml
-peer_client_chain:
-  - address: "relay.example:443"
-    protocol:
-      type: tls
-      protocol:
-        type: vless
-        user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-        udp_enabled: true
+```json
+{
+  "peer_client_chain": [
+    {
+      "address": "relay.example:443",
+      "protocol": {
+        "type": "tls",
+        "protocol": {
+          "type": "vless",
+          "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+          "udp_enabled": true
+        }
+      }
+    }
+  ]
+}
 ```
 
 有效路径为 `blazecore -> peer client chain -> WireGuard peer -> optional inner proxy chain -> destination`。路由规则仍在第 0 跳选择 WireGuard。参见[完整的绕行示例](/zh-cn/examples/wireguard_outer_chain/)。
 
 对等链使用正常的内联、命名组和池语法。他们的最后一跳必须支持UDP；较早的跃点可能仅是 TCP。 VLESS、VMess 和兼容的 Shadowsocks/AnyTLS UDP-over-TCP 配置有效。 blazecore'SOCKS出站仅实现了CONNECT，而Trojan出站UDP未实现，因此两者都不能是最终UDP跳。池选择具有 UDP 能力的最终成员。选择在协会的生命周期内保持固定；重新连接可能会选择另一个成员。
 
-一个持久关联由所有内部流共享到每个解析的对等目的地；具有相同解析目的地的对等体共享关联。没有打开本机 WireGuard UDP 监听器。在第一个承载层客户端上配置物理接口绑定，而不是 WireGuard 套接字。代理服务器必须省略其顶级侦听 `address` 并在每个对等方上指定 `endpoint` 和非零 `persistent_keepalive`。它发起握手以建立返回映射，然后其普通 `rules` 处理传入隧道流。它不能通过代理接受任意公共对等点。请参阅[代理服务器示例](/zh-cn/examples/wireguard_proxied_server/)。 `peer_client_chain` 与服务器侦听地址或 WireGuard 套接字接口绑定冲突。当出站内部流需要握手时，没有 keepalive 的客户端会发起握手。
+一个持久关联由所有内部流共享到每个解析的对等目的地；具有相同解析目的地的对等体共享关联。没有打开本机 WireGuard UDP 监听器。在第一个承载层客户端上配置物理接口绑定，而不是 WireGuard 套接字。通过代理的 WireGuard 服务器必须省略入站的 `listen` 并在每个对等方上指定 `endpoint` 和非零 `persistent_keepalive`。它发起握手以建立返回映射，然后其普通 `rules` 处理传入隧道流。它不能通过代理接受任意公共对等点。请参阅[代理服务器示例](/zh-cn/examples/wireguard_proxied_server/)。 `peer_client_chain` 与服务器侦听地址或 WireGuard 套接字接口绑定冲突。当出站内部流需要握手时，没有 keepalive 的客户端会发起握手。
 
 绕行的目的地对于配置生成是固定的。它们的消息流不公开源地址，因此不支持任意对等地址漫游。对等主机名更改需要重新加载。对等和外部代理引导程序使用独立于路由 DNS 和服务器的 `dns` 的本机 DNS。确保主机 DNS 和主机路由本身不需要建立隧道。
 

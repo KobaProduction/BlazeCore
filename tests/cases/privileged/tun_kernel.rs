@@ -61,8 +61,11 @@ impl KernelTun {
 
     async fn start_reloadable(ipv6: bool, offload: bool) -> io::Result<Self> {
         Self::start_with(ipv6, Some(offload), 1500, 4096, |config| {
-            let file = tempfile::NamedTempFile::new()?;
-            std::fs::write(file.path(), config)?;
+            let file = tempfile::Builder::new().suffix(".json").tempfile()?;
+            std::fs::write(
+                file.path(),
+                blazecore_test_support::config::prepare(config)?,
+            )?;
             let process = blazecore_test_support::process::spawn_privileged_process(
                 std::path::Path::new(env!("CARGO_BIN_EXE_blazecore")),
                 "reloadable-tun",
@@ -108,8 +111,8 @@ impl KernelTun {
                 format!("{prefix}::2"),
                 "10.203.254.1".to_string(),
                 format!("{prefix}::2/128"),
-                // NetLocation's YAML syntax uses unbracketed IPv6 with a final port.
-                "::1:0",
+                // Use the IPv6 loopback address with an ephemeral port.
+                "[::1]:0",
             )
         } else {
             let subnet = (id % 250 + 1) as u8;
@@ -121,25 +124,19 @@ impl KernelTun {
                 "127.0.0.1:0",
             )
         };
-        let config = format!(
-            r#"
-- device_name: {name}
-  address: "{management}"
-  netmask: 255.255.255.255
-  mtu: {mtu}
-  segmentation_offload: {offload}
-  resource_limits:
-    tcp_buffer_size: {tcp_buffer_size}
-  rules:
-    - masks: "{destination}"
-      action: allow
-      override_address: "{loopback}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
-            offload = offload.map_or("null", |enabled| if enabled { "true" } else { "false" }),
-        );
+        let config = serde_json::json!([{
+            "device_name": name,
+            "address": management,
+            "netmask": "255.255.255.255",
+            "mtu":mtu,
+            "segmentation_offload":offload,
+            "resource_limits":{"tcp_buffer_size":tcp_buffer_size},
+            "rules":[{
+                "masks":destination,"action":"allow","override_address":loopback,
+                "client_chain":[{"protocol":{"type":"direct"}}]
+            }]
+        }])
+        .to_string();
         let (process, config) = start(&config)?;
         timeout(Duration::from_secs(10), async {
             loop {
@@ -313,7 +310,7 @@ async fn reload_removes_tun_and_active_upstreams_without_exiting() -> io::Result
                 let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
                 let address = reservation.local_addr()?;
                 let replacement = format!(
-                    "- address: '{address}'\n  protocol: {{type: socks}}\n  rules: allow-all-direct\n"
+                    r#"{{"version":1,"inbounds":{{"entry":{{"listen":"{address}","protocol":{{"type":"socks"}},"routing":"main"}}}},"routing":{{"main":{{"default":{{"type":"route","target":"direct"}}}}}}}}"#
                 );
                 drop(reservation);
                 std::fs::write(tun._config.path(), replacement)?;
@@ -365,13 +362,13 @@ async fn reload_recreates_same_named_tun_and_routes_new_connections() -> io::Res
 
                 let before: serde_json::Value =
                     serde_json::from_str(&run_ip(&["-j", "link", "show", "dev", &tun.name])?)?;
-                let mut config: serde_yaml::Value =
-                    serde_yaml::from_str(&std::fs::read_to_string(tun._config.path())?)
+                let mut config: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(tun._config.path())?)
                         .map_err(io::Error::other)?;
-                config[0]["mtu"] = 1280.into();
+                config["inbounds"]["inbound-0000"]["tun"]["mtu"] = 1280.into();
                 std::fs::write(
                     tun._config.path(),
-                    serde_yaml::to_string(&config).map_err(io::Error::other)?,
+                    serde_json::to_string(&config).map_err(io::Error::other)?,
                 )?;
 
                 timeout(Duration::from_secs(10), async {

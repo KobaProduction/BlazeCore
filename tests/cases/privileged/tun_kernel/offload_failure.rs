@@ -13,8 +13,10 @@ fn start_filtered_server(
     request: u32,
     directory: &Path,
 ) -> io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
-    let mut config_file = tempfile::NamedTempFile::new_in(directory)?;
-    config_file.write_all(config.as_bytes())?;
+    let mut config_file = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile_in(directory)?;
+    config_file.write_all(blazecore_test_support::config::prepare(config)?.as_bytes())?;
     config_file.flush()?;
     let log = File::create(directory.join("server.log"))?;
     let stderr = log.try_clone()?;
@@ -206,7 +208,7 @@ async fn negotiation_failure_obeys_startup_policy() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let name = format!("shdeny{:08x}", rand::random::<u32>());
         let config = format!(
-            "- device_name: {name}\n  address: 10.203.254.1\n  netmask: 255.255.255.255\n  segmentation_offload: true\n"
+            r#"[{{"device_name":"{name}","address":"10.203.254.1","netmask":"255.255.255.255","segmentation_offload":true}}]"#
         );
         let (process, _config) = start_filtered_server(&config, request, directory.path())?;
         let code = wait_for_exit(directory.path()).await?;

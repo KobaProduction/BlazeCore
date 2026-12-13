@@ -430,8 +430,8 @@ mod tests {
     use super::*;
     use crate::config::test_support::tun_config_for_platform;
 
-    fn validate_yaml(yaml: &str) -> io::Result<ValidatedConfigs> {
-        super::super::create_server_configs(serde_yaml::from_str(yaml).map_err(io::Error::other)?)
+    fn validate_json(yaml: &str) -> io::Result<ValidatedConfigs> {
+        super::super::create_server_configs(serde_json::from_str(yaml).map_err(io::Error::other)?)
     }
 
     #[test]
@@ -445,7 +445,7 @@ mod tests {
                 }
             }}]
         }]);
-        let mut validated = validate_yaml(&config.to_string()).unwrap();
+        let mut validated = validate_json(&config.to_string()).unwrap();
         let range = "198.18.0.0/15".parse().unwrap();
         let error = validated.validate_network_endpoints(&[range]).unwrap_err();
         assert!(
@@ -465,10 +465,10 @@ mod tests {
                 {"global_settings": {"ntp": {"server": endpoint}}},
                 {"dns_group": "fake", "dns_servers": "system", "fake_ip": {"ipv6_range": "2001:2::/48"}}
             ]);
-            let error = validate_yaml(&config.to_string()).err().unwrap();
+            let error = validate_json(&config.to_string()).err().unwrap();
             assert!(error.to_string().contains("NTP server"), "{error}");
             config[1]["fake_ip"] = false.into();
-            let mut validated = validate_yaml(&config.to_string()).unwrap();
+            let mut validated = validate_json(&config.to_string()).unwrap();
             let ranges = [
                 "198.18.0.0/15".parse().unwrap(),
                 "2001:2::/48".parse().unwrap(),
@@ -488,7 +488,7 @@ mod tests {
                 {"device_name": "blazecore0", "auto_route": true, "auto_dns": false,
                  "addresses": ["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns": ["192.0.2.53:53"]}
             ]);
-            let error = validate_yaml(&config.to_string()).err().unwrap();
+            let error = validate_json(&config.to_string()).err().unwrap();
             assert!(error.to_string().contains("NTP server"), "{error}");
         }
     }
@@ -508,13 +508,13 @@ mod tests {
                 {"device_name":"blazecore0", "auto_route":true, "auto_dns":false,
                  "addresses":["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns":[endpoint]}
             ]);
-            let error = validate_yaml(&configs.to_string()).err().unwrap();
+            let error = validate_json(&configs.to_string()).err().unwrap();
             assert!(
                 error.to_string().contains("managed bootstrap endpoint"),
                 "{error}"
             );
             configs[0]["fake_ip"] = false.into();
-            let mut validated = validate_yaml(&configs.to_string()).unwrap();
+            let mut validated = validate_json(&configs.to_string()).unwrap();
             let error = validated.validate_network_endpoints(&ranges).unwrap_err();
             assert!(
                 error.to_string().contains("managed bootstrap endpoint"),
@@ -539,12 +539,12 @@ mod tests {
                 {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv4_range":"100.64.0.0/10", "ipv6_range":"fd00::/64"}},
                 {"client_group":"auto", "type":"url-test", "url":url, "client_chains":["direct"]}
             ]);
-            let error = validate_yaml(&configs.to_string())
+            let error = validate_json(&configs.to_string())
                 .err()
                 .expect("active probe range must be rejected");
             assert!(error.to_string().contains("url-test URL"), "{error}");
             configs[0]["fake_ip"] = false.into();
-            let mut validated = validate_yaml(&configs.to_string()).unwrap();
+            let mut validated = validate_json(&configs.to_string()).unwrap();
             let error = validated
                 .validate_network_endpoints(&[
                     "100.64.0.0/10".parse().unwrap(),
@@ -560,17 +560,29 @@ mod tests {
 
     #[test]
     fn tun_endpoint_iteration_preserves_order_duplicates_and_address_form() {
-        let configs = crate::config::test_support::from_yaml::<Vec<ResolvedConfig>>(
+        let configs = crate::config::test_support::from_json_str::<Vec<ResolvedConfig>>(
             r#"
-- device_name: first
-  address: '::ffff:198.18.0.1'
-  destination: '198.18.0.2'
-- address: '127.0.0.1:1080'
-  protocol: {type: socks}
-- device_name: second
-  destination: '198.18.0.2'
-- device_name: third
-  address: '2001:db8::1'
+[
+  {
+    "device_name": "first",
+    "address": "::ffff:198.18.0.1",
+    "destination": "198.18.0.2"
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    }
+  },
+  {
+    "device_name": "second",
+    "destination": "198.18.0.2"
+  },
+  {
+    "device_name": "third",
+    "address": "2001:db8::1"
+  }
+]
 "#,
         )
         .unwrap();
@@ -619,7 +631,7 @@ mod tests {
                         }},
                         tun,
                     ]);
-                    let result = validate_yaml(&configs.to_string());
+                    let result = validate_json(&configs.to_string());
                     if allowed {
                         result.unwrap();
                     } else {
@@ -653,7 +665,7 @@ mod tests {
                     "device_name":"tun0", "device_fd":42, "address":ip, "dns":{"servers":"narrow"}
                 })),
             ]);
-            let error = validate_yaml(&configs.to_string()).err().unwrap();
+            let error = validate_json(&configs.to_string()).err().unwrap();
             assert!(
                 error.to_string().contains("TUN interface/gateway"),
                 "{error}"
@@ -663,7 +675,31 @@ mod tests {
 
     #[test]
     fn inline_policy_is_opt_in_private_and_defaults_to_system() {
-        let configs = validate_yaml("- address: 127.0.0.1:1080\n  protocol: {type: socks}\n  dns: {fake_ip: true}\n- address: 127.0.0.1:1081\n  protocol: {type: socks}\n  dns: {fake_ip: true}\n").unwrap();
+        let configs = validate_json(
+            r#"
+[
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "fake_ip": true
+    }
+  },
+  {
+    "address": "127.0.0.1:1081",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "fake_ip": true
+    }
+  }
+]
+"#,
+        )
+        .unwrap();
         assert_eq!(configs.dns_groups.len(), 2);
         assert_ne!(configs.dns_groups[0].name, configs.dns_groups[1].name);
         assert!(
@@ -673,7 +709,7 @@ mod tests {
                 .all(|group| group.fake_ip.is_some() && group.specs[0].url == "system")
         );
         let config =
-            validate_yaml("- address: 127.0.0.1:1080\n  protocol: {type: socks}\n").unwrap();
+            validate_json(r#"[{"address":"127.0.0.1:1080","protocol":{"type":"socks"}}]"#).unwrap();
         assert!(config.dns_groups.is_empty());
     }
 
@@ -686,9 +722,12 @@ mod tests {
                 "/tmp/region://blazecore.sock",
                 "/tmp/%2F.sock",
             ] {
-                let configs = validate_yaml(&format!(
-                    "- path: '{path}'\n  protocol: {{type: http}}\n  dns: {{fake_ip: {fake_ip}}}\n"
-                ))
+                let configs = validate_json(
+                    &serde_json::json!([{
+                        "path":path,"protocol":{"type":"http"},"dns":{"fake_ip":fake_ip}
+                    }])
+                    .to_string(),
+                )
                 .unwrap();
                 let ResolvedConfig::Server(server) = &configs.configs[0] else {
                     panic!()
@@ -704,7 +743,7 @@ mod tests {
             let tun = tun_config_for_platform(serde_json::json!({
                 "device_name": "tun://edge", "device_fd": 42, "dns": {"fake_ip": fake_ip}
             }));
-            let configs = validate_yaml(&serde_json::json!([tun]).to_string()).unwrap();
+            let configs = validate_json(&serde_json::json!([tun]).to_string()).unwrap();
             let ResolvedConfig::TunServer(tun) = &configs.configs[0] else {
                 panic!()
             };
@@ -724,9 +763,29 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let mut configs: Vec<crate::config::Config> = serde_yaml::from_str(
-            "- path: /tmp/first.sock\n  protocol: {type: http}\n  dns: {fake_ip: true}\n\
-             - path: /tmp/second.sock\n  protocol: {type: http}\n  dns: {fake_ip: true}\n",
+        let mut configs: Vec<crate::config::Config> = serde_json::from_str(
+            r#"
+[
+  {
+    "path": "/tmp/first.sock",
+    "protocol": {
+      "type": "http"
+    },
+    "dns": {
+      "fake_ip": true
+    }
+  },
+  {
+    "path": "/tmp/second.sock",
+    "protocol": {
+      "type": "http"
+    },
+    "dns": {
+      "fake_ip": true
+    }
+  }
+]
+"#,
         )
         .unwrap();
         for (config, byte) in configs.iter_mut().zip([0xfe, 0xff]) {
@@ -745,7 +804,37 @@ mod tests {
 
     #[test]
     fn group_reference_shares_but_override_derives() {
-        let configs = validate_yaml("- dns_group: shared\n  dns_servers: system\n  fake_ip: true\n- address: 127.0.0.1:1080\n  protocol: {type: socks}\n  dns: {servers: shared}\n- address: 127.0.0.1:1081\n  protocol: {type: socks}\n  dns: {servers: shared, fake_ip: false}\n").unwrap();
+        let configs = validate_json(
+            r#"
+[
+  {
+    "dns_group": "shared",
+    "dns_servers": "system",
+    "fake_ip": true
+  },
+  {
+    "address": "127.0.0.1:1080",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "servers": "shared"
+    }
+  },
+  {
+    "address": "127.0.0.1:1081",
+    "protocol": {
+      "type": "socks"
+    },
+    "dns": {
+      "servers": "shared",
+      "fake_ip": false
+    }
+  }
+]
+"#,
+        )
+        .unwrap();
         assert_eq!(configs.dns_groups.len(), 2);
         let ResolvedConfig::Server(first) = &configs.configs[0] else {
             panic!()
@@ -772,21 +861,26 @@ mod tests {
     #[test]
     fn fake_literal_overrides_and_upstreams_are_rejected() {
         for dns in [
-            "{fake_ip: true, servers: 'udp://198.18.0.1'}",
-            "{fake_ip: {max_entries: 0}}",
+            r#"{"fake_ip":true,"servers":"udp://198.18.0.1"}"#,
+            r#"{"fake_ip":{"max_entries":0}}"#,
         ] {
             assert!(
-                validate_yaml(&format!(
-                    "- address: 127.0.0.1:1080\n  protocol: {{type: socks}}\n  dns: {dns}\n"
-                ))
+                validate_json(
+                    &serde_json::json!([{
+                        "address":"127.0.0.1:1080","protocol":{"type":"socks"},
+                        "dns":serde_json::from_str::<serde_json::Value>(dns).unwrap()
+                    }])
+                    .to_string()
+                )
                 .is_err()
             );
         }
         for address in ["198.18.0.5:443", "[::ffff:198.18.0.5]:443"] {
-            let yaml = format!(
-                "- address: 127.0.0.1:1080\n  protocol: {{type: socks}}\n  dns: {{fake_ip: true}}\n  rules:\n    - masks: '0.0.0.0/0'\n      action: allow\n      override_address: '{address}'\n"
-            );
-            assert!(validate_yaml(&yaml).is_err());
+            let source = serde_json::json!([{
+                "address":"127.0.0.1:1080","protocol":{"type":"socks"},"dns":{"fake_ip":true},
+                "rules":[{"masks":"0.0.0.0/0","action":"allow","override_address":address}]
+            }]);
+            assert!(validate_json(&source.to_string()).is_err());
         }
     }
 
@@ -794,17 +888,17 @@ mod tests {
     fn policy_roundtrip_and_unknown_options() {
         for text in [
             "{}",
-            "{fake_ip: false}",
-            "{fake_ip: true}",
-            "{fake_ip: {ipv6_range: '2001:2::/48'}}",
+            r#"{"fake_ip":false}"#,
+            r#"{"fake_ip":true}"#,
+            r#"{"fake_ip":{"ipv6_range":"2001:2::/48"}}"#,
         ] {
-            let config: crate::config::DnsConfig = serde_yaml::from_str(text).unwrap();
+            let config: crate::config::DnsConfig = serde_json::from_str(text).unwrap();
             let decoded: crate::config::DnsConfig =
-                serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+                serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
             assert_eq!(config.fake_ip, decoded.fake_ip);
         }
         assert!(
-            serde_yaml::from_str::<crate::config::DnsConfig>("{fake_ip: {surprise: true}}")
+            serde_json::from_str::<crate::config::DnsConfig>(r#"{"fake_ip":{"surprise":true}}"#)
                 .is_err()
         );
     }
@@ -839,7 +933,7 @@ mod tests {
                         {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
                         {"address":"0.0.0.0:1080", "protocol":protocol, "dns":{"servers":"fake"}},
                     ]);
-                    let error = validate_yaml(&config.to_string()).err().unwrap();
+                    let error = validate_json(&config.to_string()).err().unwrap();
                     assert!(
                         error
                             .to_string()
@@ -847,13 +941,13 @@ mod tests {
                         "{error}"
                     );
                     config[1]["dns"]["fake_ip"] = false.into();
-                    assert!(validate_yaml(&config.to_string()).is_err());
+                    assert!(validate_json(&config.to_string()).is_err());
                     config[1]["dns"] = json!({"servers":"system"});
-                    assert!(validate_yaml(&config.to_string()).is_err());
+                    assert!(validate_json(&config.to_string()).is_err());
                     config[1].as_object_mut().unwrap().remove("dns");
-                    assert!(validate_yaml(&config.to_string()).is_err());
+                    assert!(validate_json(&config.to_string()).is_err());
                     config[0]["fake_ip"] = false.into();
-                    validate_yaml(&config.to_string()).unwrap();
+                    validate_json(&config.to_string()).unwrap();
                 }
             }
         }
@@ -883,10 +977,10 @@ mod tests {
                     {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
                     inbound,
                 ]);
-                let error = validate_yaml(&configs.to_string()).err().unwrap();
+                let error = validate_json(&configs.to_string()).err().unwrap();
                 assert!(error.to_string().contains("rule override"), "{error}");
                 configs[0]["fake_ip"] = false.into();
-                let mut validated = validate_yaml(&configs.to_string()).unwrap();
+                let mut validated = validate_json(&configs.to_string()).unwrap();
                 let error = validated
                     .validate_network_endpoints(&[
                         "198.18.0.0/15".parse().unwrap(),

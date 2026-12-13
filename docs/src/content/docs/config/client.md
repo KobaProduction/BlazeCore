@@ -5,35 +5,33 @@ description: blazecore client config configuration.
 
 Used in rules to specify upstream proxies.
 
-This is a field sketch, not a complete config. Set `address` to the proxy
+This is a field sketch, not a complete config. Set `server` on a named outbound to the proxy
 endpoint and choose a [client protocol](/protocols/socks5/); reference the
 client from a [chain or named group](/routing/chains/). Optional `name`
 identifies an inline group member in the controller. `tcp_settings` applies to
 TCP; `quic_settings` applies to QUIC. See [TLS key exchange](/security/tls-key-exchange/)
 for supported groups and [certificates](/security/certificates/) for identity sources.
 
-```yaml
-address: string                # Proxy server address (e.g., "proxy.example.com:1080")
-protocol: ClientProxyConfig
-name: string?                 # Optional named group member
-transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
-bind_interface: string         # Optional, Linux/Android/Fuchsia/Windows
-
-tcp_settings:
-  no_delay: true
-
-quic_settings:
-  verify: true                 # Default: true
-  server_fingerprints: [string]
-  sni_hostname: string
-  alpn_protocols: [string]
-  cert: string                 # Client certificate for mTLS
-  key: string                  # Client key for mTLS
-  key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
+```json
+{
+  "server": "proxy.example.com:1080",
+  "protocol": {
+    "type": "socks"
+  },
+  "transport": "tcp",
+  "tcp_settings": {
+    "no_delay": true
+  }
+}
 ```
 
-WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
+WireGuard outbounds use `server` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.
+
+Named outbounds can set `bind_interface` on Linux, Android, Fuchsia, or Windows.
+For QUIC, `quic_settings` can set `verify` (enabled by default),
+`server_fingerprints`, `sni_hostname`, `alpn_protocols`, and
+`key_exchange_groups`. For mutual TLS, supply a matching `cert` and `key`.
 
 On Windows, `bind_interface` takes the network interface alias shown by
 `Get-NetIPInterface`, such as `Wi-Fi`. It selects the outgoing interface

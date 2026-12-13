@@ -208,24 +208,46 @@ async fn test_bind_udp_works_directly() {
 #[tokio::test]
 async fn new_dns_sockets_follow_direct_selector_changes() {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    let config = r#"
-- client_group: dns-route
-  type: selector
-  default: usable
-  client_chains:
-    - chain:
-        - name: unavailable
-          bind_interface: blazecore-missing
-          protocol: {type: direct}
-    - chain:
-        - name: usable
-          protocol: {type: direct}
-- dns_group: upstream
-  dns_servers:
-    - url: udp://192.0.2.1
-      client_chain: dns-route
-"#;
-    let mut validated = crate::config::compile_configs(serde_yaml::from_str(config).unwrap())
+    let config = r#"[
+  {
+    "client_group": "dns-route",
+    "type": "selector",
+    "default": "usable",
+    "client_chains": [
+      {
+        "chain": [
+          {
+            "name": "unavailable",
+            "bind_interface": "blazecore-missing",
+            "protocol": {
+              "type": "direct"
+            }
+          }
+        ]
+      },
+      {
+        "chain": [
+          {
+            "name": "usable",
+            "protocol": {
+              "type": "direct"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "dns_group": "upstream",
+    "dns_servers": [
+      {
+        "url": "udp://192.0.2.1",
+        "client_chain": "dns-route"
+      }
+    ]
+  }
+]"#;
+    let mut validated = crate::config::compile_configs(serde_json::from_str(config).unwrap())
         .await
         .unwrap();
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();

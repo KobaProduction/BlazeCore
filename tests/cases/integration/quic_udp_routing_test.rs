@@ -23,44 +23,44 @@ async fn check_proxy_routing(
     // Only the downstream proxy knows the real target. A direct bypass cannot reply.
     let blackhole = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
     let requested_target = SocketAddr::from(([127, 0, 0, 1], blackhole.local_addr()?.port()));
-    let credentials = match protocol {
-        "hysteria2" => "    udp_enabled: true".to_string(),
-        "tuic" => format!("    uuid: {UUID}"),
+    let mut inbound_protocol = serde_json::json!({"type":protocol,"password":"routing-test"});
+    match protocol {
+        "hysteria2" => inbound_protocol["udp_enabled"] = true.into(),
+        "tuic" => inbound_protocol["uuid"] = UUID.into(),
         _ => unreachable!(),
-    };
-    let config = format!(
-        r#"
-- address: "0.0.0.0:{downstream_port}"
-  protocol:
-    type: vless
-    user_id: {UUID}
-  rules:
-    - conditions: {{all: [{{network: udp}}, {{protocol: stun}}]}}
-      action: allow
-      override_address: "127.0.0.1:{echo_port}"
-- address: "0.0.0.0:{quic_port}"
-  transport: quic
-  quic_settings:
-    cert: "{}"
-    key: "{}"
-    num_endpoints: 1
-    alpn_protocols: [h3]
-  protocol:
-    type: {protocol}
-    password: routing-test
-{credentials}
-  rules:
-    - conditions: {{protocol: [stun, dtls]}}
-      action: allow
-      client_chain:
-        - address: "127.0.0.1:{downstream_port}"
-          protocol:
-            type: vless
-            user_id: {UUID}
-"#,
-        cert.display(),
-        key.display(),
-    );
+    }
+    let config = serde_json::json!({
+        "version":1,
+        "inbounds":{
+            "downstream":{
+                "listen":format!("0.0.0.0:{downstream_port}"),"routing":"downstream",
+                "protocol":{"type":"vless","user_id":UUID}
+            },
+            "quic":{
+                "listen":format!("0.0.0.0:{quic_port}"),"routing":"quic",
+                "transport":"quic",
+                "quic_settings":{"cert":AsRef::<std::path::Path>::as_ref(&cert),"key":AsRef::<std::path::Path>::as_ref(&key),"num_endpoints":1,"alpn_protocols":["h3"]},
+                "protocol":inbound_protocol
+            }
+        },
+        "outbounds":{
+            "vless":{"server":format!("127.0.0.1:{downstream_port}"),
+                     "protocol":{"type":"vless","user_id":UUID}}
+        },
+        "routing":{
+            "downstream":{
+                "rules":[{
+                    "match":{"all":[{"network":"udp"},{"protocol":"stun"}]},
+                    "action":{"type":"route","target":"direct","override_address":format!("127.0.0.1:{echo_port}")}
+                }],
+                "default":{"type":"reject"}
+            },
+            "quic":{
+                "rules":[{"match":{"protocol":["stun","dtls"]},"action":{"type":"route","target":"vless"}}],
+                "default":{"type":"reject"}
+            }
+        }
+    }).to_string();
     let (_blazecore, _config) = start_blazecore_server(&config)?;
     let mut outbound = serde_json::json!({
         "type": protocol,

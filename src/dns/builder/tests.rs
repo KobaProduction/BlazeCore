@@ -227,21 +227,36 @@ pub(super) fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
 #[tokio::test]
 async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
     let resources = crate::resources::test_support::new_scope(Default::default());
+    use serde_json::json;
+
     for (dns, window) in [
-        ("", Some(60)),
-        ("dns: {}", Some(60)),
-        ("dns: {servers: []}", Some(60)),
-        ("dns: {servers: system}", None),
-        ("dns: {servers: {url: system}}", None),
-        ("dns: {servers: {url: system, native_cache_secs: 0}}", None),
+        (None, Some(60)),
+        (Some(json!({})), Some(60)),
+        (Some(json!({"servers": []})), Some(60)),
+        (Some(json!({"servers": "system"})), None),
+        (Some(json!({"servers": {"url": "system"}})), None),
         (
-            "dns: {servers: {url: system, native_cache_secs: 7}}",
+            Some(json!({"servers": {"url": "system", "native_cache_secs": 0}})),
+            None,
+        ),
+        (
+            Some(json!({"servers": {"url": "system", "native_cache_secs": 7}})),
             Some(7),
         ),
     ] {
-        let yaml = format!("- address: '127.0.0.1:1080'\n  protocol: {{type: socks}}\n  {dns}\n");
-        let configs =
-            crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        let mut inbound = json!({
+            "listen": "127.0.0.1:1080", "protocol": {"type": "socks"}, "routing": "main"
+        });
+        if let Some(dns) = &dns {
+            inbound["dns"] = dns.clone();
+        }
+        let document = json!({
+            "version": 1,
+            "inbounds": {"local": inbound},
+            "routing": {"main": {"default": {"type": "route", "target": "direct"}}}
+        });
+        let config = crate::config::load_config_str(&document.to_string()).unwrap();
+        let configs = crate::config::create_server_configs(config).unwrap();
         let mut registry = build_dns_registry(configs.dns_groups, &resources)
             .await
             .unwrap();
@@ -255,9 +270,9 @@ async fn native_cache_policy_distinguishes_implicit_and_explicit_system() {
             Some(seconds) => {
                 let expected =
                     format!("CachingNativeResolver {{ result_timeout_secs: {seconds} }}");
-                assert!(debug.contains(&expected), "{dns}: {debug}");
+                assert!(debug.contains(&expected), "{dns:?}: {debug}");
             }
-            None => assert!(!debug.contains("CachingNativeResolver"), "{dns}: {debug}"),
+            None => assert!(!debug.contains("CachingNativeResolver"), "{dns:?}: {debug}"),
         }
         let literal = crate::address::NetLocation::from_str("127.0.0.1:443", None).unwrap();
         assert_eq!(
@@ -349,8 +364,13 @@ async fn explicit_proxy_bootstrap_does_not_require_native_dns_preflight() {
 async fn omitted_servers_keeps_default_cache_and_retired_pools_freeze_on_shutdown() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     let configs = crate::config::create_server_configs(
-        serde_yaml::from_str(
-            "- address: '0.0.0.0:1080'\n  protocol: {type: socks}\n  dns: {fake_ip: false}\n",
+        crate::config::load_config_str(
+            r#"{
+            "version": 1,
+            "inbounds": {"local": {"listen": "0.0.0.0:1080", "protocol": {"type": "socks"},
+                "routing": "main", "dns": {"fake_ip": false}}},
+            "routing": {"main": {"default": {"type": "route", "target": "direct"}}}
+        }"#,
         )
         .unwrap(),
     )
@@ -869,17 +889,23 @@ async fn dns_bootstrap_uses_live_quic_admission_before_activation() {
         ..live
     };
     let resources = crate::resources::test_support::new_scope(live);
-    for server in [
-        format!("url: h3://{address}/dns-query"),
-        format!(
-            "url: tcp://127.0.0.1\n      client_chain:\n        address: '{address}'\n        transport: quic\n        protocol: {{type: socks}}"
-        ),
+    use serde_json::json;
+
+    for mut server in [
+        json!({"url": format!("h3://{address}/dns-query")}),
+        json!({"url": "tcp://127.0.0.1", "client_chain": {
+            "address": address.to_string(), "transport": "quic", "protocol": {"type": "socks"}
+        }}),
     ] {
-        let config = format!(
-            "- dns_group: bootstrap\n  dns_servers:\n    - {server}\n      timeout_secs: 1\n      attempts: 1\n- dns_group: candidate\n  dns_servers:\n    - url: https://candidate.test/dns-query\n      bootstrap_url: bootstrap\n"
-        );
-        let validated =
-            crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+        server["timeout_secs"] = json!(1);
+        server["attempts"] = json!(1);
+        let document = json!({"version": 1, "dns": {"groups": {
+            "bootstrap": {"servers": [server]},
+            "candidate": {"servers": [{"url": "https://candidate.test/dns-query",
+                "bootstrap_url": "bootstrap"}]}
+        }}});
+        let config = crate::config::load_config_str(&document.to_string()).unwrap();
+        let validated = crate::config::create_server_configs(config).unwrap();
         let rejected = resources.snapshot().quic_buffer_bytes.rejected;
         assert!(
             tokio::time::timeout(
@@ -908,10 +934,14 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
         return;
     }
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let config = format!(
-        "- dns_group: candidate\n  dns_servers:\n    - url: tcp://127.0.0.1\n      client_chain:\n        address: '{}'\n        transport: quic\n        protocol: {{type: socks}}\n",
-        blackhole.local_addr().unwrap()
-    );
+    let config = serde_json::json!({"version": 1, "dns": {"groups": {
+        "candidate": {"servers": [{
+            "url": "tcp://127.0.0.1",
+            "client_chain": {"address": blackhole.local_addr().unwrap().to_string(),
+                "transport": "quic", "protocol": {"type": "socks"}}
+        }]}
+    }}})
+    .to_string();
     let resources = crate::resources::test_support::new_scope(GlobalLimits {
         quic_memory_bytes: Some(1 << 20),
         ..Default::default()
@@ -925,7 +955,8 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
             ..previous
         };
         let configs =
-            crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+            crate::config::create_server_configs(crate::config::load_config_str(&config).unwrap())
+                .unwrap();
         let registry = build_dns_registry_with_limits(configs.dns_groups, candidate, &resources)
             .await
             .unwrap();
@@ -1312,32 +1343,87 @@ async fn test_plan_group_pools_equivalent_specs_with_distinct_runtime_objects() 
 #[tokio::test]
 async fn selector_identity_prevents_dns_pooling_of_identical_members() {
     let resources = crate::resources::test_support::new_scope(Default::default());
-    let configs = serde_yaml::from_str(
-        r#"
-- client_group: east
-  client_chains: [{name: east-direct, protocol: {type: direct}, bind_interface: east}]
-- client_group: west
-  client_chains: [{name: west-direct, protocol: {type: direct}, bind_interface: west}]
-- client_group: first
-  type: selector
-  default: east
-  client_chains: [{chain: [east]}, {chain: [west]}]
-- client_group: second
-  type: selector
-  default: west
-  client_chains: [{chain: [east]}, {chain: [west]}]
-- dns_group: selected
-  dns_servers:
-    - {url: 'udp://192.0.2.1', client_chain: first}
-    - {url: 'udp://192.0.2.2', client_chain: second}
-"#,
+    let configs = serde_json::from_str(
+        r#"[
+  {
+    "client_group": "east",
+    "client_chains": [
+      {
+        "name": "east-direct",
+        "protocol": {
+          "type": "direct"
+        },
+        "bind_interface": "east"
+      }
+    ]
+  },
+  {
+    "client_group": "west",
+    "client_chains": [
+      {
+        "name": "west-direct",
+        "protocol": {
+          "type": "direct"
+        },
+        "bind_interface": "west"
+      }
+    ]
+  },
+  {
+    "client_group": "first",
+    "type": "selector",
+    "default": "east",
+    "client_chains": [
+      {
+        "chain": [
+          "east"
+        ]
+      },
+      {
+        "chain": [
+          "west"
+        ]
+      }
+    ]
+  },
+  {
+    "client_group": "second",
+    "type": "selector",
+    "default": "west",
+    "client_chains": [
+      {
+        "chain": [
+          "east"
+        ]
+      },
+      {
+        "chain": [
+          "west"
+        ]
+      }
+    ]
+  },
+  {
+    "dns_group": "selected",
+    "dns_servers": [
+      {
+        "url": "udp://192.0.2.1",
+        "client_chain": "first"
+      },
+      {
+        "url": "udp://192.0.2.2",
+        "client_chain": "second"
+      }
+    ]
+  }
+]"#,
     )
     .unwrap();
     let validated = crate::config::create_server_configs(configs).unwrap();
     let specs = &validated.dns_groups[0].specs;
     assert_ne!(
-        serde_yaml::to_string(&specs[0].client_chains).unwrap(),
-        serde_yaml::to_string(&specs[1].client_chains).unwrap()
+        serde_json::to_string(&specs[0].client_chains).unwrap(),
+        serde_json::to_string(&specs[1].client_chains).unwrap()
     );
     let registry = DnsRegistry::new(&resources);
     let mut bootstraps = FxHashMap::default();

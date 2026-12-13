@@ -115,7 +115,7 @@ async fn xray_both_native_hybrids_in_both_directions() -> Result<(), Box<dyn std
                     )
                 };
                 let _blazecore =
-                    start_blazecore_server(&serde_yaml::to_string(&blazecore_config)?)?;
+                    start_blazecore_server(&serde_json::to_string(&blazecore_config)?)?;
                 let _xray = start_xray(xray_config)?;
                 ports.wait_for_all_ports().await?;
                 echo_through_http(client_port, echo.local_addr().port()).await?;
@@ -152,7 +152,7 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
             }
             let singbox = json!({"log": {"level": "warn"}, "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
                 "outbounds": [outbound], "route": {"final": "peer"}});
-            let _blazecore = start_blazecore_server(&serde_yaml::to_string(&blazecore)?)?;
+            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
             let _singbox =
                 blazecore_test_support::test_fixture::start_singbox_server(&singbox.to_string())?;
             ports.wait_for_all_ports().await?;

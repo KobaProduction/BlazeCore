@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "socks-egress-1": {
+      "server": "your-server.example.com:443",
+      "protocol": {
+        "type": "reality",
+        "public_key": "SERVER_PUBLIC_KEY_HERE",
+        "short_id": "0123456789abcdef",
+        "sni_hostname": "www.google.com",
+        "vision": true,
+        "protocol": {
+          "type": "vless",
+          "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+        }
+      }
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

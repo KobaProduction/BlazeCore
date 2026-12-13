@@ -112,21 +112,22 @@ fn start_proxy() -> io::Result<(tokio::process::Child, [String; 2])> {
             .local_addr()
             .map(|address| address.port())
     })?;
-    let path = "/run/fallback-proxy.yaml";
+    let path = "/run/fallback-proxy.json";
     let proxies = [format!("192.0.2.2:{port}"), format!("[fd00:1::2]:{port}")];
-    let configs: Vec<_> = proxies
+    let inbounds: serde_json::Map<String, serde_json::Value> = proxies
         .iter()
-        .map(|address| {
-            json!({
-                "address": address, "protocol": {"type": "vless", "user_id": PROXY_ID},
-                "rules": "allow-all-direct"
-            })
+        .enumerate()
+        .map(|(index, address)| {
+            (
+                format!("fallback-{index}"),
+                json!({
+                    "listen":address, "protocol":{"type":"vless","user_id":PROXY_ID},
+                    "routing":"allow-all-direct"
+                }),
+            )
         })
         .collect();
-    std::fs::write(
-        path,
-        serde_yaml::to_string(&configs).map_err(io::Error::other)?,
-    )?;
+    std::fs::write(path, json!({"version":1,"inbounds":inbounds}).to_string())?;
     let proxy = tokio::process::Command::new("ip")
         .args(["netns", "exec", "peer"])
         .arg(std::env::current_exe()?)

@@ -47,24 +47,30 @@ async fn test_xudp_with_localhost_hostname() -> Result<(), Box<dyn std::error::E
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 

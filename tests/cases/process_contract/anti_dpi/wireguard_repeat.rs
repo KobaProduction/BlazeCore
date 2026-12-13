@@ -209,7 +209,7 @@ async fn anti_dpi_wireguard_repeat_completes_native_handshake_and_transport_afte
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);

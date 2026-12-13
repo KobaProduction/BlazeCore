@@ -3,7 +3,7 @@ title: "Native DNS Freshness"
 description: blazecore native dns freshness configuration.
 ---
 
-Without `global_settings.default_dns`, omitting a listener's `dns` uses native
+Without `dns.default`, omitting a listener's `dns` uses native
 OS/NSS resolution. An explicit `dns` object with empty `servers` always selects
 this underlying system resolver, even when a global default is set. It provides
 hostname resolution with a **60-second application memoization window**. The
@@ -23,11 +23,15 @@ Explicit `dns: {servers: system}` continues to use OS/NSS lookup **without
 application memoization or concurrent lookup sharing**. To select a different
 fixed window, use a system server options object, inline or in a named DNS group:
 
-```yaml
-dns:
-  servers:
-    url: system
-    native_cache_secs: 15
+```json
+{
+  "dns": {
+    "servers": {
+      "url": "system",
+      "native_cache_secs": 15
+    }
+  }
+}
 ```
 
 `native_cache_secs` accepts an integer from 0 to 4294967295 seconds. Omitted or

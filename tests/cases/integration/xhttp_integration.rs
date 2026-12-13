@@ -910,7 +910,7 @@ async fn mixed_transport_chain(cases: &[(Peer, bool)]) -> fixture::Result {
         } else {
             json!({"type":"socks"})
         };
-        let extra = start_blazecore_server(&serde_yaml::to_string(&json!([
+        let extra = start_blazecore_server(&serde_json::to_string(&json!([
             {"address":format!("0.0.0.0:{hop}"),"protocol":hop_protocol},
             {"address":format!("0.0.0.0:{readiness}"),"protocol":{"type":"socks"}}
         ]))?)?;
@@ -1743,7 +1743,7 @@ async fn blazecore_reality_client_and_udp_through_a_tcp_prefix()
                         "sni_hostname":"localhost","protocol":xhttp}}
                 ]]}]}
         ]);
-        let _server = start_blazecore_server(&serde_yaml::to_string(&config)?)?;
+        let _server = start_blazecore_server(&serde_json::to_string(&config)?)?;
         let address: SocketAddr = ([127, 0, 0, 1], socks).into();
         xray::wait_socks(address).await?;
         let connected =
@@ -1794,7 +1794,7 @@ async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std
     });
     let remote = port();
     let socks_port = port();
-    let _blazecore = start_blazecore_server(&serde_yaml::to_string(&json!([
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&json!([
         {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp","path":"/slow",
             "protocol":{"type":"vless","user_id":UUID}}}
     ]))?)?;
@@ -1874,7 +1874,7 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
             }
         }
     }
-    let _server = start_blazecore_server(&serde_yaml::to_string(&configs)?)?;
+    let _server = start_blazecore_server(&serde_json::to_string(&configs)?)?;
     for (version, client_group, server_group, socks) in cases {
         let address = ([127, 0, 0, 1], socks).into();
         xray::wait_socks(address).await?;

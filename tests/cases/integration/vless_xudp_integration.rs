@@ -79,24 +79,30 @@ async fn test_blazecore_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::
 
     // blazecore VLESS+VISION server with XUDP enabled
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -200,24 +206,30 @@ async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Er
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -315,24 +327,30 @@ async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Erro
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -435,24 +453,30 @@ async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::err
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -585,24 +609,30 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -723,24 +753,30 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
     let (cert_temp_path, key_temp_path) = generate_test_cert()?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -862,24 +898,30 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
 
     // blazecore VLESS server with TLS but NO VISION requirement for XUDP
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_vless_ip,
         blazecore_vless_port,
-        AsRef::<Path>::as_ref(&cert_temp_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_temp_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
         TEST_UUID
     );
 
@@ -1013,25 +1055,33 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
 
     // blazecore REALITY+Vision server with XUDP enabled
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,
@@ -1149,25 +1199,33 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
     let server_name = "test.local";
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,
@@ -1282,25 +1340,33 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
     let server_name = "test.local";
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,
@@ -1416,25 +1482,33 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
     let server_name = "test.local";
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,
@@ -1566,25 +1640,33 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
     let server_name = "test.local";
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,
@@ -1705,25 +1787,33 @@ async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn
     let server_name = "test.local";
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_reality_ip,
         blazecore_reality_port,
         server_name,

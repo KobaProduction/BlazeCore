@@ -596,12 +596,21 @@ pub fn anchor(configs: &mut [Config], config_file: &Path) -> io::Result<()> {
             }
         }
     }
-    visit_sources(configs, &mut |source| {
-        if !source.path.as_os_str().is_empty() && source.path.is_relative() {
-            source.path = base.join(&source.path);
-        }
-        Ok(())
-    })
+    visit_sources(configs, &mut |source| anchor_source(source, &base))
+}
+
+pub(crate) fn anchor_expression(
+    expression: &mut crate::rules::Expression,
+    base: &Path,
+) -> io::Result<()> {
+    expression.visit_sources(&mut |source| anchor_source(source, base))
+}
+
+fn anchor_source(source: &mut RuleSource, base: &Path) -> io::Result<()> {
+    if !source.path.as_os_str().is_empty() && source.path.is_relative() {
+        source.path = base.join(&source.path);
+    }
+    Ok(())
 }
 
 pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
@@ -1106,12 +1115,31 @@ mod tests {
             r#"{"version":1,"rules":[{"domain_suffix":["example.com"]}]}"#,
         )
         .unwrap();
-        let mut configs: Vec<Config> = serde_yaml::from_str(
-            "- rule_source_group: a\n  rules: [domains.json]\n- rule_source_group: b\n  rules: [{path: domains.json, format: singbox_json}]"
-        ).unwrap();
+        let mut configs: Vec<Config> = serde_json::from_str(
+            r#"
+[
+  {
+    "rule_source_group": "a",
+    "rules": [
+      "domains.json"
+    ]
+  },
+  {
+    "rule_source_group": "b",
+    "rules": [
+      {
+        "path": "domains.json",
+        "format": "singbox_json"
+      }
+    ]
+  }
+]
+"#,
+        )
+        .unwrap();
         let mut compiler = Compiler::default();
         assert!(load(&mut configs, &mut Compiler::default()).is_err());
-        anchor(&mut configs, &dir.path().join("config.yaml")).unwrap();
+        anchor(&mut configs, &dir.path().join("config.json")).unwrap();
         load(&mut configs, &mut compiler).unwrap();
         assert!(Arc::ptr_eq(
             compiler.groups.compiled("a").unwrap(),
@@ -1127,8 +1155,8 @@ mod tests {
             .is_err()
         );
         assert!(
-            serde_yaml::from_str::<Config>(
-                "rule_source_group: x\nrules: [{path: x.json, unknown: true}]"
+            serde_json::from_str::<Config>(
+                r#"{"rule_source_group":"x","rules":[{"path":"x.json","unknown":true}]}"#
             )
             .is_err()
         );

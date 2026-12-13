@@ -3,21 +3,30 @@ title: "AnyTLS"
 description: blazecore anytls configuration.
 ---
 
-**Complete example:** [anytls.yaml](/examples/anytls/). Adapt addresses and secrets before deployment.
+**Complete example:** [anytls.json](/examples/anytls/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: anytls
-  users:                       # One or more users
-    - name: string?            # Optional display name
-      password: string         # User password
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  padding_scheme: [string]?    # Optional custom padding (e.g., ["stop=8", "0=30-30"])
-  fallback: string?            # Optional fallback destination for failed auth
+```json
+{
+  "protocol": {
+    "type": "anytls",
+    "users": [
+      {
+        "name": "optional-value",
+        "password": "string"
+      }
+    ],
+    "udp_enabled": true,
+    "padding_scheme": [
+      "stop=8",
+      "0=30-30"
+    ],
+    "fallback": "optional-value"
+  }
+}
 ```
 
 AnyTLS is a TLS-based multiplexing proxy protocol with traffic obfuscation. Should be used within TLS or Reality.
@@ -28,16 +37,22 @@ Revoking access closes the subject's authenticated session and its TCP and UDP f
 
 ## Client
 
-```yaml
-protocol:
-  type: anytls
-  password: string             # User password
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  padding_scheme: [string]?    # Optional custom padding scheme
-  idle_session_check_interval_secs: 30
-  idle_session_timeout_secs: 30
-  min_idle_session: 0
-  disable_reuse: false
+```json
+{
+  "protocol": {
+    "type": "anytls",
+    "password": "string",
+    "udp_enabled": true,
+    "padding_scheme": [
+      "stop=8",
+      "0=30-30"
+    ],
+    "idle_session_check_interval_secs": 30,
+    "idle_session_timeout_secs": 30,
+    "min_idle_session": 0,
+    "disable_reuse": false
+  }
+}
 ```
 
 TCP and UDP-over-TCP share an idle-session pool. Each request exclusively checks

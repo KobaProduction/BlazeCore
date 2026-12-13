@@ -248,7 +248,7 @@ mod tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory.path().join("api.sock");
         let tcp: ClashApiConfig =
-            serde_yaml::from_str("clash_api_address: '127.0.0.1:0'\nsecret: test").unwrap();
+            serde_json::from_str(r#"{"clash_api_address":"127.0.0.1:0","secret":"test"}"#).unwrap();
         let unix = ClashApiConfig {
             bind: BindLocation::Path(path.clone()),
             ..tcp.clone()

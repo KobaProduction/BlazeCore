@@ -5,7 +5,7 @@ description: blazecore named groups configuration.
 
 ### Client Group
 
-**Complete example:** [chain_groups.yaml](/examples/chain_groups/) demonstrates
+**Complete example:** [chain_groups.json](/examples/chain_groups/) demonstrates
 whole-path alternatives and manual selection. Adapt its addresses and credentials
 before deployment.
 
@@ -20,20 +20,50 @@ behavior with a deprecation warning; see [migration examples](/routing/rules/#le
 
 The following fragments reference groups defined elsewhere:
 
-```yaml
-- client_group: a1-selected-nl
-  client_chains:
-    - chain: [a1-selected, nl-hop]
-
-- client_group: geo-reddit-selected
-  type: selector
-  default: a1-selected-nl
-  client_chains:
-    - {chain: [a1-selected]}
-    - {chain: [a1-selected-nl]}
-    - name: via-us
-      chain: [a1-selected, us-hop]
-    - {chain: [direct]}
+```json
+{
+  "version": 1,
+  "groups": {
+    "a1-selected-nl": {
+      "client_chains": [
+        {
+          "chain": [
+            "a1-selected",
+            "nl-hop"
+          ]
+        }
+      ]
+    },
+    "geo-reddit-selected": {
+      "type": "selector",
+      "default": "a1-selected-nl",
+      "client_chains": [
+        {
+          "chain": [
+            "a1-selected"
+          ]
+        },
+        {
+          "chain": [
+            "a1-selected-nl"
+          ]
+        },
+        {
+          "name": "via-us",
+          "chain": [
+            "a1-selected",
+            "us-hop"
+          ]
+        },
+        {
+          "chain": [
+            "direct"
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 An unnamed one-hop wrapper retains its referenced group or inline client's identity.
@@ -61,63 +91,122 @@ nested choices, or paths longer than 64 hops. Fixed one-hop round-robin aliases
 do not add choice depth. Health state is bounded by declared groups and members,
 not the number of route combinations.
 
-```yaml
-- client_group: my-upstream
-  client_chains:              # Define alternatives in this group
-    - chain:
-        - address: "proxy1.example.com:1080"
-          protocol:
-            type: socks
-    - chain:
-        - address: "proxy2.example.com:1080"
-          protocol:
-            type: socks
+Reference in rules
 
-# Reference in rules
-- address: "0.0.0.0:8080"
-  protocol:
-    type: http
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain: my-upstream  # Reference by name
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "http": {
+      "listen": "0.0.0.0:8080",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http"
+    }
+  },
+  "routing": {
+    "http": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "my-upstream"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "groups": {
+    "my-upstream": {
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "address": "proxy1.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "address": "proxy2.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### Rule Group
 
-A `rule_group` contains ordered policies; omitted `action` still means `allow`.
-A `rule_source_group` contains action-free matching expressions and local or
-remote sources. The declaration determines the kind, never the presence of an
-action. Empty groups are rejected. Both kinds share one namespace, including
-built-in names. `rule` is an alias for `rules`; either accepts one item directly
-or a nonempty list.
+A `rule_sets` entry with `type: rules` contains ordered policies. Reference it by name in a routing policy's `rules` array. Use `type: sources` for action-free matching expressions or local and remote rule sources, and reference it through a `{"rule_source_group": "name"}` predicate inside `match`.
 
-Policy groups are referenced from `rules` or `override_rules`, preserving order,
-actions, and routing options. Source groups are referenced using a
-`{rule_source_group: name}` predicate, directly or inside `all`/`any`/`not`.
-In a policy, the predicate belongs under `conditions` or `masks`, and the policy
-supplies the action. Cross-kind references are errors: actions are never discarded
-or invented. Source groups can reference
-other source groups; cycles and excessive nesting are rejected. Policy groups
-cannot reference other policy groups.
-
-```yaml
-- rule_group: standard-rules
-  rules:
-    - masks: ["192.168.0.0/16"]
-      action: allow
-      client_chain:
-        protocol:
-          type: direct
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain: my-upstream
-
-# Reference in server config
-- address: "0.0.0.0:8080"
-  protocol:
-    type: http
-  rules: standard-rules        # Reference by name
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "http": {
+      "listen": "0.0.0.0:8080",
+      "protocol": {
+        "type": "http"
+      },
+      "routing": "http"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "http": {
+      "rules": [
+        "standard-rules"
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "rule_sets": {
+    "standard-rules": {
+      "type": "rules",
+      "rules": [
+        {
+          "match": [
+            "192.168.0.0/16"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "my-upstream"
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### Rule source group

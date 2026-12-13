@@ -61,66 +61,58 @@ fn invalid(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{Config, create_server_configs};
+    use crate::config::{create_server_configs, load_config_str};
+    use serde_json::{Value, json};
+
+    fn validate(settings: Value) -> std::io::Result<crate::config::ValidatedConfigs> {
+        let document = json!({"version": 1, "settings": settings});
+        create_server_configs(load_config_str(&document.to_string())?)
+    }
 
     #[test]
-    fn ntp_is_opt_in_and_round_trips_through_both_global_names() {
-        for name in ["global_settings", "global_limits"] {
-            for fields in ["{}", "{ntp: null}"] {
-                let configs = serde_yaml::from_str(&format!("- {name}: {fields}")).unwrap();
-                assert!(create_server_configs(configs).unwrap().ntp.is_none());
-            }
-            for server in ["time.example:123", "127.0.0.1:123", "[::1]:123"] {
-                let configs: Vec<Config> =
-                    serde_yaml::from_str(&format!("- {name}:\n    ntp:\n      server: '{server}'"))
-                        .unwrap();
-                let json = serde_json::to_value(&configs).unwrap();
-                assert!(json[0].get("global_settings").is_some());
-                let validated =
-                    create_server_configs(serde_json::from_value(json).unwrap()).unwrap();
-                let config = validated.ntp.unwrap();
-                assert_eq!(config.interval_secs, 1800);
-                assert_eq!(config.timeout_secs, 5);
-                let yaml = serde_yaml::to_string(&configs).unwrap();
-                let validated =
-                    create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
-                assert_eq!(validated.ntp.unwrap(), config);
-            }
+    fn ntp_is_opt_in_and_round_trips() {
+        for settings in [json!({}), json!({"ntp": null})] {
+            assert!(validate(settings).unwrap().ntp.is_none());
+        }
+        for server in ["time.example:123", "127.0.0.1:123", "[::1]:123"] {
+            let config = validate(json!({"ntp": {"server": server}}))
+                .unwrap()
+                .ntp
+                .unwrap();
+            assert_eq!(config.interval_secs, 1800);
+            assert_eq!(config.timeout_secs, 5);
+            let validated = validate(json!({"ntp": config})).unwrap();
+            assert_eq!(validated.ntp.unwrap(), config);
         }
     }
 
     #[test]
     fn ntp_rejects_invalid_config_without_network_access() {
         for fields in [
-            "{}",
-            "{server: ':123'}",
-            "{server: 'time.example'}",
-            "{server: '127.0.0.1:0'}",
-            "{server: '0.0.0.0:123'}",
-            "{server: '[::]:123'}",
-            "{server: '[::ffff:0.0.0.0]:123'}",
-            "{server: '224.0.0.1:123'}",
-            "{server: '[ff02::1]:123'}",
-            "{server: '[::ffff:224.0.0.1]:123'}",
-            "{server: '255.255.255.255:123'}",
-            "{server: '127.0.0.1:123', enabled: true}",
-            "{server: '127.0.0.1:123', interval_secs: 59}",
-            "{server: '127.0.0.1:123', interval_secs: 86401}",
-            "{server: '127.0.0.1:123', timeout_secs: 0}",
-            "{server: '127.0.0.1:123', timeout_secs: 31}",
-            "{server: '127.0.0.1:123', timeout_secs: '5s'}",
+            json!({}),
+            json!({"server":":123"}),
+            json!({"server":"time.example"}),
+            json!({"server":"127.0.0.1:0"}),
+            json!({"server":"0.0.0.0:123"}),
+            json!({"server":"[::]:123"}),
+            json!({"server":"[::ffff:0.0.0.0]:123"}),
+            json!({"server":"224.0.0.1:123"}),
+            json!({"server":"[ff02::1]:123"}),
+            json!({"server":"[::ffff:224.0.0.1]:123"}),
+            json!({"server":"255.255.255.255:123"}),
+            json!({"server":"127.0.0.1:123", "enabled":true}),
+            json!({"server":"127.0.0.1:123", "interval_secs":59}),
+            json!({"server":"127.0.0.1:123", "interval_secs":86401}),
+            json!({"server":"127.0.0.1:123", "timeout_secs":0}),
+            json!({"server":"127.0.0.1:123", "timeout_secs":31}),
+            json!({"server":"127.0.0.1:123", "timeout_secs":"5s"}),
         ] {
-            let yaml = format!("- global_settings: {{ntp: {fields}}}");
-            let result = serde_yaml::from_str(&yaml)
-                .map_err(std::io::Error::other)
-                .and_then(create_server_configs);
-            assert!(result.is_err(), "{fields}");
+            assert!(validate(json!({"ntp":fields})).is_err(), "{fields}");
         }
-        for (interval, timeout) in [(60, 1), (86400, 30)] {
-            let yaml = format!(
-                "- global_settings: {{ntp: {{server: 'unresolvable.invalid:123', interval_secs: {interval}, timeout_secs: {timeout}}}}}"
-            );
-            create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        for (interval_secs, timeout_secs) in [(60, 1), (86400, 30)] {
+            validate(json!({
+                "ntp":{"server":"unresolvable.invalid:123","interval_secs":interval_secs,"timeout_secs":timeout_secs}
+            })).unwrap();
         }
     }
 }

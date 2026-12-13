@@ -3,7 +3,7 @@ title: "WireGuard"
 description: blazecore wireguard configuration.
 ---
 
-**Complete example:** [wireguard_server.yaml](/examples/wireguard_server/). Adapt addresses and secrets before deployment.
+**Complete example:** [wireguard_server.json](/examples/wireguard_server/). Adapt addresses and secrets before deployment.
 
 WireGuard uses `protocol: {type: wireguard}` in ordinary client and server
 configs. On Unix and Windows, the default-enabled `wireguard` Cargo feature
@@ -81,32 +81,44 @@ policy across references.
 
 ## Operator-provisioned Linux WireGuard
 
-`global_settings.linux_wireguard` attaches to one existing Linux WireGuard
+`settings.linux_wireguard` attaches to one existing Linux WireGuard
 link. It supports a fixed plain WireGuard peer and requires a registered
 kernel family and `CAP_NET_ADMIN` in the link's network namespace. The
 default `initial_state: down_empty` requires a down link with an empty
 WireGuard configuration. Its name, operator alias, addresses, MTU and
 routes must match the preset.
 
-```yaml
-- global_settings:
-    linux_wireguard:
-      device_name: "wg-operator"
-      device_alias: "operator-managed-wg"
-      backend: require_native
-      private_key: "<client-private-key>"
-      listen_port: 51820
-      mtu: 1408
-      addresses: ["10.77.0.2/32"]
-      routes: ["198.51.100.0/24"]
-      underlay_device: "eth0"
-      underlay_prefix: "192.0.2.0/30"
-      underlay_mark: 0x4262
-      underlay_table: 177
-      peer:
-        public_key: "<peer-public-key>"
-        endpoint: "192.0.2.2:51820"
-        allowed_ips: ["198.51.100.0/24"]
+```json
+{
+  "version": 1,
+  "settings": {
+    "linux_wireguard": {
+      "device_name": "wg-operator",
+      "device_alias": "operator-managed-wg",
+      "backend": "require_native",
+      "private_key": "<client-private-key>",
+      "listen_port": 51820,
+      "mtu": 1408,
+      "addresses": [
+        "10.77.0.2/32"
+      ],
+      "routes": [
+        "198.51.100.0/24"
+      ],
+      "underlay_device": "eth0",
+      "underlay_prefix": "192.0.2.0/30",
+      "underlay_mark": 16994,
+      "underlay_table": 177,
+      "peer": {
+        "public_key": "<peer-public-key>",
+        "endpoint": "192.0.2.2:51820",
+        "allowed_ips": [
+          "198.51.100.0/24"
+        ]
+      }
+    }
+  }
+}
 ```
 
 Create the WireGuard or AmneziaWG link in the dedicated namespace where
@@ -198,51 +210,87 @@ diverge from the generated packets after a failed configuration update.
 
 ## Operator-provisioned Windows WireGuardNT
 
-`global_settings.windows_wireguard` uses preconfigured WireGuardNT 1.1 adapters
+`settings.windows_wireguard` uses preconfigured WireGuardNT 1.1 adapters
 and the `BlazeCoreNativeGuard` Windows service. Install the official pinned SDK
 and the service before starting the ordinary BlazeCore process. The service
 owns adapter activation and its WFP policy. Configure keys, IP addresses, routes,
 MTU and forwarding in Windows while the adapters are DOWN.
 
-```yaml
-- global_settings:
-    windows_wireguard:
-      interfaces:
-        - role: server
-          backend: require_native
-          adapter_name: "OperatorWireGuard"
-          adapter_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          underlay_guid: "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df"
-          underlay_prefix: "192.0.2.0/24"
-          mtu: 1408
-          addresses: ["10.77.0.1/32", "fd77::1/128"]
-          routes: ["10.10.0.0/24", "10.20.0.0/24", "fd10::/64", "fd20::/64"]
-          listen_port: 51820
-          public_key: "<adapter-public-key>"
-          peers:
-            - public_key: "<site-a-public-key>"
-              endpoint: "192.0.2.2:51820"
-              allowed_ips: ["10.10.0.0/24", "fd10::/64"]
-            - public_key: "<site-b-public-key>"
-              endpoint: "192.0.2.3:51820"
-              allowed_ips: ["10.20.0.0/24", "fd20::/64"]
-      forwarding:
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "10.10.0.0/24"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "10.20.0.0/24"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "10.20.0.0/24"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "10.10.0.0/24"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "fd10::/64"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "fd20::/64"
-        - ingress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          source: "fd20::/64"
-          egress_guid: "005b00fe-2861-4aba-8a4c-9a6447ef3c9f"
-          destination: "fd10::/64"
+```json
+{
+  "version": 1,
+  "settings": {
+    "windows_wireguard": {
+      "interfaces": [
+        {
+          "role": "server",
+          "backend": "require_native",
+          "adapter_name": "OperatorWireGuard",
+          "adapter_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "underlay_guid": "b719f24c-60a3-4f75-b3b8-d6a9cdbef5df",
+          "underlay_prefix": "192.0.2.0/24",
+          "mtu": 1408,
+          "addresses": [
+            "10.77.0.1/32",
+            "fd77::1/128"
+          ],
+          "routes": [
+            "10.10.0.0/24",
+            "10.20.0.0/24",
+            "fd10::/64",
+            "fd20::/64"
+          ],
+          "listen_port": 51820,
+          "public_key": "<adapter-public-key>",
+          "peers": [
+            {
+              "public_key": "<site-a-public-key>",
+              "endpoint": "192.0.2.2:51820",
+              "allowed_ips": [
+                "10.10.0.0/24",
+                "fd10::/64"
+              ]
+            },
+            {
+              "public_key": "<site-b-public-key>",
+              "endpoint": "192.0.2.3:51820",
+              "allowed_ips": [
+                "10.20.0.0/24",
+                "fd20::/64"
+              ]
+            }
+          ]
+        }
+      ],
+      "forwarding": [
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "10.10.0.0/24",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "10.20.0.0/24"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "10.20.0.0/24",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "10.10.0.0/24"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "fd10::/64",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "fd20::/64"
+        },
+        {
+          "ingress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "source": "fd20::/64",
+          "egress_guid": "005b00fe-2861-4aba-8a4c-9a6447ef3c9f",
+          "destination": "fd10::/64"
+        }
+      ]
+    }
+  }
+}
 ```
 
 Replace all example identities and public keys. Configure the private keys in
@@ -263,17 +311,31 @@ A client has one remote peer. Its ordinary `address` identifies that peer;
 `public_key`, optional `pre_shared_key`, `allowed_ips`, and
 `persistent_keepalive` belong directly in `protocol`, not a `peers` list:
 
-```yaml
-- client_group: vpn
-  client_chains:
-    - address: "vpn.example:51820"
-      protocol:
-        type: wireguard
-        private_key: "<client-private-key>"
-        public_key: "<server-public-key>"
-        addresses: ["10.77.0.2/32"]
-        allowed_ips: ["0.0.0.0/0"]
-        persistent_keepalive: 25
+```json
+{
+  "version": 1,
+  "groups": {
+    "vpn": {
+      "client_chains": [
+        {
+          "address": "vpn.example:51820",
+          "protocol": {
+            "type": "wireguard",
+            "private_key": "<client-private-key>",
+            "public_key": "<server-public-key>",
+            "addresses": [
+              "10.77.0.2/32"
+            ],
+            "allowed_ips": [
+              "0.0.0.0/0"
+            ],
+            "persistent_keepalive": 25
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 Omitted client `allowed_ips` defaults to `["0.0.0.0/0", "::/0"]`; an explicit
@@ -286,19 +348,57 @@ and explicit nonempty `allowed_ips`. Optional fields are `pre_shared_key`,
 `endpoint: "host:port"`, and `persistent_keepalive` in seconds (zero disables it).
 Omit `endpoint` for a peer that initiates toward a directly listening server:
 
-```yaml
-- address: "0.0.0.0:51820"
-  protocol:
-    type: wireguard
-    wireguard_name: gateway
-    private_key: "<server-private-key>"
-    addresses: ["10.77.0.1/32"]
-    peers:
-      - public_key: "<client-public-key>"
-        allowed_ips: ["10.77.0.2/32"]
-  rules:
-    - masks: ["192.168.10.0/24"]
-      action: allow
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "wireguard": {
+      "listen": "0.0.0.0:51820",
+      "protocol": {
+        "type": "wireguard",
+        "wireguard_name": "gateway",
+        "private_key": "<server-private-key>",
+        "addresses": [
+          "10.77.0.1/32"
+        ],
+        "peers": [
+          {
+            "public_key": "<client-public-key>",
+            "allowed_ips": [
+              "10.77.0.2/32"
+            ]
+          }
+        ]
+      },
+      "routing": "wireguard"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "wireguard": {
+      "rules": [
+        {
+          "match": [
+            "192.168.10.0/24"
+          ],
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}
 ```
 
 Peer hostnames are resolved during preparation and refreshed on reload.
@@ -306,7 +406,7 @@ Direct mode selects a resolved address compatible with the bound socket.
 Authenticated WireGuard roaming can also update the active peer address.
 
 For Android or iOS profiles that use a hostname, set
-`global_settings.wireguard_bootstrap_dns` to a literal UDP DNS socket address,
+`dns.bootstrap` to a literal UDP DNS socket address,
 such as `192.0.2.53:53` in a test network. BlazeCore sends those queries through
 the VPN's protected socket API. When the embedding app reports a network
 change, BlazeCore opens a fresh bootstrap resolver and updates direct peers
@@ -344,11 +444,22 @@ private networks too when peers should not access the gateway's LAN.
 
 Use the client group from the first hop, or put the full client config inline:
 
-```yaml
-client_chain:
-  - vpn
-  - address: "10.77.0.10:1080"
-    protocol: {type: socks}
+```json
+{
+  "chains": {
+    "vpn-through-socks": {
+      "chain": [
+        "vpn",
+        {
+          "address": "10.77.0.10:1080",
+          "protocol": {
+            "type": "socks"
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 The second hop is optional. WireGuard cannot appear
@@ -357,15 +468,22 @@ endpoint, or unavailable peer never causes direct fallback.
 
 To put proxies **before** WireGuard, configure `peer_client_chain` inside its protocol:
 
-```yaml
-peer_client_chain:
-  - address: "relay.example:443"
-    protocol:
-      type: tls
-      protocol:
-        type: vless
-        user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-        udp_enabled: true
+```json
+{
+  "peer_client_chain": [
+    {
+      "address": "relay.example:443",
+      "protocol": {
+        "type": "tls",
+        "protocol": {
+          "type": "vless",
+          "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+          "udp_enabled": true
+        }
+      }
+    }
+  ]
+}
 ```
 
 The effective path is `blazecore -> peer client chain -> WireGuard peer -> optional
@@ -383,7 +501,7 @@ One persistent association is shared
 by all inner flows to each resolved peer destination; peers with the same resolved
 destination share an association. No native WireGuard UDP listener is opened.
 Configure physical interface binding on the first carrier client, not the
-WireGuard socket. A proxied server must omit its top-level listen `address` and
+WireGuard socket. A proxied server must omit its inbound `listen` and
 specify `endpoint` and nonzero `persistent_keepalive` on every peer. It initiates
 handshakes to establish return mappings, then its ordinary `rules` handle
 incoming tunnel flows. It cannot accept arbitrary public peers through the

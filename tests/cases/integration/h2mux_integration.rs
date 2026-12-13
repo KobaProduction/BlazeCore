@@ -165,21 +165,29 @@ async fn test_h2mux_vless_tcp_basic() -> Result<(), Box<dyn std::error::Error>> 
 
     // Start blazecore VLESS server (TLS + VLESS inner with UDP enabled for h2mux)
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -271,21 +279,29 @@ async fn test_h2mux_vless_tcp_concurrent() -> Result<(), Box<dyn std::error::Err
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -362,21 +378,29 @@ async fn test_h2mux_vless_tcp_large_transfer() -> Result<(), Box<dyn std::error:
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -460,21 +484,29 @@ async fn test_h2mux_vless_udp_basic() -> Result<(), Box<dyn std::error::Error>> 
 
     // Start blazecore VLESS server with UDP enabled
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -540,21 +572,29 @@ async fn test_h2mux_vless_udp_multiple_packets() -> Result<(), Box<dyn std::erro
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -618,21 +658,29 @@ async fn test_h2mux_vless_udp_hostname_destination() -> Result<(), Box<dyn std::
     let (cert_path, key_path) = generate_test_cert_files()?;
 
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -693,21 +741,29 @@ async fn test_h2mux_vless_udp_multi_destination() -> Result<(), Box<dyn std::err
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -780,21 +836,29 @@ async fn test_h2mux_vless_mixed_tcp_udp() -> Result<(), Box<dyn std::error::Erro
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -883,21 +947,29 @@ async fn test_h2mux_vless_udp_disabled() -> Result<(), Box<dyn std::error::Error
 
     // Start blazecore VLESS server with udp_enabled: false
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": false
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -980,12 +1052,17 @@ async fn test_h2mux_shadowsocks_tcp_basic() -> Result<(), Box<dyn std::error::Er
 
     // Start blazecore Shadowsocks server (no TLS needed)
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-128-gcm
-    password: "{}"
-    udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-128-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port, TEST_SS_PASSWORD,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -1052,12 +1129,17 @@ async fn test_h2mux_shadowsocks_udp_basic() -> Result<(), Box<dyn std::error::Er
 
     // Start blazecore Shadowsocks server with UDP enabled
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: aes-128-gcm
-    password: "{}"
-    udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-128-gcm",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port, TEST_SS_PASSWORD,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -1131,20 +1213,28 @@ async fn test_h2mux_trojan_tcp_basic() -> Result<(), Box<dyn std::error::Error>>
 
     // Start blazecore Trojan server (TLS + Trojan inner)
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: trojan
-          password: "{}""#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "trojan",
+            "password": "{}"
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_TROJAN_PASSWORD,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -1221,21 +1311,29 @@ async fn test_h2mux_vless_tcp_with_padding() -> Result<(), Box<dyn std::error::E
 
     // Start blazecore VLESS server
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -1322,21 +1420,29 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
 
     // Start blazecore VLESS server with UDP enabled
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         blazecore_ip,
         blazecore_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
     let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
@@ -1399,46 +1505,41 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
 /// Test h2mux config parsing
 #[test]
 fn test_h2mux_client_config_parsing() {
-    let yaml = r#"
-- address: "127.0.0.1:8080"
-  protocol:
-    type: socks
-  rules:
-    - masks: ["0.0.0.0/0"]
-      action: allow
-      client_chain:
-        - address: "server.example.com:443"
-          protocol:
-            type: tls
-            verify: false
-            protocol:
-              type: vless
-              user_id: "a3482e88-686a-4a58-8126-99c9034e4b09"
-              h2mux:
-                max_connections: 4
-                min_streams: 2
-                padding: true
-"#;
+    use blazecore::config::{ClientGroupMember, ClientProxyConfig, Config, ConfigSelection};
 
-    use blazecore::config::{
-        ClientChainHop, ClientProxyConfig, Config, ConfigSelection, RuleActionConfig,
-    };
-
-    let configs: Vec<Config> =
-        serde_yaml::from_str(yaml).expect("Failed to parse BlazeCore config");
-    let [Config::Server(server)] = configs.as_slice() else {
-        panic!("expected one server config")
-    };
-    let ConfigSelection::Config(rule) = server.rules.iter().next().unwrap() else {
-        panic!("expected an inline rule")
-    };
-    let RuleActionConfig::Allow { client_chains, .. } = &rule.action else {
-        panic!("expected an allow rule")
-    };
-    let chain = client_chains.iter().next().unwrap();
-    let ClientChainHop::Single(ConfigSelection::Config(client)) = chain.hops.iter().next().unwrap()
+    let document = r#"{
+        "version": 1,
+        "inbounds": {
+            "local": {"listen": "127.0.0.1:8080", "protocol": {"type": "socks"}, "routing": "main"}
+        },
+        "outbounds": {
+            "h2mux": {
+                "server": "server.example.com:443",
+                "protocol": {
+                    "type": "tls",
+                    "verify": false,
+                    "protocol": {
+                        "type": "vless",
+                        "user_id": "a3482e88-686a-4a58-8126-99c9034e4b09",
+                        "h2mux": {"max_connections": 4, "min_streams": 2, "padding": true}
+                    }
+                }
+            }
+        },
+        "routing": {"main": {"default": {"type": "route", "target": "h2mux"}}}
+    }"#;
+    let configs = blazecore::config::load_config_str(document).unwrap();
+    let outbound = configs
+        .iter()
+        .find_map(|config| match config {
+            Config::ClientConfigGroup(group) if group.client_group == "h2mux" => Some(group),
+            _ => None,
+        })
+        .expect("expected the named outbound");
+    let ClientGroupMember::Client(ConfigSelection::Config(client)) =
+        outbound.client_chains.iter().next().unwrap()
     else {
-        panic!("expected one inline client")
+        panic!("expected one outbound client");
     };
     let ClientProxyConfig::Tls(tls) = &client.protocol else {
         panic!("expected a TLS client")
@@ -1483,45 +1584,66 @@ async fn test_h2mux_blazecore_client_to_blazecore_server() -> Result<(), Box<dyn
 
     // Server A config: VLESS server with TLS and h2mux support
     let server_a_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         server_a_ip,
         server_a_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
 
     // Server B config: SOCKS5 proxy that uses h2mux client to connect to Server A
     let server_b_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                max_connections: 2
-                min_streams: 2
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{
+                  "max_connections": 2,
+                  "min_streams": 2
+                }}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
 
@@ -1572,45 +1694,66 @@ async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error
 
     // Server A config (upstream)
     let server_a_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         server_a_ip,
         server_a_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
 
     // Server B config (h2mux client)
     let server_b_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                max_connections: 1
-                min_streams: 4
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{
+                  "max_connections": 1,
+                  "min_streams": 4
+                }}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
 
@@ -1675,44 +1818,65 @@ async fn test_h2mux_blazecore_client_to_blazecore_server_with_padding()
 
     // Server A: VLESS h2mux server (upstream)
     let server_a_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]"#,
         server_a_ip,
         server_a_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         TEST_UUID,
     );
 
     // Server B: SOCKS5 proxy using h2mux client WITH padding
     let server_b_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                padding: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{
+                  "padding": true
+                }}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
 
@@ -1803,23 +1967,35 @@ async fn test_h2mux_blazecore_client_to_singbox_server() -> Result<(), Box<dyn s
 
     // blazecore as SOCKS5 proxy using h2mux client to connect to sing-box
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux: {{}}
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{}}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         blazecore_proxy_ip, blazecore_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
     );
 
@@ -1893,24 +2069,37 @@ async fn test_h2mux_blazecore_client_to_singbox_server_with_padding()
 
     // blazecore as SOCKS5 proxy using h2mux client with padding
     let blazecore_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                padding: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{
+                  "padding": true
+                }}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         blazecore_proxy_ip, blazecore_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
     );
 

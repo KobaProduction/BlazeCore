@@ -171,11 +171,11 @@ async fn clash_api_pinned_mihomo_contract() {
     let directory = tempfile::tempdir().unwrap();
     let blazecore = address();
     let mihomo = address();
-    let blazecore_config = directory.path().join("blazecore.yaml");
+    let blazecore_config = directory.path().join("blazecore.json");
     let mihomo_config = directory.path().join("mihomo.yaml");
     std::fs::write(
         &blazecore_config,
-        serde_yaml::to_string(&json!([
+        blazecore_test_support::config::to_string(&json!([
             {"clash_api_address":format!("0.0.0.0:{}", blazecore.port()), "secret":SECRET},
             {"client_group":"outbound", "type":"selector", "client_chains":["direct"]}
         ]))
@@ -300,7 +300,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
         let remote = address();
         let socks = address();
         let mihomo_api = address();
-        let blazecore_path = directory.path().join("blazecore.yaml");
+        let blazecore_path = directory.path().join("blazecore.json");
         let mihomo_path = directory.path().join("mihomo.yaml");
         let mut server = json!({"type":protocol, "password":"quic-test-password"});
         let mut proxy = json!({"name":"quic-out", "type":protocol, "server":"127.0.0.1", "port":remote.port(), "password":"quic-test-password", "sni":"localhost", "skip-cert-verify":true, "alpn":["h3"], "udp":true});
@@ -309,7 +309,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             proxy["uuid"] = json!(blazecore_test_support::test_fixture::TEST_UUID);
             proxy["congestion-controller"] = json!("bbr");
         }
-        std::fs::write(&blazecore_path, serde_yaml::to_string(&json!([
+        std::fs::write(&blazecore_path, blazecore_test_support::config::to_string(&json!([
             {"clash_api_address":format!("0.0.0.0:{}", controller.port()), "secret":SECRET},
             {"name":protocol, "address":format!("0.0.0.0:{}", remote.port()), "transport":"quic", "quic_settings":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":["h3"], "num_endpoints":1}, "protocol":server, "rules":"allow-all-direct"}
         ])).unwrap()).unwrap();

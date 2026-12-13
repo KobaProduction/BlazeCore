@@ -367,7 +367,7 @@ async fn anti_dpi_stun_binding_keeps_one_flow_for_verified_dtls_srtp() {
             {"conditions": {"any_destination": true}, "action": "block"}
         ]}
     ]);
-    let config_path = dir.path().join("config.yaml");
+    let config_path = dir.path().join("config.json");
     replace_config(&config_path, &config);
     drop(reservation);
     let mut core = Process::start(&config_path, &["--no-reload"]);

@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "0.0.0.0:443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "anytls.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "anytls",
+              "users": [
+                {
+                  "name": "user1",
+                  "password": "secret123"
+                }
+              ],
+              "udp_enabled": true
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-2": {
+      "listen": "0.0.0.0:8443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "multi.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "anytls",
+              "users": [
+                {
+                  "name": "alice",
+                  "password": "alice_password"
+                },
+                {
+                  "name": "bob",
+                  "password": "bob_password"
+                },
+                {
+                  "name": "charlie",
+                  "password": "charlie_password"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-3": {
+      "listen": "0.0.0.0:9443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "padded.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "anytls",
+              "users": [
+                {
+                  "name": "user1",
+                  "password": "secret123"
+                }
+              ],
+              "padding_scheme": [
+                "stop=8",
+                "0=30-30",
+                "1=50-100"
+              ]
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-4": {
+      "listen": "0.0.0.0:10443",
+      "protocol": {
+        "type": "tls",
+        "tls_targets": {
+          "fallback.example.com": {
+            "cert": "cert.pem",
+            "key": "key.pem",
+            "protocol": {
+              "type": "anytls",
+              "users": [
+                {
+                  "name": "user1",
+                  "password": "secret123"
+                }
+              ],
+              "fallback": "127.0.0.1:80"
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "tls-5": {
+      "listen": "0.0.0.0:443",
+      "protocol": {
+        "type": "tls",
+        "reality_targets": {
+          "www.microsoft.com": {
+            "private_key": "YOUR_PRIVATE_KEY_HERE",
+            "short_ids": [
+              "0123456789abcdef",
+              ""
+            ],
+            "dest": "www.microsoft.com:443",
+            "protocol": {
+              "type": "anytls",
+              "users": [
+                {
+                  "name": "user1",
+                  "password": "secret123"
+                }
+              ],
+              "udp_enabled": true
+            }
+          }
+        }
+      },
+      "routing": "direct"
+    },
+    "socks": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "socks-egress-1": {
+      "server": "anytls.example.com:443",
+      "protocol": {
+        "type": "tls",
+        "sni_hostname": "anytls.example.com",
+        "protocol": {
+          "type": "anytls",
+          "password": "secret123",
+          "udp_enabled": true
+        }
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    },
+    "socks": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

@@ -64,7 +64,11 @@ fn protocol() -> Value {
 }
 
 fn write(path: &Path, config: &Value) {
-    std::fs::write(path, serde_yaml::to_string(config).unwrap()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(config).unwrap(),
+    )
+    .unwrap();
 }
 
 async fn accepts(address: SocketAddr) -> bool {
@@ -82,9 +86,9 @@ async fn accepts(address: SocketAddr) -> bool {
 #[tokio::test]
 async fn ntp_protocol_time_survives_reload_and_rollback_and_can_be_disabled() {
     let directory = tempfile::tempdir().unwrap();
-    let server_path = directory.path().join("server.yaml");
-    let client_path = directory.path().join("client.yaml");
-    let raw_path = directory.path().join("raw.yaml");
+    let server_path = directory.path().join("server.json");
+    let client_path = directory.path().join("client.json");
+    let raw_path = directory.path().join("raw.json");
     let ntp = TimeServer::start(Some(600)).await;
     let changed = TimeServer::start(Some(1200)).await;
     let echo = blazecore_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
@@ -183,7 +187,7 @@ async fn ntp_protocol_time_survives_reload_and_rollback_and_can_be_disabled() {
 #[tokio::test]
 async fn ntp_check_dry_run_and_disabled_startup_do_not_query() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let ntp = TimeServer::start(Some(600)).await;
     let mut config = json!([
         {"global_settings": {"ntp": ntp.settings()}},
@@ -220,7 +224,7 @@ async fn ntp_check_dry_run_and_disabled_startup_do_not_query() {
 #[tokio::test]
 async fn ntp_failure_is_bounded_and_shutdown_interrupts_startup_and_reload_sync() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let ntp = TimeServer::start(None).await;
     let mut config = json!([
         {"global_settings": {"ntp": ntp.settings()}},
@@ -280,7 +284,7 @@ async fn ntp_failure_is_bounded_and_shutdown_interrupts_startup_and_reload_sync(
 #[tokio::test]
 async fn ntp_initial_query_does_not_consume_the_reload_bind_retry_window() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     let address = available_address();
     let mut config = json!([
         {"global_settings": {}},

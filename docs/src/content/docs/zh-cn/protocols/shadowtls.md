@@ -3,7 +3,7 @@ title: "ShadowTLS"
 description: "blazecore shadowtls 配置。"
 ---
 
-**完整示例：** [shadowtls_v3_local_handshake.yaml](/zh-cn/examples/shadowtls_v3_local_handshake/)。在部署之前调整地址和机密。
+**完整示例：** [shadowtls_v3_local_handshake.json](/zh-cn/examples/shadowtls_v3_local_handshake/)。在部署之前调整地址和机密。
 
 下面的字段草图包含占位符，而不是可运行的值。配置部署时使用完整的示例。
 
@@ -15,10 +15,13 @@ description: "blazecore shadowtls 配置。"
 <a id="client"></a>
 ## 客户端
 
-```yaml
-protocol:
-  type: shadowtls
-  password: string
-  sni_hostname: string?        # Optional SNI override
-  protocol: ClientProxyConfig
+```json
+{
+  "protocol": {
+    "type": "shadowtls",
+    "password": "string",
+    "sni_hostname": "string?",
+    "protocol": "ClientProxyConfig"
+  }
+}
 ```

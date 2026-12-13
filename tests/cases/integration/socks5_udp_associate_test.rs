@@ -47,7 +47,15 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
     let (echo_ip, echo_port) = ports.get_port();
     let _echo = start_udp_echo_server(&echo_ip, echo_port).await?;
     let (_server, _config) = start_blazecore_server(&format!(
-        "- address: '{ip}:{port}'\n  protocol: {{type: socks, udp_enabled: true}}\n"
+        r#"[
+  {{
+    "address": "{ip}:{port}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#
     ))?;
     ports.wait_for_all_ports().await?;
     let target: std::net::SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
@@ -96,12 +104,15 @@ async fn test_udp_associate_basic() -> Result<(), Box<dyn std::error::Error + Se
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -137,14 +148,17 @@ async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error 
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    username: testuser
-    password: testpass123
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "username": "testuser",
+      "password": "testpass123",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -182,12 +196,15 @@ async fn test_udp_associate_many_packets() -> Result<(), Box<dyn std::error::Err
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -225,12 +242,15 @@ async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -308,12 +328,15 @@ async fn test_udp_associate_multi_destination()
         start_udp_echo_server_with_suffix(&udp_echo_ip3, udp_echo_port3, b" [SERVER-3]").await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -374,12 +397,15 @@ async fn test_udp_associate_tcp_close_terminates_relay()
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -444,12 +470,15 @@ async fn test_udp_associate_reestablish_after_close()
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -497,12 +526,15 @@ async fn test_udp_associate_multiple_concurrent()
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -566,12 +598,15 @@ async fn test_udp_associate_disabled() -> Result<(), Box<dyn std::error::Error +
 
     // Explicitly disable UDP
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: false
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": false
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -601,14 +636,17 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     eprintln!("[TEST] Wrong authentication");
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    username: correctuser
-    password: correctpass
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "username": "correctuser",
+      "password": "correctpass",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -678,12 +716,15 @@ async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Er
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: socks
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
@@ -723,12 +764,15 @@ async fn test_mixed_server_udp_associate() -> Result<(), Box<dyn std::error::Err
     let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
 
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: mixed
-    udp_enabled: true
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "mixed",
+      "udp_enabled": true
+    }}
+  }}
+]"#,
         blazecore_ip, blazecore_port
     );
     let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;

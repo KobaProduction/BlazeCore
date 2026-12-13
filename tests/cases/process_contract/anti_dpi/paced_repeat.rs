@@ -108,7 +108,7 @@ async fn anti_dpi_udp_repeat_paces_copies_and_cancels_on_peer_reply() {
         local_udp_listener(proxy, origin_addr, "paced-direct"),
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -183,7 +183,7 @@ async fn anti_dpi_one_shot_udp_repeats_pace_standalone_and_mapped_profiles() {
         local_udp_listener(mapped_proxy, origin_addr, "mapped-direct"),
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((discord, stun, mapped));
     let mut process = Process::start(&path, &["--no-reload"]);
@@ -333,7 +333,7 @@ async fn anti_dpi_one_shot_udp_repeats_apply_byte_and_time_budgets() {
         local_udp_listener(discord_proxy, origin_addr, "discord-map"),
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((stun, discord, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);

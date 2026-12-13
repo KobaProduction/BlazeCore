@@ -92,14 +92,14 @@ async fn pipelined_payload_banner_and_delayed_response_after_half_close() -> io:
             let peer_port = peer.local_addr()?.port();
             let mut ports = PortHelper::new();
             let (_, port) = ports.get_localhost_listener_port();
-            let target = if protocol == "forward" {
-                format!("    target: '127.0.0.1:{peer_port}'\n")
-            } else {
-                String::new()
-            };
-            let (_process, _config) = start_blazecore_server(&format!(
-                "- address: '0.0.0.0:{port}'\n  protocol:\n    type: {protocol}\n{target}"
-            ))?;
+            let mut configured_protocol = serde_json::json!({"type":protocol});
+            if protocol == "forward" {
+                configured_protocol["target"] = format!("127.0.0.1:{peer_port}").into();
+            }
+            let config = blazecore_test_support::config::to_string(&serde_json::json!([{
+                "address":format!("0.0.0.0:{port}"), "protocol":configured_protocol
+            }]))?;
+            let (_process, _config) = start_blazecore_server(&config)?;
             ports.wait_for_all_ports().await?;
             // A forward listener's readiness probe also connects to its target.
             if protocol == "forward" {
@@ -146,14 +146,14 @@ async fn server_half_close_preserves_later_client_upload() -> io::Result<()> {
             let peer_port = peer.local_addr()?.port();
             let mut ports = PortHelper::new();
             let (_, port) = ports.get_localhost_listener_port();
-            let target = if protocol == "forward" {
-                format!("    target: '127.0.0.1:{peer_port}'\n")
-            } else {
-                String::new()
-            };
-            let (_process, _config) = start_blazecore_server(&format!(
-                "- address: '0.0.0.0:{port}'\n  protocol:\n    type: {protocol}\n{target}"
-            ))?;
+            let mut configured_protocol = serde_json::json!({"type":protocol});
+            if protocol == "forward" {
+                configured_protocol["target"] = format!("127.0.0.1:{peer_port}").into();
+            }
+            let config = blazecore_test_support::config::to_string(&serde_json::json!([{
+                "address":format!("0.0.0.0:{port}"), "protocol":configured_protocol
+            }]))?;
+            let (_process, _config) = start_blazecore_server(&config)?;
             ports.wait_for_all_ports().await?;
             if protocol == "forward" {
                 let (mut probe, _) = peer.accept().await?;
@@ -194,18 +194,28 @@ async fn upstream_handshake_banner_follows_inbound_success_response() -> io::Res
         let mut ports = PortHelper::new();
         let (_, port) = ports.get_localhost_listener_port();
         let (_process, _config) = start_blazecore_server(&format!(
-            r#"
-- address: '0.0.0.0:{port}'
-  protocol:
-    type: socks
-  rules:
-    - masks: '0.0.0.0/0'
-      action: allow
-      client_chain:
-        - address: '127.0.0.1:{peer_port}'
-          protocol:
-            type: http
-"#
+            r#"[
+  {{
+    "address": "0.0.0.0:{port}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "address": "127.0.0.1:{peer_port}",
+            "protocol": {{
+              "type": "http"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#
         ))?;
         ports.wait_for_all_ports().await?;
         let server = async {

@@ -5,10 +5,13 @@ description: blazecore fake dns configuration.
 
 Fake DNS is opt-in on a server (including WireGuard) or TUN configuration:
 
-```yaml
-dns:
-  servers: "tls://1.1.1.1"
-  fake_ip: true
+```json
+{
+  "dns": {
+    "servers": "tls://1.1.1.1",
+    "fake_ip": true
+  }
+}
 ```
 
 It intercepts logical TCP and UDP destinations on port 53 after inbound
@@ -36,15 +39,18 @@ hostname restoration; hostname-based routing requires a hostname from sniffing.
 
 `false` disables the feature. An options object enables it with these defaults:
 
-```yaml
-fake_ip:
-  ipv4_range: "198.18.0.0/15"
-  ipv6_range: null
-  max_entries: 65536
-  bypass_domains: []
-  missing_family: forward
-  https_records: forward
-  state_file: null
+```json
+{
+  "fake_ip": {
+    "ipv4_range": "198.18.0.0/15",
+    "ipv6_range": null,
+    "max_entries": 65536,
+    "bypass_domains": [],
+    "missing_family": "forward",
+    "https_records": "forward",
+    "state_file": null
+  }
+}
 ```
 
 - Pools must be CIDRs with usable addresses; reserve non-conflicting ranges
@@ -72,18 +78,53 @@ fake_ip:
   transfers, and non-query operations are refused. Synthesized answers are
   unsigned and do not claim DNSSEC authentication.
 
-A `global_settings.default_dns` with `fake_ip` shares one pool across inheriting
+A `dns.default` with `fake_ip` shares one pool across inheriting
 inbounds; see [global settings](/config/global-settings/#default-dns).
 
 Named DNS groups share one pool across every referencing inbound:
 
-```yaml
-- dns_group: shared-fake
-  dns_servers: ["tls://1.1.1.1"]
-  fake_ip: true
-- address: "0.0.0.0:1080"
-  protocol: {type: socks}
-  dns: {servers: shared-fake}
+```json
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "dns": {
+        "servers": "shared-fake"
+      },
+      "routing": "direct"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  },
+  "dns": {
+    "groups": {
+      "shared-fake": {
+        "fake_ip": true,
+        "servers": [
+          "tls://1.1.1.1"
+        ]
+      }
+    }
+  }
+}
 ```
 
 Per-inbound inline `fake_ip` creates a private context, even when `servers`
@@ -95,7 +136,7 @@ Private context identity uses the server transport and configured listen address
 (`default` when omitted); WireGuard contexts use the
 [name/public-key identity](/protocols/wireguard/). Changing these inputs changes
 private pool and snapshot ownership.
-Use a named `dns_group` when ownership must survive listener changes or address
+Use a named `dns.groups` when ownership must survive listener changes or address
 reordering. An existing state file with a different owner is rejected.
 
 Compatible reloads retain mappings, including explicit disable/re-enable under

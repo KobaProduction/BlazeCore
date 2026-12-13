@@ -3,7 +3,7 @@ title: XHTTP / SplitHTTP
 description: XHTTP client and server configuration, modes, limits, and interoperability.
 ---
 
-**Complete example:** [xhttp.yaml](/examples/xhttp/). Generate certificates and replace demo credentials before deployment.
+**Complete example:** [xhttp.json](/examples/xhttp/). Generate certificates and replace demo credentials before deployment.
 
 `type: splithttp` is an alias for `type: xhttp`. XHTTP wraps an inner proxy
 protocol, which still handles authentication and destinations. The complete
@@ -152,8 +152,8 @@ resource limits. The client always allows the three HTTP/3 control and QPACK
 streams, including when the application stream limit is one.
 The profile uses Xray's QUIC transport parameter layout. Its default receive
 windows follow BlazeCore's resource caps. To match the reference window sizes,
-set `global_settings.quic_receive_window` to 15728640 and
-`global_settings.quic_stream_window` to 6291456. The default key exchange
+set `settings.quic_receive_window` to 15728640 and
+`settings.quic_stream_window` to 6291456. The default key exchange
 groups use the matching QUIC ClientHello shape. An explicit
 `quic_settings.key_exchange_groups` keeps the native TLS ClientHello and
 honors the allowlist. The profile also uses the reference Initial packet
@@ -226,7 +226,7 @@ loopback and validate the worker's page origin and token.
   Split modes require at least two effective request lanes: two H1 connections,
   or `pool.max_connections * effective_requests_per_connection >= 2` for H2/H3.
   The effective per-connection limit is the smaller of
-  `limits.max_requests_per_connection` and `global_settings.max_streams_per_connection`
+  `limits.max_requests_per_connection` and `settings.max_streams_per_connection`
   when the latter is configured. Peer stream limits can reduce runtime capacity further.
   Stream-one needs only one lane, including REALITY's automatic mode.
 - Server `x_padding_bytes` is an acceptance range, independent of
@@ -359,7 +359,7 @@ loopback and validate the worker's page origin and token.
 - The server bounds the initial TCP HTTP header/preface to four seconds after
   transport setup (or the shorter configured setup timeout). H1 keep-alive idle
   periods and subsequent partial headers have no deadline. For exposed listeners,
-  set `global_settings.max_connections` and `global_settings.max_connections_per_ip`.
+  set `settings.max_connections` and `settings.max_connections_per_ip`.
 - Xray's H1 packet-up uploader (observed on 26.10.10) can lose pipelined requests
   when Go GC discards pooled connections with unread responses. Sustained uploads
   to slow destinations can therefore fail despite bounded server backpressure.

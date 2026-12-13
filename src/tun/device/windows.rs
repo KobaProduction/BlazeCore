@@ -338,23 +338,23 @@ pub(crate) fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_support::from_yaml;
+    use crate::config::test_support::{from_json, from_json_str};
 
     #[test]
     fn manual_tun_configuration_preserves_ipv4_and_ipv6_prefixes() {
         let cases = [
             (
-                "address: 192.0.2.17\nnetmask: 255.255.255.240",
+                r#"{"address":"192.0.2.17","netmask":"255.255.255.240"}"#,
                 "192.0.2.17/28",
             ),
             (
-                "address: 2001:db8::17\nnetmask: 'ffff:ffff:ffff:ffff:ffff::'",
+                r#"{"address":"2001:db8::17","netmask":"ffff:ffff:ffff:ffff:ffff::"}"#,
                 "2001:db8::17/80",
             ),
-            ("address: 2001:db8::17", "2001:db8::17/64"),
+            (r#"{"address":"2001:db8::17"}"#, "2001:db8::17/64"),
         ];
         for (yaml, expected) in cases {
-            let config: crate::config::ResolvedTunConfig = from_yaml(yaml).unwrap();
+            let config: crate::config::ResolvedTunConfig = from_json_str(yaml).unwrap();
             let config = DeviceConfig::new(&config).unwrap();
             assert_eq!(config.name, "BlazeCore");
             let network = config.networks[0];
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn manual_tun_accepts_both_address_families_on_one_adapter() {
         let config: crate::config::ResolvedTunConfig =
-            from_yaml("addresses: [192.0.2.17/28, '2001:db8::17/80']").unwrap();
+            from_json_str(r#"{"addresses":["192.0.2.17/28","2001:db8::17/80"]}"#).unwrap();
         let device = DeviceConfig::new(&config).unwrap();
         assert!(!device.managed);
         assert_eq!(
@@ -394,18 +394,21 @@ mod tests {
     #[test]
     fn manual_tun_configuration_rejects_invalid_device_settings() {
         for invalid in [
-            "device_fd: 12",
-            "packet_information: true",
-            "segmentation_offload: true",
-            "device_name: ''",
-            "destination: 192.0.2.1",
-            "netmask: 'ffff:ffff:ffff:ffff::'",
-            "netmask: 255.255.0.255",
-            "addresses: ['2001:db8::17/80']",
-            "mtu: 1000",
+            r#"{"device_fd":12}"#,
+            r#"{"packet_information":true}"#,
+            r#"{"segmentation_offload":true}"#,
+            r#"{"device_name":""}"#,
+            r#"{"destination":"192.0.2.1"}"#,
+            r#"{"netmask":"ffff:ffff:ffff:ffff::"}"#,
+            r#"{"netmask":"255.255.0.255"}"#,
+            r#"{"addresses":["2001:db8::17/80"]}"#,
+            r#"{"mtu":1000}"#,
         ] {
-            let config: crate::config::ResolvedTunConfig =
-                from_yaml(&format!("address: 192.0.2.17\n{invalid}")).unwrap();
+            let config: crate::config::ResolvedTunConfig = {
+                let mut input: serde_json::Value = serde_json::from_str(invalid).unwrap();
+                input["address"] = "192.0.2.17".into();
+                from_json(input).unwrap()
+            };
             assert_eq!(
                 DeviceConfig::new(&config).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
@@ -413,7 +416,7 @@ mod tests {
         }
         for address in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::ffff:192.0.2.1"] {
             let config: crate::config::ResolvedTunConfig =
-                from_yaml(&format!("address: '{address}'")).unwrap();
+                from_json(serde_json::json!({"address":address})).unwrap();
             assert_eq!(
                 DeviceConfig::new(&config).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput

@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tls": {
+      "listen": "127.0.0.1:443",
+      "transport": "tcp",
+      "protocol": {
+        "type": "tls",
+        "default_target": {
+          "cert": "cert.pem",
+          "key": "key.pem",
+          "protocol": {
+            "type": "http",
+            "username": "secretuser",
+            "password": "secretpass"
+          }
+        }
+      },
+      "routing": "tls"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "tls": {
+      "rules": [
+        {
+          "match": "1.2.3.4/32",
+          "action": {
+            "type": "route",
+            "target": "direct",
+            "override_address": "192.168.0.1"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

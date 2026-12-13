@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "inbounds": {
+    "socks": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "socks"
+      },
+      "routing": "socks"
+    }
+  },
+  "routing": {
+    "socks": {
+      "rules": [
+        {
+          "match": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "action": {
+            "type": "route",
+            "target": "socks-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "socks-egress-1": {
+      "chain": [
+        {
+          "address": "vpn.example:51820",
+          "protocol": {
+            "type": "wireguard",
+            "private_key": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+            "public_key": "F9firNML9eGdhhroCYjRf66PZi9dgLAFP2zHPNqx0mQ=",
+            "addresses": [
+              "10.77.0.2/32",
+              "fd77::2/128"
+            ],
+            "allowed_ips": [
+              "0.0.0.0/0",
+              "::/0"
+            ],
+            "persistent_keepalive": 25,
+            "mtu": 1280,
+            "peer_client_chain": "outer"
+          }
+        }
+      ]
+    }
+  },
+  "groups": {
+    "outer": {
+      "client_chains": [
+        {
+          "address": "relay.example:443",
+          "protocol": {
+            "type": "tls",
+            "protocol": {
+              "type": "vless",
+              "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+              "udp_enabled": true
+            }
+          }
+        }
+      ]
+    }
+  }
+}

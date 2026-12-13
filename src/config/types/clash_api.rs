@@ -50,9 +50,9 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
             management_api: bool,
         }
 
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let value = serde_json::Value::deserialize(deserializer)?;
         let map = value
-            .as_mapping()
+            .as_object()
             .ok_or_else(|| Error::custom("Clash API config must be a mapping"))?;
         if usize::from(map.contains_key("clash_api_address"))
             + usize::from(map.contains_key("clash_api_path"))
@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
         }
         // Serde's value errors can contain the supplied secret.
         let fields: Fields =
-            serde_yaml::from_value(value).map_err(|_| Error::custom("invalid Clash API fields"))?;
+            serde_json::from_value(value).map_err(|_| Error::custom("invalid Clash API fields"))?;
         if fields.secret.is_empty() {
             return Err(Error::custom("Clash API secret must be nonempty"));
         }
@@ -205,19 +205,19 @@ mod tests {
 
     #[test]
     fn connection_notes_opt_in_roundtrips_and_defaults_off() {
-        let base = "clash_api_address: '127.0.0.1:9090'\nsecret: test";
-        let disabled: ClashApiConfig = serde_yaml::from_str(base).unwrap();
+        let mut base = serde_json::json!({"clash_api_address":"127.0.0.1:9090","secret":"test"});
+        let disabled: ClashApiConfig = serde_json::from_value(base.clone()).unwrap();
         assert!(!disabled.connection_notes);
         assert!(
-            !serde_yaml::to_string(&disabled)
+            !serde_json::to_string(&disabled)
                 .unwrap()
                 .contains("connection_notes")
         );
-        let enabled: ClashApiConfig =
-            serde_yaml::from_str(&format!("{base}\nconnection_notes: true")).unwrap();
+        base["connection_notes"] = true.into();
+        let enabled: ClashApiConfig = serde_json::from_value(base).unwrap();
         assert!(enabled.connection_notes);
         assert_eq!(
-            serde_yaml::from_str::<ClashApiConfig>(&serde_yaml::to_string(&enabled).unwrap())
+            serde_json::from_str::<ClashApiConfig>(&serde_json::to_string(&enabled).unwrap())
                 .unwrap(),
             enabled
         );
@@ -226,10 +226,25 @@ mod tests {
 
     #[test]
     fn flat_clash_api_entries_share_one_control_config() {
-        let configs = serde_yaml::from_str(
-            "- clash_api_address: '0.0.0.0:9090'\n  secret: first\n\
-             - clash_api_address: ['127.0.0.1:9091', '[::1]:9091']\n  secret: second\n\
-             - cache_file_path: ./cache.db\n",
+        let configs = serde_json::from_str(
+            r#"
+[
+  {
+    "clash_api_address": "0.0.0.0:9090",
+    "secret": "first"
+  },
+  {
+    "clash_api_address": [
+      "127.0.0.1:9091",
+      "[::1]:9091"
+    ],
+    "secret": "second"
+  },
+  {
+    "cache_file_path": "./cache.db"
+  }
+]
+"#,
         )
         .unwrap();
         let validated = create_server_configs(configs).unwrap();
@@ -239,9 +254,9 @@ mod tests {
         assert!(validated.control.reject_ffi().is_err());
         assert!(ControlConfig::default().reject_ffi().is_ok());
         assert!(!format!("{:?}", validated.control).contains("first"));
-        let yaml = serde_yaml::to_string(&validated.control.listeners[0]).unwrap();
+        let yaml = serde_json::to_string(&validated.control.listeners[0]).unwrap();
         assert_eq!(
-            serde_yaml::from_str::<ClashApiConfig>(&yaml).unwrap(),
+            serde_json::from_str::<ClashApiConfig>(&yaml).unwrap(),
             validated.control.listeners[0]
         );
     }
@@ -249,16 +264,16 @@ mod tests {
     #[test]
     fn clash_api_rejects_ambiguous_and_secret_leaking_shapes() {
         for input in [
-            "clash_api_address: null\nsecret: hidden",
-            "clash_api_address: []\nsecret: hidden",
-            "clash_api_address: '127.0.0.1:9'\nclash_api_path: null\nsecret: hidden",
-            "clash_api_address: '127.0.0.1:9'\nsecret: ''",
-            "clash_api_address: '127.0.0.1:9'\nsecret: hidden\npem: x\ndata: hidden",
-            "clash_api_address: '127.0.0.1:9'\nsecret: hidden\ncache_file_path: cache.db",
-            "clash_api_path: relative.sock\nsecret: hidden",
-            "clash_api: {address: '127.0.0.1:9', secret: hidden}",
+            r#"{"clash_api_address":null,"secret":"hidden"}"#,
+            r#"{"clash_api_address":[],"secret":"hidden"}"#,
+            r#"{"clash_api_address":"127.0.0.1:9","clash_api_path":null,"secret":"hidden"}"#,
+            r#"{"clash_api_address":"127.0.0.1:9","secret":""}"#,
+            r#"{"clash_api_address":"127.0.0.1:9","secret":"hidden","pem":"x","data":"hidden"}"#,
+            r#"{"clash_api_address":"127.0.0.1:9","secret":"hidden","cache_file_path":"cache.db"}"#,
+            r#"{"clash_api_path":"relative.sock","secret":"hidden"}"#,
+            r#"{"clash_api":{"address":"127.0.0.1:9","secret":"hidden"}}"#,
         ] {
-            let error = serde_yaml::from_str::<Config>(input).unwrap_err();
+            let error = serde_json::from_str::<Config>(input).unwrap_err();
             assert!(!error.to_string().contains("hidden"));
         }
     }
@@ -271,24 +286,24 @@ mod tests {
             "https://user@example.com",
             "https://example.com/path",
         ] {
-            let input = format!(
-                "clash_api_address: '127.0.0.1:9'\nsecret: hidden\ncors_origins: ['{origin}']"
-            );
-            assert!(serde_yaml::from_str::<ClashApiConfig>(&input).is_err());
+            let input = serde_json::json!({
+                "clash_api_address":"127.0.0.1:9","secret":"hidden","cors_origins":[origin]
+            });
+            assert!(serde_json::from_value::<ClashApiConfig>(input).is_err());
         }
-        let config: ClashApiConfig = serde_yaml::from_str(
-            "clash_api_address: '127.0.0.1:9'\nsecret: hidden\ncors_origins: ['https://dashboard.example.com']",
+        let config: ClashApiConfig = serde_json::from_str(
+            r#"{"clash_api_address":"127.0.0.1:9","secret":"hidden","cors_origins":["https://dashboard.example.com"]}"#,
         ).unwrap();
         assert_eq!(config.cors_origins, ["https://dashboard.example.com"]);
-        for origins in ["['*']", "['https://dashboard.example.com', '*']"] {
-            let input = format!(
-                "clash_api_address: '127.0.0.1:9'\nsecret: hidden\ncors_origins: {origins}"
-            );
-            let config: ClashApiConfig = serde_yaml::from_str(&input).unwrap();
+        for origins in [vec!["*"], vec!["https://dashboard.example.com", "*"]] {
+            let input = serde_json::json!({
+                "clash_api_address":"127.0.0.1:9","secret":"hidden","cors_origins":origins
+            });
+            let config: ClashApiConfig = serde_json::from_value(input).unwrap();
             assert!(config.cors_origins.iter().any(|origin| origin == "*"));
-            let yaml = serde_yaml::to_string(&config).unwrap();
+            let yaml = serde_json::to_string(&config).unwrap();
             assert_eq!(
-                serde_yaml::from_str::<ClashApiConfig>(&yaml).unwrap(),
+                serde_json::from_str::<ClashApiConfig>(&yaml).unwrap(),
                 config
             );
         }
@@ -297,28 +312,30 @@ mod tests {
     #[test]
     fn clash_api_cache_is_explicit_and_unique() {
         for input in [
-            "cache_file_path: ''",
-            "cache_file_path: null",
-            "cache_file_path: cache.db.lock",
-            "cache_file_path: cache.db\nenabled: true",
+            r#"{"cache_file_path":""}"#,
+            r#"{"cache_file_path":null}"#,
+            r#"{"cache_file_path":"cache.db.lock"}"#,
+            r#"{"cache_file_path":"cache.db","enabled":true}"#,
         ] {
-            assert!(serde_yaml::from_str::<Config>(input).is_err());
+            assert!(serde_json::from_str::<Config>(input).is_err());
         }
-        let configs =
-            serde_yaml::from_str("- cache_file_path: first.db\n- cache_file_path: second.db\n")
-                .unwrap();
+        let configs = serde_json::from_str(
+            r#"[{"cache_file_path":"first.db"},{"cache_file_path":"second.db"}]"#,
+        )
+        .unwrap();
         assert!(create_server_configs(configs).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn clash_api_unix_socket_roundtrips() {
-        let config: ClashApiConfig =
-            serde_yaml::from_str("clash_api_path: /run/blazecore/clash.sock\nsecret: hidden")
-                .unwrap();
-        let yaml = serde_yaml::to_string(&config).unwrap();
+        let config: ClashApiConfig = serde_json::from_str(
+            r#"{"clash_api_path":"/run/blazecore/clash.sock","secret":"hidden"}"#,
+        )
+        .unwrap();
+        let yaml = serde_json::to_string(&config).unwrap();
         assert_eq!(
-            serde_yaml::from_str::<ClashApiConfig>(&yaml).unwrap(),
+            serde_json::from_str::<ClashApiConfig>(&yaml).unwrap(),
             config
         );
     }

@@ -336,18 +336,27 @@ async fn test_tun_tcp_idle_connection() -> Result<(), Box<dyn std::error::Error>
     // A plain echo peer does not impose an HTTP header or keep-alive timeout.
     let echo = common::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     let config = format!(
-        r#"
-- device_name: blazecore_idle
-  address: "10.200.249.1"
-  netmask: 255.255.255.0
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      override_address: "127.0.0.1:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "device_name": "blazecore_idle",
+    "address": "10.200.249.1",
+    "netmask": "255.255.255.0",
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "override_address": "127.0.0.1:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         echo.local_addr().port(),
     );
     let (_guard, _config) = start_blazecore_server_with_sudo(&config)?;
@@ -570,31 +579,44 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     // override_address rewrites tun_target_ip -> echo_ip (loopback)
     // This is a TEST WORKAROUND for single-machine testing only.
     let vless_server_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-          udp_enabled: true
-  rules:
-    - masks: "{}:0"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "masks": "{}:0",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         tun_target_ip,
         echo_ip,
         echo_port,
@@ -614,29 +636,38 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
     // TUN config is a top-level config type (not wrapped in protocol like ServerConfig)
     // Uses device_name/device_fd to clearly identify it as a TUN config
     let tun_server_config = format!(
-        r#"
-# TUN server entry point
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  icmp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: test.local
-            protocol:
-              type: vless
-              user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-              udp_enabled: true
-"#,
+        r#"[
+  {{
+    "device_name": "{}",
+    "address": "{}",
+    "netmask": "255.255.255.0",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "icmp_enabled": true,
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+                "udp_enabled": true
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
@@ -952,21 +983,30 @@ async fn test_tun_icmp_ping() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start blazecore TUN server with minimal config
     let tun_config = format!(
-        r#"
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  icmp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "device_name": "{}",
+    "address": "{}",
+    "netmask": "255.255.255.0",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "icmp_enabled": true,
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         tun_name, tun_ip
     );
 
@@ -1055,31 +1095,44 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
     // 2. Start VLESS server
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
     let vless_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-          udp_enabled: true
-  rules:
-    - masks: "{}:0"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "masks": "{}:0",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         tun_target_ip,
         echo_ip,
         echo_port,
@@ -1091,27 +1144,37 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
 
     // 3. Start TUN server
     let tun_config = format!(
-        r#"
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: test.local
-            protocol:
-              type: vless
-              user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-              udp_enabled: true
-"#,
+        r#"[
+  {{
+    "device_name": "{}",
+    "address": "{}",
+    "netmask": "255.255.255.0",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+                "udp_enabled": true
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
@@ -1233,43 +1296,68 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
     // 2. Start VLESS server with rules for all destinations
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
     let vless_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-          udp_enabled: true
-  rules:
-    - masks: "{}:{}"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-    - masks: "{}:{}"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-    - masks: "{}:{}"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "masks": "{}:{}",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }},
+      {{
+        "masks": "{}:{}",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }},
+      {{
+        "masks": "{}:{}",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         tun_target_ip,
         echo_port1,
         echo_ip,
@@ -1290,27 +1378,37 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
 
     // 3. Start TUN server
     let tun_config = format!(
-        r#"
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: test.local
-            protocol:
-              type: vless
-              user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-              udp_enabled: true
-"#,
+        r#"[
+  {{
+    "device_name": "{}",
+    "address": "{}",
+    "netmask": "255.255.255.0",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+                "udp_enabled": true
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         tun_name, tun_ip, vless_ip, vless_port,
     );
 
@@ -1423,31 +1521,44 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Start VLESS server
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
     let vless_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-          udp_enabled: true
-  rules:
-    - masks: "{}:0"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+        r#"[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "masks": "{}:0",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         tun_target_ip,
         echo_ip,
         echo_port,
@@ -1459,27 +1570,37 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Start TUN server
     let tun_config = format!(
-        r#"
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      client_chain:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: test.local
-            protocol:
-              type: vless
-              user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-              udp_enabled: true
-"#,
+        r#"[
+  {{
+    "device_name": "{}",
+    "address": "{}",
+    "netmask": "255.255.255.0",
+    "mtu": 1500,
+    "tcp_enabled": true,
+    "udp_enabled": true,
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "client_chain": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+                "udp_enabled": true
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]"#,
         tun_name, tun_ip, vless_ip, vless_port,
     );
 

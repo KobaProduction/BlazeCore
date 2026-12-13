@@ -3,7 +3,7 @@ title: "Reality"
 description: blazecore reality configuration.
 ---
 
-**Complete example:** [reality_basic.yaml](/examples/reality_basic/). Adapt addresses and secrets before deployment.
+**Complete example:** [reality_basic.json](/examples/reality_basic/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
@@ -18,17 +18,22 @@ and inner protocol settings.
 See the [basic client](/examples/reality_client/) and
 [Vision client](/examples/reality_vision_client/) examples for complete files.
 
-```yaml
-protocol:
-  type: reality
-  fingerprint: firefox         # Optional TCP ClientHello profile
-  public_key: string           # Server's X25519 public key (base64url)
-  mldsa65_verify: string?      # Optional pinned 1952-byte ML-DSA-65 key (unpadded base64url)
-  short_id: string             # Your client ID (hex, 0-16 chars)
-  sni_hostname: string         # SNI to send (must match server's reality_targets key)
-  cipher_suites: [string]      # Optional TLS 1.3 cipher suites
-  vision: false                # Enable Vision (requires VLESS inner protocol)
-  protocol: ClientProxyConfig  # Inner protocol (typically VLESS)
+```json
+{
+  "protocol": {
+    "type": "reality",
+    "fingerprint": "firefox",
+    "public_key": "string",
+    "mldsa65_verify": "string?",
+    "short_id": "string",
+    "sni_hostname": "string",
+    "cipher_suites": [
+      "string"
+    ],
+    "vision": false,
+    "protocol": "ClientProxyConfig"
+  }
+}
 ```
 
 **Reality cipher suites:** Valid values are `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`. If not specified, all three are offered/supported.

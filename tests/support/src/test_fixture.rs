@@ -104,15 +104,13 @@ fn start_blazecore_server_internal(
 ) -> std::io::Result<(ProcessGuard, tempfile::NamedTempFile)> {
     use std::io::Write;
 
-    let mut config_file = tempfile::NamedTempFile::new()?;
-
-    // Debug: Print config if it contains TUN or other notable keywords
+    let config = crate::config::prepare(config)?;
+    let mut config_file = tempfile::Builder::new().suffix(".json").tempfile()?;
     if config.contains("device_name") || config.contains("reality") || config.contains("vless") {
         eprintln!("========== BLAZECORE CONFIG ==========");
-        eprintln!("{}", config);
+        eprintln!("{config}");
         eprintln!("========== END CONFIG ==========");
     }
-
     config_file.write_all(config.as_bytes())?;
     config_file.flush()?;
     let config_path = config_file.path().to_owned();
@@ -3118,23 +3116,51 @@ impl ProxyTestFixture {
             // Generate TUN server config for blazecore
             // The TUN server will forward all traffic to the local HTTP server
             let tun_config = format!(
-                r#"
-# TUN server that forwards to local HTTP server
-- device_name: "{}"
-  address: "{}"
-  netmask: 255.255.255.0
-  mtu: 1500
-  tcp_enabled: true
-  udp_enabled: true
-  icmp_enabled: true
-  rules:
-    - masks: "0.0.0.0/0"
-      action: allow
-      override_address: "{}:{}"
-      client_chain:
-        - protocol:
-            type: direct
-"#,
+                r#"{{
+  "version": 1,
+  "chains": {{
+    "fixture-route-2": {{
+      "chain": [
+        {{
+          "protocol": {{
+            "type": "direct"
+          }}
+        }}
+      ]
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "fixture-route-2",
+            "override_address": "{2}:{3}"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "tun": {{
+        "device_name": "{0}",
+        "address": "{1}",
+        "netmask": "255.255.255.0",
+        "mtu": 1500,
+        "tcp_enabled": true,
+        "udp_enabled": true,
+        "icmp_enabled": true
+      }},
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                 tun_name, tun_ip, local_server_ip, local_server_port,
             );
 
@@ -3313,18 +3339,39 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreTlsVisionServer => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "test.local": {{
+            "cert": {2:?},
+            "key": {3:?},
+            "vision": true,
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{4}",
+              "udp_enabled": true
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
@@ -3340,70 +3387,156 @@ impl ProxyTestFixture {
                 } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: test.local
-        verify: false
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                        r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_hostname": "test.local",
+        "verify": false,
+        "vision": true,
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{2}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{3}:{4}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                     );
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
                 ProxyType::BlazeCoreVlessServer => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: vless
-    user_id: "{}""#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "vless",
+        "user_id": "{2}"
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip, proxy.port, TEST_UUID
                 )),
                 ProxyType::BlazeCoreVlessClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: vless
-        user_id: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "vless",
+        "user_id": "{2}"
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{3}:{4}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreVlessTlsServer => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    sni_targets:
-      test.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}""#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_targets": {{
+          "test.local": {{
+            "cert": {2:?},
+            "key": {3:?},
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{4}"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
@@ -3417,59 +3550,126 @@ impl ProxyTestFixture {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: "test.local"
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_hostname": "test.local",
+        "verify": false,
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{2}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{3}:{4}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreH2muxVlessClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: "test.local"
-        verify: false
-        protocol:
-          type: vless
-          user_id: "{}"
-          h2mux:
-            max_connections: 4
-            min_streams: 1
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_hostname": "test.local",
+        "verify": false,
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{2}",
+          "h2mux": {{
+            "max_connections": 4,
+            "min_streams": 1
+          }}
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{3}:{4}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreVmessServer { cipher } => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: vmess
-    user_id: "{}"
-    cipher: {}"#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "vmess",
+        "user_id": "{2}",
+        "cipher": "{3}"
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip,
                     proxy.port,
                     TEST_UUID,
@@ -3478,17 +3678,38 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreVmessTlsServer { cipher } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    sni_targets:
-      test.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: vmess
-          user_id: "{}"
-          cipher: {}"#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_targets": {{
+          "test.local": {{
+            "cert": {2:?},
+            "key": {3:?},
+            "protocol": {{
+              "type": "vmess",
+              "user_id": "{4}",
+              "cipher": "{5}"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
@@ -3504,21 +3725,44 @@ impl ProxyTestFixture {
                     upstream_port,
                     cipher,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: vmess
-        user_id: "{}"
-        cipher: {}
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "vmess",
+        "user_id": "{2}",
+        "cipher": "{3}"
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip,
                     upstream_port,
                     TEST_UUID,
@@ -3531,25 +3775,49 @@ impl ProxyTestFixture {
                     upstream_port,
                     cipher,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        sni_hostname: "test.local"
-        verify: false
-        protocol:
-          type: vmess
-          user_id: "{}"
-          cipher: {}
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_hostname": "test.local",
+        "verify": false,
+        "protocol": {{
+          "type": "vmess",
+          "user_id": "{2}",
+          "cipher": "{3}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip,
                     upstream_port,
                     TEST_UUID,
@@ -3558,80 +3826,119 @@ impl ProxyTestFixture {
                     proxy.port
                 )),
                 ProxyType::BlazeCoreSocksServer => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: socks"#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreSocksClient {
                     upstream_ip,
                     upstream_port,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: socks
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{2}:{3}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreHttpProxy => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: http"#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreRealityServer { config } => {
-                    let protocol_config = match &config.inner_protocol {
-                        RealityInnerProtocol::Vless => format!(
-                            r#"protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
-                            TEST_UUID
-                        ),
-                        RealityInnerProtocol::VlessVision => format!(
-                            r#"protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
-                            TEST_UUID
-                        ),
-                        RealityInnerProtocol::Trojan { password } => format!(
-                            r#"protocol:
-          type: trojan
-          password: "{}""#,
-                            password
-                        ),
+                    let protocol = match &config.inner_protocol {
+                        RealityInnerProtocol::Vless | RealityInnerProtocol::VlessVision => {
+                            serde_json::json!({"type": "vless", "user_id": TEST_UUID, "udp_enabled": false})
+                        }
+                        RealityInnerProtocol::Trojan { password } => {
+                            serde_json::json!({"type": "trojan", "password": password})
+                        }
                     };
-
-                    Some(format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        {}"#,
-                        proxy.ip,
-                        proxy.port,
-                        config.server_name, // Use server_name (SNI) as the key
-                        config.private_key,
-                        config.short_id,
-                        config.dest,
-                        protocol_config
-                    ))
+                    Some(crate::config::to_string(&serde_json::json!([{
+                        "address": format!("{}:{}", proxy.ip, proxy.port),
+                        "protocol": {
+                            "type": "tls",
+                            "reality_targets": {
+                                (config.server_name.as_str()): {
+                                    "private_key": config.private_key,
+                                    "short_ids": [config.short_id],
+                                    "dest": config.dest,
+                                    "max_time_diff": 60000,
+                                    "protocol": protocol
+                                }
+                            }
+                        }
+                    }]))?)
                 }
                 ProxyType::BlazeCoreRealityClient {
                     upstream_ip,
@@ -3640,42 +3947,55 @@ impl ProxyTestFixture {
                 } => {
                     // REALITY client with standalone protocol type
                     let inner_protocol_config = match &config.inner_protocol {
-                        RealityInnerProtocol::Vless => format!(
-                            r#"type: vless
-          user_id: "{}""#,
-                            TEST_UUID
-                        ),
-                        RealityInnerProtocol::VlessVision => format!(
-                            r#"type: vless
-          user_id: "{}""#,
-                            TEST_UUID
-                        ),
-                        RealityInnerProtocol::Trojan { password } => format!(
-                            r#"type: trojan
-          password: "{}""#,
-                            password
-                        ),
+                        RealityInnerProtocol::Vless | RealityInnerProtocol::VlessVision => {
+                            serde_json::json!({"type": "vless", "user_id": TEST_UUID})
+                        }
+                        RealityInnerProtocol::Trojan { password } => {
+                            serde_json::json!({"type": "trojan", "password": password})
+                        }
                     };
 
                     Some(format!(
-                        r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: reality
-        public_key: "{}"
-        short_id: "{}"
-        sni_hostname: "{}"
-        protocol:
-          {}
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                        r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "reality",
+        "public_key": "{2}",
+        "short_id": "{3}",
+        "sni_hostname": "{4}",
+        "protocol": {5}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{6}:{7}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         upstream_ip,
                         upstream_port,
                         config.public_key,
@@ -3689,21 +4009,43 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreRealityVisionServer { config } => {
                     // REALITY Vision server - always uses VlessVision
                     Some(format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "reality_targets": {{
+          "{2}": {{
+            "private_key": "{3}",
+            "short_ids": [
+              "{4}"
+            ],
+            "dest": "{5}",
+            "max_time_diff": 60000,
+            "vision": true,
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{6}",
+              "udp_enabled": false
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         config.server_name,
@@ -3720,26 +4062,50 @@ impl ProxyTestFixture {
                 } => {
                     // REALITY Vision client - always uses VlessVision
                     Some(format!(
-                        r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: reality
-        public_key: "{}"
-        short_id: "{}"
-        sni_hostname: "{}"
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                        r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "reality",
+        "public_key": "{2}",
+        "short_id": "{3}",
+        "sni_hostname": "{4}",
+        "vision": true,
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{5}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{6}:{7}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         upstream_ip,
                         upstream_port,
                         config.public_key,
@@ -3753,19 +4119,41 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreShadowTlsLocalServer { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    shadowtls_targets:
-      "test.local":
-        password: "{}"
-        handshake:
-          cert: {}
-          key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "shadowtls_targets": {{
+          "test.local": {{
+            "password": {2:?},
+            "handshake": {{
+              "cert": {3:?},
+              "key": {4:?}
+            }},
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{5}",
+              "udp_enabled": false
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         password,
@@ -3781,18 +4169,40 @@ impl ProxyTestFixture {
                     server_name,
                     handshake_address,
                 } => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    shadowtls_targets:
-      "{}":
-        password: "{}"
-        handshake:
-          address: "{}"
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: false"#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "shadowtls_targets": {{
+          "{2}": {{
+            "password": {3:?},
+            "handshake": {{
+              "address": "{4}"
+            }},
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{5}",
+              "udp_enabled": false
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip, proxy.port, server_name, password, handshake_address, TEST_UUID
                 )),
                 ProxyType::BlazeCoreShadowTlsClient {
@@ -3801,32 +4211,74 @@ impl ProxyTestFixture {
                     password,
                     sni,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: shadowtls
-        password: "{}"
-        sni_hostname: "{}"
-        protocol:
-          type: vless
-          user_id: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "shadowtls",
+        "password": {2:?},
+        "sni_hostname": "{3}",
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{4}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{5}:{6}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, password, sni, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreShadowsocksServer { cipher, password } => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: shadowsocks
-    cipher: {}
-    password: "{}""#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "shadowsocks",
+        "cipher": "{2}",
+        "password": {3:?}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip,
                     proxy.port,
                     cipher.as_str(),
@@ -3838,21 +4290,44 @@ impl ProxyTestFixture {
                     cipher,
                     password,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: shadowsocks
-        cipher: {}
-        password: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "shadowsocks",
+        "cipher": "{2}",
+        "password": {3:?}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip,
                     upstream_port,
                     cipher.as_str(),
@@ -3861,11 +4336,29 @@ impl ProxyTestFixture {
                     proxy.port
                 )),
                 ProxyType::BlazeCoreSnellServer { cipher, password } => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: snell
-    cipher: {}
-    password: "{}""#,
+                    r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "snell",
+        "cipher": "{2}",
+        "password": {3:?}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     proxy.ip,
                     proxy.port,
                     cipher.as_str(),
@@ -3877,21 +4370,44 @@ impl ProxyTestFixture {
                     cipher,
                     password,
                 } => Some(format!(
-                    r#"- client_group: default
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: snell
-        cipher: {}
-        password: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: default"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "snell",
+        "cipher": "{2}",
+        "password": {3:?}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip,
                     upstream_port,
                     cipher.as_str(),
@@ -3902,18 +4418,42 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreAnyTlsServer { password, sni } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "{}":
-        cert: {}
-        key: {}
-        protocol:
-          type: anytls
-          users:
-            - name: "testuser"
-              password: "{}""#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "{2}": {{
+            "cert": {3:?},
+            "key": {4:?},
+            "protocol": {{
+              "type": "anytls",
+              "users": [
+                {{
+                  "name": "testuser",
+                  "password": {5:?}
+                }}
+              ]
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         sni,
@@ -3930,24 +4470,48 @@ impl ProxyTestFixture {
                     password,
                     sni,
                 } => Some(format!(
-                    r#"- client_group: anytls-client
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        verify: false
-        sni_hostname: "{}"
-        protocol:
-          type: anytls
-          password: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: anytls-client"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "anytls-client": {{
+      "protocol": {{
+        "type": "tls",
+        "verify": false,
+        "sni_hostname": "{2}",
+        "protocol": {{
+          "type": "anytls",
+          "password": {3:?}
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "anytls-client"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, sni, password, proxy.ip, proxy.port
                 )),
                 ProxyType::BlazeCoreNaiveProxyServer {
@@ -3963,35 +4527,27 @@ impl ProxyTestFixture {
                     } else {
                         generate_test_cert()?
                     };
-                    let fallback_line = match fallback {
-                        Some(fb) => format!("\n          fallback: \"{}\"", fb),
-                        None => String::new(),
-                    };
-                    let cfg = format!(
-                        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "{}":
-        cert: {}
-        key: {}
-        alpn_protocols:
-          - h2
-        protocol:
-          type: naiveproxy
-          users:
-            - name: "testuser"
-              username: "{}"
-              password: "{}"{}"#,
-                        proxy.ip,
-                        proxy.port,
-                        sni,
-                        AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
-                        AsRef::<Path>::as_ref(&key).to_str().unwrap(),
-                        username,
-                        password,
-                        fallback_line,
-                    );
+                    let mut protocol = serde_json::json!({
+                        "type": "naiveproxy",
+                        "users": [{"name": "testuser", "username": username, "password": password}],
+                    });
+                    if let Some(fallback) = fallback {
+                        protocol["fallback"] = serde_json::json!(fallback);
+                    }
+                    let cfg = crate::config::to_string(&serde_json::json!([{
+                        "address": format!("{}:{}", proxy.ip, proxy.port),
+                        "protocol": {
+                            "type": "tls",
+                            "tls_targets": {
+                                (sni): {
+                                    "cert": AsRef::<Path>::as_ref(&cert),
+                                    "key": AsRef::<Path>::as_ref(&key),
+                                    "alpn_protocols": ["h2"],
+                                    "protocol": protocol
+                                }
+                            }
+                        }
+                    }]))?;
                     self.certs.push((cert, key));
                     Some(cfg)
                 }
@@ -4002,27 +4558,52 @@ impl ProxyTestFixture {
                     password,
                     sni,
                 } => Some(format!(
-                    r#"- client_group: naiveproxy-client
-  client_chains:
-    - address: "{}:{}"
-      protocol:
-        type: tls
-        verify: false
-        sni_hostname: "{}"
-        alpn_protocols:
-          - h2
-        protocol:
-          type: naiveproxy
-          username: "{}"
-          password: "{}"
-
-- address: "{}:{}"
-  protocol:
-    type: http
-  rule:
-    mask: "0.0.0.0/0"
-    action: allow
-    client_proxy: naiveproxy-client"#,
+                    r#"{{
+  "version": 1,
+  "outbounds": {{
+    "naiveproxy-client": {{
+      "protocol": {{
+        "type": "tls",
+        "verify": false,
+        "sni_hostname": "{2}",
+        "alpn_protocols": [
+          "h2"
+        ],
+        "protocol": {{
+          "type": "naiveproxy",
+          "username": {3:?},
+          "password": {4:?}
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "naiveproxy-client"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{5}:{6}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                     upstream_ip, upstream_port, sni, username, password, proxy.ip, proxy.port
                 )),
 
@@ -4030,18 +4611,38 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreHysteria2Server { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: {}
-    key: {}
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: hysteria2
-    password: "{}"
-    udp_enabled: true"#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "transport": "quic",
+      "quic_settings": {{
+        "cert": {2:?},
+        "key": {3:?},
+        "num_endpoints": 1,
+        "alpn_protocols": [
+          "h3"
+        ]
+      }},
+      "protocol": {{
+        "type": "hysteria2",
+        "password": {4:?},
+        "udp_enabled": true
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
@@ -4057,18 +4658,38 @@ impl ProxyTestFixture {
                 ProxyType::BlazeCoreTuicServer { password } => {
                     let (cert, key) = generate_test_cert()?;
                     let cfg = format!(
-                        r#"- address: "{}:{}"
-  transport: quic
-  quic_settings:
-    cert: {}
-    key: {}
-    num_endpoints: 1
-    alpn_protocols:
-      - h3
-  protocol:
-    type: tuic
-    uuid: "{}"
-    password: "{}""#,
+                        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "transport": "quic",
+      "quic_settings": {{
+        "cert": {2:?},
+        "key": {3:?},
+        "num_endpoints": 1,
+        "alpn_protocols": [
+          "h3"
+        ]
+      }},
+      "protocol": {{
+        "type": "tuic",
+        "uuid": "{4}",
+        "password": {5:?}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
                         proxy.ip,
                         proxy.port,
                         AsRef::<Path>::as_ref(&cert).to_str().unwrap(),

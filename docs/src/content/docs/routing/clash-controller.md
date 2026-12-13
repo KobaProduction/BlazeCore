@@ -7,19 +7,30 @@ The CLI can expose a documented subset of the Clash API. The controller is
 disabled unless a listener is configured. It does not change existing groups'
 round-robin behavior.
 
-```yaml
-- clash_api_address: "0.0.0.0:9090"
-  secret: "replace-with-a-strong-secret"
-  cors_origins: ["https://dashboard.example.com"]
-
-- clash_api_path: "/run/blazecore/clash.sock"
-  secret: "replace-with-a-local-secret"
-
-- cache_file_path: "./cache.db"
+```json
+{
+  "version": 1,
+  "management": {
+    "listeners": {
+      "controller": {
+        "listen": "0.0.0.0:9090",
+        "secret": "replace-with-a-strong-secret",
+        "cors_origins": [
+          "https://dashboard.example.com"
+        ]
+      },
+      "controller-2": {
+        "path": "/run/blazecore/clash.sock",
+        "secret": "replace-with-a-local-secret"
+      }
+    },
+    "cache_file_path": "./cache.db"
+  }
+}
 ```
 
-`clash_api_address` accepts one address or a list, using the ordinary server
-address syntax. Use either `clash_api_address` or `clash_api_path` per entry.
+Under `management.listeners`, `listen` accepts one address or a list, using the ordinary server
+address syntax. Use either `listen` or `path` per entry.
 Multiple entries share selectors, connections, counters, and resource budgets;
 they are not separate tenants. Each has its own secret and browser origins.
 Listener definitions and `cache_file_path` require a restart to change.
@@ -40,19 +51,40 @@ with mode `0600`. Browsers need an HTTP reverse proxy to use a Unix socket.
 
 Opt into manual selection explicitly:
 
-```yaml
-- client_group: outbound
-  type: selector
-  default: east
-  client_chains:
-    - chain:
-        - name: east
-          address: "east.example.com:1080"
-          protocol: {type: socks}
-    - chain:
-        - name: west
-          address: "west.example.com:1080"
-          protocol: {type: socks}
+```json
+{
+  "version": 1,
+  "groups": {
+    "outbound": {
+      "type": "selector",
+      "default": "east",
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "east",
+              "address": "east.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "west",
+              "address": "west.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 Rules continue to use `client_chain: outbound`. A selector chooses an immediate
@@ -83,23 +115,44 @@ final destination.
 Automatic selection does not require a controller listener or a cache file:
 see the [URL-test example](/examples/url_test/) for a complete file.
 
-```yaml
-- client_group: fastest
-  type: url-test
-  url: "https://probe.example.com/generate_204"
-  interval: 300       # seconds, 1..86400
-  timeout: 5000       # milliseconds, 1..60000, no longer than interval
-  tolerance: 50       # milliseconds, 0..65535
-  lazy: true
-  client_chains:
-    - chain:
-        - name: east
-          address: "east.example.com:1080"
-          protocol: {type: socks}
-    - chain:
-        - name: west
-          address: "west.example.com:1080"
-          protocol: {type: socks}
+```json
+{
+  "version": 1,
+  "groups": {
+    "fastest": {
+      "type": "url-test",
+      "url": "https://probe.example.com/generate_204",
+      "interval": 300,
+      "timeout": 5000,
+      "tolerance": 50,
+      "lazy": true,
+      "client_chains": [
+        {
+          "chain": [
+            {
+              "name": "east",
+              "address": "east.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        },
+        {
+          "chain": [
+            {
+              "name": "west",
+              "address": "west.example.com:1080",
+              "protocol": {
+                "type": "socks"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
 ```
 
 Only `url` is required for `url-test`; the values above are the other defaults.
@@ -198,7 +251,7 @@ persistence; relative paths resolve against the process working directory.
 The file is blazecore-specific versioned JSON, not a sing-box/Mihomo database. Parent
 directories must exist, and Unix cache/lock files must be private. Explicit API
 choices take precedence over `default`, then the first member. Startup/reload
-never save defaults or rewrite YAML. Every accepted selection PUT saves before
+never save defaults or rewrite the JSON configuration. Every accepted selection PUT saves before
 publishing the new choice. Failed saves leave routing unchanged. An error after
 atomic replacement can leave an unacknowledged choice on disk; logs report this
 durability uncertainty. Saved entries for removed groups are retained. Both reads
@@ -324,8 +377,8 @@ Its `profile` is the configured name. Its `outcome` is `verified` after a
 successful probe or `fallback` for the configured fallback profile.
 The field is available independently of `connection_notes`.
 
-Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
-`clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
+Optional `connection_notes: true` on a Clash API entry (`listen` or
+`path`) adds setup notes to active `/connections` objects, over HTTP and
 WebSocket. It defaults to false; changing it requires a restart.
 If any controller enables it, all controllers expose notes. In zashboard, open a
 connection's details and select **Raw** to inspect `notes` (`elapsedUs`, `phase`,

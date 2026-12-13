@@ -229,34 +229,38 @@ async fn fake_dns_sniff_case(
     let dns_port = real_dns.local_addr()?.port();
     let mut ports = PortHelper::new();
     let (_, port) = ports.get_localhost_listener_port();
+    let route = serde_json::json!({"type":"route","target":"exit"});
+    let reject = serde_json::json!({"type":"reject"});
     let (restored_action, sniff_action) = if sniff && matches!(kind, "tls" | "http") {
-        ("action: block", "client_chain: exit")
+        (reject.clone(), route)
     } else {
-        ("client_chain: exit", "action: block")
+        (route, reject.clone())
     };
-    let (_process, _config) = start_blazecore_server(&format!(
-        r#"
-- client_group: exit
-  client_chains:
-    - address: '127.0.0.1:{exit_port}'
-      protocol: {{type: socks}}
-- address: '0.0.0.0:{port}'
-  protocol: {{type: {protocol}}}
-  sniff: {sniff}
-  dns:
-    fake_ip: {{ipv4_range: '198.18.0.0/24', max_entries: 64}}
-    servers: 'udp://127.0.0.1:{dns_port}'
-  rules:
-    - masks: '0.0.0.0/0:53'
-      action: block
-    - masks: restored.invalid
-      {restored_action}
-    - masks: sniff.invalid
-      {sniff_action}
-    - masks: '0.0.0.0/0'
-      action: block
-"#
-    ))?;
+    let config = serde_json::json!({
+        "version":1,
+        "inbounds":{
+            "listener":{
+                "listen":format!("0.0.0.0:{port}"), "protocol":{"type":protocol}, "sniff":sniff,
+                "dns":{
+                    "fake_ip":{"ipv4_range":"198.18.0.0/24","max_entries":64},
+                    "servers":format!("udp://127.0.0.1:{dns_port}")
+                },
+                "routing":"main"
+            }
+        },
+        "outbounds":{"exit":{"server":format!("127.0.0.1:{exit_port}"),"protocol":{"type":"socks"}}},
+        "routing":{
+            "main":{
+                "rules":[
+                    {"match":"0.0.0.0/0:53","action":reject.clone()},
+                    {"match":"restored.invalid","action":restored_action},
+                    {"match":"sniff.invalid","action":sniff_action}
+                ],
+                "default":reject
+            }
+        }
+    });
+    let (_process, _config) = start_blazecore_server(&config.to_string())?;
     ports.wait_for_all_ports().await?;
 
     let unknown: SocketAddrV4 = "198.18.0.250:443".parse().unwrap();
@@ -507,12 +511,21 @@ async fn listener_config_case(
     let target_port = target.local_addr()?.port();
     let mut ports = PortHelper::new();
     let (_, port) = ports.get_localhost_listener_port();
-    let setting = sniff
-        .map(|value| format!("  sniff: {value}\n"))
-        .unwrap_or_default();
-    let (_process, _config) = start_blazecore_server(&format!(
-        "- address: '0.0.0.0:{port}'\n  protocol: {{type: {protocol}}}\n{setting}  rules:\n    - masks: sniff.invalid\n      action: allow\n",
-    ))?;
+    let mut listener = serde_json::json!({
+        "listen":format!("0.0.0.0:{port}"), "protocol":{"type":protocol}, "routing":"main"
+    });
+    if let Some(value) = sniff {
+        listener["sniff"] = value.into();
+    }
+    let config = serde_json::json!({
+        "version":1,
+        "inbounds":{"listener":listener},
+        "routing":{"main":{
+            "rules":[{"match":"sniff.invalid", "action":{"type":"route","target":"direct"}}],
+            "default":{"type":"reject"}
+        }}
+    });
+    let (_process, _config) = start_blazecore_server(&config.to_string())?;
     ports.wait_for_all_ports().await?;
     let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
     let result = super::plain_tcp_relay::request(

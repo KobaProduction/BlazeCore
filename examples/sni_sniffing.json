@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "inbounds": {
+    "mixed": {
+      "listen": "0.0.0.0:1080",
+      "protocol": {
+        "type": "mixed",
+        "username": "proxy-user",
+        "password": "replace-this-password"
+      },
+      "sniff": true,
+      "routing": "mixed"
+    }
+  },
+  "outbounds": {
+    "mixed-egress-2": {
+      "server": "127.0.0.1:1081",
+      "protocol": {
+        "type": "socks"
+      }
+    },
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "mixed": {
+      "rules": [
+        {
+          "match": [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10"
+          ],
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": "example.com",
+          "action": {
+            "type": "route",
+            "target": "mixed-egress-2"
+          }
+        },
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  }
+}

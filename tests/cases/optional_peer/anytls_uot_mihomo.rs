@@ -48,24 +48,20 @@ async fn start_fixture() -> TestResult<MihomoFixture> {
     let destination = echo.local_addr();
     let (cert_path, key_path) = generate_test_cert_files()?;
 
-    let blazecore_config = format!(
-        r#"- address: "{blazecore_ip}:{blazecore_port}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        protocol:
-          type: anytls
-          udp_enabled: true
-          users:
-            - name: testuser
-              password: "{PASSWORD}"
-"#,
-        AsRef::<Path>::as_ref(&cert_path).display(),
-        AsRef::<Path>::as_ref(&key_path).display(),
-    );
+    let blazecore_config = serde_json::json!({
+        "version":1,
+        "inbounds":{"tls":{
+            "listen":format!("{blazecore_ip}:{blazecore_port}"),"routing":"main",
+            "protocol":{"type":"tls","tls_targets":{"test.local":{
+                "cert":AsRef::<Path>::as_ref(&cert_path),
+                "key":AsRef::<Path>::as_ref(&key_path),
+                "protocol":{"type":"anytls","udp_enabled":true,
+                            "users":[{"name":"testuser","password":PASSWORD}]}
+            }}}
+        }},
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}}
+    })
+    .to_string();
     let mihomo_config = format!(
         r#"mixed-port: {mihomo_port}
 mode: rule

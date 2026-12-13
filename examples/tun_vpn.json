@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "inbounds": {
+    "tun": {
+      "tun": {
+        "device_name": "tun0",
+        "address": "10.0.0.1",
+        "netmask": "255.255.255.0",
+        "mtu": 1500,
+        "tcp_enabled": true,
+        "udp_enabled": true,
+        "icmp_enabled": true
+      },
+      "routing": "tun"
+    }
+  },
+  "routing": {
+    "tun": {
+      "rules": [
+        {
+          "match": "0.0.0.0/0",
+          "action": {
+            "type": "route",
+            "target": "tun-egress-1"
+          }
+        }
+      ],
+      "default": {
+        "type": "reject"
+      }
+    }
+  },
+  "chains": {
+    "tun-egress-1": {
+      "chain": [
+        {
+          "protocol": {
+            "type": "direct"
+          }
+        }
+      ]
+    }
+  }
+}

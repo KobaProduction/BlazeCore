@@ -3,22 +3,28 @@ title: "NaiveProxy"
 description: blazecore naiveproxy configuration.
 ---
 
-**Complete example:** [naiveproxy.yaml](/examples/naiveproxy/). Adapt addresses and secrets before deployment.
+**Complete example:** [naiveproxy.json](/examples/naiveproxy/). Adapt addresses and secrets before deployment.
 
 The field sketches below contain placeholders, not runnable values. Use a complete example when configuring a deployment.
 
 ## Server
 
-```yaml
-protocol:
-  type: naiveproxy             # Aliases: naive
-  users:                       # One or more users
-    - name: string?            # Optional display name
-      username: string         # Basic Auth username
-      password: string         # Basic Auth password
-  padding: true                # Default: true (enables padding protocol)
-  udp_enabled: true            # Default: true (enables UDP over TCP)
-  fallback: string?            # Optional path to serve static files for probe resistance
+```json
+{
+  "protocol": {
+    "type": "naiveproxy",
+    "users": [
+      {
+        "name": "string?",
+        "username": "string",
+        "password": "string"
+      }
+    ],
+    "padding": true,
+    "udp_enabled": true,
+    "fallback": "string?"
+  }
+}
 ```
 
 NaiveProxy implements HTTP/2 CONNECT with padding for censorship resistance. Should be used within TLS with `alpn_protocols: ["h2"]`.
@@ -29,7 +35,7 @@ Revocation closes the subject's tunnels while other subjects can continue using
 the same HTTP/2 connection. The optional `fallback` serves read-only HTTP requests.
 
 The HTTP/2 server allows 1024 concurrent streams per connection by default.
-Set `global_settings.max_streams_per_connection` to choose another limit.
+Set `settings.max_streams_per_connection` to choose another limit.
 The HTTP/2 handshake must finish within 60 seconds.
 
 Set `fallback` to a directory. GET and HEAD serve regular files beneath that
@@ -49,12 +55,15 @@ serve static files.
 
 ## Client
 
-```yaml
-protocol:
-  type: naiveproxy             # Aliases: naive
-  username: string             # Basic Auth username
-  password: string             # Basic Auth password
-  padding: true                # Default: true (enables padding protocol)
+```json
+{
+  "protocol": {
+    "type": "naiveproxy",
+    "username": "string",
+    "password": "string",
+    "padding": true
+  }
+}
 ```
 
 NaiveProxy retains its own HTTP/2 client transport policies, independent of

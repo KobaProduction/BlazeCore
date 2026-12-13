@@ -4,9 +4,11 @@ description: "blazecore 命令行配置。"
 ---
 
 ```bash
-blazecore [OPTIONS] <config.yaml> [config.yaml...]
+blazecore run [OPTIONS] --config <config.json> [--config <config.json> ...]
+blazecore [OPTIONS] <config.json> [config.json...]
 
 OPTIONS:
+  -c, --config PATH    Load a JSON v1 configuration file (repeatable)
   -t, --threads NUM    Worker threads (default: CPU count)
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
@@ -16,7 +18,8 @@ OPTIONS:
   --version            Print version, target, and compiler
 
 COMMANDS:
-  check <config.yaml>                            Alias for --dry-run
+  run --config <config.json>                     Start BlazeCore
+  check --config <config.json>                   Validate configuration and exit
   version                                        Alias for --version
   outbound-capabilities                          Print outbound support as JSON
   probe-anti-dpi [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <baseline-socks> <strategy-socks> [ca-pem]
@@ -36,7 +39,7 @@ COMMANDS:
 
 `generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。
 
-在 Unix 上，默认会复制 YAML 中数字形式的 `device_fd`。若要将继承的描述符移交给独立进程，
+在 Unix 上，默认会复制 JSON 中数字形式的 `device_fd`。若要将继承的描述符移交给独立进程，
 请在配置文件路径前指定 `--inherit-tun-fd FD`，并在 `device_fd` 中保留相同的编号。
 可重复指定该选项，为后续重载预留描述符。启动器必须在执行 BlazeCore 时移交各描述符的独占所有权。
 描述符 0 可以使用，描述符 1、2 和重复声明会被拒绝。进程保留每个声明，直到配置成功启用它，
@@ -308,21 +311,21 @@ unset TENDNS_KEY
 
 ### 配置诊断
 
-YAML 和严格 JSON 的文件格式、验证及生成规则见[配置模型](/zh-cn/start/configuration-model/#file-formats)。
+第 1 版 JSON 的文件结构和验证规则见[配置模型](/zh-cn/start/configuration-model/)。
 
 启用管理功能的 Unix 套接字支持通过[本地管理 API](/zh-cn/operations/management-api/)请求重新加载。
 
 检查启动时将使用的同一组文件：
 
 ```bash
-blazecore check groups.yaml listeners.yaml
+blazecore check --config groups.json --config listeners.json
 ```
 
-配置解码失败可识别输入文件和条目的从零开始的 `config[N]` 索引。规则组解码还识别 `rules[N]`（或单个对象的 `rules`）。例如，第三个条目的第二个规则源中不支持的字段报告 `config[2]`、`rules[1]` 和未知字段。 YAML 语法和重复键错误保留解析器的原始诊断和行/列信息（如果可用），而不是添加条目前缀。对于 `config[N]` 解码错误，尾随行/列（如果有）标记文件顶级列表的开始，而不是条目 N 或失败字段；使用该上下文的 `config[N]` 和 `rules[N]` 路径。
+配置错误会给出输入文件以及出错的 JSON 路径（如可用）。请先修复语法错误和重复键，再处理协议、证书与命名引用相关的错误。
 
-证书加载和语义验证期间的错误命名输入文件集，而不是推断的单一罪魁祸首：组引用可以跨文件。检查使用本机验证路径，包括图形和传输组合检查。命名的 PEM 条目仅接受 `pem` 并且恰好是 `path` 或 `data` 之一；未知字段会被拒绝而不是被忽略。 TCP 设置同样拒绝未知字段；他们唯一的当前字段是 `no_delay` （默认 `true`）。
+证书加载和语义验证期间的错误命名输入文件集，而不是推断的单一罪魁祸首：组引用可以跨文件。检查使用本机验证路径，包括图形和传输组合检查。在 `certificates` 下定义命名的 PEM 条目，设置 `"type": "pem"` 并在 `path` 和 `data` 中选择一项。PEM 条目和 TCP 设置均拒绝未知字段。TCP 的 `no_delay` 默认为 `true`。
 
-诊断不包括完整的 YAML 摘录。它们不是经过编辑的配置导出：用户定义的名称、路径和一些无效值可能会出现在错误中。在共享诊断之前先查看诊断结果。不提供标准化配置输出。
+诊断可能包含用户定义的名称和路径。共享诊断之前，请先检查内容。
 
 离线回归覆盖对 `src/config/tests.rs` 中列出的精选示例子集运行本机准备检查。其他示例可能需要特定于部署的证书、密钥、文件或平台支持；单独解析示例并不能建立运行时有效性。
 

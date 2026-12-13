@@ -166,7 +166,7 @@ async fn anti_dpi_tcp_write_split_shows_data_segment_pauses_in_loopback_capture(
         ]},
     ]);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
+    let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop(reservation);
     let mut process = Process::start(&path, &["--no-reload"]);

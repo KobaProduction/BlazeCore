@@ -45,8 +45,12 @@ async fn start_proxy<const N: usize>(
     reservations: [std::net::TcpListener; N],
 ) -> (tempfile::TempDir, Process) {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.yaml");
-    std::fs::write(&path, config.to_string()).unwrap();
+    let path = directory.path().join("stand.json");
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
     drop(reservations);
     let mut process = Process::start(&path, &["--no-reload"]);
     process.wait_for("Servers ready").await;

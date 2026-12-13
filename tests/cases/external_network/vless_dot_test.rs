@@ -253,28 +253,47 @@ async fn test_blazecore_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std:
 
     // blazecore VLESS+VISION server
     let blazecore_config = format!(
-        r#"
-- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      test.local:
-        cert: {}
-        key: {}
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
+        r#"{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "test.local": {{
+            "cert": {2},
+            "key": {3},
+            "vision": true,
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{4}",
+              "udp_enabled": true
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}"#,
         vless_ip,
         vless_port,
-        AsRef::<Path>::as_ref(&vless_cert).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&vless_key).to_str().unwrap(),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
+        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
         TEST_UUID
     );
 
-    let blazecore_config_path = std::env::temp_dir().join("blazecore_vision_dot_test.yaml");
+    let blazecore_config_path = std::env::temp_dir().join("blazecore_vision_dot_test.json");
     std::fs::write(&blazecore_config_path, blazecore_config)?;
 
     // Start blazecore server
