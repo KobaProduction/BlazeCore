@@ -39,6 +39,9 @@ try {
     $pending = @(Get-PendingCommits -RemoteName origin)
     if (($pending -join ' ') -cne ($expected -join ' ')) { throw 'The existing-ref push must enumerate the complete commit range.' }
     Write-Output 'PASS: existing-ref pre-push input preserved the full revision argument.'
+    $buffered = @(Get-PendingCommits -RemoteName origin -PushUpdates @("refs/heads/fixture $tip refs/heads/fixture $base"))
+    if (($buffered -join ' ') -cne ($expected -join ' ')) { throw 'Buffered pre-push updates lost commits.' }
+    Write-Output 'PASS: buffered pre-push input preserved the full revision argument.'
 } finally {
     [Console]::SetIn($consoleInput)
     Pop-Location

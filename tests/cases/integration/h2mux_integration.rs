@@ -1503,8 +1503,8 @@ async fn test_h2mux_vless_udp_with_padding() -> Result<(), Box<dyn std::error::E
 //   test client -> blazecore (socks5 + h2mux outbound) -> blazecore (vless + h2mux server) -> echo server
 
 /// Test h2mux config parsing
-#[test]
-fn test_h2mux_client_config_parsing() {
+#[tokio::test]
+async fn test_h2mux_client_config_parsing() {
     use blazecore::config::{ClientGroupMember, ClientProxyConfig, Config, ConfigSelection};
 
     let document = r#"{
@@ -1528,7 +1528,10 @@ fn test_h2mux_client_config_parsing() {
         },
         "routing": {"main": {"default": {"type": "route", "target": "h2mux"}}}
     }"#;
-    let configs = blazecore::config::load_config_str(document).unwrap();
+    let file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+    std::fs::write(file.path(), document).unwrap();
+    let path = file.path().to_str().unwrap().to_owned();
+    let configs = blazecore::config::load_configs(&[path]).await.unwrap();
     let outbound = configs
         .iter()
         .find_map(|config| match config {

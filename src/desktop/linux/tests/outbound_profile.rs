@@ -59,6 +59,51 @@ pub(super) fn should_run(redirect: bool, shutdown_signal: libc::c_int) -> bool {
         .all(|name| std::env::var(name).as_deref() == Ok("0"))
 }
 
+fn profile_reload_document(base: &Value, tcp_port: u16, quic_port: u16, profiled: bool) -> Value {
+    let mut tun = base.as_object().unwrap().clone();
+    tun.remove("rules");
+    tun.insert("sniff".into(), json!(true));
+    let mut route = json!({
+        "match": {"all": [
+            {"protocol": "http"}, {"domain": [HOST]},
+            {"destination_port": [tcp_port]},
+        ]},
+        "action":{"type":"route","target":"direct"},
+    });
+    let mut rules = Vec::new();
+    if profiled {
+        route["anti_dpi"] = json!("peer-host");
+        rules.push(json!({
+            "match": {"all": [
+                {"network": "udp"}, {"protocol": "quic"}, {"ip_cidr": [format!("{PEER}/32")]},
+                {"destination_port": [quic_port]},
+            ]},
+            "action":{"type":"route","target":"direct"}, "anti_dpi": "peer-quic",
+        }));
+    }
+    rules.push(route);
+    json!({
+        "version":1,
+        "settings":{"anti_dpi_profiles":{
+            "peer-host":{"strategy":"http_host_case","host_spelling":"hOsT"},
+            "peer-quic":{"strategy":"quic_initial_repeat","max_initial_datagrams":1,"repeat_copies":1}
+        }},
+        "inbounds":{"capture":{"tun":tun,"routing":"main"}},
+        "outbounds":{"direct":{"protocol":{"type":"direct"}}},
+        "routing":{"main":{"rules":rules,"default":{"type":"route","target":"direct"}}}
+    })
+}
+
+#[test]
+fn profile_reload_document_compiles_in_both_modes() {
+    let mut base = serde_json::to_value(super::configuration(false)).unwrap();
+    base["rules"] = json!([{"action":"allow", "override_address":"127.0.0.1:8080"}]);
+    for profiled in [true, false] {
+        let config = profile_reload_document(&base, 8080, 8443, profiled);
+        crate::config::load_config_str(&config.to_string()).unwrap();
+    }
+}
+
 pub(super) struct Fixture {
     tcp: TcpListener,
     udp: UdpSocket,
@@ -82,37 +127,15 @@ impl Fixture {
     }
 
     pub(super) fn write_config(&self, path: &str, base: &Value, profiled: bool) -> io::Result<()> {
-        let mut tun = base.clone();
-        let mut route = json!({
-            "match": {"all": [
-                {"protocol": "http"}, {"domain": [HOST]},
-                {"destination_port": [self.tcp.local_addr()?.port()]},
-            ]},
-            "action":{"type":"route","target":"direct"},
-        });
-        let mut rules = Vec::new();
-        if profiled {
-            route["anti_dpi"] = json!("peer-host");
-            rules.push(json!({
-                "match": {"all": [
-                    {"network": "udp"}, {"protocol": "quic"}, {"ip_cidr": [format!("{PEER}/32")]},
-                    {"destination_port": [self.configured_h3.endpoint.local_addr()?.port()]},
-                ]},
-                "action":{"type":"route","target":"direct"}, "anti_dpi": "peer-quic",
-            }));
-        }
-        rules.push(route);
-        tun["sniff"] = json!(true);
-        let config = json!({
-            "version":1,
-            "settings":{"anti_dpi_profiles":{
-                "peer-host":{"strategy":"http_host_case","host_spelling":"hOsT"},
-                "peer-quic":{"strategy":"quic_initial_repeat","max_initial_datagrams":1,"repeat_copies":1}
-            }},
-            "inbounds":{"capture":{"tun":tun,"routing":"main"}},
-            "routing":{"main":{"rules":rules,"default":{"type":"route","target":"direct"}}}
-        });
-        std::fs::write(path, config.to_string())
+        let config = profile_reload_document(
+            base,
+            self.tcp.local_addr()?.port(),
+            self.configured_h3.endpoint.local_addr()?.port(),
+            profiled,
+        );
+        let document = config.to_string();
+        crate::config::load_config_str(&document)?;
+        std::fs::write(path, document)
     }
 
     pub(super) async fn exchange(&self, profiled: bool) -> io::Result<()> {

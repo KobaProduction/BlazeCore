@@ -4,7 +4,11 @@ use super::*;
 async fn reload(peer: &Peer, config: &Value) {
     let ready = peer.logs().matches("Servers ready").count();
     let path = peer.directory.path().join("config.json");
-    std::fs::write(path, serde_json::to_vec(config).unwrap()).unwrap();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(config).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         unsafe { libc::kill(peer.process.id() as i32, libc::SIGHUP) },
         0

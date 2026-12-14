@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,10 @@ def expected_notices():
         "licenses/rust-1.99.1-compiler-builtins.txt",
         "licenses/rust-1.99.1-sysroot-supplement.txt",
     )
-    return {name: (ROOT / name).read_bytes() for name in names}
+    return {
+        name: subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=ROOT)
+        for name in names
+    }
 
 
 def check(artifact):

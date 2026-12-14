@@ -282,34 +282,43 @@ async fn real_https_selects_applied_profile_only_for_the_configured_authority() 
     let mut core = Process::start(&path, &[]);
     core.wait_for("Servers ready").await;
 
-    timeout(Duration::from_secs(8), async {
-        let (response, ()) = tokio::join!(request(proxy, selected.port(), &connector), async {
+    let deadline = Duration::from_secs(8);
+    let (response, ()) = timeout(deadline, async {
+        tokio::join!(request(proxy, selected.port(), &connector), async {
             serve_candidate_round(&gateway, &origin, &acceptor).await;
             serve_selected_flow(&gateway, &origin, &acceptor, Some(view)).await;
-        });
-        assert_eq!(response.unwrap(), RESPONSE);
+        })
+    })
+    .await
+    .expect("automatic profile selection over local SOCKS did not finish");
+    assert_eq!(response.unwrap(), RESPONSE);
 
-        let (response, ()) = tokio::join!(request(proxy, selected.port(), &connector), async {
+    let (response, ()) = timeout(deadline, async {
+        tokio::join!(request(proxy, selected.port(), &connector), async {
             if !HAS_NETWORK_OBSERVER {
                 serve_candidate_round(&gateway, &origin, &acceptor).await;
             }
             serve_selected_flow(&gateway, &origin, &acceptor, None).await;
-        });
-        assert_eq!(response.unwrap(), RESPONSE);
+        })
+    })
+    .await
+    .expect("a second request to the selected authority did not finish");
+    assert_eq!(response.unwrap(), RESPONSE);
 
-        let (response, record, ()) = tokio::join!(
+    let (response, record, ()) = timeout(deadline, async {
+        tokio::join!(
             request(proxy, ordinary.port(), &connector),
             relay_tls_record(&ordinary_gateway, origin.local_addr().unwrap(), false),
             serve_request(&origin, &acceptor, "/app"),
-        );
-        assert_eq!(response.unwrap(), RESPONSE);
-        assert!(
-            record > 8,
-            "the other port must get an ordinary TLS connection"
-        );
+        )
     })
     .await
-    .expect("automatic profile selection over local SOCKS did not finish");
+    .expect("the request to a different authority did not finish");
+    assert_eq!(response.unwrap(), RESPONSE);
+    assert!(
+        record > 8,
+        "the other port must get an ordinary TLS connection"
+    );
 
     config[2]["rules"][0]["anti_dpi_auto"]["profiles"] = json!(["rejected"]);
     replace_config(&path, &config);

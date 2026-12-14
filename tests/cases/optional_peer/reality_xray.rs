@@ -42,8 +42,13 @@ struct Peer {
 async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
     use std::io::Write;
     let mut file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
-    file.write_all(serde_json::to_string_pretty(&config).unwrap().as_bytes())
-        .unwrap();
+    let document = if xray {
+        serde_json::to_string_pretty(&config)
+    } else {
+        blazecore_test_support::config::to_string(&config)
+    }
+    .unwrap();
+    file.write_all(document.as_bytes()).unwrap();
     let log = tempfile::NamedTempFile::new().unwrap();
     let binary = if xray {
         std::env::var_os("XRAY_BINARY")

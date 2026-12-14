@@ -1,0 +1,65 @@
+#requires -Version 7.0
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('Android', 'iOS')]
+    [string]$Platform
+)
+
+. (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot 'build-storage.ps1')
+
+function Assert-MobileLibrary {
+    param([string]$Path)
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf) -or (Get-Item -LiteralPath $Path).Length -eq 0) {
+        throw "Missing or empty native library: $Path"
+    }
+}
+
+function Get-AndroidNdk {
+    if ($env:ANDROID_NDK_HOME) { return $env:ANDROID_NDK_HOME }
+    if ($env:ANDROID_NDK_LATEST_HOME) { return $env:ANDROID_NDK_LATEST_HOME }
+    $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+    if (!$sdk) { throw 'Set ANDROID_NDK_HOME or install an NDK under ANDROID_HOME.' }
+    $ndk = Get-ChildItem -LiteralPath (Join-Path $sdk 'ndk') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if (!$ndk) { throw "No Android NDK was found under $sdk." }
+    return $ndk.FullName
+}
+
+Push-Location $script:RepositoryRoot
+try {
+    $targetRoot = Get-BlazeCoreCargoTargetRoot
+    if ($Platform -eq 'iOS') {
+        if (!$IsMacOS) { throw 'The iOS build requires a macOS host with Xcode.' }
+        $env:IPHONEOS_DEPLOYMENT_TARGET = '16.0'
+        foreach ($target in @('aarch64-apple-ios', 'aarch64-apple-ios-sim')) {
+            Invoke-CargoChecked @('build', '--release', '--lib', '--locked', '--target', $target)
+            Assert-MobileLibrary (Join-Path $targetRoot "$target/release/libblazecore.a")
+        }
+        return
+    }
+
+    $env:ANDROID_NDK_HOME = Get-AndroidNdk
+    $executable = if ($IsWindows) { 'llvm-readelf.exe' } else { 'llvm-readelf' }
+    $readelf = Get-ChildItem -LiteralPath (Join-Path $env:ANDROID_NDK_HOME 'toolchains/llvm/prebuilt') -Directory |
+        ForEach-Object { Join-Path $_.FullName "bin/$executable" } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+    if (!$readelf) { throw 'The selected Android NDK does not provide llvm-readelf.' }
+
+    Invoke-CargoChecked @('ndk', '-t', 'arm64-v8a', '-t', 'armeabi-v7a', '-P', '21', '--', 'build', '--release', '--lib', '--locked')
+    foreach ($target in @('aarch64-linux-android', 'armv7-linux-androideabi')) {
+        $library = Join-Path $targetRoot "$target/release/libblazecore.so"
+        Assert-MobileLibrary $library
+        $symbols = & $readelf -W --dyn-syms $library
+        if ($LASTEXITCODE -ne 0) { throw "Could not read JNI exports from $library." }
+        foreach ($entry in @('startWithFd', 'isRunning', 'stop', 'getCapabilities', 'selectOutbound')) {
+            $symbol = "Java_com_blazecore_BlazeCoreNative_$entry"
+            if (-not ($symbols -match "\s(?!UND\s)\S+\s+$symbol$")) {
+                throw "Missing JNI entry point $symbol in $library."
+            }
+        }
+        Write-Output "Verified Android JNI exports for $target."
+    }
+} finally { Pop-Location }

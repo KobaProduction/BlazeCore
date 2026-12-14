@@ -37,11 +37,8 @@ jobs:
           key: ios
 
       - name: Build native libraries
-        run: |
-          cargo build --release --lib --locked --target aarch64-apple-ios
-          cargo build --release --lib --locked --target aarch64-apple-ios-sim
-          test -s target/aarch64-apple-ios/release/libblazecore.a
-          test -s target/aarch64-apple-ios-sim/release/libblazecore.a
+        shell: pwsh
+        run: ./downstream/scripts/build-mobile.ps1 -Platform iOS
 
   android:
     name: Build Android native libraries
@@ -70,28 +67,9 @@ jobs:
       - name: Set NDK path
         run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
 
-      - name: Build JNI native libraries
-        run: |
-          cargo ndk \
-            -t arm64-v8a \
-            -t armeabi-v7a \
-            -P 21 \
-            -- build --release --lib --locked
-
-      - name: Verify JNI entry points
-        run: |
-          for target in aarch64-linux-android armv7-linux-androideabi; do
-            library="target/$target/release/libblazecore.so"
-            test -s "$library"
-            symbols="$(readelf -W --dyn-syms "$library" | awk '$7 != "UND" { print $8 }')"
-            for entry in startWithFd isRunning stop getCapabilities selectOutbound; do
-              symbol="Java_com_blazecore_BlazeCoreNative_$entry"
-              if ! grep -Fxq "$symbol" <<< "$symbols"; then
-                printf 'Missing JNI entry point %s in %s\n' "$symbol" "$library" >&2
-                exit 1
-              fi
-            done
-          done
+      - name: Build and verify JNI native libraries
+        shell: pwsh
+        run: ./downstream/scripts/build-mobile.ps1 -Platform Android
 
       - name: Verify C header
         shell: pwsh

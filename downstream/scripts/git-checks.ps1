@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 
 function Assert-GitWhitespace {
-    param([string]$BaseRevision, [string]$RemoteName)
+    param([string]$BaseRevision, [string]$RemoteName, [string[]]$PushUpdates)
     & git diff --check
     if ($LASTEXITCODE -ne 0) { throw 'Unstaged whitespace validation failed.' }
     & git diff --cached --check
@@ -13,7 +13,7 @@ function Assert-GitWhitespace {
         $whitespaceErrors = & git diff --no-index --check -- /dev/null $path 2>$null
         if ($LASTEXITCODE -gt 1 -or $whitespaceErrors) { throw "New-file whitespace validation failed: $path $whitespaceErrors" }
     }
-    $revisions = Get-PendingCommits -BaseRevision $BaseRevision -RemoteName $RemoteName
+    $revisions = Get-PendingCommits -BaseRevision $BaseRevision -RemoteName $RemoteName -PushUpdates $PushUpdates
     foreach ($revision in $revisions) {
         & git show --check --format=oneline $revision
         if ($LASTEXITCODE -ne 0) { throw "Committed whitespace validation failed: $revision" }
@@ -21,10 +21,11 @@ function Assert-GitWhitespace {
 }
 
 function Get-PendingCommits {
-    param([string]$BaseRevision, [string]$RemoteName)
+    param([string]$BaseRevision, [string]$RemoteName, [string[]]$PushUpdates)
     $commits = @()
     if ($RemoteName) {
-        foreach ($line in ([Console]::In.ReadToEnd() -split '\r?\n')) {
+        if ($null -eq $PushUpdates) { $PushUpdates = [Console]::In.ReadToEnd() -split '\r?\n' }
+        foreach ($line in $PushUpdates) {
             if (-not $line.Trim()) { continue }
             $fields = $line -split ' ', 4
             if ($fields.Count -ne 4) { throw 'Invalid pre-push ref input.' }

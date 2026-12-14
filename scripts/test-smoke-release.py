@@ -22,6 +22,7 @@ VERSION = tomllib.loads((SMOKE.ROOT / "Cargo.toml").read_text())["package"]["ver
 class ReleaseSmokeTests(unittest.TestCase):
     def setUp(self):
         self.environment = mock.patch.dict(os.environ, {
+            "BLAZECORE_DISTRIBUTION_VERSION": "",
             "BLAZECORE_RELEASE_TAG": f"v{VERSION}",
             "BLAZECORE_BUILD_REVISION": "a" * 40,
             "TARGET": "x86_64-unknown-linux-musl",

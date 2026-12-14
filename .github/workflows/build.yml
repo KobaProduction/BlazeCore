@@ -56,7 +56,7 @@ jobs:
             echo "stable=$stable"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify the Cargo package version and smoke harness
+      - name: Verify the Cargo package version
         if: steps.version.outputs.tag != ''
         run: |
           python3 - <<'PY'
@@ -68,7 +68,6 @@ jobs:
           locked = [p["version"] for p in packages if p["name"] == manifest["name"] and "source" not in p]
           assert locked == [manifest["version"]], "Manifest and lockfile versions differ"
           PY
-          python3 scripts/test-smoke-release.py
 
   build:
     name: Build ${{ matrix.target }}
@@ -108,16 +107,8 @@ jobs:
           BLAZECORE_DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.version }}
           BLAZECORE_BUILD_REVISION: ${{ github.sha }}
           BLAZECORE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          cargo build --release --locked --target "$TARGET" --bin blazecore
-          git diff --exit-code -- Cargo.lock
-          python_command=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
-          archive="artifacts/blazecore-$TARGET.tar.gz"
-          mkdir -p artifacts smoke
-          "$python_command" scripts/package-release.py "target/$TARGET/release/$BINARY" "$archive"
-          tar -xzf "$archive" -C smoke
-          "$python_command" scripts/smoke-release.py "./smoke/$BINARY"
+        shell: pwsh
+        run: ./downstream/scripts/build-release-package.ps1 -Target $env:TARGET
 
       - name: Upload verified archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

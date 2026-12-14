@@ -3,6 +3,7 @@
 param(
     [string]$BaseRevision,
     [string]$RemoteName,
+    [switch]$VerifyDocuments,
     [ValidateRange(1, [int]::MaxValue)]
     [int]$TestThreads = [Math]::Min(4, [Environment]::ProcessorCount)
 )
@@ -13,9 +14,16 @@ Push-Location $script:RepositoryRoot
 try {
     $hostTarget = Get-HostTarget
     Assert-GitWhitespace -BaseRevision $BaseRevision -RemoteName $RemoteName
-    if ($RemoteName) {
+    if ($RemoteName -or $VerifyDocuments) {
         & (Join-Path $PSScriptRoot 'verify-c-header.ps1')
-        if (!(Get-Command npm -ErrorAction SilentlyContinue)) { throw 'Install Node.js and npm for the documentation checks.' }
+        if (!(Get-Command node -ErrorAction SilentlyContinue) -or !(Get-Command npm -ErrorAction SilentlyContinue)) {
+            throw 'Install Node.js and npm for the documentation checks.'
+        }
+        $nodeVersion = (Get-Content -LiteralPath 'docs/.node-version' -Raw).Trim()
+        $installedNode = & node --version
+        if ($LASTEXITCODE -ne 0 -or $installedNode -notmatch "^v$([regex]::Escape($nodeVersion))(?:\.|$)") {
+            throw "Documentation requires Node.js $nodeVersion. Found $installedNode."
+        }
         Push-Location (Join-Path $script:RepositoryRoot 'docs')
         try {
             & npm ci

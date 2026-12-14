@@ -39,7 +39,7 @@ def check_notices(container):
         *sorted((ROOT / "licenses").glob("*")),
     ]
     for path in notice_paths:
-        relative = path.relative_to(ROOT)
+        relative = path.relative_to(ROOT).as_posix()
         assert docker(
             "exec", container, "cat", f"/usr/share/doc/blazecore/{relative}"
         ) == path.read_bytes(), f"Incorrect notice: {relative}"

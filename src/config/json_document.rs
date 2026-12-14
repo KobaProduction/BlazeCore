@@ -54,6 +54,7 @@ impl Batch {
         merge(&mut self.root, document, "", file, &mut self.origins)
     }
 
+    #[cfg(any(test, target_os = "android", target_os = "ios", feature = "ffi"))]
     pub(super) fn compile(self) -> Result<Vec<Config>, String> {
         self.resolve()?.compile()
     }

@@ -388,8 +388,10 @@ mod tests {
             Some(async move {
                 let _connection_resources = (stream, generation);
                 entered.send(()).unwrap();
-                // Keep this poll in progress so abort alone cannot release its resources.
-                release.recv_timeout(deadline).unwrap();
+                // Keep this poll in progress without occupying a Tokio worker.
+                tokio::task::block_in_place(|| {
+                    let _ = release.recv();
+                });
                 std::future::pending::<()>().await;
             })
         });

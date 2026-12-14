@@ -14,19 +14,19 @@ Secrets и пользовательская конфигурация наход�
 
 Во время разработки проверять изменённые области и непосредственно затронутое поведение, группировать изменения. Успешные проверки не повторяются без причины. Полный финальный набор выполняется один раз на интегрированной версии перед commit/итоговой передачей; независимые reviewers используют те же evidence.
 
-Script [initialize.ps1](../downstream/scripts/initialize.ps1) устанавливает локальный core.hooksPath=.githooks. [pre-push](../.githooks/pre-push) запускает [verify.ps1](../downstream/scripts/verify.ps1); отсутствие pwsh/Rust или любой провал блокирует hook. На Unix executable bit обязателен; Git index текущего hook — 100755.
+[initialize.ps1](../downstream/scripts/initialize.ps1) включает локальный [pre-push](../.githooks/pre-push). [verify-push.ps1](../downstream/scripts/verify-push.ps1) проверяет исходящий диапазон и запускает проверки из чистого checkout каждого отправляемого коммита. Провал локальной проверки останавливает пуш.
 
-`pre-push` также выполняет `npm ci` и `npm run check` в `docs`, как в workflow
-документации, и сверяет `include/blazecore.h` тем же
-[скриптом](../downstream/scripts/verify-c-header.ps1), что и mobile workflow.
-Подготовьте Node.js из `docs/.node-version`, npm и `cbindgen 0.29.4` в `PATH`.
-Генератор устанавливается командой `cargo install cbindgen --version 0.29.4 --locked`.
+На Windows x64 hook проверяет нативный Rust, документацию, C-заголовок и релизный пакет Windows. Если доступен WSL x64, он запускает Linux-проверки, сборки и протокольные наборы. CI и локальный Linux вызывают общие [test-linux.sh](../downstream/scripts/test-linux.sh) и [test-linux-interop.sh](../downstream/scripts/test-linux-interop.sh) с теми же Cargo-фичами и закреплёнными внешними ядрами. Для WSL нужны PowerShell 7, Rust, Git, Go, curl и unzip. Для привилегированных проверок используются `jq`, `iproute2`, `wireguard-tools` и `nftables`. Собранные зависимости и скачанные тестовые ядра кешируются в домашнем каталоге Linux.
 
-Пробный запуск Git hook без публикации из корня репозитория в PowerShell.
+При доступном Android NDK hook собирает обе JNI-библиотеки и проверяет их экспорты. При доступном Docker Linux x64 он собирает и запускает smoke-проверку образа. Нативные macOS и ARM64, а также недоступные локально проверки ядра Linux выполняются в CI. Hook выводит причину, если локальная среда для одного из этих сценариев отсутствует.
 
-    '' | git hook run pre-push -- origin
+Для проверки документации и C-заголовка нужны Node.js из `docs/.node-version`, npm и `cbindgen 0.29.4` в PATH. Android использует `cargo-ndk 4.1.2`, как в GitHub Actions.
 
-Полный набор проверок можно запустить напрямую из того же каталога.
+Проверка текущего коммита без отправки.
+
+    pwsh -NoProfile -File downstream/scripts/verify-push.ps1
+
+Для целевого прогона штатного набора на текущей платформе.
 
     pwsh -NoProfile -File downstream/scripts/verify.ps1
 
@@ -51,11 +51,11 @@ runtime/protocol types, включение внешних исходников �
 
 Gate проверяет whitespace рабочего дерева, индекса, новых файлов и всего передаваемого диапазона коммитов. Затем запускает `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features --locked`, Clippy с проверкой upstream-исключений и тесты workspace с `--locked --features ffi`.
 
-`cargo test` собирает необходимые для тестов бинарники, включая CLI для `process_contract`. Сборку и упаковку нативных debug-артефактов с FFI проверяет [GitHub Actions](../.github/workflows/verify.yml) отдельным этапом. Для ручного запуска CLI или использования FFI-библиотеки локально выполните `pwsh -NoProfile -File downstream/scripts/build.ps1`.
+`cargo test` собирает необходимые для тестов бинарники, включая CLI для `process_contract`. Нативные debug-артефакты с FFI проверяются отдельным этапом через `build.ps1` в pre-push и [GitHub Actions](../.github/workflows/verify.yml). Для ручной сборки CLI или FFI-библиотеки выполните `pwsh -NoProfile -File downstream/scripts/build.ps1`.
 
 Штатный запуск использует до четырёх тестовых потоков, с учётом числа логических процессоров. Для диагностики можно повторить проверку с `verify.ps1 -TestThreads 1`. Скрипт выводит время этапа тестирования, включая компиляцию тестовых целей. Check и Clippy компилируют all-features. Для external/peer/privileged/stress сценариев действуют отдельные команды.
 
-Safe native suite запускает lib/bin, объявленные default integration targets process_contract/rule_allocation/retention_allocation/matcher_invariants/rule_properties и doc tests с ffi. Это полный набор текущего локального bootstrap; kernel/privileged/внешние interop suites имеют отдельные стенды и не подменяются им.
+Штатный Rust-набор с `ffi` включает модульные тесты, `process_contract`, `rule_allocation`, `retention_allocation`, `matcher_invariants`, `rule_properties` и doctest. Протокольные тесты с отдельными фичами, внешними ядрами и привилегированным доступом запускаются отдельными этапами.
 
 Тест `tun::device::windows::acceptance::windows_tun_relays_tcp_and_udp_and_removes_its_adapter`
 запускается отдельно через `cargo test --lib` с аргументами тестового раннера
@@ -84,7 +84,7 @@ Baseline не обновляется verify автоматически. Explicit
 
 [test-bootstrap.ps1](../downstream/scripts/test-bootstrap.ps1) — ограниченные fixtures вне upstream source: реальные Clippy scores 15/16, force-warn поверх allow, неизменённый/изменённый fingerprint, новый warning, malformed/missing/failed JSON stream и multiple primary spans/Windows paths. Это targeted проверка scripts, без повторного запуска продуктового Rust suite.
 
-Для Unix-only FFI проверок из Windows используется тот же checkout в WSL,
+Для адресных Unix-only FFI проверок из Windows используется тот же checkout в WSL,
 без повторного clone и без переиспользования MSVC cache. Отдельный постоянный
 Linux cache — `target/wsl-linux`; перед запуском его абсолютный путь проверяется
 на принадлежность checkout. Cargo выполняется последовательно с Windows.
