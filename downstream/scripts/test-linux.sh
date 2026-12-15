@@ -45,6 +45,13 @@ case "${1-}" in
 rootless)
   run_rootless
   ;;
+build-peer-tests)
+  # Cargo can compile independent test binaries concurrently. Each suite
+  # below still runs its own filters and checks for a nonzero test count.
+  cargo test -p blazecore --locked --no-run --features optional-peer-tests \
+    --lib --test integration --test optional_peer --test ws_early_data \
+    --test xhttp_interop --test vless_encryption_interop --test reality_interop
+  ;;
 kernel-tun)
   run_tests --features privileged-tests --test privileged tun_kernel:: --verbose -- --test-threads=1
   ;;

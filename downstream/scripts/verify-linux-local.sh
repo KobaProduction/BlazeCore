@@ -8,23 +8,26 @@ cd -- "$(dirname -- "$0")/../.."
 
 failed=()
 run_check() {
-  local name=$1
+  local name=$1 start=$SECONDS result=passed
   shift
   printf '\n==> %s\n' "$name"
   if ! "$@"; then
+    result=failed
     failed+=("$name")
   fi
+  printf 'Linux | %s | %s | %ds\n' "$name" "$result" "$((SECONDS - start))"
 }
 
 prepare_snapshot() {
-  local bundle=$1 revision=$2
-  checkout=$(mktemp -d "$cache/checkout.XXXXXX")
-  trap 'rm -rf -- "$checkout"' EXIT
-  git -C "$checkout" init --quiet
-  git -C "$checkout" fetch --quiet --no-tags "$bundle" "$3"
-  git -C "$checkout" checkout --quiet --detach "$revision"
-  test "$(git -C "$checkout" rev-parse HEAD)" = "$revision"
-  cd "$checkout"
+  local source=$1 revision=$2
+  exec 8>"$cache/verify.lock"
+  flock -n 8 || {
+    printf 'Another Linux pre-push check is running.\n' >&2
+    exit 1
+  }
+  pwsh -NoLogo -NoProfile -File downstream/scripts/prepare-push-checkout.ps1 \
+    -Cache "$cache" -Source "$source" -Revision "$revision" -Ref "$3"
+  cd "$cache/checkout"
   export CARGO_TARGET_DIR="${BLAZECORE_LINUX_TARGET_DIR:-${CARGO_TARGET_DIR:-$cache/target}}"
 }
 
@@ -98,23 +101,34 @@ NFT
   fi
 }
 
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+
 if [[ $# == 3 ]]; then
   prepare_snapshot "$1" "$2" "$3"
   run_check 'Linux x64 verification' pwsh -NoLogo -NoProfile -File downstream/scripts/verify.ps1
   run_check 'Linux x64 native artifacts' pwsh -NoLogo -NoProfile -File downstream/scripts/build.ps1 -Target x86_64-unknown-linux-gnu
-  run_check 'Linux x64 release package' pwsh -NoLogo -NoProfile -File downstream/scripts/build-release-package.ps1 -Target x86_64-unknown-linux-gnu
 elif [[ $# != 0 && ${1-} != kernel ]]; then
-  printf 'Usage: %s [git-bundle commit ref | kernel]\n' "$0" >&2
+  printf 'Usage: %s [git-source commit ref | kernel]\n' "$0" >&2
   exit 2
 fi
 
 if [[ ${1-} != kernel ]]; then
+  # Match verify.ps1 and build.ps1 so Cargo can reuse their target dependencies.
+  export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
   run_check 'Linux rootless protocol contracts' bash downstream/scripts/test-linux.sh rootless
-  for suite in local-protocols optional-peer xhttp-peer external-dns external-proxies external-reality wireguard-peer vless-peer; do
+  # Finish default-feature library tests before switching to optional-peer-tests.
+  run_check anytls-peer bash downstream/scripts/test-linux-interop.sh anytls-peer
+  run_check vless-vectors bash downstream/scripts/test-linux-interop.sh vless-vectors
+  run_check 'Compile peer tests' bash downstream/scripts/test-linux.sh build-peer-tests
+  for suite in local-peers optional-transports xhttp-peer wireguard-peer vless-transports xudp-stress external-dns external-proxies external-reality; do
     run_check "$suite" bash downstream/scripts/test-linux-interop.sh "$suite"
   done
 fi
 run_kernel_checks
+
+if [[ $# == 3 ]]; then
+  run_check 'Linux x64 release package' pwsh -NoLogo -NoProfile -File downstream/scripts/build-release-package.ps1 -Target x86_64-unknown-linux-gnu
+fi
 
 if ((${#failed[@]} > 0)); then
   printf '\nFailed Linux checks:\n' >&2

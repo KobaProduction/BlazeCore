@@ -5,7 +5,10 @@ shopt -s inherit_errexit
 cd -- "$(dirname -- "$0")/../.."
 cache=${BLAZECORE_TEST_PEERS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blazecore-test-peers}
 mkdir -p -- "$cache"
+# Limit the running reference peers separately from compilation.
+go_build_jobs=${GOMAXPROCS:-2}
 export GOTOOLCHAIN=go1.27.3 GOMAXPROCS=1
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 
 checks() {
   bash downstream/scripts/test-linux.sh "$@"
@@ -77,15 +80,25 @@ build_peer() (
   local output="$directory/$variant-$GOTOOLCHAIN"
   flock 9
   if [[ ! -x "$output" ]]; then
-    (cd "$directory" && go build -mod=readonly -p 1 -o "$output.tmp" "$@" "$entry")
+    (cd "$directory" && GOMAXPROCS="$go_build_jobs" go build -mod=readonly -p "$go_build_jobs" -o "$output.tmp" "$@" "$entry")
     mv -- "$output.tmp" "$output"
   fi
   printf '%s\n' "$output"
 ) 9>"$cache/.build-lock"
 
+xray_source() {
+  source_peer XTLS/Xray-core a4a3dff5b20c2faae567b742c172c7b95e75c083
+}
+
+run_vless_vectors() {
+  local xray
+  xray=$(xray_source)
+  checks vless-wire-vectors "$xray"
+}
+
 run_vless() {
   local xray mihomo sing_box
-  xray=$(source_peer XTLS/Xray-core a4a3dff5b20c2faae567b742c172c7b95e75c083)
+  xray=$(xray_source)
   mihomo=$(source_peer MetaCubeX/mihomo 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f)
   sing_box=$(source_peer SagerNet/sing-box dfb80349bf5779ec0a3f834c9ec2794345bff8f0)
 
@@ -93,18 +106,18 @@ run_vless() {
   MIHOMO_BINARY=$(build_peer vless-mihomo "$mihomo" . -ldflags '-X github.com/metacubex/mihomo/constant.Version=alpha-94b13aed')
   BLAZECORE_TEST_SING_BOX_BIN=$(build_peer vless-sing-box "$sing_box" ./cmd/sing-box -tags with_utls,with_quic)
   export XRAY_BINARY MIHOMO_BINARY BLAZECORE_TEST_SING_BOX_BIN
-  export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   checks vless-peer
-  checks vless-wire-vectors "$xray"
-  checks vless-stress
+  (
+    use_xray_release
+    XRAY_BINARY="$BLAZECORE_TEST_XRAY_BIN" checks reality-peer
+  )
   checks vless-plain
-  use_xray_release
-  XRAY_BINARY="$BLAZECORE_TEST_XRAY_BIN" checks reality-peer
+  checks vless-stress
 }
 
 run_wireguard() {
   local xray sing_box
-  xray=$(source_peer XTLS/Xray-core a4a3dff5b20c2faae567b742c172c7b95e75c083)
+  xray=$(xray_source)
   sing_box=$(source_peer SagerNet/sing-box 7054cac5124465ffdb145870d7c01885566711b1)
   BLAZECORE_TEST_XRAY_BIN=$(build_peer wireguard-xray "$xray" ./main)
   BLAZECORE_TEST_SING_BOX_BIN=$(build_peer wireguard-sing-box "$sing_box" ./cmd/sing-box -tags with_gvisor,with_wireguard)
@@ -114,8 +127,15 @@ run_wireguard() {
   checks wireguard-peer
 }
 
+run_anytls() (
+  local anytls_peer
+  anytls_peer=$(mktemp)
+  trap 'rm -f -- "$anytls_peer"' EXIT
+  (cd tests/fixtures/anytls-peer && GOMAXPROCS="$go_build_jobs" go build -mod=readonly -p "$go_build_jobs" -o "$anytls_peer" .)
+  ANYTLS_REFERENCE_PEER="$anytls_peer" checks protocols-anytls
+)
+
 run_optional_peers() (
-  local anytls_dir="$PWD/tests/fixtures/anytls-peer"
   use_sing_box
   BLAZECORE_TEST_ANYTLS_SING_BOX_BIN=$(sing_box_release 1.15.0-alpha.13 bfc39f643a5ecc1b702c5723ff662e61dde813f12b3af0d0cfce4f629ff74047)
   BLAZECORE_TEST_MIHOMO_BIN=$(release_peer MetaCubeX/mihomo v1.19.31 mihomo-linux-amd64-compatible-v1.19.31.gz \
@@ -129,28 +149,45 @@ run_optional_peers() (
   export BLAZECORE_TEST_ANYTLS_SING_BOX_BIN BLAZECORE_TEST_MIHOMO_BIN BLAZECORE_TEST_XRAY_BIN
   export BLAZECORE_TEST_SSSERVER_BIN BLAZECORE_TEST_NAIVE_CADDY_BIN
 
-  local ws_peer anytls_peer
+  local ws_peer
   ws_peer=$(sing_box_release 1.14.3 e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee)
-  anytls_peer=$(mktemp)
-  trap 'rm -f -- "$anytls_peer"' EXIT
-  (cd "$anytls_dir" && go build -mod=readonly -p 1 -o "$anytls_peer" .)
-  ANYTLS_REFERENCE_PEER="$anytls_peer" CARGO_BUILD_JOBS=1 checks protocols-anytls
   checks protocols-quic
-  BLAZECORE_TEST_SING_BOX_BIN="$ws_peer" CARGO_BUILD_JOBS=1 checks protocols-websocket
+  BLAZECORE_TEST_SING_BOX_BIN="$ws_peer" checks protocols-websocket
   checks optional-peer
 )
 
-export RUST_LOG=${RUST_LOG:-warn}
-case "${1-}" in
-wireguard-peer) run_wireguard ;;
-vless-peer) run_vless ;;
-local-protocols)
+run_local_peers() {
   use_sing_box
   checks protocols-mux
-  checks protocols-xudp
   checks local-protocols
+}
+
+export RUST_LOG=${RUST_LOG:-warn}
+case "${1-}" in
+# The CI jobs run each suite independently. A single local host can group
+# the same parts by Cargo feature set without combining their features.
+vless-peer)
+  run_vless_vectors
+  run_vless
   ;;
-optional-peer) run_optional_peers ;;
+local-protocols)
+  run_local_peers
+  checks protocols-xudp
+  ;;
+optional-peer)
+  run_anytls
+  run_optional_peers
+  ;;
+vless-vectors) run_vless_vectors ;;
+vless-transports) run_vless ;;
+anytls-peer) run_anytls ;;
+optional-transports) run_optional_peers ;;
+local-peers) run_local_peers ;;
+xudp-stress)
+  use_sing_box
+  checks protocols-xudp
+  ;;
+wireguard-peer) run_wireguard ;;
 xhttp-peer)
   use_xray_release
   checks xhttp-peer
