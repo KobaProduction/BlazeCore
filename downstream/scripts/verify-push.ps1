@@ -147,10 +147,13 @@ try {
     if ($wsl -and !$env:CARGO_BUILD_JOBS) {
         $env:CARGO_BUILD_JOBS = [Math]::Min(4, [Environment]::ProcessorCount)
     }
-    $cache = Join-Path $repository 'target/pre-push'
+    # Cargo searches parent manifests even for excluded vendored crates.
+    # A checkout under the source tree breaks cargo fmt --all.
+    $dataRoot = [Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')
+    $cache = Join-Path $dataRoot 'BlazeCore/pre-push'
     $snapshot = Join-Path $cache 'checkout'
     $lock = Join-Path $cache 'verify.lock'
-    Assert-BlazeCoreBuildPath -Root (Join-Path $repository 'target') -Path $lock
+    Assert-BlazeCoreBuildPath -Root $dataRoot -Path $lock
     [void](New-Item -ItemType Directory -Path $cache -Force)
     $lease = [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
