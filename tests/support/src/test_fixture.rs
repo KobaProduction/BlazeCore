@@ -559,7 +559,6 @@ pub enum ProxyType {
     },
     SingboxShadowTlsServer {
         password: String,
-        inner_port: u16, // sing-box needs separate port for inner protocol
         handshake_server: String,
         handshake_port: u16,
     },
@@ -2403,9 +2402,6 @@ impl ProxyTestFixture {
         handshake_port: u16,
     ) -> Self {
         let (ip, port) = self.ports.get_listener_port();
-        // Use get_port() for inner port since it's sing-box internal (listens on 127.0.0.1)
-        // and we don't need to wait for it - sing-box handles the internal routing
-        let (_, inner_port) = self.ports.get_port();
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
         } else {
@@ -2415,7 +2411,6 @@ impl ProxyTestFixture {
             ip,
             proxy_type: ProxyType::SingboxShadowTlsServer {
                 password: password.to_string(),
-                inner_port,
                 handshake_server: handshake_server.to_string(),
                 handshake_port,
             },
@@ -5554,9 +5549,10 @@ impl ProxyTestFixture {
                 config.private_key,
                 config.short_id
             )),
+            // The detour uses the inbound tag. Port zero lets the OS allocate
+            // the unused loopback listener atomically when sing-box binds it.
             ProxyType::SingboxShadowTlsServer {
                 password,
-                inner_port,
                 handshake_server,
                 handshake_port,
             } => Some(format!(
@@ -5586,7 +5582,7 @@ impl ProxyTestFixture {
       "type": "vless",
       "tag": "vless-in",
       "listen": "127.0.0.1",
-      "listen_port": {},
+      "listen_port": 0,
       "users": [
         {{
           "uuid": "{}"
@@ -5604,13 +5600,7 @@ impl ProxyTestFixture {
     "final": "direct"
   }}
 }}"#,
-                proxy.ip,
-                proxy.port,
-                password,
-                handshake_server,
-                handshake_port,
-                inner_port,
-                TEST_UUID
+                proxy.ip, proxy.port, password, handshake_server, handshake_port, TEST_UUID
             )),
             ProxyType::SingboxShadowTlsClient {
                 upstream_ip,
