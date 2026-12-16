@@ -66,10 +66,6 @@ jobs:
             os: windows-2025
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
           # Apple builds are temporarily paused.
           # - target: x86_64-apple-darwin
           #   os: macos-15-intel
@@ -109,6 +105,63 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  linux:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    container: rust:1.99.1-bookworm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.99.1
+      BLAZECORE_DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.version }}
+      BLAZECORE_BUILD_REVISION: ${{ github.sha }}
+      BLAZECORE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Debian 12 build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: distribution-bookworm-${{ matrix.target }}
+
+      - name: Build and verify Linux archive for native and OCI use
+        run: |
+          python3 scripts/test-smoke-release.py
+          cargo build --locked --release --target "$TARGET" --bin blazecore
+          git diff --exit-code -- Cargo.lock
+          archive=$(python3 scripts/package-release.py "$TARGET" "target/$TARGET/release/blazecore" artifacts)
+          python3 scripts/check-release-notices.py "$archive"
+          mkdir -p artifacts/smoke
+          tar -xzf "$archive" -C artifacts/smoke
+          artifacts/smoke/blazecore --licenses >/dev/null
+          python3 scripts/smoke-release.py artifacts/smoke/blazecore
+
+      - name: Upload verified archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: blazecore-${{ matrix.target }}
+          path: artifacts/blazecore-*
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
   mobile:
     needs: prepare
     uses: ./.github/workflows/mobile.yml
@@ -116,7 +169,7 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
 
   nightly_oci:
-    needs: prepare
+    needs: [prepare, linux]
     permissions:
       contents: read
       packages: write
@@ -128,7 +181,7 @@ jobs:
 
   release:
     name: Publish ${{ needs.prepare.outputs.tag }}
-    needs: [prepare, build, mobile, nightly_oci]
+    needs: [prepare, build, linux, mobile]
     outputs:
       published: ${{ steps.publish.outputs.published }}
     concurrency:

@@ -82,8 +82,10 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
           - arch: arm64
+            target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
       - name: Check out repository
@@ -91,10 +93,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve release version
+      - name: Download Linux archive from this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: blazecore-${{ matrix.target }}
+          path: release-input
+
+      - name: Prepare verified Docker build context
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          [[ "$BLAZECORE_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+$ ]]
-          echo "BLAZECORE_DISTRIBUTION_VERSION=${BLAZECORE_RELEASE_TAG#v}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          archive="release-input/blazecore-linux-$ARCH.tar.gz"
+          python3 scripts/check-release-notices.py "$archive"
+          mkdir -p "$RUNNER_TEMP/cli/build"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/cli/build" blazecore
 
       - name: Set image name
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -123,10 +136,9 @@ jobs:
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
-          build-args: |
-            BLAZECORE_BUILD_REVISION=${{ env.BLAZECORE_BUILD_REVISION }}
-            BLAZECORE_RELEASE_TAG=${{ env.BLAZECORE_RELEASE_TAG }}
-            BLAZECORE_DISTRIBUTION_VERSION=${{ env.BLAZECORE_DISTRIBUTION_VERSION }}
+          # Replace the Dockerfile's Rust build stage with the verified CLI.
+          build-contexts: |
+            build=${{ runner.temp }}/cli
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}${{ inputs.release_tag && '-release' || '' }}
@@ -284,8 +296,10 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
           - arch: arm64
+            target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
       - name: Check out repository
@@ -300,16 +314,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download reference archive for binary comparison
+        if: github.ref == 'refs/heads/master'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: blazecore-${{ matrix.target }}
+          path: release-input
+
       - name: Pull and verify published image
         env:
           IMAGE: ${{ needs.publish_sha.outputs.image }}
           DIGEST: ${{ needs.publish_sha.outputs.digest }}
-          TARGET: ${{ matrix.arch == 'amd64' && 'x86_64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu' }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
         run: |
           if [[ -n "$BLAZECORE_RELEASE_TAG" ]]; then
             export BLAZECORE_DISTRIBUTION_VERSION="${BLAZECORE_RELEASE_TAG#v}"
           fi
           docker pull "${IMAGE}@${DIGEST}"
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            tar -xzf "release-input/blazecore-linux-$ARCH.tar.gz" -C release-input blazecore
+            expected=$(sha256sum release-input/blazecore)
+            actual=$(docker run --rm --entrypoint sha256sum "${IMAGE}@${DIGEST}" /usr/local/bin/blazecore)
+            test "${expected%% *}" = "${actual%% *}"
+          fi
           python3 scripts/smoke-docker.py "${IMAGE}@${DIGEST}"
 
   promote:

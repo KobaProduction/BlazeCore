@@ -21,7 +21,7 @@ cargo build --release --locked
 
 ### Linux 运行时兼容性
 
-Linux 的 `linux-gnu` 发布归档在 Ubuntu 24.04 上构建，并使用宿主机的 glibc。在较旧的发行版上部署前，请用 `readelf --version-info ./blazecore` 检查二进制所需的符号版本。[Stable v0.1 兼容性报告](https://github.com/KobaProduction/BlazeCore/issues/16)记录了由于需要较新版本的 glibc 符号，二进制无法在 Debian 12 上直接启动的情况。较旧系统可在宿主机上构建，或在 Stable OCI 镜像可用后运行该镜像。镜像自带 Debian 12 用户空间。
+Linux 归档与同架构的 OCI 镜像使用同一个可执行文件，发布构建基于 Debian 12（Bookworm）。早期在 Ubuntu 24.04 上构建的版本可能需要较新的 glibc 符号，详见[兼容性报告](https://github.com/KobaProduction/BlazeCore/issues/16)。在较旧的系统上可用 `readelf --version-info ./blazecore` 检查所需版本。
 
 请使用 Stable OCI 发布任务记录的摘要固定部署版本，并使用部署时的身份验证镜像来源证明和拉取权限。GitHub 仓库和 GHCR 软件包的可见性分别设置。
 

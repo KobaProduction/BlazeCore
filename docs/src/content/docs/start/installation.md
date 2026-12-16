@@ -26,13 +26,11 @@ guides with `./target/release/blazecore` when running from the repository root.
 
 ### Linux runtime compatibility
 
-The Linux `linux-gnu` release archive is built on Ubuntu 24.04 and uses the
-host's glibc. Check the binary's required versions with
-`readelf --version-info ./blazecore` before deploying it on an older distribution.
-The [Stable v0.1 compatibility report](https://github.com/KobaProduction/BlazeCore/issues/16)
-records a Debian 12 native startup failure due to newer glibc symbols.
-For an older Linux distribution, build on that host or use the Stable OCI
-image once available. The image carries its own Debian 12 userspace.
+The Linux archives and the OCI images use the same executable for each
+architecture. Release builds target Debian 12 (Bookworm). Earlier archives
+built on Ubuntu 24.04 may require newer glibc symbols, as documented in the
+[compatibility report](https://github.com/KobaProduction/BlazeCore/issues/16).
+Check requirements with `readelf --version-info ./blazecore` on older hosts.
 
 Use the digest recorded by the Stable OCI publishing job to pin a deployment.
 Verify the image attestation and pull access with the identity that will run it.
