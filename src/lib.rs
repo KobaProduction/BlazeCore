@@ -37,6 +37,11 @@
 
 // This module tree backs both the blazecore binary, through `cli`, and FFI/mobile
 // integration.
+// Export the same bytes from mobile libraries even when the CLI is stripped.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), unsafe(no_mangle))]
+static BLAZECORE_NOTICES: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/notices.txt")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/notices.txt"));
+
 mod address;
 mod anti_dpi;
 /// Manual comparison of two configured loopback SOCKS5 routes.

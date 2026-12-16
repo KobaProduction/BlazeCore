@@ -98,9 +98,9 @@ clarifications, without replacing the existing bundle.
 that regeneration is clean and that every production/build dependency appears.
 `licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt` preserves the complete
 attribution for that release, including the original Go authors' notice.
-`scripts/check-release-notices.py <artifact>` checks the exact notice bytes in
-a release tarball. The binary release workflow (`.github/workflows/build.yml`)
-invokes it before uploading tarballs. Do not remove the bundle when redistributing.
+`scripts/check-release-notices.py <artifact>` checks the embedded notice bytes in
+each archived executable or library before publication. Run `blazecore --licenses`
+to display the bundle. Preserve the notices when redistributing.
 
 ## Rust Standard Library
 

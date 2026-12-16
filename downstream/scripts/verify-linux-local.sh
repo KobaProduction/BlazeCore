@@ -115,6 +115,7 @@ fi
 if [[ ${1-} != kernel ]]; then
   # Match verify.ps1 and build.ps1 so Cargo can reuse their target dependencies.
   export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
+  run_check 'Release packaging and promotion' python3 scripts/test-release.py
   run_check 'Linux rootless protocol contracts' bash downstream/scripts/test-linux.sh rootless
   # Finish default-feature library tests before switching to optional-peer-tests.
   run_check anytls-peer bash downstream/scripts/test-linux-interop.sh anytls-peer

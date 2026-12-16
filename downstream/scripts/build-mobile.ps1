@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet('Android', 'iOS')]
-    [string]$Platform
+    [string]$Platform,
+    [switch]$Package
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -14,6 +15,16 @@ function Assert-MobileLibrary {
     if (!(Test-Path -LiteralPath $Path -PathType Leaf) -or (Get-Item -LiteralPath $Path).Length -eq 0) {
         throw "Missing or empty native library: $Path"
     }
+}
+
+function Export-MobileArchive {
+    param([string]$Target, [string]$Library)
+    if (!$Package) { return }
+    $python = if ($IsWindows) { 'python' } else { 'python3' }
+    $archive = & $python scripts/package-release.py $Target $Library artifacts
+    if ($LASTEXITCODE -ne 0) { throw "Could not package $Target." }
+    & $python scripts/check-release-notices.py $archive
+    if ($LASTEXITCODE -ne 0) { throw "Invalid release archive for $Target." }
 }
 
 function Get-AndroidNdk {
@@ -35,7 +46,9 @@ try {
         $env:IPHONEOS_DEPLOYMENT_TARGET = '16.0'
         foreach ($target in @('aarch64-apple-ios', 'aarch64-apple-ios-sim')) {
             Invoke-CargoChecked @('build', '--release', '--lib', '--locked', '--target', $target)
-            Assert-MobileLibrary (Join-Path $targetRoot "$target/release/libblazecore.a")
+            $library = Join-Path $targetRoot "$target/release/libblazecore.a"
+            Assert-MobileLibrary $library
+            if ($target -eq 'aarch64-apple-ios') { Export-MobileArchive $target $library }
         }
         return
     }
@@ -60,6 +73,7 @@ try {
                 throw "Missing JNI entry point $symbol in $library."
             }
         }
+        Export-MobileArchive $target $library
         Write-Output "Verified Android JNI exports for $target."
     }
 } finally { Pop-Location }

@@ -18,8 +18,6 @@ on:
       - scripts/smoke-docker.py
       - scripts/build_version.py
       - .github/workflows/docker-publish.yml
-  push:
-    branches: [master]
   workflow_call:
     inputs:
       release_tag:
@@ -33,7 +31,7 @@ env:
   REGISTRY: ghcr.io
   BLAZECORE_BUILD_REVISION: ${{ github.sha }}
   BLAZECORE_RELEASE_TAG: ${{ inputs.release_tag || '' }}
-  COMMIT_TAG: sha-${{ github.sha }}${{ inputs.release_tag && '-release' || '' }}
+  COMMIT_TAG: sha-${{ github.sha }}-${{ inputs.release_tag }}
 
 jobs:
   verify_pr:
@@ -73,10 +71,7 @@ jobs:
 
   build:
     name: Build Image (${{ matrix.arch }})
-    if: >-
-      github.repository_id == '1454288900' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/master' && !inputs.release_tag) ||
-       (github.ref == 'refs/heads/stable' && inputs.release_tag != ''))
+    if: github.repository_id == '1454288900' && github.ref == 'refs/heads/master' && inputs.release_tag != ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -96,14 +91,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Stable release tag and build version
-        if: inputs.release_tag != ''
+      - name: Resolve release version
         run: |
-          [[ "$BLAZECORE_RELEASE_TAG" =~ ^stable-[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git fetch --no-tags origin "refs/tags/$BLAZECORE_RELEASE_TAG"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "BLAZECORE_DISTRIBUTION_VERSION=${BLAZECORE_RELEASE_TAG#stable-}" >> "$GITHUB_ENV"
+          [[ "$BLAZECORE_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+$ ]]
+          echo "BLAZECORE_DISTRIBUTION_VERSION=${BLAZECORE_RELEASE_TAG#v}" >> "$GITHUB_ENV"
 
       - name: Set image name
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -162,7 +153,9 @@ jobs:
           retention-days: 30
 
   publish_sha:
-    if: github.repository_id == '1454288900'
+    if: >-
+      ${{ !cancelled() && github.repository_id == '1454288900' && inputs.release_tag != '' &&
+          (needs.build.result == 'success' || (github.ref == 'refs/heads/stable' && needs.build.result == 'skipped')) }}
     name: Publish Commit Image
     needs: build
     runs-on: ubuntu-24.04
@@ -204,6 +197,10 @@ jobs:
           error_path="${RUNNER_TEMP}/existing-manifest-error.log"
           if ! docker buildx imagetools inspect --raw "$commit_image" > "$manifest_path" 2> "$error_path"; then
             if grep -Eiq 'manifest unknown|not found' "$error_path"; then
+              if [[ "$GITHUB_REF" == refs/heads/stable ]]; then
+                echo "Missing Nightly image $commit_image" >&2
+                exit 1
+              fi
               echo "exists=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -274,7 +271,7 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
   smoke:
-    if: github.repository_id == '1454288900'
+    if: ${{ !cancelled() && needs.publish_sha.result == 'success' }}
     name: Verify Published Image (${{ matrix.arch }})
     needs: publish_sha
     runs-on: ${{ matrix.runner }}
@@ -310,13 +307,13 @@ jobs:
           TARGET: ${{ matrix.arch == 'amd64' && 'x86_64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu' }}
         run: |
           if [[ -n "$BLAZECORE_RELEASE_TAG" ]]; then
-            export BLAZECORE_DISTRIBUTION_VERSION="${BLAZECORE_RELEASE_TAG#stable-}"
+            export BLAZECORE_DISTRIBUTION_VERSION="${BLAZECORE_RELEASE_TAG#v}"
           fi
           docker pull "${IMAGE}@${DIGEST}"
           python3 scripts/smoke-docker.py "${IMAGE}@${DIGEST}"
 
   promote:
-    if: github.repository_id == '1454288900'
+    if: ${{ !cancelled() && needs.publish_sha.result == 'success' && needs.smoke.result == 'success' }}
     name: Advance Branch Or Release Tags
     needs: [publish_sha, smoke]
     runs-on: ubuntu-24.04
@@ -346,7 +343,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Advance master tag
-        if: ${{ !inputs.release_tag }}
+        if: github.ref == 'refs/heads/master'
         run: |
           set -euo pipefail
           head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/master" --jq .commit.sha)"
@@ -358,7 +355,7 @@ jobs:
           echo "Published ${IMAGE}:master at ${DIGEST}." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attest the tested Stable OCI index
-        if: inputs.release_tag != ''
+        if: github.ref == 'refs/heads/stable'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -366,7 +363,7 @@ jobs:
           push-to-registry: true
 
       - name: Publish Stable tags
-        if: inputs.release_tag != ''
+        if: github.ref == 'refs/heads/stable'
         run: |
           set -euo pipefail
           gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$GITHUB_REPOSITORY" \

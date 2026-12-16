@@ -1,0 +1,122 @@
+"""Exercise packaging and the real release script without writing to GitHub."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import subprocess
+import tempfile
+import unittest
+
+from release_assets import TARGETS, members, read_payload
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA = "a" * 40
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.archives = self.root / "release-artifacts"
+        self.archives.mkdir()
+
+    def test_inventory(self) -> None:
+        for target, name in TARGETS.items():
+            binary = self.root / members(name)[0]
+            binary.write_bytes(target.encode())
+            subprocess.run([
+                sys.executable, "scripts/package-release.py", target, str(binary), str(self.archives)
+            ], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(read_payload(self.archives / name), target.encode())
+        self.assertEqual(len(list(self.archives.iterdir())), 9)
+
+    def publish(self, scenario: str, stable: bool = False) -> list[str]:
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        shutil.copy(ROOT / "scripts/release_assets.py", scripts)
+        script = (ROOT / "scripts/publish-release.sh").read_text()
+        (scripts / "publish-release.sh").write_bytes(script.encode())
+        assets = []
+        for name in TARGETS.values():
+            data = name.encode()
+            (self.archives / name).write_bytes(data)
+            assets.append(dict(name=name, state="uploaded", size=len(data),
+                               digest="sha256:" + hashlib.sha256(data).hexdigest()))
+        if scenario == "missing":
+            assets.pop()
+        if scenario == "corrupt":
+            assets[0]["digest"] = "sha256:" + "0" * 64
+        (self.root / "assets").write_text(json.dumps(assets))
+        current = dict(id=9, name="BlazeCore Nightly 0.9", tag_name="v0.9",
+                       target_commitish=SHA, prerelease=True, draft=False)
+        old = dict(current, id=1, tag_name="nightly-0.1.1", target_commitish="b" * 40)
+        releases = [old, dict(old, id=2, tag_name="v0.2", prerelease=False),
+                    dict(old, id=3, tag_name="v0.3", draft=True)]
+        if scenario == "repeat" or (stable and scenario != "absent"):
+            releases.append(current)
+        if scenario == "stale":
+            releases.append(dict(current, tag_name="v0.10"))
+        (self.root / "releases").write_text(json.dumps(releases))
+        (self.root / "old").write_text(json.dumps(old))
+        (self.root / "current").write_text(json.dumps(current))
+        fake = self.root / "gh"
+        fake.write_bytes(b"""#!/bin/bash
+set -eu
+case "$*" in
+    "api --paginate "*".draft) | .id") echo 9 ;;
+    "api --paginate "*) jq -c '.[]' releases ;;
+    "api "*/branches/*) echo "$GITHUB_SHA" ;;
+    "api "*/git/matching-refs/*) if [[ "$SCENARIO" == repeat ]]; then echo "$GITHUB_SHA"; fi ;;
+    "api "*/git/ref/*) echo "$GITHUB_SHA" ;;
+    "api "*/releases/9/assets) cat assets ;;
+    "api "*/releases/9) cat current ;;
+    "api "*/releases/1) cat old ;;
+    "release "*) echo "$*" >> writes ;;
+    *) echo "Unexpected command: $*" >&2; exit 1 ;;
+esac
+""")
+        fake.chmod(0o755)
+        env = dict(os.environ, SCENARIO=scenario, PATH=f"{self.root}:{os.environ['PATH']}", GITHUB_SHA=SHA,
+                   GITHUB_OUTPUT=str(self.root / "outputs"), GITHUB_REPOSITORY="fixture/core",
+                   GITHUB_SERVER_URL="https://example.invalid", GITHUB_RUN_NUMBER="9",
+                   STABLE_RELEASE=str(stable).lower(), RELEASE_TAG="v0.9", RELEASE_VERSION="0.9")
+        result = subprocess.run(["bash", "scripts/publish-release.sh"], cwd=self.root, env=env,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode == 0, scenario in {"ok", "stale", "repeat"}, result.stderr)
+        writes = self.root / "writes"
+        return writes.read_text().splitlines() if writes.exists() else []
+
+    def test_rotation(self) -> None:
+        writes = self.publish("ok")
+        self.assertEqual(sum("release upload" in line for line in writes), 9)
+        self.assertIn("--draft=false", writes[-2])
+        self.assertEqual([line for line in writes if "release delete" in line],
+                         ["release delete nightly-0.1.1 --yes --cleanup-tag"])
+
+    def test_repeat(self) -> None:
+        self.assertEqual(self.publish("repeat"), ["release delete nightly-0.1.1 --yes --cleanup-tag"])
+
+    def test_stale_run(self) -> None:
+        self.assertEqual(self.publish("stale"), [])
+
+    def test_corrupt_upload(self) -> None:
+        self.assertFalse(any("delete" in line or "edit" in line for line in self.publish("corrupt")))
+
+    def test_promotion(self) -> None:
+        writes = self.publish("ok", stable=True)
+        self.assertEqual(len(writes), 1)
+        self.assertIn("release edit v0.9 --prerelease=false", writes[0])
+
+    def test_incomplete_promotion(self) -> None:
+        self.assertEqual(self.publish("missing", stable=True), [])
+
+    def test_absent_promotion(self) -> None:
+        self.assertEqual(self.publish("absent", stable=True), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

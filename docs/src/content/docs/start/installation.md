@@ -41,9 +41,9 @@ The GitHub repository and the GHCR package have separate visibility settings.
 ### Build metadata
 
 Local builds include their commit hash even when built with `--release` or from
-a release tag. Official Stable and Nightly workflows set
+a release tag. The Nightly build sets
 `BLAZECORE_DISTRIBUTION_VERSION`, its matching `BLAZECORE_RELEASE_TAG`
-(`stable-<version>` or `nightly-<version>`), and the source revision.
+(`vX.Y`), and the source revision. Stable retains the same tag and files.
 The build rejects mismatched tags and dirty official source. Verify the
 artifact's attestation for provenance.
 

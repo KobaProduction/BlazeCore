@@ -27,7 +27,7 @@ Linux 的 `linux-gnu` 发布归档在 Ubuntu 24.04 上构建，并使用宿主�
 
 ### 构建元数据
 
-即使使用 `--release` 或从发布标签构建，本地构建仍包含提交哈希。官方 Stable 和 Nightly 流程会设置 `BLAZECORE_DISTRIBUTION_VERSION`、对应的 `BLAZECORE_RELEASE_TAG`（`stable-<version>` 或 `nightly-<version>`）及源代码修订号。标签不匹配或官方构建的工作区有修改时，构建会失败。验证产物的证明可确认其来源。
+即使使用 `--release` 或从发布标签构建，本地构建仍包含提交哈希。官方 Nightly 构建会设置 `BLAZECORE_DISTRIBUTION_VERSION`、对应的 `BLAZECORE_RELEASE_TAG`（`vX.Y`）及源代码修订号。Stable 沿用相同的标签和文件。标签不匹配或官方构建的工作区有修改时，构建会失败。验证产物的证明可确认其来源。
 
 没有 Git 元数据的构建（包括 Docker 构建上下文和源代码归档）可以通过
 `BLAZECORE_BUILD_REVISION` 提供 12-64 位十六进制 Git 修订哈希，并可附加 `.dirty`。

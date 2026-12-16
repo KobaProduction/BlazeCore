@@ -63,7 +63,7 @@ fn input(name: &str) -> Option<String> {
 
 fn valid_distribution_version(version: &str) -> bool {
     let mut parts = version.split('.');
-    parts.clone().count() == 3
+    parts.clone().count() == 2
         && !version.ends_with(".0")
         && parts.all(|part| {
             part.parse::<u32>()
@@ -71,9 +71,33 @@ fn valid_distribution_version(version: &str) -> bool {
         })
 }
 
+fn bundle_notices() {
+    // Standalone build-script tests only exercise version resolution.
+    let Some(output) = env::var_os("OUT_DIR") else {
+        return;
+    };
+    println!("cargo:rerun-if-changed=licenses");
+    let mut files = vec!["LICENSE".into(), "THIRD_PARTY_NOTICES.md".into()];
+    files.extend(
+        std::fs::read_dir("licenses")
+            .expect("missing license directory")
+            .map(|entry| entry.unwrap().path()),
+    );
+    files.sort();
+    let mut bundle = Vec::new();
+    for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
+        let name = file.to_str().unwrap().replace('\\', "/");
+        bundle.extend_from_slice(format!("\n=== {name} ===\n").as_bytes());
+        bundle.extend_from_slice(&std::fs::read(file).expect("missing license"));
+    }
+    std::fs::write(Path::new(&output).join("notices.txt"), bundle).unwrap();
+}
+
 fn main() {
     env::set_current_dir(env::var_os("CARGO_MANIFEST_DIR").unwrap()).unwrap();
     println!("cargo:rerun-if-changed=build.rs");
+    bundle_notices();
     let release_tag = input("BLAZECORE_RELEASE_TAG");
     let supplied_revision = input("BLAZECORE_BUILD_REVISION");
     let checkout = checkout_revision();
@@ -95,10 +119,7 @@ fn main() {
             valid_distribution_version(&version),
             "Invalid BlazeCore distribution version"
         );
-        let tagged_version = release_tag.as_deref().and_then(|tag| {
-            tag.strip_prefix("stable-")
-                .or_else(|| tag.strip_prefix("nightly-"))
-        });
+        let tagged_version = release_tag.as_deref().and_then(|tag| tag.strip_prefix('v'));
         assert_eq!(
             tagged_version,
             Some(version.as_str()),

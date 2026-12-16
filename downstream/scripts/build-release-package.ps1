@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')]
     [string]$Target,
     [string]$OutputDirectory = 'artifacts'
 )
@@ -17,15 +16,10 @@ Push-Location $script:RepositoryRoot
 try {
     $env:TARGET = $Target
     if (!$env:BLAZECORE_DISTRIBUTION_VERSION) {
-        $series = (Get-Content -LiteralPath 'RELEASE-VERSION' -Raw).Trim()
-        if ($series -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid release series.' }
-        $pattern = [regex]::Escape($series)
-        $start = & git log --first-parent --diff-merges=first-parent --no-patch -1 --format=%H --pickaxe-regex "-S^$pattern$" HEAD -- RELEASE-VERSION
-        if ($LASTEXITCODE -ne 0 -or $start -notmatch '^[0-9a-f]{40}$') { throw 'Could not find release series start.' }
-        $count = & git rev-list --first-parent --count "$start..HEAD"
-        if ($LASTEXITCODE -ne 0 -or $count -notmatch '^[0-9]+$') { throw 'Could not count release commits.' }
-        $env:BLAZECORE_DISTRIBUTION_VERSION = "$series.$([int]$count + 1)"
-        $env:BLAZECORE_RELEASE_TAG = "nightly-$env:BLAZECORE_DISTRIBUTION_VERSION"
+        $major = (Get-Content -LiteralPath 'RELEASE-VERSION' -Raw).Trim()
+        if ($major -notmatch '^(0|[1-9][0-9]*)$') { throw 'Invalid release major version.' }
+        $env:BLAZECORE_DISTRIBUTION_VERSION = "$major.1"
+        $env:BLAZECORE_RELEASE_TAG = "v$env:BLAZECORE_DISTRIBUTION_VERSION"
     }
 
     $python = if ($IsWindows) { 'python' } else { 'python3' }
@@ -37,15 +31,20 @@ try {
 
     $name = if ($IsWindows) { 'blazecore.exe' } else { 'blazecore' }
     $binary = Join-Path (Get-BlazeCoreCargoTargetRoot) "$Target/release/$name"
-    $archive = Join-Path $OutputDirectory "blazecore-$Target.tar.gz"
     $smoke = Join-Path $OutputDirectory 'smoke'
     [void](New-Item -ItemType Directory -Path $smoke -Force)
-    & $python scripts/package-release.py $binary $archive
+    $archive = & $python scripts/package-release.py $Target $binary $OutputDirectory
     if ($LASTEXITCODE -ne 0) { throw "Could not package $Target." }
     & $python scripts/check-release-notices.py $archive
     if ($LASTEXITCODE -ne 0) { throw "The packaged $Target notices did not pass verification." }
-    & tar -xzf $archive -C $smoke
-    if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archive." }
+    if ($IsWindows) {
+        Expand-Archive -LiteralPath $archive -DestinationPath $smoke -Force
+    } else {
+        & tar -xzf $archive -C $smoke
+        if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archive." }
+    }
+    & (Join-Path $smoke $name) --licenses > $null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not display license notices.' }
     & $python scripts/smoke-release.py (Join-Path $smoke $name)
     if ($LASTEXITCODE -ne 0) { throw "The packaged $Target CLI did not pass its smoke test." }
 } finally {

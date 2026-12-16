@@ -86,15 +86,15 @@ function Invoke-NativeVerification {
                 if ($LASTEXITCODE -ne 0) { throw 'Linux protocol checks failed.' }
             }
         }
-        if ($HostTarget -in @('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')) {
+        if ($HostTarget -match '^(x86_64|aarch64)-(pc-windows-msvc|unknown-linux-gnu|apple-darwin)$') {
             $checks['Release package'] = { & ./downstream/scripts/build-release-package.ps1 -Target $HostTarget }
         }
         if (Test-AndroidSdk) {
-            $checks['Android JNI'] = { & ./downstream/scripts/build-mobile.ps1 -Platform Android }
+            $checks['Android JNI'] = { & ./downstream/scripts/build-mobile.ps1 -Platform Android -Package }
         } else {
             Write-Host 'An Android NDK was not found. GitHub Actions runs the Android build.'
         }
-        if ($IsMacOS) { $checks['iOS libraries'] = { & ./downstream/scripts/build-mobile.ps1 -Platform iOS } }
+        if ($IsMacOS) { $checks['iOS libraries'] = { & ./downstream/scripts/build-mobile.ps1 -Platform iOS -Package } }
         $dockerPath = Get-ContainerRunner
         if ($dockerPath) {
             $checks['Container smoke test'] = { Invoke-ContainerVerification -DockerPath $dockerPath -Revision $Revision }

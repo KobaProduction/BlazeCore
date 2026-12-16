@@ -1,15 +1,20 @@
 name: Check Mobile Builds
 
 on:
-  push:
-    branches: [ master ]
-    tags: [ 'v*' ]
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
   pull_request:
     branches: [ master ]
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  BLAZECORE_DISTRIBUTION_VERSION: ${{ inputs.version || '' }}
+  BLAZECORE_RELEASE_TAG: ${{ inputs.version && format('v{0}', inputs.version) || '' }}
+  BLAZECORE_BUILD_REVISION: ${{ github.sha }}
 
 permissions:
   contents: read
@@ -32,13 +37,24 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ios
 
       - name: Build native libraries
         shell: pwsh
-        run: ./downstream/scripts/build-mobile.ps1 -Platform iOS
+        run: ./downstream/scripts/build-mobile.ps1 -Platform iOS -Package
+
+      - name: Upload ios archives
+        if: inputs.version != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: blazecore-ios
+          path: artifacts/blazecore-ios-*.zip
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
 
   android:
     name: Build Android native libraries
@@ -60,7 +76,7 @@ jobs:
           tool: cbindgen@0.29.4,cargo-ndk@4.1.2
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: android
 
@@ -69,8 +85,19 @@ jobs:
 
       - name: Build and verify JNI native libraries
         shell: pwsh
-        run: ./downstream/scripts/build-mobile.ps1 -Platform Android
+        run: ./downstream/scripts/build-mobile.ps1 -Platform Android -Package
 
       - name: Verify C header
         shell: pwsh
         run: ./downstream/scripts/verify-c-header.ps1
+
+      - name: Upload android archives
+        if: inputs.version != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: blazecore-android
+          path: artifacts/blazecore-android-*.zip
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7

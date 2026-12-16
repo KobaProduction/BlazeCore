@@ -222,7 +222,11 @@ pub extern "C" fn blazecore_is_running() -> bool {
 /// A static string containing the version. Do not free this pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_get_version() -> *const c_char {
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+    if option_env!("BLAZECORE_DISTRIBUTION_VERSION").is_some_and(|value| !value.is_empty()) {
+        concat!(env!("BLAZECORE_VERSION"), "\0").as_ptr() as *const c_char
+    } else {
+        concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+    }
 }
 
 /// Set the log file path for file-based logging.

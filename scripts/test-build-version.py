@@ -74,7 +74,7 @@ class BuildVersionTests(unittest.TestCase):
 
     def test_distribution_versions(self):
         revision = self.initialize()
-        for version, tag in [("0.1.1", "stable-0.1.1"), ("0.1.1", "nightly-0.1.1")]:
+        for version, tag in [("0.1", "v0.1"), ("2.105", "v2.105")]:
             metadata = self.metadata(BLAZECORE_DISTRIBUTION_VERSION=version,
                                      BLAZECORE_BUILD_REVISION=revision, BLAZECORE_RELEASE_TAG=tag)
             self.assertEqual(metadata["BLAZECORE_VERSION"], version)
@@ -92,6 +92,8 @@ class BuildVersionTests(unittest.TestCase):
     def test_invalid_inputs_and_dirty_releases_fail(self):
         self.initialize()
         for environment in [{"BLAZECORE_RELEASE_TAG": "v9.9.9"},
+                            {"BLAZECORE_DISTRIBUTION_VERSION": "0.1.2", "BLAZECORE_RELEASE_TAG": "v0.1.2"},
+                            {"BLAZECORE_DISTRIBUTION_VERSION": "1.2", "BLAZECORE_RELEASE_TAG": "v1.3"},
                             {"BLAZECORE_BUILD_REVISION": "abc"},
                             {"BLAZECORE_BUILD_REVISION": "a" * 40 + "\ncargo:rustc-env=BAD=1"},
                             {"BLAZECORE_RELEASE_TAG": "v1.2.3", "BLAZECORE_BUILD_REVISION": "a" * 40 + ".dirty"}]:
@@ -125,6 +127,10 @@ class BuildVersionTests(unittest.TestCase):
 
     def cargo_fixture(self):
         (self.repo / "Cargo.toml").write_text('[package]\nname = "blazecore"\nversion = "1.2.3"\nedition = "2024"\n')
+        (self.repo / "licenses").mkdir()
+        (self.repo / "licenses/fixture.txt").write_text("fixture")
+        (self.repo / "LICENSE").write_text("fixture")
+        (self.repo / "THIRD_PARTY_NOTICES.md").write_text("fixture")
         (self.repo / "src").mkdir()
         (self.repo / "src/main.rs").write_text('fn main() { println!("{}", env!("BLAZECORE_VERSION")); }\n')
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.repo, env=self.env, check=True)

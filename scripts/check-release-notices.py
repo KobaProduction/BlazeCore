@@ -3,39 +3,32 @@
 
 import argparse
 from pathlib import Path
-import subprocess
-import tarfile
+from release_assets import TARGETS, read_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def expected_notices():
-    names = (
-        "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/dependencies.txt",
-        "licenses/MPL-2.0.txt", "licenses/gotatun-CLOUDFLARE.txt",
-        "licenses/awgtun-BSD-3-Clause.txt",
-        "licenses/curve25519-dalek-4.1.3-BSD-3-Clause.txt",
-        "licenses/musl-1.2.5.txt",
-        "licenses/rust-1.99.1-COPYRIGHT-library.html",
-        "licenses/rust-1.99.1-compiler-builtins.txt",
-        "licenses/rust-1.99.1-sysroot-supplement.txt",
-    )
-    return {
-        name: subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=ROOT)
-        for name in names
-    }
+    paths = [ROOT / "LICENSE", ROOT / "THIRD_PARTY_NOTICES.md", *sorted((ROOT / "licenses").iterdir())]
+    return {path.relative_to(ROOT).as_posix(): path.read_bytes() for path in paths}
 
 
-def check(artifact):
-    expected = expected_notices()
-    with tarfile.open(artifact) as archive:
-        actual = {name: archive.extractfile(name).read() for name in expected}
-    for name, contents in expected.items():
-        if actual[name] != contents:
-            raise ValueError(f"{artifact}: incorrect {name}")
+def check(artifact: Path) -> None:
+    payload = read_payload(artifact)
+    for name, contents in expected_notices().items():
+        block = f"\n=== {name} ===\n".encode() + contents
+        if block not in payload:
+            raise ValueError(f"{artifact}: missing or incorrect {name}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("artifact", type=Path, help="release tarball")
-    check(parser.parse_args().artifact)
+    parser.add_argument("artifact", type=Path, help="release archive or complete release directory")
+    path = parser.parse_args().artifact
+    if path.is_dir():
+        if {item.name for item in path.iterdir()} != set(TARGETS.values()):
+            raise ValueError("Expected exactly nine release archives")
+        for name in TARGETS.values():
+            check(path / name)
+    else:
+        check(path)

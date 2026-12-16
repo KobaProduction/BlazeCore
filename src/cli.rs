@@ -33,6 +33,7 @@ fn print_usage_and_exit(arg0: &str) -> ! {
     eprintln!("    settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)");
     eprintln!("    QUIC connections disconnect immediately on reload.");
     eprintln!("    -V                   Print the short version and exit");
+    eprintln!("    --licenses           Print license and attribution texts and exit");
     eprintln!("    --version            Print version, target, and compiler and exit");
     eprintln!();
     eprintln!("RESOURCE LIMITS:");
@@ -230,6 +231,13 @@ fn parse_options(
             "--no-reload" => no_reload = true,
             "-V" => {
                 println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
+                return None;
+            }
+            "--licenses" => {
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&crate::BLAZECORE_NOTICES)
+                    .unwrap();
                 return None;
             }
             "--version" => {

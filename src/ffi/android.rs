@@ -125,13 +125,15 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_init<'local>(
 /// Get the blazecore library version.
 ///
 /// # Returns
-/// * Version string from Cargo.toml (e.g., "0.1.0")
+/// * Distribution version for release archives, package version for source integrations.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getVersion<'local>(
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = option_env!("BLAZECORE_DISTRIBUTION_VERSION")
+        .filter(|value| !value.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
     match unowned
         .with_env(|env| env.new_string(version))
         .into_outcome()

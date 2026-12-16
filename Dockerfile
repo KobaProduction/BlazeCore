@@ -11,6 +11,8 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY vendor/ vendor/
 COPY tests/support/ tests/support/
 COPY src/ src/
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
+COPY licenses/ licenses/
 
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=default

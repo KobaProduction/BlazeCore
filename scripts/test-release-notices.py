@@ -3,12 +3,11 @@
 
 import importlib.util
 from html.parser import HTMLParser
-import io
 import json
 from pathlib import Path
 import re
 import subprocess
-import tarfile
+import zipfile
 import tempfile
 import tomllib
 import unittest
@@ -236,28 +235,26 @@ class ReleaseNoticesTests(unittest.TestCase):
             "licenses/rust-1.99.1-compiler-builtins.txt",
             "licenses/rust-1.99.1-sysroot-supplement.txt",
         }.issubset(expected))
-        for kind, mode in [("tar", "w"), ("tar.gz", "w:gz")]:
-            cases = [(None, None)] + [
-                (name, mutation) for name in expected for mutation in ["missing", "modified"]
-            ]
-            for name, mutation in cases:
-                with self.subTest(kind=kind, name=name, mutation=mutation), tempfile.TemporaryDirectory() as tmp:
-                    entries = expected.copy()
-                    if mutation == "missing":
-                        del entries[name]
-                    elif mutation == "modified":
-                        entries[name] = b"incomplete notice"
-                    artifact = Path(tmp) / ("release." + kind)
-                    with tarfile.open(artifact, mode) as archive:
-                        for name, contents in entries.items():
-                            info = tarfile.TarInfo(name)
-                            info.size = len(contents)
-                            archive.addfile(info, io.BytesIO(contents))
-                    if mutation is None:
+        cases = [(None, None)] + [
+            (name, mutation) for name in expected for mutation in ["missing", "modified"]
+        ]
+        for name, mutation in cases:
+            with self.subTest(name=name, mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                entries = expected.copy()
+                if mutation == "missing":
+                    del entries[name]
+                elif mutation == "modified":
+                    entries[name] = b"incomplete notice"
+                artifact = Path(tmp) / "blazecore-windows-amd64.zip"
+                with zipfile.ZipFile(artifact, "w") as archive:
+                    archive.writestr("blazecore.exe", b"".join(
+                        f"\n=== {key} ===\n".encode() + value for key, value in entries.items()
+                    ))
+                if mutation is None:
+                    NOTICES.check(artifact)
+                else:
+                    with self.assertRaises((KeyError, ValueError)):
                         NOTICES.check(artifact)
-                    else:
-                        with self.assertRaises((KeyError, ValueError)):
-                            NOTICES.check(artifact)
 
 
 if __name__ == "__main__":
