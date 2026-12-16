@@ -17,6 +17,10 @@ TARGETS = {
 }
 
 
+# Keep manual Apple packaging available while CI skips Apple runners.
+RELEASE_TARGETS = {target: name for target, name in TARGETS.items() if "-apple-" not in target}
+
+
 class ArchiveError(ValueError):
     pass
 
@@ -50,4 +54,4 @@ def read_payload(path: Path) -> bytes:
 
 
 if __name__ == "__main__":
-    print(*TARGETS.values(), sep="\n")
+    print(*RELEASE_TARGETS.values(), sep="\n")

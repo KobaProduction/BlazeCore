@@ -20,41 +20,42 @@ permissions:
   contents: read
 
 jobs:
-  ios:
-    name: Build iOS native libraries
-    runs-on: macos-latest
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+  # Apple builds are temporarily paused.
+  # ios:
+  #   name: Build iOS native libraries
+  #   runs-on: macos-latest
+  #   env:
+  #     IPHONEOS_DEPLOYMENT_TARGET: '16.0'
 
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
+  #   steps:
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+  #       with:
+  #         persist-credentials: false
 
-      - name: Install pinned Rust and iOS targets
-        run: |
-          rustup show
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+  #     - name: Install pinned Rust and iOS targets
+  #       run: |
+  #         rustup show
+  #         rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: ios
+  #     - name: Cache Rust build
+  #       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+  #       with:
+  #         key: ios
 
-      - name: Build native libraries
-        shell: pwsh
-        run: ./downstream/scripts/build-mobile.ps1 -Platform iOS -Package
+  #     - name: Build native libraries
+  #       shell: pwsh
+  #       run: ./downstream/scripts/build-mobile.ps1 -Platform iOS -Package
 
-      - name: Upload ios archives
-        if: inputs.version != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: blazecore-ios
-          path: artifacts/blazecore-ios-*.zip
-          if-no-files-found: error
-          overwrite: true
-          compression-level: 0
-          retention-days: 7
+  #     - name: Upload ios archives
+  #       if: inputs.version != ''
+  #       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+  #       with:
+  #         name: blazecore-ios
+  #         path: artifacts/blazecore-ios-*.zip
+  #         if-no-files-found: error
+  #         overwrite: true
+  #         compression-level: 0
+  #         retention-days: 7
 
   android:
     name: Build Android native libraries

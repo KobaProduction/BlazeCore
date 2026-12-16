@@ -3,7 +3,7 @@
 
 import argparse
 from pathlib import Path
-from release_assets import TARGETS, read_payload
+from release_assets import RELEASE_TARGETS, read_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,9 +26,9 @@ if __name__ == "__main__":
     parser.add_argument("artifact", type=Path, help="release archive or complete release directory")
     path = parser.parse_args().artifact
     if path.is_dir():
-        if {item.name for item in path.iterdir()} != set(TARGETS.values()):
-            raise ValueError("Expected exactly nine release archives")
-        for name in TARGETS.values():
+        if {item.name for item in path.iterdir()} != set(RELEASE_TARGETS.values()):
+            raise ValueError(f"Expected exactly {len(RELEASE_TARGETS)} release archives")
+        for name in RELEASE_TARGETS.values():
             check(path / name)
     else:
         check(path)

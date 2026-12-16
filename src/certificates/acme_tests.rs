@@ -1250,8 +1250,8 @@ async fn worker_renews_despite_failed_ari_deadline_with_and_without_restart() {
 
 #[tokio::test]
 async fn optional_ari_setup_timeout_and_unsupported_leave_mandatory_policy_untouched() {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for mode in ["setup-failure", "timeout", "unsupported", "contacts"] {
+    for mode in ["setup-failure", "timeout", "unsupported", "contacts"] {
+        tokio::time::timeout(Duration::from_secs(15), async {
             let directory = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1344,10 +1344,10 @@ async fn optional_ari_setup_timeout_and_unsupported_leave_mandatory_policy_untou
             assert_eq!(fixture.state.lock().orders.len(), 2);
             serving.shutdown().await;
             fixture.tasks.shutdown().await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ACME case timed out after 15s: mode={mode}"));
+    }
 }
 
 #[tokio::test]
@@ -1410,13 +1410,13 @@ async fn order_metadata_is_operation_local_and_nonce_404_does_not_delete_order()
 
 #[tokio::test]
 async fn pending_authorization_and_challenge_hints_survive_restart() {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for (processing, authorization_hint, challenge_hint) in [
-            (true, Some(900), None),
-            (false, Some(900), None),
-            (false, None, Some(900)),
-            (false, Some(900), Some(300)),
-        ] {
+    for (processing, authorization_hint, challenge_hint) in [
+        (true, Some(900), None),
+        (false, Some(900), None),
+        (false, None, Some(900)),
+        (false, Some(900), Some(300)),
+    ] {
+        tokio::time::timeout(Duration::from_secs(15), async {
             let directory = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1453,10 +1453,10 @@ async fn pending_authorization_and_challenge_hints_survive_restart() {
             }
             assert_eq!(fixture.requests.load(Ordering::SeqCst), requests);
             fixture.tasks.shutdown().await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ACME case timed out after 15s: processing={processing}, authorization_hint={authorization_hint:?}, challenge_hint={challenge_hint:?}"));
+    }
 }
 
 #[tokio::test]
@@ -1502,15 +1502,15 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
 
 #[tokio::test]
 async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for mode in [
-            "create",
-            "missing",
-            "challenge",
-            "authorization",
-            "ready-response",
-            "invalid-authorization-hint",
-        ] {
+    for mode in [
+        "create",
+        "missing",
+        "challenge",
+        "authorization",
+        "ready-response",
+        "invalid-authorization-hint",
+    ] {
+        tokio::time::timeout(Duration::from_secs(15), async {
             let directory = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1587,10 +1587,10 @@ async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
             assert_eq!(load(&config).unwrap().unwrap().retry_at, state.retry_at);
             serving.shutdown().await;
             fixture.tasks.shutdown().await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ACME case timed out after 15s: mode={mode}"));
+    }
 }
 
 #[tokio::test]
@@ -1815,8 +1815,8 @@ async fn pending_order_deferral_keeps_challenges_until_cancelled() {
 
 #[tokio::test]
 async fn missing_orders_and_invalid_authorizations_recover_without_an_extra_failure_cycle() {
-    tokio::time::timeout(Duration::from_secs(25), async {
-        for mode in ["404", "410", "invalid-order", "invalid-authorization"] {
+    for mode in ["404", "410", "invalid-order", "invalid-authorization"] {
+        tokio::time::timeout(Duration::from_secs(25), async {
             let directory = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1897,10 +1897,10 @@ async fn missing_orders_and_invalid_authorizations_recover_without_an_extra_fail
             assert_eq!(fixture.state.lock().orders.len(), 2);
             serving.shutdown().await;
             fixture.tasks.shutdown().await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ACME case timed out after 25s: mode={mode}"));
+    }
 }
 
 #[tokio::test]

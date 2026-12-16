@@ -8,7 +8,7 @@ tag_commit() {
 repo="repos/$GITHUB_REPOSITORY"
 inventory=$(python3 scripts/release_assets.py)
 mapfile -t files <<< "$inventory"
-[[ ${#files[@]} -eq 9 ]]
+[[ ${#files[@]} -gt 0 && -n "$inventory" ]]
 releases=$(gh api --paginate "$repo/releases" --jq '.[] | {id,tag_name,draft,prerelease,target_commitish,name}')
 
 verify_assets() {

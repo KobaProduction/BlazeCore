@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from release_assets import TARGETS, members, read_payload
+from release_assets import RELEASE_TARGETS, members, read_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -25,14 +25,18 @@ class ReleaseTests(unittest.TestCase):
         self.archives.mkdir()
 
     def test_inventory(self) -> None:
-        for target, name in TARGETS.items():
+        for target, name in RELEASE_TARGETS.items():
             binary = self.root / members(name)[0]
             binary.write_bytes(target.encode())
             subprocess.run([
                 sys.executable, "scripts/package-release.py", target, str(binary), str(self.archives)
             ], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
             self.assertEqual(read_payload(self.archives / name), target.encode())
-        self.assertEqual(len(list(self.archives.iterdir())), 9)
+        self.assertEqual({entry.name for entry in self.archives.iterdir()}, {
+            "blazecore-windows-amd64.zip", "blazecore-windows-arm64.zip",
+            "blazecore-linux-amd64.tar.gz", "blazecore-linux-arm64.tar.gz",
+            "blazecore-android-arm64.zip", "blazecore-android-armv7.zip",
+        })
 
     def publish(self, scenario: str, stable: bool = False) -> list[str]:
         scripts = self.root / "scripts"
@@ -41,7 +45,7 @@ class ReleaseTests(unittest.TestCase):
         script = (ROOT / "scripts/publish-release.sh").read_text()
         (scripts / "publish-release.sh").write_bytes(script.encode())
         assets = []
-        for name in TARGETS.values():
+        for name in RELEASE_TARGETS.values():
             data = name.encode()
             (self.archives / name).write_bytes(data)
             assets.append(dict(name=name, state="uploaded", size=len(data),
@@ -92,7 +96,7 @@ esac
 
     def test_rotation(self) -> None:
         writes = self.publish("ok")
-        self.assertEqual(sum("release upload" in line for line in writes), 9)
+        self.assertEqual(sum("release upload" in line for line in writes), len(RELEASE_TARGETS))
         self.assertIn("--draft=false", writes[-2])
         self.assertEqual([line for line in writes if "release delete" in line],
                          ["release delete nightly-0.1.1 --yes --cleanup-tag"])
