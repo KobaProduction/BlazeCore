@@ -22,6 +22,11 @@ use tokio::sync::mpsc;
 mod bridge;
 #[cfg(target_os = "android")]
 pub(crate) use bridge::execute;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi")
+))]
 pub use bridge::{blazecore_free_runtime_json, blazecore_runtime_config};
 
 pub(crate) struct Request {

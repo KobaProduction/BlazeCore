@@ -36,7 +36,7 @@ fn publication_busy_and_close_never_queue_a_late_selection() {
         SelectorStatus::UnknownMember
     );
     {
-        let _held = session.0.lock();
+        let _held = session.state.lock();
         assert_eq!(session.select("route", "west"), SelectorStatus::Busy);
     }
     assert_eq!(view.snapshot()["route"], "east");
