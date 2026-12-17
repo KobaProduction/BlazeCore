@@ -31,9 +31,10 @@ prepare_snapshot() {
   export CARGO_TARGET_DIR="${BLAZECORE_LINUX_TARGET_DIR:-${CARGO_TARGET_DIR:-$cache/target}}"
 }
 
-run_wsl_privileged_test() {
-  local target=$1 features=$2
-  shift 2
+run_elevated_test() {
+  local -n launcher=$1
+  local target=$2 features=$3
+  shift 3
   local artifact=$target
   local -a selector=(--test "$target")
   local -a feature_args=()
@@ -51,8 +52,17 @@ run_wsl_privileged_test() {
     printf 'Could not identify the compiled %s test\n' "$target" >&2
     return 1
   fi
-  bash .github/require-tests.sh wsl.exe --distribution "$WSL_DISTRO_NAME" --user root --cd "$PWD" --exec \
-    env "BLAZECORE_RESOLVED_ROOT=${BLAZECORE_RESOLVED_ROOT:-/usr}" "$executable" "$@"
+  local -a test_command=("$executable" "$@")
+  if [[ "$target" == privileged && ${1-} == tun_kernel:: ]]; then
+    # TUN routes and the fixture's sysfs device checks must use the same private namespace.
+    test_command=(unshare --net --mount --propagation private -- sh -ec '
+      mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
+      ip link set dev lo up
+      exec "$@"
+    ' sh "${test_command[@]}")
+  fi
+  bash .github/require-tests.sh "${launcher[@]}" \
+    env "BLAZECORE_RESOLVED_ROOT=${BLAZECORE_RESOLVED_ROOT:-/usr}" "${test_command[@]}"
 }
 
 run_kernel_checks() {
@@ -71,7 +81,7 @@ run_kernel_checks() {
 
   if command -v wg >/dev/null && "${elevated[@]}" unshare --net ip link add test-wg type wireguard 2>/dev/null; then
     if "$use_wsl_root"; then
-      run_check 'Linux kernel WireGuard' run_wsl_privileged_test privileged privileged-tests wireguard_kernel:: --test-threads=1
+      run_check 'Linux kernel WireGuard' run_elevated_test elevated privileged privileged-tests wireguard_kernel:: --test-threads=1
     else
       run_check 'Linux kernel WireGuard' bash downstream/scripts/test-linux-interop.sh kernel-wireguard
     fi
@@ -87,12 +97,11 @@ table inet blaze_verify {
     }
 }
 NFT
+    run_check 'Linux kernel TUN' run_elevated_test elevated privileged privileged-tests tun_kernel:: --test-threads=1
     if "$use_wsl_root"; then
-      run_check 'Linux kernel TUN' run_wsl_privileged_test privileged privileged-tests tun_kernel:: --test-threads=1
-      run_check 'Linux managed TUN' run_wsl_privileged_test lib '' desktop::linux::tests::managed_kernel_capture_and_cleanup --ignored --nocapture --test-threads=1
-      run_check 'Linux side-effect-free check' run_wsl_privileged_test process_contract '' config_tooling::check_dry_run_does_not_dispatch_cleanup --ignored --nocapture
+      run_check 'Linux managed TUN' run_elevated_test elevated lib '' desktop::linux::tests::managed_kernel_capture_and_cleanup --ignored --nocapture --test-threads=1
+      run_check 'Linux side-effect-free check' run_elevated_test elevated process_contract '' config_tooling::check_dry_run_does_not_dispatch_cleanup --ignored --nocapture
     else
-      run_check 'Linux kernel TUN' bash downstream/scripts/test-linux.sh kernel-tun
       export BLAZECORE_RESOLVED_ROOT=${BLAZECORE_RESOLVED_ROOT:-/usr}
       run_check 'Linux managed TUN' bash downstream/scripts/test-linux.sh managed-tun
     fi

@@ -21,3 +21,54 @@ mod udp_router;
 
 pub use udp_router::{ServerStream, run_udp_routing};
 pub(crate) mod ingress;
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
+pub(crate) mod live;
+
+#[cfg(all(
+    any(unix, windows),
+    any(test, feature = "flow-stack", not(target_os = "linux"))
+))]
+#[derive(Clone)]
+struct PacketRoute {
+    selector: std::sync::Arc<crate::client_proxy_selector::ClientProxySelector>,
+    resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+    live: Option<live::Route>,
+}
+
+#[cfg(all(
+    any(unix, windows),
+    any(test, feature = "flow-stack", not(target_os = "linux"))
+))]
+impl PacketRoute {
+    fn new(
+        selector: std::sync::Arc<crate::client_proxy_selector::ClientProxySelector>,
+        resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
+    ) -> Self {
+        Self {
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+            live: selector.live_route.clone(),
+            selector,
+            resolver,
+        }
+    }
+
+    fn refresh(&mut self) -> bool {
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+        if let Some(next) = self.live.as_ref().and_then(|route| route.current())
+            && !std::sync::Arc::ptr_eq(&self.selector, &next.selector)
+        {
+            self.selector = next.selector;
+            self.resolver = next.resolver;
+            return true;
+        }
+        false
+    }
+
+    fn datagrams(&self) -> ingress::DatagramCapability<'_> {
+        ingress::DatagramCapability::new(&self.selector, &self.resolver)
+    }
+}

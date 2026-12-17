@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 
 use crate::clock::RuntimeClock;
 use crate::config::ResolvedConfig;
-use crate::config::{Config, MAX_CONFIG_FILE_BYTES, convert_cert_paths, load_config_str};
+use crate::config::{Config, ConfigSource, MAX_CONFIG_FILE_BYTES, convert_cert_paths};
+
+pub(super) mod live;
 use crate::dns::DnsRegistry;
 use crate::logging::{FILE_LOG_FLUSH_TIMEOUT, FileLogWriter, LogWriter};
 use crate::socket_util::EgressSockets;
@@ -440,19 +442,34 @@ async fn start_from_source(
 
 const MOBILE_WORKERS: WorkerCount = WorkerCount::new(2);
 
+#[cfg(target_os = "android")]
+pub(super) fn validate_android_config(config: String) -> io::Result<()> {
+    if tokio::runtime::Handle::try_current().is_ok() || in_callback() {
+        return Err(io::Error::other("cannot validate from runtime thread"));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(prepare_config(Cow::Owned(config), false))
+        .map(|_| ())
+}
+
 async fn prepare_config(
     config_json: Cow<'_, str>,
     attached_tun: bool,
-) -> std::io::Result<crate::config::ValidatedConfigs> {
-    info!("Parsing config for TUN server");
-
+) -> io::Result<(Arc<ConfigSource>, crate::config::ValidatedConfigs)> {
     check_config_size(config_json.len())?;
-    let config_json = config_json.into_owned();
-    let mut configs: Vec<Config> =
-        tokio::task::spawn_blocking(move || load_config_str(&config_json))
-            .await
-            .map_err(std::io::Error::other)??;
+    let source = crate::config::ConfigCandidate::embedded(config_json.into_owned()).await?;
+    let candidate = crate::config::ConfigCandidate::from_active_source(source.clone()).await?;
+    let validated = validate_candidate(candidate.configs, attached_tun).await?;
+    Ok((source, validated))
+}
 
+async fn validate_candidate(
+    mut configs: Vec<Config>,
+    attached_tun: bool,
+) -> io::Result<crate::config::ValidatedConfigs> {
     let mut remote_refresh = configs
         .iter()
         .any(|config| matches!(config, Config::GlobalSettings(settings) if settings.rule_cache_dir.is_some()));
@@ -481,13 +498,16 @@ async fn prepare_config(
             all(target_os = "macos", feature = "ffi"),
             all(test, unix, feature = "ffi")
         ));
-    let validated = crate::config::compile_for_runtime(
-        configs,
-        None,
-        attached_tun,
-        MOBILE_WORKERS,
-        crate::xhttp::browser::Dialer::Native,
-    )
+    let validated = crate::config::blocking_compile(move || {
+        crate::config::compile_session(
+            configs,
+            None,
+            attached_tun,
+            MOBILE_WORKERS,
+            &crate::xhttp::browser::Dialer::Native,
+            true,
+        )
+    })
     .await?;
     validated.validate_ffi_support()?;
     Ok(validated)
@@ -582,6 +602,7 @@ async fn start_listeners(
 }
 
 struct PreparedRuntime {
+    live: live::Session,
     resources: Arc<crate::resources::ResourceScope>,
     config: crate::config::ValidatedConfigs,
     tun_index: usize,
@@ -598,8 +619,9 @@ async fn prepare_runtime(
     transport: &ClientTransportFactory<'_>,
 ) -> std::io::Result<PreparedRuntime> {
     let resources = transport.resources();
-    let mut validated = prepare_config(config_json, attached_tun).await?;
+    let (source, mut validated) = prepare_config(config_json, attached_tun).await?;
     let tun_index = validate_mobile_tun(&validated.configs, attached_tun)?;
+    let live = live::Session::new(source, attached_tun, &mut validated)?;
     crate::dns::check_interception(
         &validated.configs,
         &validated.dns_groups,
@@ -619,6 +641,7 @@ async fn prepare_runtime(
     #[cfg(not(unix))]
     let _ = wireguard;
     Ok(PreparedRuntime {
+        live,
         resources: resources.clone(),
         config: validated,
         tun_index,
@@ -698,6 +721,7 @@ impl preparation::MobileInitial for MobilePreparation<'_, '_> {
 }
 
 struct MobileResources {
+    routes: crate::routing::live::Table,
     security: ServerSecurity,
     resources: Arc<crate::resources::ResourceScope>,
     certificates: crate::certificates::Registry,
@@ -767,6 +791,8 @@ impl blazecore_application::runtime::Effects for MobileEffects<'_> {
                 }
             }
             Step::StartWireguard => {
+                #[cfg(all(unix, any(feature = "wireguard", feature = "amneziawg")))]
+                runtime.wireguard.attach_routes(&runtime.routes);
                 #[cfg(unix)]
                 runtime
                     .wireguard
@@ -778,7 +804,7 @@ impl blazecore_application::runtime::Effects for MobileEffects<'_> {
                     std::mem::take(&mut prepared.servers),
                     &mut runtime.dns,
                     &mut running.servers,
-                    &transport,
+                    &transport.with_routes(runtime.routes.clone()),
                     &runtime.security,
                 )
                 .await?
@@ -869,6 +895,7 @@ async fn run_with_security<'a>(
     use blazecore_domain::runtime::Mode;
     let attached_tun = !matches!(&source, TunnelSource::ConfiguredFd);
     let PreparedRuntime {
+        mut live,
         resources,
         config,
         tun_index,
@@ -893,6 +920,7 @@ async fn run_with_security<'a>(
     let (tun_config, servers) = split_listeners(configs, tun_index);
     let mut prepared = MobilePrepared {
         runtime: MobileResources {
+            routes: live.routes.clone(),
             security,
             resources,
             certificates,
@@ -945,15 +973,20 @@ async fn run_with_security<'a>(
     #[cfg(unix)]
     let result = {
         let resolver = prepared.runtime.dns.get_for_server(tun_config.dns.as_ref());
-        let transport = ClientTransportFactory::new(
-            &prepared.runtime.resources,
-            MOBILE_WORKERS,
-            prepared.runtime.security.clock(),
-            &egress,
-        );
-        source
-            .run(tun_config, shutdown_rx, resolver, &transport)
-            .await
+        let resources = prepared.runtime.resources.clone();
+        let clock = prepared.runtime.security.clock().clone();
+        let transport = ClientTransportFactory::new(&resources, MOBILE_WORKERS, &clock, &egress);
+        let ingress = ClientTransportFactory::new(&resources, MOBILE_WORKERS, &clock, &egress)
+            .with_routes(live.routes.clone());
+        let tunnel = source.run(tun_config, shutdown_rx, resolver, &ingress);
+        live.serve(
+            tunnel,
+            &selection,
+            &mut prepared.runtime,
+            &mut running,
+            &transport,
+        )
+        .await
     };
     #[cfg(not(unix))]
     let result = Err(std::io::Error::new(

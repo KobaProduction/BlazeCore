@@ -115,17 +115,29 @@ pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<Valida
 }
 
 pub(super) fn create_server_configs_with_memory(
-    mut all_configs: Vec<Config>,
+    all_configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
     attached_tun: bool,
     workers: WorkerCount,
     browser: &Dialer,
 ) -> std::io::Result<ValidatedConfigs> {
+    compile_session(all_configs, memory, attached_tun, workers, browser, false)
+}
+
+pub(crate) fn compile_session(
+    mut all_configs: Vec<Config>,
+    memory: Option<crate::rule_set::MemorySources>,
+    attached_tun: bool,
+    workers: WorkerCount,
+    browser: &Dialer,
+    embedded: bool,
+) -> std::io::Result<ValidatedConfigs> {
     crate::rule_set::validate_remote_paths(&mut all_configs, &[])?;
     let rule_cache_dir = crate::rule_set::cache_directory(&all_configs)?;
 
     let certificates = crate::certificates::configure(&mut all_configs)?;
-    let mut catalog = crate::control::catalog::CatalogDraft::capture(&mut all_configs)?;
+    let mut catalog =
+        crate::control::catalog::CatalogDraft::capture_for(&mut all_configs, embedded)?;
     let mut control = super::ControlConfig::default();
     let mut compiler = crate::rules::Compiler::default();
     compiler.memory = memory.or_else(|| rule_cache_dir.is_none().then(Default::default));
@@ -3019,6 +3031,20 @@ fn resolve_tun_config(
 ) -> std::io::Result<ResolvedTunConfig> {
     validate_tun_mode(&mut config, attached)?;
     config.resource_limits.validate()?;
+    if let Some(probe) = &config.icmp_probe
+        && (!cfg!(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )) || !probe.listen.ip().is_loopback()
+            || probe.listen.port() == 0
+            || probe.secret.len() != 64
+            || !probe.secret.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid TUN ICMP probe listener",
+        ));
+    }
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
             || attached
@@ -3062,6 +3088,7 @@ fn resolve_tun_config(
         windows_packet_bridge: None,
         settings: super::types::tun::TunRecord {
             stack: config.stack,
+            icmp_probe: config.icmp_probe,
             source_prefixes: config.source_prefixes,
             raw_destinations: config.raw_destinations,
             packet_rules,

@@ -12,6 +12,7 @@ use crate::control::{catalog::Catalog, selection::SelectionOwner};
 
 pub const BLAZECORE_CAP_SELECTOR_CONTROL: u64 = 1;
 pub const BLAZECORE_CAP_NETWORK_CHANGE: u64 = 1 << 1;
+pub const BLAZECORE_CAP_RUNTIME_CONFIG: u64 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -37,45 +38,74 @@ enum State {
     Closed,
 }
 
-pub(super) struct SessionSelection(Mutex<State>);
+pub(super) struct SessionSelection {
+    state: Mutex<State>,
+    pub(super) updates:
+        std::sync::OnceLock<tokio::sync::mpsc::Sender<super::common::live::Request>>,
+}
 
 impl SessionSelection {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(State::Starting)))
+        Arc::new(Self {
+            state: Mutex::new(State::Starting),
+            updates: Default::default(),
+        })
     }
 
     pub(super) fn publish(&self, catalog: Option<Catalog>) -> std::io::Result<()> {
-        let mut owner = SelectionOwner::new(None)?;
-        let (groups, selectors) = match catalog {
-            Some(catalog) => {
-                owner.activate(catalog.selection.clone())?;
-                let groups = catalog.nodes.keys().cloned().collect();
-                let selectors = catalog.selection.definitions().keys().cloned().collect();
-                (groups, selectors)
+        self.publish_with(catalog, || ())
+    }
+
+    pub(super) fn publish_with<T>(
+        &self,
+        catalog: Option<Catalog>,
+        commit: impl FnOnce() -> T,
+    ) -> std::io::Result<T> {
+        let view = catalog
+            .as_ref()
+            .map(|catalog| catalog.selection.clone())
+            .unwrap_or_default();
+        let groups = catalog
+            .as_ref()
+            .map(|catalog| catalog.nodes.keys().cloned().collect())
+            .unwrap_or_default();
+        let selectors = view.definitions().keys().cloned().collect();
+        let mut state = self.state.lock();
+        match &mut *state {
+            State::Closed => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "embedded session stopped",
+                ));
             }
-            None => (HashSet::new(), HashSet::new()),
-        };
-        let mut state = self.0.lock();
-        if matches!(*state, State::Closed) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "embedded session stopped",
-            ));
+            State::Starting => {
+                let mut owner = SelectionOwner::new(None)?;
+                owner.activate(view)?;
+                *state = State::Ready {
+                    owner,
+                    groups,
+                    selectors,
+                };
+            }
+            State::Ready {
+                owner,
+                groups: active,
+                selectors: entries,
+            } => {
+                owner.activate(view)?;
+                *active = groups;
+                *entries = selectors;
+            }
         }
-        *state = State::Ready {
-            owner,
-            groups,
-            selectors,
-        };
-        Ok(())
+        Ok(commit())
     }
 
     pub(super) fn close(&self) {
-        *self.0.lock() = State::Closed;
+        *self.state.lock() = State::Closed;
     }
 
     fn select(&self, group: &str, member: &str) -> SelectorStatus {
-        let Some(mut state) = self.0.try_lock() else {
+        let Some(mut state) = self.state.try_lock() else {
             return SelectorStatus::Busy;
         };
         match &mut *state {
@@ -142,10 +172,19 @@ pub(super) fn select_outbound(handle: c_long, group: &str, member: &str) -> Sele
 
 /// Return supported embedded capabilities without starting a session.
 ///
-/// Bit 0 enables selector control. Bit 1 enables underlay change notifications.
+/// Bit 0 enables selector control, bit 1 enables underlay notifications,
+/// bit 2 enables the authenticated ICMP probe on embedded WireGuard TUN,
+/// and bit 4 enables runtime configuration commands.
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_get_capabilities() -> u64 {
-    BLAZECORE_CAP_SELECTOR_CONTROL | BLAZECORE_CAP_NETWORK_CHANGE
+    let icmp_probe = cfg!(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ));
+    BLAZECORE_CAP_SELECTOR_CONTROL
+        | BLAZECORE_CAP_NETWORK_CHANGE
+        | BLAZECORE_CAP_RUNTIME_CONFIG
+        | ((icmp_probe as u64) << 2)
 }
 
 /// Select a named member for new connections in the matching live session.

@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 pub(super) struct QueueDevice {
     pub(super) packet: Option<PacketBuffer>,
     pub(super) output: mpsc::Sender<PacketBuffer>,
+    pub(super) probes: Arc<super::echo::Probes>,
     pub(super) mtu: usize,
     pub(super) drops: Arc<AtomicU64>,
 }

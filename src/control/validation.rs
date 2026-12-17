@@ -33,10 +33,20 @@ pub fn validate_resources(validated: &ValidatedConfigs, egress: &EgressSockets) 
         reserve(path)?;
     }
     let mut addresses = Vec::new();
+    #[cfg(windows)]
+    let mut pipes = HashSet::new();
     let mut socket_count = 0;
     for listener in &validated.control.listeners {
         match &listener.bind {
             BindLocation::Path(path) => {
+                #[cfg(windows)]
+                if !pipes.insert(path.to_string_lossy().to_ascii_lowercase()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "duplicate management pipe",
+                    ));
+                }
+                #[cfg(not(windows))]
                 reserve(path)?;
                 socket_count += 1;
             }

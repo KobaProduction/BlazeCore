@@ -429,6 +429,14 @@ struct Destinations {
 }
 
 impl Destinations {
+    fn reset_pending(&mut self) {
+        self.waiting.clear();
+        self.pending.clear();
+        self.rejected_expiry = None;
+        self.active
+            .retain(|_, entry| matches!(entry, DestinationEntry::Forwarding(_)));
+    }
+
     /// Route to an existing destination or queue its packets for setup.
     fn route_packet(
         &mut self,
@@ -608,7 +616,7 @@ async fn session_task(
 ) {
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
-    let datagrams = DatagramCapability::new(&proxy_selector, &resolver);
+    let mut route = crate::routing::PacketRoute::new(proxy_selector, resolver);
     let mut destinations = Destinations::default();
     // QUIC inspection holds queue slots but does not occupy a connection setup slot.
     let mut probes = FuturesUnordered::new();
@@ -622,6 +630,14 @@ async fn session_task(
                 let Some((dest_addr, packet)) = _received else {
                     break;
                 };
+                if route.refresh() {
+                    // Prepared datagrams and negative decisions are generation-specific.
+                    // Established destinations remain until their own flow is cancelled.
+                    probes.clear();
+                    opens.clear();
+                    destinations.reset_pending();
+                }
+                let datagrams = route.datagrams();
                 let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
                 if let Some((destination, prepared, hostname)) =
                     destinations.route_packet(peer_addr, dest, packet, &datagrams, limits.per_session)
@@ -647,15 +663,21 @@ async fn session_task(
             && let Some((destination, prepared, first, permit)) =
                 destinations.next_open(opens.len(), &limits)
         {
-            opens.push(open_udp_destination(
-                peer_addr,
-                destination,
-                prepared,
-                first,
-                &datagrams,
-                &tasks,
-                permit,
-            ));
+            let snapshot = route.clone();
+            let tasks = &tasks;
+            opens.push(async move {
+                let datagrams = snapshot.datagrams();
+                open_udp_destination(
+                    peer_addr,
+                    destination,
+                    prepared,
+                    first,
+                    &datagrams,
+                    tasks,
+                    permit,
+                )
+                .await
+            });
         }
     }
 

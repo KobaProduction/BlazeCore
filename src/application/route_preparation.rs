@@ -31,7 +31,7 @@ pub enum IngressTarget<L> {
     Forward(PreparedDestination<L>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedDestination<L> {
     original: Option<L>,
     target: ResolvedEndpoint<L>,

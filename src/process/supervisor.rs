@@ -15,7 +15,9 @@ use crate::{
     tcp::tcp_server::TcpListeners,
 };
 
-use super::reload_requests::{Outcome as ApiReloadOutcome, Request as ApiReload};
+use super::reload_requests::{Mode, Operation, Outcome as ApiReloadOutcome, Request as ApiReload};
+
+mod transactions;
 use super::{
     ConfigWatches, PreparedServers, ReloadSignal, RunningServers, ShutdownSignals,
     prepare_tracking, remote_rule_change, wait_with_reconciliation,
@@ -173,10 +175,7 @@ impl ReloadTrigger {
 
     fn take_input(&mut self) -> ReloadInput {
         match self {
-            Self::Api(request) => request
-                .edits
-                .take()
-                .map_or(ReloadInput::Files { keep_edits: false }, ReloadInput::Edit),
+            Self::Api(_) => ReloadInput::Files { keep_edits: false },
             Self::NetworkRecovery(_) => ReloadInput::NetworkRecovery,
             _ => ReloadInput::Files { keep_edits: true },
         }
@@ -194,7 +193,7 @@ impl ReloadTrigger {
 
 enum ReloadInput {
     Files { keep_edits: bool },
-    Edit(Vec<config::runtime_edit::Edit>),
+    Staged(Box<config::ConfigCandidate>),
     NetworkRecovery,
 }
 
@@ -399,15 +398,22 @@ impl Supervisor<'_> {
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
+        let mut history = transactions::History::default();
         while let Some(mut trigger) = self.wait_to_reload(running, prepared).await? {
             if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
                 trigger.notify(ApiReloadOutcome::Stale);
                 continue;
             }
             self.recovery.attempting(&trigger);
-            let input = trigger.take_input();
+            let input = match history.input(&mut trigger, prepared, &self.paths).await {
+                Ok(input) => input,
+                Err(outcome) => {
+                    trigger.notify(outcome);
+                    continue;
+                }
+            };
             let from_files = input.reads_files();
-            let from_api = matches!(&input, ReloadInput::Edit(_));
+            let from_api = matches!(&input, ReloadInput::Staged(..));
             self.watches
                 .refresh_for_reload(&mut self.changes, from_files);
             let Some(candidate) = self
@@ -423,8 +429,14 @@ impl Supervisor<'_> {
                     continue;
                 }
             };
-            if let Err(error) =
-                reserve_reload(prepared, &mut candidate, self.control.as_ref()).await
+            if let Err(error) = stage_reload(
+                prepared,
+                &mut candidate,
+                running,
+                self.control.as_ref(),
+                from_api,
+            )
+            .await
             {
                 reject_reload(trigger, from_api, error);
                 continue;
@@ -454,6 +466,7 @@ impl Supervisor<'_> {
                 edit_watcher,
             );
             self.recovery.complete(&trigger);
+            history.record(prepared, &candidate);
             let mut retired = std::mem::replace(prepared, candidate);
             retired.certificates.shutdown().await;
             report_ready(io::stdout().lock());
@@ -621,6 +634,24 @@ impl Supervisor<'_> {
         )
         .await;
         use blazecore_domain::runtime::Replacement;
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        if let Some(mut update) = running.pending_update.take() {
+            if matches!(&replacement, Replacement::Applied) {
+                transactions::retire_outbounds(
+                    &running.routes,
+                    self.control.as_ref(),
+                    prepared,
+                    candidate,
+                )
+                .await;
+            }
+            // Success swapped in the staged clients and left retirees here.
+            // Rejection left the original clients running and the staged ones here.
+            update.clients.stop().await;
+        }
         match replacement {
             Replacement::Applied => Ok(ReloadActivation::Applied),
             Replacement::Cancelled => {
@@ -725,14 +756,7 @@ async fn read_reload_input(
             },
             prepared.file_source.clone(),
         )),
-        ReloadInput::Edit(edits) => {
-            let source = prepared
-                .config_source
-                .clone()
-                .ok_or_else(|| io::Error::other("active configuration source is unavailable"))?;
-            let candidate = config::ConfigCandidate::edited(source, edits).await?;
-            Ok((candidate, prepared.file_source.clone()))
-        }
+        ReloadInput::Staged(candidate) => Ok((*candidate, prepared.file_source.clone())),
         ReloadInput::Files { keep_edits } => {
             let loaded = config::load_config_candidate(paths, true).await?;
             let file_source = loaded.source.clone();
@@ -743,6 +767,11 @@ async fn read_reload_input(
                         && file_source.as_deref() == Some(previous.as_ref()) =>
                 {
                     config::ConfigCandidate::from_active_source(active.clone()).await?
+                }
+                (Some(active), Some(previous)) if keep_edits && active != previous => {
+                    return Err(io::Error::other(
+                        "unsaved runtime changes conflict with file reload",
+                    ));
                 }
                 _ => loaded,
             };
@@ -800,6 +829,38 @@ fn finish_reload_watches(
     } else {
         watches.activated_edit(paths, edit_watcher);
     }
+}
+
+async fn stage_reload(
+    prepared: &mut PreparedServers,
+    candidate: &mut PreparedServers,
+    running: &mut RunningServers,
+    control: Option<&ControlService>,
+    from_api: bool,
+) -> io::Result<()> {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    let pending = if from_api {
+        Some(transactions::prepare_update(prepared, candidate, running).await?)
+    } else {
+        None
+    };
+    reserve_reload(prepared, candidate, control).await?;
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    {
+        running.pending_update = pending;
+    }
+    #[cfg(not(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    )))]
+    let _ = (running, from_api);
+    Ok(())
 }
 
 async fn reserve_reload(

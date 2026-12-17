@@ -86,6 +86,20 @@ impl FixedUdpSetup for ClientProxySelector {
         resolver: &Arc<dyn Resolver>,
         request: FixedRequest,
     ) -> Result<FixedSetup, FixedError> {
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        if let Some(next) = self.current_route() {
+            return setup_fixed(
+                inbound,
+                &next.selector,
+                &next.resolver,
+                SetupTimeout::STANDARD,
+                request,
+            )
+            .await;
+        }
         setup_fixed(inbound, self, resolver, SetupTimeout::STANDARD, request).await
     }
 }

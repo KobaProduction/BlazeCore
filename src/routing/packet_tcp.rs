@@ -32,7 +32,9 @@ pub(crate) async fn handle_tcp_connection<T: AsyncStream>(
     let _permit = resources
         .try_stream()
         .ok_or_else(crate::resources::exhausted)?;
-    let service = IngressCapability::from(proxy_selector).bind(resolver);
+    let mut route = super::PacketRoute::new(proxy_selector, resolver);
+    route.refresh();
+    let service = IngressCapability::from(route.selector).bind(route.resolver);
     let connected = ingress::setup(&mut PacketSetup {
         service: &service,
         connection: &mut connection,

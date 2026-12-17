@@ -9,7 +9,7 @@ mod native_awg;
 #[cfg(all(target_os = "linux", feature = "amneziawg"))]
 pub(crate) use native_awg::NativeAwgProfile;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct AmneziaConfig(AmneziaFields);
 
@@ -47,7 +47,7 @@ pub(in crate::config) fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
     AmneziaConfig::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AmneziaFields {
     version: String,
@@ -105,7 +105,7 @@ struct AmneziaFields {
     disable_cookies: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 enum ProfileRange {
     Single(u32),
@@ -149,7 +149,7 @@ impl ProfileRange {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SecretHex32([u8; 32]);
 
 impl Serialize for SecretHex32 {

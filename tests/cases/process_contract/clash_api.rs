@@ -456,6 +456,35 @@ async fn failed_activation_restores_control_generation_and_selection() {
 }
 
 #[tokio::test]
+async fn managed_selector_closes_old_stream_without_restarting_listener() {
+    let mut fixture = Fixture::new().await;
+    fixture.write();
+    let path = fixture.directory.path().join("config.json");
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let local = document["management"]["listeners"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|item| item.get("path").is_some())
+        .unwrap();
+    local["management_api"] = json!(true);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    drop(fixture.reservations.take());
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    let mut old = flow(fixture.entry, b'E').await;
+    fixture.select("east").await;
+    check_flow(&mut old, b'E').await;
+    fixture.select("west").await;
+    assert!(!matches!(
+        timeout(Duration::from_secs(3), old.read_u8()).await,
+        Err(_) | Ok(Ok(_))
+    ));
+    flow(fixture.entry, b'W').await;
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn selectors_change_real_traffic_and_restore_after_restart() {
     let mut fixture = Fixture::new().await;
     let mut process = fixture.start().await;

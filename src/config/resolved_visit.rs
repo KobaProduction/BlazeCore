@@ -26,7 +26,13 @@ pub(crate) fn rules(configs: &[Config]) -> impl Iterator<Item = &RuleConfig> {
     })
 }
 
-fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &RuleConfig> + '_> {
+fn protocol_rules(protocol: &ServerProxyConfig) -> impl Iterator<Item = &RuleConfig> {
+    protocol_rule_sets(protocol).flat_map(|rules| rules.iter())
+}
+
+pub(crate) fn protocol_rule_sets(
+    protocol: &ServerProxyConfig,
+) -> Box<dyn Iterator<Item = &NoneOrSome<RuleConfig>> + '_> {
     let mut targets = Vec::new();
     match protocol {
         ServerProxyConfig::Tls {
@@ -56,14 +62,14 @@ fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &Rule
                     .map(|target| (&target.override_rules, &target.protocol)),
             );
         }
-        ServerProxyConfig::SudokuMask(config) => return protocol_rules(&config.protocol),
-        ServerProxyConfig::Xhttp(config) => return protocol_rules(&config.protocol),
+        ServerProxyConfig::SudokuMask(config) => return protocol_rule_sets(&config.protocol),
+        ServerProxyConfig::Xhttp(config) => return protocol_rule_sets(&config.protocol),
         _ => {}
     }
     Box::new(
-        targets
-            .into_iter()
-            .flat_map(|(rules, protocol)| rules.iter().chain(protocol_rules(protocol))),
+        targets.into_iter().flat_map(|(rules, protocol)| {
+            std::iter::once(rules).chain(protocol_rule_sets(protocol))
+        }),
     )
 }
 

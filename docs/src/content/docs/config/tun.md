@@ -40,6 +40,21 @@ are 1500 on Linux, 9000 on Android, and 4064 on iOS.
   `startWithFd`. The core duplicates it before JNI returns.
 - **iOS**: Connect `NEPacketTunnelFlow` to the packet-flow C ABI.
 
+## ICMP latency for a WireGuard TUN
+
+The optional `tun.icmp_probe` object accepts `listen`, `secret`, and
+`outbound`. Use a loopback socket, a random 64-character hexadecimal
+session secret, and the name of the userspace WireGuard or AmneziaWG
+outbound in `outbounds`. The probe uses the existing encrypted session
+and measures latency to an IP covered by the outbound's AllowedIPs.
+
+The loopback control request is the 64-byte ASCII secret, a 16-byte IP
+address (IPv4 in IPv4-mapped form), and a two-byte timeout in milliseconds.
+The response contains a one-byte status (0 for a matching Echo Reply, 1
+for timeout, 2 for a route or session failure) and an eight-byte round-trip
+time in microseconds on success. Integers use network byte order. The
+listener and pending probes close with the core session.
+
 ## Portable raw IP tunnel
 
 Set `stack: raw_ip` to connect a platform TUN to the same complete IP packet

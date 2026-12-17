@@ -408,10 +408,11 @@ impl preparation::Resources for ProcessPreparation<'_, '_> {
     ) -> io::Result<Self::WireGuard> {
         #[cfg(any(unix, windows))]
         {
-            crate::wireguard::Prepared::for_workers(
+            crate::wireguard::Prepared::for_reload(
                 config,
                 self.previous_dns.map_or(&[], DnsRegistry::forbidden_ranges),
                 self.factory,
+                self.previous_servers.map(|previous| &previous.wireguard),
             )
             .await
         }
@@ -728,6 +729,41 @@ impl NativeReadiness {
     }
 }
 
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
+struct PreparedUpdate {
+    generation: u64,
+    routes: Option<crate::routing::live::Pending>,
+    keep_listeners: bool,
+    clients: crate::wireguard::Running,
+}
+
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
+impl PreparedUpdate {
+    /// The restoration path also commits readiness. It must reopen the old
+    /// listener gate without installing the failed candidate's policy.
+    fn publish(
+        &mut self,
+        prepared: &PreparedServers,
+        active: &mut crate::wireguard::Running,
+        table: &crate::routing::live::Table,
+    ) {
+        if prepared.generation.as_ref().map(|g| g.id) == Some(self.generation)
+            && let Some(routes) = self.routes.take()
+        {
+            let staged = std::mem::take(&mut self.clients);
+            self.clients = prepared.wireguard.commit_clients(active, staged);
+            table.publish(routes);
+        }
+        prepared.tcp.activate();
+    }
+}
+
 #[derive(Default)]
 struct RunningServers {
     #[cfg(unix)]
@@ -736,6 +772,16 @@ struct RunningServers {
     listeners: Vec<JoinHandle<()>>,
     #[cfg(any(unix, windows))]
     tun: Vec<crate::tun::TunTask>,
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    routes: crate::routing::live::Table,
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pending_update: Option<PreparedUpdate>,
     reporter: Option<resources::ResourceReporter>,
     dns_snapshots: Option<dns::DnsSnapshotTask>,
     quic_retirements: crate::listener_tasks::QuicRetirements,
@@ -746,6 +792,16 @@ struct RunningServers {
 }
 
 impl RunningServers {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    fn retains_listeners(&self) -> bool {
+        self.pending_update
+            .as_ref()
+            .is_some_and(|update| update.keep_listeners)
+    }
+
     #[cfg(unix)]
     fn use_inherited_tun_fds(&mut self, inherited_tun_fds: InheritedTunFds) {
         self.inherited_tun_fds = inherited_tun_fds;
@@ -823,6 +879,14 @@ impl RunningServers {
     }
 
     async fn stop_listeners(&mut self) {
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        {
+            self.pending_update = None;
+            self.routes = Default::default();
+        }
         #[cfg(any(unix, windows))]
         {
             for task in &mut self.tun {
@@ -834,6 +898,10 @@ impl RunningServers {
                 drop(self.tun.pop());
             }
         }
+        self.stop_socket_listeners().await;
+    }
+
+    async fn stop_socket_listeners(&mut self) {
         for task in &self.listeners {
             task.abort();
         }
@@ -869,6 +937,13 @@ impl RunningServers {
     ) -> io::Result<()> {
         #[cfg(any(unix, windows))]
         if let ResolvedConfig::TunServer(config) = config {
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            if self.pending_update.is_some() {
+                return Ok(());
+            }
             return self.start_tun(config, prepared).await;
         }
         let dns_ref = match &config {
@@ -882,6 +957,11 @@ impl RunningServers {
             prepared.security.clock(),
             &prepared.egress,
         );
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        let factory = factory.with_routes(self.routes.clone());
         let startup = crate::tcp::tcp_server::start_servers_with_listeners(
             config,
             resolver,
@@ -943,6 +1023,7 @@ impl RunningServers {
             prepared.security.clock(),
             &prepared.egress,
         );
+        let factory = factory.with_routes(self.routes.clone());
         #[cfg(any(target_os = "linux", windows))]
         if config.auto_route {
             if let Some(capture) = &prepared.capture {
@@ -1192,6 +1273,11 @@ impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
                 }
                 Ok(())
             }
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            Step::WaitQuic if running.retains_listeners() => Ok(()),
             Step::WaitQuic => running.quic_retirements.wait().await,
             Step::DeferAdmission => {
                 prepared.tcp.defer_admission();
@@ -1316,6 +1402,11 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
                 }
             }
             Step::StartCertificates => prepared.certificates.start().await,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            Step::AdmitConnections if running.pending_update.is_some() => {}
             Step::AdmitConnections => prepared.tcp.activate(),
             Step::ActivateNetwork => {
                 if let Some(network) = self.network.as_mut() {
@@ -1336,15 +1427,26 @@ impl blazecore_application::runtime::Effects for ActivationEffects<'_> {
                 }
             }
             Step::CommitReadiness => {
+                // Commit the candidate before readiness becomes observable, but
+                // only once the network and controller fences have succeeded.
+                let publish = || {
+                    #[cfg(all(
+                        any(unix, windows),
+                        any(feature = "flow-stack", not(target_os = "linux"))
+                    ))]
+                    if let Some(update) = &mut running.pending_update {
+                        update.publish(prepared, &mut running.wireguard, &running.routes);
+                    }
+                };
                 #[cfg(any(target_os = "linux", windows))]
                 if has_native_wireguard(prepared) {
                     return running
                         .native_readiness
                         .commit(prepared.resources.network_revision(), || {
-                            self.commit_readiness(prepared)
+                            self.commit_readiness(prepared, publish)
                         });
                 }
-                self.commit_readiness(prepared)?;
+                self.commit_readiness(prepared, publish)?;
             }
             _ => return Err(io::Error::other("unsupported activation lifecycle stage")),
         }
@@ -1373,8 +1475,15 @@ impl ActivationEffects<'_> {
         Ok(())
     }
 
-    fn commit_readiness(&self, prepared: &PreparedServers) -> io::Result<()> {
-        let publish = || prepared.dns.publish_fake_pools();
+    fn commit_readiness(
+        &self,
+        prepared: &PreparedServers,
+        update: impl FnOnce(),
+    ) -> io::Result<()> {
+        let publish = || {
+            prepared.dns.publish_fake_pools();
+            update();
+        };
         if let (Some(control), Some(generation)) = (self.control, &prepared.generation) {
             return control.runtime.commit_readiness(generation.id, publish);
         }
@@ -1403,6 +1512,45 @@ impl ActivationEffects<'_> {
 }
 
 struct WorkerEffects;
+
+#[cfg(any(unix, windows))]
+impl WorkerEffects {
+    async fn wireguard(
+        step: blazecore_domain::runtime::Step,
+        prepared: &mut PreparedServers,
+        running: &mut RunningServers,
+    ) -> io::Result<()> {
+        use blazecore_domain::runtime::Step;
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        if let Some(update) = &running.pending_update {
+            if matches!(step, Step::StopWireguard) {
+                running.wireguard.release_bindings(&update.clients).await;
+                return Ok(());
+            }
+            prepared.wireguard.attach_routes(&running.routes);
+            return prepared
+                .wireguard
+                .start_bindings(&mut prepared.dns, &mut running.wireguard)
+                .await;
+        }
+        if matches!(step, Step::StopWireguard) {
+            running.wireguard.stop().await;
+            return Ok(());
+        }
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        prepared.wireguard.attach_routes(&running.routes);
+        prepared
+            .wireguard
+            .start(&mut prepared.dns, &mut running.wireguard)
+            .await
+    }
+}
 
 impl blazecore_application::runtime::Effects for WorkerEffects {
     type Prepared = PreparedServers;
@@ -1439,24 +1587,29 @@ impl blazecore_application::runtime::Effects for WorkerEffects {
                 running.reporter = Some(resources::ResourceReporter::start(&prepared.resources));
                 running.dns_snapshots = Some(prepared.dns.snapshot_task());
             }
-            Step::StartWireguard => {
+            Step::StartWireguard | Step::StopWireguard => {
                 #[cfg(any(unix, windows))]
-                prepared
-                    .wireguard
-                    .start(&mut prepared.dns, &mut running.wireguard)
-                    .await?;
+                Self::wireguard(step, prepared, running).await?;
             }
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            Step::StartListeners | Step::StopListeners if running.retains_listeners() => {}
             Step::StartListeners => running.start_listeners(prepared).await?,
             Step::StopClock => {
                 if let Some(ntp) = &mut running.ntp {
                     ntp.stop().await;
                 }
             }
-            Step::StopListeners => running.stop_listeners().await,
-            Step::StopWireguard => {
-                #[cfg(any(unix, windows))]
-                running.wireguard.stop().await;
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            Step::StopListeners if running.pending_update.is_some() => {
+                running.stop_socket_listeners().await
             }
+            Step::StopListeners => running.stop_listeners().await,
             Step::DropReporting => {
                 running.reporter = None;
                 running.dns_snapshots = None;

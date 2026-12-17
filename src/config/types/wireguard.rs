@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::{ClientChain, amnezia::AmneziaConfig};
 use crate::{option_util::NoneOrSome, resources::PacketResourceLimits};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WireguardKey(pub [u8; 32]);
 
 impl fmt::Debug for WireguardKey {
@@ -45,7 +45,7 @@ impl<'de> Deserialize<'de> for WireguardKey {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardPeer {
     pub public_key: WireguardKey,

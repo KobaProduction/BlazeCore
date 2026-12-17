@@ -169,6 +169,8 @@ pub struct FlowContext {
 
 #[derive(Debug, Default)]
 pub struct FlowInfo {
+    pub(crate) route_input: Option<Box<crate::client_proxy_selector::PreparedDestination>>,
+    pub(crate) policy_target: Option<String>,
     pub source: Option<std::net::SocketAddr>,
     pub original: Option<NetLocation>,
     pub restored_host: Option<String>,
@@ -225,6 +227,11 @@ pub struct FlowMetadata {
 
 #[derive(Debug)]
 pub struct FlowEntry {
+    pub(crate) scope: String,
+    pub(crate) policy: Option<(
+        Box<crate::client_proxy_selector::PreparedDestination>,
+        String,
+    )>,
     pub id: String,
     pub generation: u64,
     pub start: String,
@@ -290,12 +297,14 @@ struct RegistryState {
 
 #[derive(Debug, Default)]
 pub struct FlowRegistry {
+    pub(crate) close_on_selection: bool,
     state: Mutex<RegistryState>,
     notes_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Debug)]
 pub struct FlowGuard {
+    pub(crate) bindings: Vec<super::selection::Binding>,
     registry: Arc<FlowRegistry>,
     pub entry: Arc<FlowEntry>,
 }
@@ -312,6 +321,12 @@ impl FlowContext {
         let destination: &NetLocation = target.location();
         let hostname = destination.address().hostname();
         let entry = Arc::new(FlowEntry {
+            scope: self.scope.clone(),
+            policy: if self.registry.close_on_selection {
+                info.route_input.zip(info.policy_target)
+            } else {
+                None
+            },
             id: crate::uuid_util::generate_uuid(),
             generation: self.generation,
             start: chrono::Utc::now().to_rfc3339(),
@@ -372,6 +387,7 @@ impl FlowContext {
             .entries
             .insert(entry.id.clone(), entry.clone());
         FlowGuard {
+            bindings: Vec::new(),
             registry: self.registry.clone(),
             entry,
         }
@@ -379,6 +395,13 @@ impl FlowContext {
 }
 
 impl FlowRegistry {
+    pub(crate) fn managed(connection_notes: bool) -> Self {
+        Self {
+            close_on_selection: true,
+            ..Self::new(connection_notes)
+        }
+    }
+
     pub fn new(connection_notes: bool) -> Self {
         Self {
             notes_slots: connection_notes.then(|| Arc::new(tokio::sync::Semaphore::new(MAX_FLOWS))),
@@ -405,6 +428,51 @@ impl FlowRegistry {
         if let Some(entry) = entry {
             entry.cancel.cancel();
         }
+    }
+
+    /// Called only after activation succeeds. A drain from an even older
+    /// generation can still be using the same outbound.
+    pub(crate) fn cancel_retired_outbounds(
+        &self,
+        generation: u64,
+        changed: &std::collections::BTreeSet<&str>,
+    ) {
+        if changed.is_empty() || !self.close_on_selection {
+            return;
+        }
+        let tokens: Vec<_> = self
+            .state
+            .lock()
+            .entries
+            .values()
+            .filter(|flow| {
+                flow.generation < generation
+                    && flow
+                        .chains
+                        .iter()
+                        .any(|name| changed.contains(name.as_str()))
+            })
+            .map(|flow| flow.cancel.clone())
+            .collect();
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn prior_policies(&self, generation: u64) -> Vec<Arc<FlowEntry>> {
+        self.state
+            .lock()
+            .entries
+            .values()
+            .filter(|flow| {
+                flow.generation < generation && flow.policy.is_some() && !flow.cancel.is_cancelled()
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn cancel_all(&self) {
@@ -806,6 +874,36 @@ mod tests {
         );
         let fresh = serde_json::to_value(FlowRegistry::default().snapshot(0)).unwrap();
         assert!(fresh.get(FIELD).is_none());
+    }
+
+    #[test]
+    fn retired_outbound_cancellation_preserves_other_paths_and_new_connections() {
+        let registry = Arc::new(FlowRegistry::managed(false));
+        let flow = |generation, name: &str| {
+            FlowContext {
+                registry: registry.clone(),
+                generation,
+                inbound: "entry".into(),
+                scope: "root".into(),
+                protocol: "Socks5".into(),
+            }
+            .register(
+                "tcp",
+                &NetLocation::from_str("test.example:443", None)
+                    .unwrap()
+                    .into(),
+                vec![name.into(), "outer".into()],
+                "all",
+                FlowInfo::default(),
+            )
+        };
+        let old = flow(1, "east");
+        let other = flow(2, "west");
+        let new = flow(3, "east");
+        registry.cancel_retired_outbounds(3, &["east"].into());
+        assert!(old.entry.cancel.is_cancelled());
+        assert!(!other.entry.cancel.is_cancelled());
+        assert!(!new.entry.cancel.is_cancelled());
     }
 
     #[test]

@@ -249,10 +249,15 @@ pub(crate) async fn start_quic_servers_for_workers(
 
     let quic_server_config = crate::certificates::quic_config(server_config, certificate_binding)?;
 
-    let client_proxy_selector = Arc::new(
+    let selector =
         create_tcp_client_proxy_selector_for_workers(rules.clone(), resolver.clone(), factory)?
-            .with_sniff(sniff),
-    );
+            .with_sniff(sniff);
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    let selector = selector.with_live_route(factory, config.name.as_deref());
+    let client_proxy_selector = Arc::new(selector);
 
     let mut handles = vec![];
 
@@ -286,7 +291,8 @@ pub(crate) async fn start_quic_servers_for_workers(
                 resolver.clone(),
                 factory.resources(),
             );
-            let tcp_ingress = IngressCapability::from(client_proxy_selector).bind(resolver);
+            let tcp_ingress =
+                IngressCapability::from(client_proxy_selector).bind_listener(resolver);
 
             for bind_address in bind_addresses.into_iter() {
                 let result = crate::hysteria2_server::start_hysteria2_server(
@@ -322,7 +328,8 @@ pub(crate) async fn start_quic_servers_for_workers(
                 resolver.clone(),
                 factory.resources(),
             );
-            let tcp_ingress = IngressCapability::from(client_proxy_selector).bind(resolver);
+            let tcp_ingress =
+                IngressCapability::from(client_proxy_selector).bind_listener(resolver);
             for bind_address in bind_addresses.into_iter() {
                 let result = crate::tuic_server::start_tuic_server(
                     bind_address,

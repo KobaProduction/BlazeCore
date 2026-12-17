@@ -9,6 +9,11 @@ use super::ApiState;
 use crate::config::{BindLocation, ClashApiConfig};
 
 pub(super) enum Bound {
+    #[cfg(windows)]
+    Pipe(
+        tokio::net::windows::named_pipe::NamedPipeServer,
+        Arc<ClashApiConfig>,
+    ),
     Tcp(tokio::net::TcpListener, Arc<ClashApiConfig>),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener, Arc<ClashApiConfig>, SocketOwner),
@@ -53,6 +58,10 @@ pub(super) async fn bind(
                     ));
                 }
             }
+            #[cfg(windows)]
+            BindLocation::Path(path) if config.management_api && bound.len() < 16 => {
+                bound.push(Bound::Pipe(local_pipe(path, true)?, config.clone()));
+            }
             #[cfg(unix)]
             BindLocation::Path(path) => {
                 if bound.len() >= 16 {
@@ -77,6 +86,8 @@ pub(super) async fn bind(
 
 pub(super) async fn serve(bound: Bound, state: Arc<ApiState>) {
     match bound {
+        #[cfg(windows)]
+        Bound::Pipe(listener, config) => serve_pipe(listener, config, state).await,
         Bound::Tcp(listener, config) => loop {
             let accepted = tokio::select! { _ = state.cancel.cancelled() => break, _result = listener.accept() => _result };
             admit(accepted.map(|(stream, _)| stream), "TCP", &config, &state).await;
@@ -86,6 +97,44 @@ pub(super) async fn serve(bound: Bound, state: Arc<ApiState>) {
             let accepted = tokio::select! { _ = state.cancel.cancelled() => break, _result = listener.accept() => _result };
             admit(accepted.map(|(stream, _)| stream), "Unix", &config, &state).await;
         },
+    }
+}
+
+#[cfg(windows)]
+fn local_pipe(
+    path: &std::path::Path,
+    first: bool,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .create(path)
+}
+
+#[cfg(windows)]
+async fn serve_pipe(
+    mut listener: tokio::net::windows::named_pipe::NamedPipeServer,
+    config: Arc<ClashApiConfig>,
+    state: Arc<ApiState>,
+) {
+    let BindLocation::Path(path) = &config.bind else {
+        return;
+    };
+    loop {
+        let connected = tokio::select! {
+            _ = state.cancel.cancelled() => return,
+            _result = listener.connect() => _result,
+        };
+        // Keep ownership of the name while handing the previous instance to Hyper.
+        let next = match local_pipe(path, false) {
+            Ok(next) => next,
+            Err(error) => {
+                log::warn!("Management pipe unavailable: {error}");
+                return;
+            }
+        };
+        admit(connected.map(|()| listener), "pipe", &config, &state).await;
+        listener = next;
     }
 }
 
@@ -235,6 +284,23 @@ impl Drop for SocketOwner {
         }
         let _ = self.lock.unlock();
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn management_pipe_has_exclusive_local_name() {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let path = std::path::PathBuf::from(format!(r"\\.\pipe\blazecore-{:032x}", std::process::id()));
+    let mut fields =
+        serde_json::json!({"clash_api_path":path, "secret":"x".repeat(64), "management_api":true});
+    assert!(serde_json::from_value::<ClashApiConfig>(fields.clone()).is_ok());
+    fields["clash_api_path"] = serde_json::json!(r"\\.\pipe\other");
+    assert!(serde_json::from_value::<ClashApiConfig>(fields).is_err());
+    let server = local_pipe(&path, true).unwrap();
+    assert!(local_pipe(&path, true).is_err());
+    let _client = ClientOptions::new().open(&path).unwrap();
+    server.connect().await.unwrap();
+    let _next = local_pipe(&path, false).unwrap();
 }
 
 #[cfg(all(test, unix))]

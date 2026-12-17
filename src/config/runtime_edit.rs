@@ -7,7 +7,7 @@ use std::io;
 const MAX_EDITS: usize = 256;
 const MAX_POINTER_BYTES: usize = 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Edit {
     Set { path: String, value: Value },
@@ -62,6 +62,14 @@ impl Edit {
 
 fn allowed(document: &Value, path: &[&str]) -> bool {
     match path {
+        ["inbounds", name, "protocol", rest @ ..]
+            if super::runtime_change::overrides::editable(
+                &document["inbounds"][*name]["protocol"],
+                rest,
+            ) =>
+        {
+            true
+        }
         [
             section @ ("inbounds" | "outbounds"),
             name,
@@ -69,27 +77,17 @@ fn allowed(document: &Value, path: &[&str]) -> bool {
             field,
             ..,
         ] => *field != "type" && protocol(document, section, name) == Some("wireguard"),
-        ["inbounds", name, "listen"] => protocol(document, "inbounds", name) == Some("wireguard"),
-        ["outbounds", name, "server"] => protocol(document, "outbounds", name) == Some("wireguard"),
+        [
+            "routing" | "rule_sets" | "dns" | "groups" | "chains" | "probes",
+            ..,
+        ] => true,
+        ["outbounds" | "inbounds", _] => true,
+        ["inbounds", _, "listen" | "routing" | "dns" | "tun", ..] => true,
+        ["outbounds", _, "server"] => true,
         ["outbounds", name, "anti_dpi", ..] => {
             protocol(document, "outbounds", name) == Some("direct")
         }
-        ["settings", "anti_dpi_profiles", _, ..]
-        | [
-            "routing" | "rule_sets",
-            _,
-            "rules",
-            _,
-            "anti_dpi" | "anti_dpi_auto",
-            ..,
-        ] => true,
-        ["chains", _, "chain", ..]
-        | [
-            "groups",
-            _,
-            "client_chain" | "client_chains" | "client_proxy" | "client_proxies",
-            ..,
-        ] => inline_wireguard(document, path),
+        ["settings", "anti_dpi_profiles", _, ..] => true,
         _ => false,
     }
 }
@@ -100,29 +98,6 @@ fn protocol<'a>(document: &'a Value, section: &str, name: &str) -> Option<&'a st
 
 fn protocol_type(record: &Value) -> Option<&str> {
     record.get("protocol")?.get("type")?.as_str()
-}
-
-fn inline_wireguard(mut node: &Value, mut path: &[&str]) -> bool {
-    while let Some((key, rest)) = path.split_first() {
-        if protocol_type(node) == Some("wireguard") {
-            return match path {
-                ["address"] => true,
-                ["protocol", field, ..] => *field != "type",
-                _ => false,
-            };
-        }
-        let next = match node {
-            Value::Object(object) => object.get(*key),
-            Value::Array(array) => index(key).and_then(|index| array.get(index)),
-            _ => None,
-        };
-        let Some(next) = next else {
-            return false;
-        };
-        node = next;
-        path = rest;
-    }
-    false
 }
 
 fn ensure_profile_map(document: &mut Value) -> io::Result<()> {

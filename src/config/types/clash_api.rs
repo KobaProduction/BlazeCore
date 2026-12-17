@@ -92,14 +92,14 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
                 BindLocation::Address(addresses)
             }
             (None, Some(path)) if path.is_absolute() && path.file_name().is_some() => {
-                if !cfg!(unix) {
-                    return Err(Error::custom("clash_api_path requires a Unix platform"));
+                if !private_endpoint(&path, fields.management_api, &fields.secret) {
+                    return Err(Error::custom("expected a private management endpoint"));
                 }
                 BindLocation::Path(path)
             }
             _ => {
                 return Err(Error::custom(
-                    "Clash API requires nonempty addresses or an absolute Unix socket path",
+                    "Clash API requires nonempty addresses or an absolute local endpoint path",
                 ));
             }
         };
@@ -107,7 +107,7 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
             && (!matches!(bind, BindLocation::Path(_)) || !fields.cors_origins.is_empty())
         {
             return Err(Error::custom(
-                "management_api requires a Unix socket without CORS origins",
+                "management_api requires a private local endpoint without CORS origins",
             ));
         }
         Ok(Self {
@@ -119,6 +119,19 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
             management_api: fields.management_api,
         })
     }
+}
+
+fn private_endpoint(path: &std::path::Path, management: bool, secret: &str) -> bool {
+    if cfg!(unix) {
+        return true;
+    }
+    cfg!(windows)
+        && management
+        && secret.len() >= 32
+        && path
+            .to_str()
+            .and_then(|name| name.strip_prefix(r"\\.\pipe\blazecore-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl Serialize for ClashApiConfig {
@@ -324,6 +337,37 @@ mod tests {
         )
         .unwrap();
         assert!(create_server_configs(configs).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn management_pipe_requires_restricted_name_and_private_access() {
+        let config = serde_json::json!({
+            "clash_api_path": r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdef",
+            "management_api":true,
+            "secret":"x".repeat(32)
+        });
+        assert!(serde_json::from_value::<ClashApiConfig>(config.clone()).is_ok());
+        for (key, value) in [
+            ("management_api", serde_json::json!(false)),
+            ("secret", serde_json::json!("x".repeat(31))),
+            ("cors_origins", serde_json::json!(["*"])),
+            (
+                "clash_api_path",
+                serde_json::json!(r"\\.\pipe\blazecore-short"),
+            ),
+            (
+                "clash_api_path",
+                serde_json::json!(r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdeg"),
+            ),
+        ] {
+            let mut invalid = config.clone();
+            invalid[key] = value;
+            assert!(
+                serde_json::from_value::<ClashApiConfig>(invalid).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[cfg(unix)]

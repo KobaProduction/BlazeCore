@@ -24,6 +24,7 @@ pub(crate) mod input;
 mod json_document;
 pub(crate) mod linux_wireguard;
 mod presets;
+pub(crate) mod runtime_change;
 pub(crate) mod runtime_edit;
 pub use linux_wireguard::{
     LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardPacketBridge,
@@ -48,6 +49,13 @@ pub(crate) mod test_support;
 mod tests;
 mod types;
 mod validate;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+pub(crate) use validate::compile_session;
 #[cfg(any(unix, windows))]
 mod wireguard_devices;
 
@@ -107,6 +115,23 @@ pub(crate) struct ConfigCandidate {
 pub(crate) use json_document::Source as ConfigSource;
 
 impl ConfigCandidate {
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi"),
+        all(test, unix, feature = "ffi")
+    ))]
+    pub(crate) async fn embedded(text: String) -> std::io::Result<std::sync::Arc<ConfigSource>> {
+        blocking_compile(move || {
+            let mut batch = json_document::Batch::default();
+            batch.add(&text, None).map_err(invalid_document)?;
+            Ok(std::sync::Arc::new(
+                batch.resolve().map_err(invalid_document)?,
+            ))
+        })
+        .await
+    }
+
     fn new(source: ConfigSource, retain: bool) -> std::io::Result<Self> {
         let configs = source.compile().map_err(invalid_document)?;
         let source = (retain
@@ -124,7 +149,11 @@ impl ConfigCandidate {
         blocking_compile(move || {
             let mut source = (*source).clone();
             source.edit(changes)?;
-            Self::new(source, true)
+            let configs = source.compile().map_err(invalid_document)?;
+            Ok(Self {
+                configs,
+                source: Some(std::sync::Arc::new(source)),
+            })
         })
         .await
     }

@@ -68,6 +68,11 @@ pub(crate) struct Prepared {
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     endpoints: Vec<flow::PreparedEndpoint>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    echo_probes: Vec<flow::PreparedEchoProbe>,
 }
 
 impl Prepared {
@@ -95,10 +100,25 @@ impl Prepared {
         Self::for_workers(validated, inherited, &transport).await
     }
 
+    #[cfg(any(
+        test,
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi")
+    ))]
     pub(crate) async fn for_workers(
         validated: &mut ValidatedConfigs,
         inherited: &[IpNetwork],
         transport: &ClientTransportFactory<'_>,
+    ) -> stdio::Result<Self> {
+        Self::for_reload(validated, inherited, transport, None).await
+    }
+
+    pub(crate) async fn for_reload(
+        validated: &mut ValidatedConfigs,
+        inherited: &[IpNetwork],
+        transport: &ClientTransportFactory<'_>,
+        previous: Option<&Self>,
     ) -> stdio::Result<Self> {
         #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
         require_enabled_backends(validated)?;
@@ -132,12 +152,16 @@ impl Prepared {
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
         ))]
-        let mut prepared = Self::prepare_endpoints(validated, resolver.clone(), transport).await?;
+        let mut prepared =
+            Self::prepare_endpoints(validated, resolver.clone(), transport, previous).await?;
         #[cfg(not(all(
             any(feature = "flow-stack", not(target_os = "linux")),
             any(feature = "wireguard", feature = "amneziawg")
         )))]
-        let mut prepared = Self::default();
+        let mut prepared = {
+            let _ = previous;
+            Self::default()
+        };
         prepared.packet = crate::packet_router::Prepared::new(
             validated,
             &ranges,
@@ -147,6 +171,42 @@ impl Prepared {
         )
         .await?;
         Ok(prepared)
+    }
+
+    /// Stage only client devices. Packet routers and bound servers require
+    /// ownership transfer of their sockets before they can be replaced.
+    pub(crate) async fn stage_clients(
+        &self,
+        dns: &mut DnsRegistry,
+        active: &Running,
+    ) -> stdio::Result<Running> {
+        if self.packet.is_some() || active.packet.is_some() {
+            return Err(stdio::Error::other(
+                "packet router cannot be changed in place",
+            ));
+        }
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        return self.stage_endpoints(dns, active).await;
+        #[cfg(not(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )))]
+        {
+            let _ = dns;
+            Ok(Running::default())
+        }
+    }
+
+    pub(crate) fn commit_clients(&self, active: &mut Running, staged: Running) -> Running {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        let staged = self.retain_endpoints(active, staged);
+        std::mem::replace(active, staged)
     }
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
@@ -243,6 +303,16 @@ pub(crate) struct Running {
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     endpoints: Vec<flow::EndpointRuntime>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    retained_bindings: Vec<std::sync::Arc<flow::Connector>>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    echo_probes: Vec<flow::ProbeRuntime>,
 }
 
 impl Running {

@@ -144,6 +144,9 @@ fn receive_packet(
     device: &mut QueueDevice,
     inbound: bool,
 ) {
+    if packet.len() <= device.mtu && device.probes.receive(&packet) {
+        return;
+    }
     let Some(info) = packet_info(&packet).filter(|_| packet.len() <= device.mtu) else {
         device.drops.fetch_add(1, Ordering::Relaxed);
         return;

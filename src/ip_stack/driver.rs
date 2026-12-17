@@ -1,6 +1,7 @@
 //! Owns the queued IP stack and exposes its packet and connection channels.
 
 mod device;
+mod echo;
 mod flows;
 mod frame;
 mod worker;
@@ -31,6 +32,8 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct StackHandle {
     commands: mpsc::Sender<Command>,
+    probes: Arc<echo::Probes>,
+    replies: mpsc::Sender<PacketBuffer>,
     pub wake: Wake,
     running: Arc<AtomicBool>,
 }
@@ -65,6 +68,26 @@ impl StackHandle {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard TCP connect timed out"))?
     }
+    pub async fn echo(
+        &self,
+        local: IpAddr,
+        remote: IpAddr,
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        echo::measure(
+            &self.probes,
+            &self.replies,
+            &self.wake,
+            local,
+            remote,
+            timeout,
+        )
+        .await
+    }
+
     pub async fn open_udp(&self, target: SocketAddr) -> io::Result<UdpConnection> {
         let (tx, rx) = oneshot::channel();
         let _cancel = WakeOnDrop(self.wake.clone());
@@ -133,14 +156,18 @@ impl PacketStack {
         let (replies, replies_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (commands, command_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (done_tx, done) = oneshot::channel();
+        let probes = Arc::new(echo::Probes::default());
         let handle = StackHandle {
             commands,
+            probes: probes.clone(),
+            replies: replies.clone(),
             wake: wake.clone(),
             running: running.clone(),
         };
         let device = QueueDevice {
             packet: None,
             output: output_tx,
+            probes,
             mtu: mtu as usize,
             drops: drops.clone(),
         };

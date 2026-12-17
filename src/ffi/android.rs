@@ -175,6 +175,40 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
     setup_log_file(&path_str)
 }
 
+fn config_text(
+    env: &mut jni::Env<'_>,
+    value: &JString<'_>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    // UTF-16 code units give a lower bound before allocating the UTF-8 copy.
+    let length = env
+        .call_method(value, jni::jni_str!("length"), jni::jni_sig!("()I"), &[])?
+        .i()?;
+    common::check_config_size(length as usize)?;
+    let text = value.try_to_string(env)?;
+    common::check_config_size(text.len())?;
+    Ok(text)
+}
+
+/// Validate the same JSON v1 document as start(), without activating the tunnel.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_validateConfig<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    input: JString<'local>,
+) -> jint {
+    let result = unowned
+        .with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+            common::validate_android_config(config_text(env, &input)?)?;
+            Ok(())
+        })
+        .into_outcome();
+    if matches!(result, Outcome::Ok(())) {
+        0
+    } else {
+        -1
+    }
+}
+
 /// Start the blazecore service.
 ///
 /// # Arguments
@@ -223,19 +257,7 @@ fn start_android<'local>(
 
     let result = unowned
         .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
-            let length = env
-                .call_method(
-                    &config_json,
-                    jni::jni_str!("length"),
-                    jni::jni_sig!("()I"),
-                    &[],
-                )?
-                .i()?;
-            // String.length() counts UTF-16 code units. A UTF-8 String
-            // takes at least that many bytes.
-            common::check_config_size(length as usize)?;
-            let config_str = config_json.try_to_string(env)?;
-            common::check_config_size(config_str.len())?;
+            let config_str = config_text(env, &config_json)?;
             let callback_ref = env.new_global_ref(protect_callback)?;
             let jvm = env.get_java_vm()?;
             Ok((config_str, callback_ref, jvm))
@@ -343,7 +365,32 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getCapabilities(
     _env: EnvUnowned,
     _class: JClass,
 ) -> jlong {
-    super::selection::blazecore_get_capabilities() as jlong
+    // Bit 3 advertises validateConfig on the Java bridge.
+    super::selection::blazecore_get_capabilities() as jlong | (1 << 3)
+}
+
+/// Handle one bounded command on a host worker thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_runtimeConfig<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    input: JString<'local>,
+) -> JString<'local> {
+    if handle <= 0 || handle > java_handle(std::ffi::c_long::MAX) {
+        return JString::null();
+    }
+    let result = unowned
+        .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
+            let request = config_text(env, &input)?;
+            let reply = common::live::execute(handle as std::ffi::c_long, request.as_bytes());
+            Ok(env.new_string(reply)?)
+        })
+        .into_outcome();
+    match result {
+        Outcome::Ok(value) => value,
+        _ => JString::null(),
+    }
 }
 
 /// Select a member for future connections in the matching session.

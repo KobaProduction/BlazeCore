@@ -33,11 +33,16 @@ use crate::{
 use super::peer::{PreparedPeer, build_outer_chain, open_outer_udp};
 use super::{Prepared, Running, backend, canonical_socket_addr, io, report_backend_fallback};
 
+#[path = "echo_probe.rs"]
+mod echo_probe;
+pub(super) use echo_probe::{PreparedEchoProbe, ProbeRuntime};
+mod replacement;
+
 #[cfg(all(test, feature = "wireguard"))]
 #[path = "tests.rs"]
 mod tests;
 
-struct Connector {
+pub(super) struct Connector {
     name: String,
     active: Mutex<Option<ActiveEndpoint>>,
     addresses: Vec<IpAddr>,
@@ -71,6 +76,23 @@ impl Connector {
         }
         Ok(active.handle)
     }
+    async fn echo(
+        &self,
+        target: IpAddr,
+        timeout: std::time::Duration,
+    ) -> stdio::Result<std::time::Duration> {
+        if !self.reachable(SocketAddr::new(target, 0)) {
+            return Err(stdio::ErrorKind::AddrNotAvailable.into());
+        }
+        let local = self
+            .addresses
+            .iter()
+            .copied()
+            .find(|local| local.is_ipv4() == target.is_ipv4())
+            .ok_or(stdio::ErrorKind::AddrNotAvailable)?;
+        self.handle()?.echo(local, target, timeout).await
+    }
+
     fn reachable(&self, address: SocketAddr) -> bool {
         self.addresses
             .iter()
@@ -163,6 +185,7 @@ pub(super) fn test_active_connector(
 }
 
 pub(super) struct PreparedEndpoint {
+    routes: Option<crate::routing::live::Table>,
     config: WireguardDeviceConfig,
     backend: WireguardBackendPlan,
     peers: Vec<PreparedPeer>,
@@ -180,6 +203,7 @@ impl Prepared {
         validated: &mut ValidatedConfigs,
         resolver: Arc<dyn Resolver>,
         transport: &ClientTransportFactory<'_>,
+        previous: Option<&Self>,
     ) -> stdio::Result<Self> {
         let plans = flow_endpoints(validated)
             .map(WireguardDeviceConfig::prepare_backend)
@@ -202,15 +226,19 @@ impl Prepared {
                         .map_err(stdio::Error::other)
                 })
                 .collect::<stdio::Result<_>>()?;
-            let connector = Arc::new(Connector {
-                name: config.id.clone(),
-                active: Mutex::new(None),
-                addresses,
-                routes: peers
-                    .iter()
-                    .flat_map(|peer| peer.config.allowed_ips.iter().copied())
-                    .collect(),
-            });
+            let connector = previous
+                .and_then(|previous| previous.reusable_connector(config))
+                .unwrap_or_else(|| {
+                    Arc::new(Connector {
+                        name: config.id.clone(),
+                        active: Mutex::new(None),
+                        addresses,
+                        routes: peers
+                            .iter()
+                            .flat_map(|peer| peer.config.allowed_ips.iter().copied())
+                            .collect(),
+                    })
+                });
             connectors.insert(config.id.clone(), connector.clone());
             pending.push((peers, connector, backend));
         }
@@ -258,6 +286,7 @@ impl Prepared {
             pending.into_iter().zip(flow_endpoints(validated))
         {
             let endpoint = PreparedEndpoint {
+                routes: None,
                 config: config.clone(),
                 backend,
                 peers,
@@ -272,8 +301,10 @@ impl Prepared {
             endpoint.build_outer_chain()?;
             endpoints.push(endpoint);
         }
+        let echo_probes = echo_probe::prepare(validated, &connectors)?;
         Ok(Self {
             endpoints,
+            echo_probes,
             packet: None,
         })
     }
@@ -287,6 +318,9 @@ impl Prepared {
             let runtime = endpoint.start(dns).await?;
             running.endpoints.push(runtime);
         }
+        for probe in &self.echo_probes {
+            running.echo_probes.push(probe.start().await?);
+        }
         Ok(())
     }
 }
@@ -299,6 +333,8 @@ fn flow_endpoints(validated: &ValidatedConfigs) -> impl Iterator<Item = &Wiregua
 }
 
 pub(super) struct EndpointRuntime {
+    bound: bool,
+    connector: Arc<Connector>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -311,6 +347,7 @@ impl Drop for EndpointRuntime {
 
 impl Running {
     pub(super) async fn stop_endpoints(&mut self) {
+        self.echo_probes.clear();
         for endpoint in &self.endpoints {
             endpoint.cancel.cancel();
         }
@@ -352,15 +389,18 @@ impl PreparedEndpoint {
         let inbound = if let Some(inbound) = &config.inbound {
             let resolver = dns.get_for_server(inbound.dns.as_ref());
             let rules = inbound.rules.clone().into_vec();
-            let selector = Arc::new(
+            let mut selector =
                 crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers(
                     rules,
                     resolver.clone(),
                     &self.transport(),
                 )?
-                .with_sniff(inbound.sniff),
-            );
-            Some((selector, resolver))
+                .with_sniff(inbound.sniff);
+            selector.live_route = self
+                .routes
+                .as_ref()
+                .map(|routes| routes.route(inbound.name.as_deref().unwrap_or(&config.id)));
+            Some((Arc::new(selector), resolver))
         } else {
             None
         };
@@ -472,7 +512,12 @@ impl PreparedEndpoint {
             );
             drop(stack);
         });
-        Ok(EndpointRuntime { cancel, task })
+        Ok(EndpointRuntime {
+            bound: config.inbound.is_some() || config.listen.is_some(),
+            connector: self.connector.clone(),
+            cancel,
+            task,
+        })
     }
 }
 

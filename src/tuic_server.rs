@@ -280,7 +280,7 @@ async fn run_bidirectional_loop(
         let Some(permit) = resources.try_stream() else {
             continue;
         };
-        let tcp_ingress = tcp_ingress.clone();
+        let tcp_ingress = tcp_ingress.for_stream();
         tasks.spawn(inherit_accounting(async move {
             let _permit = permit;
             let result = async {

@@ -161,14 +161,30 @@ fn create_override_selector(
     services: &HandlerServices,
 ) -> std::io::Result<Arc<ClientProxySelector>> {
     let rules = override_rules.into_vec();
-    Ok(Arc::new(
-        create_tcp_client_proxy_selector_for_workers(
-            rules,
-            resolver.clone(),
-            &services.transport(),
-        )?
-        .inherit_inbound_policy(parent)?,
-    ))
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    let route = parent
+        .live_route
+        .as_ref()
+        .and_then(|route| route.for_override(&rules));
+    let selector = create_tcp_client_proxy_selector_for_workers(
+        rules,
+        resolver.clone(),
+        &services.transport(),
+    )?
+    .inherit_inbound_policy(parent)?;
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    let selector = {
+        let mut nested = selector;
+        nested.live_route = route;
+        nested
+    };
+    Ok(Arc::new(selector))
 }
 
 /// Create a TCP server handler from config.

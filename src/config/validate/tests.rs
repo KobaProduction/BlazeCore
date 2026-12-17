@@ -2219,6 +2219,7 @@ async fn test_tun_icmp_requires_tcp() {
     // ICMP requires TCP to be enabled
     let tun_config = TunConfig {
         stack: Default::default(),
+        icmp_probe: None,
         source_prefixes: Vec::new(),
         raw_destinations: Vec::new(),
         packet_rules: NoneOrSome::Unspecified,

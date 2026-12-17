@@ -37,6 +37,18 @@ TUN（网络TUNnel）设备在IP层（第3层）运行，允许blazecore充当�
   `startWithFd`。核心会在 JNI 调用返回前复制描述符。
 - **iOS**：通过数据包流 C 接口连接 `NEPacketTunnelFlow`。
 
+## WireGuard TUN 的 ICMP 延迟探测
+
+可选的 `tun.icmp_probe` 对象接受 `listen`、`secret` 和 `outbound`。
+请使用回环套接字、由 64 个十六进制字符组成的随机会话密钥，以及 `outbounds` 中用户态
+WireGuard 或 AmneziaWG 出站的名称。探测复用现有加密会话，测量到该出站 AllowedIPs
+覆盖的 IP 地址的延迟。
+
+回环控制请求依次包含 64 字节 ASCII 密钥、16 字节 IP 地址（IPv4 使用 IPv4 映射形式）和
+2 字节超时值（毫秒）。响应包含 1 字节状态：0 表示收到匹配的 Echo Reply，1 表示超时，
+2 表示路由或会话失败；成功时还包含 8 字节往返时间（微秒）。整数使用网络字节序。
+核心会话结束时会关闭监听器，并取消尚未完成的探测。
+
 ## 跨平台原始 IP 隧道
 
 设置 `stack: raw_ip` 将平台 TUN 接入 WG/AWG 共用的完整 IP 数据包平面。

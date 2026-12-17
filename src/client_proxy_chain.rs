@@ -434,6 +434,20 @@ impl SelectedPath {
         result
     }
 
+    fn manual_origins(&self) -> Vec<MemberOrigin> {
+        self.origins
+            .iter()
+            .flatten()
+            .filter(|origin| {
+                origin
+                    .path
+                    .iter()
+                    .any(|(name, _)| origin.selection.definitions().contains_key(name))
+            })
+            .cloned()
+            .collect()
+    }
+
     fn route_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for (origin, &shared_groups) in self.origins.iter().zip(&self.shared_groups).rev() {
@@ -1125,6 +1139,11 @@ impl ClientChainGroup {
                     context,
                     remote_location,
                     names,
+                    origins: if context.registry.close_on_selection {
+                        path.manual_origins()
+                    } else {
+                        Vec::new()
+                    },
                     info,
                 }),
             )
@@ -1201,7 +1220,10 @@ impl ClientChainGroup {
             };
             notes.event(Phase::Setup, format_args!("{event}"));
         }
-        let guard = register_flow(description, context, "udp", &target, names, info);
+        let mut guard = register_flow(description, context, "udp", &target, names, info);
+        if context.registry.close_on_selection {
+            bind_selectors(&mut guard, path.origins.iter().flatten());
+        }
         let stream = crate::control::tracked_stream::TrackedMessageStream::new(stream, guard);
         Ok(crate::anti_dpi::wrap_udp(
             Box::new(stream),
@@ -1291,6 +1313,7 @@ struct TcpRegistration<'a> {
     context: &'a FlowContext,
     remote_location: ResolvedLocation,
     names: Vec<String>,
+    origins: Vec<MemberOrigin>,
     info: FlowInfo,
 }
 
@@ -1378,9 +1401,12 @@ impl DialedTcp<'_> {
                 context,
                 remote_location,
                 names,
+                origins,
                 info,
             } = registration;
-            let guard = register_flow(description, context, "tcp", &remote_location, names, info);
+            let mut guard =
+                register_flow(description, context, "tcp", &remote_location, names, info);
+            bind_selectors(&mut guard, origins.iter());
             guard
                 .entry
                 .counters
@@ -1465,14 +1491,25 @@ fn group_selection_error(
     std::io::Error::new(std::io::ErrorKind::Unsupported, message)
 }
 
+fn bind_selectors<'a>(guard: &mut FlowGuard, origins: impl Iterator<Item = &'a MemberOrigin>) {
+    for origin in origins {
+        for (group, member) in &origin.path {
+            if let Some(binding) = origin.selection.bind(group, member, &guard.entry) {
+                guard.bindings.push(binding);
+            }
+        }
+    }
+}
+
 fn register_flow(
     description: &RuleDescription,
     context: &FlowContext,
     network: &str,
     target: &ResolvedLocation,
     mut path: Vec<String>,
-    info: FlowInfo,
+    mut info: FlowInfo,
 ) -> FlowGuard {
+    info.policy_target = Some(description.proxy.clone());
     if !path.contains(&description.proxy) {
         path.push(description.proxy.clone());
     }

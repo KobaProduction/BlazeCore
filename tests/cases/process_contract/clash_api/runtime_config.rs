@@ -92,6 +92,83 @@ pub(crate) fn set(path: &str, value: impl Into<Value>) -> Value {
     json!({"op": "set", "path": path, "value": value.into()})
 }
 
+#[cfg(all(target_os = "linux", feature = "flow-stack"))]
+#[tokio::test]
+#[ignore = "requires /dev/net/tun and CAP_NET_ADMIN in a private network namespace"]
+async fn runtime_tun_keeps_interface_across_switches_and_rejects_mixed_patch() {
+    let fixture = AdminFixture::start(json!({
+        "version":1,
+        "inbounds":{"test":{"tun":{"device_name":"bc-test0","address":"10.77.0.1",
+            "netmask":"255.255.255.0","destination":"10.77.0.2","mtu":1500},"routing":"main"}},
+        "outbounds":{"east":{"protocol":{"type":"direct"}},"west":{"protocol":{"type":"direct"}}},
+        "routing":{"main":{"rules":[],"default":{"type":"route","target":"east"}}}
+    }))
+    .await;
+    let interface = || {
+        // SAFETY: if_nametoindex reads the provided NUL-terminated static name.
+        unsafe { libc::if_nametoindex(c"bc-test0".as_ptr()) }
+    };
+    let index = interface();
+    assert_ne!(index, 0);
+    let mut state = fixture.runtime().await;
+    let path = "/routing/main/default/target";
+    let rejected = json!([set(path, "west"), set("/inbounds/test/tun/mtu", 1400)]);
+    let (status, error) = fixture.edit(&state, rejected).await;
+    assert_eq!(status, 422);
+    assert_eq!(error["fields"], json!(["/inbounds/test/tun/mtu"]));
+    assert_eq!(fixture.runtime().await, state);
+    for target in ["west", "east"].into_iter().cycle().take(100) {
+        state = fixture.apply(&state, json!([set(path, target)])).await;
+        assert_eq!(interface(), index);
+    }
+    fixture.assert_file_unchanged();
+}
+
+#[tokio::test]
+async fn runtime_config_edit_nested_policy_rejects_bad_candidate_then_rolls_back() {
+    let (entry, address) = super::reserve_address();
+    let config = json!({
+        "version": 1,
+        "inbounds": {"entry": {
+            "listen": address.to_string(),
+            "protocol": {"type": "websocket", "targets": [
+                {"protocol": {"type": "socks"}, "override_rules": "allow-all-direct"}
+            ]},
+            "routing": "block-all"
+        }}
+    });
+    drop(entry);
+    let fixture = AdminFixture::start(config).await;
+    let original = fixture.runtime().await;
+    let path = "/inbounds/entry/protocol/targets/0/override_rules";
+    let candidate = json!([set(path, "block-all")]);
+    let (status, preview) = fixture
+        .request(
+            "POST",
+            "/v1/runtime/config/preview",
+            edit_body(&original, candidate.clone()),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["changed_sections"], json!(["inbounds"]));
+    assert_eq!(fixture.runtime().await, original);
+
+    let applied = fixture.apply(&original, candidate.clone()).await;
+    assert_eq!(fixture.edit(&original, candidate).await.0, 409);
+    let invalid = json!([set(path, "missing-policy")]);
+    assert_eq!(fixture.edit(&applied, invalid).await.0, 422);
+    assert_eq!(fixture.runtime().await["generation"], applied["generation"]);
+    let (status, restored) = fixture
+        .request("POST", "/v1/runtime/config/rollback", applied)
+        .await;
+    assert_eq!(status, 200, "{restored}");
+    let (status, inspected) = fixture.request("GET", EDIT_PATH, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(inspected["generation"], restored["generation"]);
+    assert_eq!(inspected["dirty"], false);
+    fixture.assert_file_unchanged();
+}
+
 #[tokio::test]
 async fn runtime_config_edit_requires_private_authorization_and_rejects_unrelated_paths() {
     let fixture = AdminFixture::start(json!({"version": 1})).await;
@@ -118,7 +195,7 @@ async fn runtime_config_edit_requires_private_authorization_and_rejects_unrelate
     )
     .await;
     assert_eq!(status, 403);
-    assert_eq!(fixture.request("PUT", EDIT_PATH, Value::Null).await.0, 405);
+    assert_eq!(fixture.request("PUT", EDIT_PATH, Value::Null).await.0, 400);
     assert_eq!(
         fixture
             .edit(

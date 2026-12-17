@@ -245,6 +245,11 @@ impl ConnectAction {
 
 #[derive(Debug)]
 pub struct ClientProxySelector {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) live_route: Option<crate::routing::live::Route>,
     egress: crate::socket_util::EgressSockets,
     rules: Vec<ConnectRule>,
     /// LRU cache for routing decisions. Speeds up repeated lookups for the same destination.
@@ -311,7 +316,7 @@ pub(crate) enum IngressTarget {
     Forward(PreparedDestination),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedDestination {
     destination: route_preparation::PreparedDestination<NetLocation>,
     pub(crate) traffic: Traffic,
@@ -328,6 +333,7 @@ impl PreparedDestination {
     pub(crate) fn flow_info(&self) -> crate::control::flows::FlowInfo {
         crate::control::flows::FlowInfo {
             original: Some(self.destination.wire_destination().clone()),
+            route_input: Some(Box::new(self.clone())),
             restored_host: self
                 .destination
                 .connection_target()
@@ -436,11 +442,41 @@ impl ClientProxySelector {
             has_tcp_inspection_profiles,
             has_rejecting_udp_profiles,
             sniff_enabled: false,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            live_route: None,
             tracks_flows,
             notes_registry,
             fake_dns: None,
             dns_interception: None,
         }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn with_live_route(
+        mut self,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+        name: Option<&str>,
+    ) -> Self {
+        self.live_route = factory
+            .routes
+            .as_ref()
+            .zip(name)
+            .map(|(table, name)| table.route(name));
+        self
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn current_route(&self) -> Option<crate::routing::live::Snapshot> {
+        self.live_route.as_ref()?.current()
     }
 
     pub(crate) fn with_egress(mut self, egress: &crate::socket_util::EgressSockets) -> Self {

@@ -17,6 +17,11 @@ use crate::thread_util::WorkerCount;
 
 /// Builds socket-backed chains for one configured runtime.
 pub(crate) struct ClientTransportFactory<'a> {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) routes: Option<crate::routing::live::Table>,
     resources: &'a Arc<ResourceScope>,
     workers: WorkerCount,
     client_tls: ClientTls<'a>,
@@ -40,11 +45,25 @@ impl<'a> ClientTransportFactory<'a> {
         egress: &'a EgressSockets,
     ) -> Self {
         Self {
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            routes: None,
             resources,
             workers,
             client_tls,
             egress,
         }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn with_routes(mut self, routes: crate::routing::live::Table) -> Self {
+        self.routes = Some(routes);
+        self
     }
 
     pub(crate) fn resources(&self) -> &'a Arc<ResourceScope> {

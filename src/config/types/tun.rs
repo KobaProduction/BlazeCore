@@ -90,6 +90,25 @@ mod tests {
     }
 }
 
+/// Authenticated loopback control for measuring a TUN session's WireGuard egress.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IcmpProbe {
+    pub(crate) listen: SocketAddr,
+    pub(crate) secret: String,
+    pub(crate) outbound: String,
+}
+
+impl std::fmt::Debug for IcmpProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IcmpProbe")
+            .field("listen", &self.listen)
+            .field("outbound", &self.outbound)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_mtu() -> u16 {
     // Platform-specific MTU defaults based on sing-box research:
     // - iOS Network Extension: 4064 max (4096 - 32 byte UTUN_IF_HEADROOM_SIZE)
@@ -117,6 +136,8 @@ fn default_mtu() -> u16 {
 pub struct TunRecord<R, D> {
     #[serde(default, skip_serializing_if = "TunStack::is_flow")]
     pub stack: TunStack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) icmp_probe: Option<IcmpProbe>,
     /// Source networks owned by this raw-IP attachment, including LANs behind a router.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_prefixes: Vec<ipnetwork::IpNetwork>,

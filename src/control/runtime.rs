@@ -89,9 +89,18 @@ impl ControlService {
             .listeners
             .iter()
             .any(|listener| listener.connection_notes);
+        let flows = if config
+            .listeners
+            .iter()
+            .any(|listener| listener.management_api)
+        {
+            FlowRegistry::managed(connection_notes)
+        } else {
+            FlowRegistry::new(connection_notes)
+        };
         let runtime = Arc::new(ControlRuntime {
             config,
-            flows: Arc::new(FlowRegistry::new(connection_notes)),
+            flows: Arc::new(flows),
             shutdown: CancellationToken::new(),
             activating: AtomicBool::new(true),
             connections: Arc::new(tokio::sync::Semaphore::new(64)),

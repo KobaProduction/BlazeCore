@@ -508,6 +508,11 @@ pub struct UdpRouter<'a> {
 
     last_server_write: Instant,
 
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    live: Option<super::live::Route>,
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     resources: Arc<crate::resources::ResourceScope>,
@@ -554,9 +559,41 @@ impl<'a> UdpRouter<'a> {
             ping_timer: tokio::time::interval(PING_CHECK_INTERVAL),
             expiry_iteration: 0,
             last_server_write: Instant::now(),
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            live: selector.live_route.clone(),
             selector,
             resolver,
             resources: Arc::clone(resources),
+        }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    fn refresh_policy(&mut self) {
+        let Some(next) = self.live.as_ref().and_then(|route| route.current()) else {
+            return;
+        };
+        if Arc::ptr_eq(&next.selector, &self.selector) {
+            return;
+        }
+        // Keep established destinations. Pending opens and blocked decisions
+        // were evaluated by the previous selector and cannot be reused.
+        self.selector = next.selector;
+        self.resolver = next.resolver;
+        self.blocked.clear();
+        self.pending_creates.clear();
+        match &mut self.session_lookup {
+            SessionLookup::ByDestination(map) => {
+                map.retain(|_, state| !matches!(state, KeyState::Pending))
+            }
+            SessionLookup::BySessionId(map) => {
+                map.retain(|_, state| !matches!(state, KeyState::Pending))
+            }
         }
     }
 
@@ -1586,6 +1623,11 @@ impl UdpRouter<'_> {
     /// Runs until no progress (all operations pending or exhausted).
     #[inline]
     fn poll_outbound(&mut self, cx: &mut Context<'_>, ping_triggered: bool) {
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        self.refresh_policy();
         if !self.pending_creates.is_empty() {
             self.poll_pending_creates(cx);
         }

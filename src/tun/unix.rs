@@ -273,8 +273,10 @@ async fn start_tun(
     let workers = transport.workers();
     let clock = Arc::clone(transport.clock());
     let egress = transport.egress().clone();
+    let routes = transport.routes.clone();
     spawn_tun_task(mode, move |shutdown_rx, ready_tx| async move {
-        let transport = ClientTransportFactory::new(&resources, workers, &clock, &egress);
+        let mut transport = ClientTransportFactory::new(&resources, workers, &clock, &egress);
+        transport.routes = routes;
         let mut ready = Some(ready_tx);
         let result = run_tun_from_config_inner(
             config,

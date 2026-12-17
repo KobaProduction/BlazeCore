@@ -9,7 +9,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use super::{ApiState, Body, error, json};
 use crate::config::{BindLocation, ClashApiConfig};
 use crate::inbound_access::InboundAccess;
-use crate::process::reload_requests::{Outcome, Request as ReloadRequest};
+use crate::process::reload_requests::{Change, Mode, Operation, Outcome, Request as ReloadRequest};
 
 pub(super) struct Management {
     pub access: Arc<InboundAccess>,
@@ -22,12 +22,22 @@ pub(super) enum Endpoint {
     Runtime,
     Reload,
     EditConfig,
+    Capabilities,
+    ConfigAction(Action),
+}
+
+pub(super) enum Action {
+    Validate,
+    Preview,
+    Revert,
+    Rollback,
+    Save,
 }
 
 impl Endpoint {
     pub(super) fn inbound_write(&self, method: &Method, config: &ClashApiConfig) -> bool {
-        matches!(self, Self::InboundAccess)
-            && method == Method::POST
+        (matches!(self, Self::InboundAccess | Self::ConfigAction(_)) && method == Method::POST
+            || matches!(self, Self::EditConfig) && method == Method::PUT)
             && config.management_api
             && matches!(config.bind, BindLocation::Path(_))
     }
@@ -41,10 +51,24 @@ impl Endpoint {
             },
             [version, name, action] if version == "v1" && name == "runtime" => {
                 match action.as_str() {
+                    "capabilities" => Some(Self::Capabilities),
                     "reload" => Some(Self::Reload),
                     "config" => Some(Self::EditConfig),
                     _ => None,
                 }
+            }
+            [version, name, config, action]
+                if version == "v1" && name == "runtime" && config == "config" =>
+            {
+                let action = match action.as_str() {
+                    "preview" => Action::Preview,
+                    "validate" => Action::Validate,
+                    "rollback" => Action::Rollback,
+                    "revert" => Action::Revert,
+                    "save" => Action::Save,
+                    _ => return None,
+                };
+                Some(Self::ConfigAction(action))
             }
             _ => None,
         }
@@ -93,16 +117,42 @@ impl Endpoint {
                 &value!({"epoch":management.access.epoch(), "generation":generation, "ready":ready}),
             ),
             Self::Runtime => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
-            Self::Reload if method != Method::POST => {
+            Self::Capabilities if method == Method::GET => json(
+                StatusCode::OK,
+                &value!({
+                    "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
+                    "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
+                    "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
+                    "tun_stacks":["flow"],"selective_flow_close":false
+                }),
+            ),
+            Self::Capabilities => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
+            Self::Reload | Self::ConfigAction(_) if method != Method::POST => {
                 error(StatusCode::METHOD_NOT_ALLOWED, "use POST")
-            }
-            Self::EditConfig if method != Method::PATCH => {
-                error(StatusCode::METHOD_NOT_ALLOWED, "use PATCH")
             }
             _ if !ready => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
             Self::InboundAccess => super::inbound_access::route(method, &management.access, body),
             Self::Reload => management.reload(body).await,
-            Self::EditConfig => management.edit_config(body).await,
+            Self::EditConfig if method == Method::GET => {
+                management
+                    .apply(
+                        management.access.epoch().to_string(),
+                        generation.unwrap_or_default(),
+                        Operation::Inspect,
+                    )
+                    .await
+            }
+            Self::EditConfig if method == Method::PATCH || method == Method::PUT => {
+                management.change(body, Mode::Apply, Some(method)).await
+            }
+            Self::EditConfig => error(StatusCode::METHOD_NOT_ALLOWED, "use GET, PATCH or PUT"),
+            Self::ConfigAction(Action::Preview) => {
+                management.change(body, Mode::Preview, None).await
+            }
+            Self::ConfigAction(Action::Validate) => {
+                management.change(body, Mode::Validate, None).await
+            }
+            Self::ConfigAction(action) => management.restore(body, action).await,
         }
     }
 }
@@ -119,7 +169,8 @@ struct Reload {
 struct EditConfig {
     epoch: String,
     generation: u64,
-    changes: Vec<crate::config::runtime_edit::Edit>,
+    changes: Option<Vec<crate::config::runtime_edit::Edit>>,
+    config: Option<serde_json::Value>,
 }
 
 impl Management {
@@ -127,22 +178,56 @@ impl Management {
         let Ok(request) = serde_json::from_slice::<Reload>(body) else {
             return error(StatusCode::BAD_REQUEST, "invalid config reload request");
         };
-        self.apply(request.epoch, request.generation, None).await
+        self.apply(request.epoch, request.generation, Operation::Files)
+            .await
     }
 
-    async fn edit_config(&self, body: &[u8]) -> Response<Body> {
+    async fn restore(&self, body: &[u8], action: Action) -> Response<Body> {
+        let Some(request) = crate::config::runtime_edit::decode_request::<Reload>(body) else {
+            return error(StatusCode::BAD_REQUEST, "invalid restore request");
+        };
+        let change = match action {
+            Action::Save => {
+                return self
+                    .apply(request.epoch, request.generation, Operation::Save)
+                    .await;
+            }
+            Action::Rollback => Change::Rollback,
+            Action::Revert => Change::Revert,
+            _ => return error(StatusCode::BAD_REQUEST, "invalid restore action"),
+        };
+        self.apply(
+            request.epoch,
+            request.generation,
+            Operation::Change(change, Mode::Apply),
+        )
+        .await
+    }
+
+    async fn change(&self, body: &[u8], mode: Mode, method: Option<&Method>) -> Response<Body> {
         let Some(request) = crate::config::runtime_edit::decode_request::<EditConfig>(body) else {
             return error(StatusCode::BAD_REQUEST, "invalid config edit request");
         };
-        self.apply(request.epoch, request.generation, Some(request.changes))
-            .await
+        let change = match (request.changes, request.config) {
+            (Some(edits), None) if method != Some(&Method::PUT) => Change::Patch(edits),
+            (None, Some(doc)) if doc.is_object() && method != Some(&Method::PATCH) => {
+                Change::Replace(doc)
+            }
+            _ => return error(StatusCode::BAD_REQUEST, "expected one config or changes"),
+        };
+        self.apply(
+            request.epoch,
+            request.generation,
+            Operation::Change(change, mode),
+        )
+        .await
     }
 
     async fn apply(
         &self,
         epoch: String,
         expected_generation: u64,
-        edits: Option<Vec<crate::config::runtime_edit::Edit>>,
+        operation: Operation,
     ) -> Response<Body> {
         if self.access.epoch() != epoch {
             return error(StatusCode::CONFLICT, "runtime epoch changed");
@@ -152,7 +237,7 @@ impl Management {
             .reload
             .try_send(ReloadRequest {
                 expected_generation,
-                edits,
+                operation,
                 reply,
             })
             .is_err()
@@ -166,6 +251,16 @@ impl Management {
             Ok(Ok(Outcome::Applied(generation))) => json(
                 StatusCode::OK,
                 &value!({"epoch":epoch,"generation":generation}),
+            ),
+            Ok(Ok(Outcome::Report(mut report))) => {
+                report["epoch"] = value!(epoch);
+                json(StatusCode::OK, &report)
+            }
+            Ok(Ok(Outcome::RestartRequired(fields))) => json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &value!({
+                    "status":"restart_required","applied":false,"epoch":epoch,"generation":expected_generation,"fields":fields
+                }),
             ),
             Ok(Ok(Outcome::Rejected)) => {
                 error(StatusCode::UNPROCESSABLE_ENTITY, "config reload rejected")

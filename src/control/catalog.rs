@@ -187,7 +187,12 @@ fn rule_target(action: &RuleActionConfig) -> String {
 }
 
 impl CatalogDraft {
+    #[cfg(test)]
     pub fn capture(configs: &mut [Config]) -> io::Result<Option<Self>> {
+        Self::capture_for(configs, false)
+    }
+
+    pub(crate) fn capture_for(configs: &mut [Config], embedded: bool) -> io::Result<Option<Self>> {
         for config in configs.iter() {
             if let Config::ClientConfigGroup(group) = config
                 && group.group_type != GroupType::Selector
@@ -198,10 +203,11 @@ impl CatalogDraft {
         }
         let enabled = configs.iter().any(|config| match config {
             Config::ClashApi(_) | Config::CacheFile(_) => true,
+            Config::TunServer(tun) => tun.icmp_probe.is_some(),
             Config::ClientConfigGroup(group) => group.group_type != GroupType::RoundRobin,
             _ => false,
         });
-        if !enabled {
+        if !enabled && !embedded {
             return Ok(None);
         }
         let empty = Arc::<SelectionView>::default();

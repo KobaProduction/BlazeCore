@@ -582,6 +582,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
         let mut device = QueueDevice {
             packet: None,
             output,
+            probes: Arc::default(),
             mtu: 1408,
             drops: Arc::default(),
         };
@@ -799,6 +800,7 @@ fn inbound_handshake_timeout_is_lifted_only_after_establishment() {
         let mut device = QueueDevice {
             packet: None,
             output,
+            probes: Arc::default(),
             mtu: 1408,
             drops: Arc::default(),
         };
@@ -953,6 +955,8 @@ async fn command_channel_waits_for_capacity_and_rejects_closed_stack() {
     let (wake, _wake_rx) = Wake::new().unwrap();
     let handle = StackHandle {
         commands,
+        probes: Arc::default(),
+        replies: mpsc::channel(1).0,
         wake,
         running: Arc::new(AtomicBool::new(true)),
     };
@@ -1033,6 +1037,8 @@ async fn tcp_connect_timeout_includes_waiting_for_command_capacity() {
     let (wake, _wake_rx) = Wake::new().unwrap();
     let handle = StackHandle {
         commands,
+        probes: Arc::default(),
+        replies: mpsc::channel(1).0,
         wake,
         running: Arc::new(AtomicBool::new(true)),
     };

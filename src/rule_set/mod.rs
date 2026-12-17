@@ -507,7 +507,9 @@ pub(crate) fn validate_remote_paths(configs: &mut [Config], extra: &[PathBuf]) -
                 None
             }
             Config::ClashApi(config) => {
-                if let crate::config::BindLocation::Path(path) = &config.bind {
+                if !cfg!(windows)
+                    && let crate::config::BindLocation::Path(path) = &config.bind
+                {
                     reserve_state(path)?;
                 }
                 None

@@ -325,7 +325,7 @@ pub(crate) enum UdpRoute<'a> {
         chain: &'a ClientChainGroup,
         target: ResolvedLocation,
         reply_identity: NetLocation,
-        info: crate::control::flows::FlowInfo,
+        info: Box<crate::control::flows::FlowInfo>,
     },
 }
 
@@ -340,7 +340,7 @@ impl UdpRoute<'_> {
                 reply_identity,
                 info,
             } => Ok(UdpSetup {
-                stream: chain.connect_udp_with_info(resolver, target, info).await?,
+                stream: chain.connect_udp_with_info(resolver, target, *info).await?,
                 reply_identity,
                 disposition: Disposition::Forwarding,
             }),
@@ -449,7 +449,7 @@ async fn route_prepared_udp<'a>(
             reply_identity,
         } => UdpRoute::Forward {
             chain: route.chain,
-            info: route.info,
+            info: Box::new(route.info),
             target: target.into(),
             reply_identity,
         },

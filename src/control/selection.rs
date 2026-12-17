@@ -1,8 +1,10 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use blazecore_application::selection::{SelectionError, SelectionState};
 use blazecore_domain::manual_selection::SelectionError as RuleError;
@@ -15,6 +17,7 @@ use super::store::{ExplicitSelections, SelectionStore};
 pub struct SelectionView {
     definitions: SelectorDefinitions,
     choices: RwLock<Arc<Choices>>,
+    flows: parking_lot::Mutex<HashMap<String, HashMap<String, CancellationToken>>>,
     pub automatic: super::url_test::AutomaticGroups,
 }
 
@@ -33,8 +36,71 @@ impl SelectionView {
         if **previous == *choices {
             return;
         }
+        let retired = {
+            let mut flows = self.flows.lock();
+            previous
+                .iter()
+                .filter(|(group, member)| choices.get(*group) != Some(*member))
+                .filter_map(|(group, _)| flows.remove(group))
+                .collect::<Vec<_>>()
+        };
         self.automatic.choices_changed();
         *previous = choices;
+        drop(previous);
+        for token in retired.into_iter().flat_map(HashMap::into_values) {
+            token.cancel();
+        }
+    }
+}
+
+/// A flow can cross several nested selectors. Keep each binding alive only
+/// for the lifetime of the flow, including on failed or cancelled setup.
+#[derive(Debug)]
+pub(crate) struct Binding {
+    view: Arc<SelectionView>,
+    group: String,
+    id: String,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let mut flows = self.view.flows.lock();
+        if let Some(entries) = flows.get_mut(&self.group) {
+            entries.remove(&self.id);
+            if entries.is_empty() {
+                flows.remove(&self.group);
+            }
+        }
+    }
+}
+
+impl SelectionView {
+    pub(crate) fn bind(
+        self: &Arc<Self>,
+        group: &str,
+        member: &str,
+        entry: &super::flows::FlowEntry,
+    ) -> Option<Binding> {
+        // Hold the read lock through insertion so publication cannot miss a
+        // flow which finished dialing concurrently with an outbound change.
+        let current = self.choices.read();
+        let selected = current.get(group)?;
+        if selected != member {
+            drop(current);
+            entry.cancel.cancel();
+            return None;
+        }
+        let mut flows = self.flows.lock();
+        let entries = flows.entry(group.to_owned()).or_default();
+        if entries.contains_key(&entry.id) {
+            return None;
+        }
+        entries.insert(entry.id.clone(), entry.cancel.clone());
+        Some(Binding {
+            view: self.clone(),
+            group: group.to_owned(),
+            id: entry.id.clone(),
+        })
     }
 }
 
@@ -68,6 +134,7 @@ impl SelectionOwner {
         Ok(Arc::new(SelectionView {
             choices: RwLock::new(Arc::new(choices)),
             definitions,
+            flows: Default::default(),
             automatic: Default::default(),
         }))
     }
@@ -141,6 +208,34 @@ mod tests {
                 default: Some(default.into()),
             },
         )])
+    }
+
+    #[test]
+    fn selector_change_cancels_only_bound_flows_and_rejects_late_old_dials() {
+        let mut owner = SelectionOwner::new(None).unwrap();
+        let mut groups = definitions("east");
+        groups.insert("other".into(), groups["outbound"].clone());
+        let view = owner.prepare(groups).unwrap();
+        owner.activate(view.clone()).unwrap();
+        let mut first = super::super::flows::test_guard();
+        let mut other = super::super::flows::test_guard();
+        first
+            .bindings
+            .push(view.bind("outbound", "east", &first.entry).unwrap());
+        other
+            .bindings
+            .push(view.bind("other", "east", &other.entry).unwrap());
+        owner.select("outbound", "east").unwrap();
+        assert!(owner.select("outbound", "unknown").is_err());
+        assert!(!first.entry.cancel.is_cancelled());
+        owner.select("outbound", "west").unwrap();
+        assert!(first.entry.cancel.is_cancelled());
+        assert!(!other.entry.cancel.is_cancelled());
+        let late = super::super::flows::test_guard();
+        assert!(view.bind("outbound", "east", &late.entry).is_none());
+        assert!(late.entry.cancel.is_cancelled());
+        drop(other);
+        assert!(view.flows.lock().is_empty());
     }
 
     #[test]

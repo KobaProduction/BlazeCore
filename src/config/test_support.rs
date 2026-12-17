@@ -346,6 +346,7 @@ impl Inline for ResolvedTunConfig {
             windows_packet_bridge: None,
             settings: super::types::tun::TunRecord {
                 stack: source.stack,
+                icmp_probe: source.icmp_probe,
                 source_prefixes: source.source_prefixes,
                 raw_destinations: source.raw_destinations,
                 packet_rules: rules(source.packet_rules),

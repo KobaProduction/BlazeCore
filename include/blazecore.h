@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #define BLAZECORE_CAP_SELECTOR_CONTROL UINT64_C(1)
+#define BLAZECORE_CAP_RUNTIME_CONFIG (UINT64_C(1) << 4)
 
 /**
  * Optional cancellation callback. Return true to cancel the current probe.
@@ -48,9 +49,32 @@ typedef struct BlazeCorePacket {
 } BlazeCorePacket;
 
 /**
+ * Apply one UTF-8 JSON command to a live embedded session off the runtime
+ * thread. Zero returns an owned JSON report (including a rejected command);
+ * check its status. Nonzero returns no report. After an unknown status,
+ * query the current status before retrying.
+ *
+ * # Safety
+ * request must be readable for len bytes (at most 4 MiB). output must be
+ * writable and aligned, and must not alias request. Free the report exactly
+ * once with blazecore_free_runtime_json.
+ */
+int32_t blazecore_runtime_config(long handle, const uint8_t *request, size_t len, char **output);
+
+/**
+ * Release a response allocated by blazecore_runtime_config.
+ *
+ * # Safety
+ * The pointer must be null or a live original response from this library.
+ */
+void blazecore_free_runtime_json(char *output);
+
+/**
  * Return supported embedded capabilities without starting a session.
  *
- * Bit 0 enables selector control. Bit 1 enables underlay change notifications.
+ * Bit 0 enables selector control, bit 1 enables underlay notifications,
+ * bit 2 enables the authenticated ICMP probe on embedded WireGuard TUN,
+ * and bit 4 enables runtime configuration commands.
  */
 uint64_t blazecore_get_capabilities(void);
 

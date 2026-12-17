@@ -37,6 +37,11 @@
 mod descriptor;
 #[cfg(any(unix, windows))]
 mod device;
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
+pub(crate) mod live;
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
@@ -358,6 +363,10 @@ pub(crate) fn proxy_selector_for_workers(
     if let Some(enabled) = config.dns_hijack.or(config.auto_route.then_some(true)) {
         selector = selector.with_dns_interception(resolver, enabled);
     }
+    selector.live_route = transport
+        .routes
+        .as_ref()
+        .map(|table| table.route(config.name.as_deref().unwrap_or_default()));
     Ok(Arc::new(selector))
 }
 

@@ -645,10 +645,15 @@ async fn start_tcp_servers(
     let tcp_config = tcp_settings.unwrap_or_else(TcpConfig::default);
     let resources = factory.resources();
 
-    let client_proxy_selector = Arc::new(
+    let selector =
         create_tcp_client_proxy_selector_for_workers(rules.clone(), resolver.clone(), factory)?
-            .with_sniff(sniff),
-    );
+            .with_sniff(sniff);
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    let selector = selector.with_live_route(factory, config.name.as_deref());
+    let client_proxy_selector = Arc::new(selector);
 
     let mut handles = vec![];
 
