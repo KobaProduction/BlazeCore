@@ -91,7 +91,13 @@ fn bundle_notices() {
         bundle.extend_from_slice(format!("\n=== {name} ===\n").as_bytes());
         bundle.extend_from_slice(&std::fs::read(file).expect("missing license"));
     }
-    std::fs::write(Path::new(&output).join("notices.txt"), bundle).unwrap();
+    // Revision tracking reruns this script on unrelated edits. Preserve the
+    // include_bytes! input when identical, and repair missing or partial files.
+    let path = Path::new(&output).join("notices.txt");
+    if !std::fs::read(&path).is_ok_and(|previous| previous == bundle) {
+        std::fs::write(&path, bundle)
+            .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+    }
 }
 
 fn main() {
