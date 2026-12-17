@@ -690,6 +690,7 @@ async fn check_tun_icmp_peer(provider: WireguardProvider) {
     let doc = json!({
         "version": 1,
         "inbounds": { "tun": {"tun": {
+            "device_name": "blaze-icmp-test",
             "auto_route": true,
             "addresses": ["10.233.0.1/30", "fd73:686f:6573::1/126"],
             "mtu": 1500,

@@ -99,9 +99,20 @@ fn c_names_are_bounded_utf8_and_do_not_echo_values() {
         select_outbound(0, &"я".repeat(64), "west"),
         SelectorStatus::InvalidArgument
     );
+    let icmp_probe = if cfg!(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    )) {
+        1 << 2
+    } else {
+        0
+    };
     assert_eq!(
         blazecore_get_capabilities(),
-        BLAZECORE_CAP_SELECTOR_CONTROL | BLAZECORE_CAP_NETWORK_CHANGE
+        BLAZECORE_CAP_SELECTOR_CONTROL
+            | BLAZECORE_CAP_NETWORK_CHANGE
+            | BLAZECORE_CAP_RUNTIME_CONFIG
+            | icmp_probe
     );
     assert_eq!(
         select_outbound(0, "route", "west"),

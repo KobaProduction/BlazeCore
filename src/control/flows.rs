@@ -298,6 +298,7 @@ struct RegistryState {
 #[derive(Debug, Default)]
 pub struct FlowRegistry {
     pub(crate) close_on_selection: bool,
+    track_live_policy: bool,
     state: Mutex<RegistryState>,
     notes_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -322,7 +323,7 @@ impl FlowContext {
         let hostname = destination.address().hostname();
         let entry = Arc::new(FlowEntry {
             scope: self.scope.clone(),
-            policy: if self.registry.close_on_selection {
+            policy: if self.registry.track_live_policy {
                 info.route_input.zip(info.policy_target)
             } else {
                 None
@@ -396,8 +397,14 @@ impl FlowContext {
 
 impl FlowRegistry {
     pub(crate) fn managed(connection_notes: bool) -> Self {
+        Self::live_configuration(connection_notes, true)
+    }
+
+    // Configuration can retire invalid paths without making manual selection disruptive.
+    pub(crate) fn live_configuration(connection_notes: bool, close_on_selection: bool) -> Self {
         Self {
-            close_on_selection: true,
+            close_on_selection,
+            track_live_policy: true,
             ..Self::new(connection_notes)
         }
     }
@@ -437,7 +444,7 @@ impl FlowRegistry {
         generation: u64,
         changed: &std::collections::BTreeSet<&str>,
     ) {
-        if changed.is_empty() || !self.close_on_selection {
+        if changed.is_empty() || !self.track_live_policy {
             return;
         }
         let tokens: Vec<_> = self
@@ -878,7 +885,17 @@ mod tests {
 
     #[test]
     fn retired_outbound_cancellation_preserves_other_paths_and_new_connections() {
-        let registry = Arc::new(FlowRegistry::managed(false));
+        check_retired_outbounds(Arc::new(FlowRegistry::managed(false)));
+    }
+
+    #[test]
+    fn embedded_configuration_retires_old_paths_without_closing_on_selection() {
+        let registry = Arc::new(FlowRegistry::live_configuration(false, false));
+        assert!(!registry.close_on_selection);
+        check_retired_outbounds(registry);
+    }
+
+    fn check_retired_outbounds(registry: Arc<FlowRegistry>) {
         let flow = |generation, name: &str| {
             FlowContext {
                 registry: registry.clone(),

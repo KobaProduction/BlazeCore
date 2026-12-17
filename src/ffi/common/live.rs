@@ -101,7 +101,7 @@ impl Session {
         attached: bool,
         config: &mut ValidatedConfigs,
     ) -> io::Result<Self> {
-        let flows = Arc::new(FlowRegistry::managed(false));
+        let flows = Arc::new(FlowRegistry::live_configuration(false, false));
         crate::control::rules::attach(config, 1, Some(flows.clone()))?;
         Ok(Self {
             generation: 1,
