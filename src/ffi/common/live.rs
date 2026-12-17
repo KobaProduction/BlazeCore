@@ -16,7 +16,14 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io, sync::Arc};
+use std::{
+    future::poll_fn,
+    io,
+    ops::ControlFlow,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::Poll,
+};
 use tokio::sync::mpsc;
 
 mod bridge;
@@ -122,15 +129,20 @@ impl Session {
             .map_err(|_| io::Error::other("duplicate runtime owner"))?;
         tokio::pin!(tunnel);
         loop {
-            let request = tokio::select! {
-                biased;
-                result = &mut tunnel => return result,
-                request = receiver.recv() => request.ok_or_else(|| io::Error::other("runtime channel closed"))?,
+            let request = match tunnel_first(tunnel.as_mut(), receiver.recv()).await {
+                ControlFlow::Break(stopped) => return stopped,
+                ControlFlow::Continue(request) => {
+                    request.ok_or_else(|| io::Error::other("runtime channel closed"))?
+                }
             };
-            let result = tokio::select! {
-                biased;
-                result = &mut tunnel => return result,
-                reply = self.handle(request.command, selection, runtime, running, factory) => reply,
+            let result = match tunnel_first(
+                tunnel.as_mut(),
+                self.handle(request.command, selection, runtime, running, factory),
+            )
+            .await
+            {
+                ControlFlow::Break(stopped) => return stopped,
+                ControlFlow::Continue(reply) => reply,
             };
             let _ = request.reply.send(
                 result
@@ -222,6 +234,19 @@ impl Session {
     }
 }
 
+// Keep polling the same TUN future, with shutdown taking priority on every wake.
+async fn tunnel_first<T>(
+    mut tunnel: Pin<&mut impl Future<Output = io::Result<()>>>,
+    work: impl Future<Output = T>,
+) -> ControlFlow<io::Result<()>, T> {
+    let mut work = pin!(work);
+    poll_fn(|cx| match tunnel.as_mut().poll(cx) {
+        Poll::Ready(stopped) => Poll::Ready(ControlFlow::Break(stopped)),
+        Poll::Pending => work.as_mut().poll(cx).map(ControlFlow::Continue),
+    })
+    .await
+}
+
 impl Candidate {
     async fn prepare(
         mut config: ValidatedConfigs,
@@ -288,4 +313,73 @@ fn conflicts(before: &Value, after: &Value) -> Vec<String> {
         fields.push("/certificates".into());
     }
     fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::{pending, ready},
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use tokio::{sync::oneshot, time::timeout};
+
+    #[tokio::test]
+    async fn tunnel_shutdown_wins_when_work_is_also_ready() {
+        let mut polled = false;
+        let work = poll_fn(|_| {
+            polled = true;
+            Poll::Ready(7)
+        });
+        let result = tunnel_first(pin!(ready(Ok(()))), work).await;
+        assert!(matches!(result, ControlFlow::Break(Ok(()))));
+        assert!(!polled);
+    }
+
+    #[tokio::test]
+    async fn work_can_complete_before_the_tunnel() {
+        let result = tunnel_first(pin!(pending()), ready(7)).await;
+        assert!(matches!(result, ControlFlow::Continue(7)));
+    }
+
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_wakeup_cancels_pending_work() {
+        let (stop, stopped) = oneshot::channel();
+        let (started, work_polled) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cleanup = Dropped(dropped.clone());
+        let race = tokio::spawn(async move {
+            let tunnel = async {
+                stopped.await.unwrap();
+                Ok(())
+            };
+            let work = async move {
+                let _cleanup = cleanup;
+                started.send(()).unwrap();
+                pending::<()>().await
+            };
+            tunnel_first(pin!(tunnel), work).await
+        });
+        timeout(Duration::from_secs(2), work_polled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        stop.send(()).unwrap();
+        let result = timeout(Duration::from_secs(2), race)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, ControlFlow::Break(Ok(()))));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
