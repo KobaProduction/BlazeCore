@@ -1848,7 +1848,10 @@ mod tests {
 
         let mut configs = transport_config();
         configs[2]["rules"][0]["anti_dpi"] = configs[1]["anti_dpi"].clone();
-        rejects(configs, "invalid rules");
+        rejects(configs.clone(), "cannot be combined with rule-level anti_dpi");
+
+        configs[2]["rules"][0]["client_chain"] = json!("direct");
+        validate(configs).unwrap();
     }
 
     #[test]

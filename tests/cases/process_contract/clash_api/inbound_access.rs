@@ -1233,7 +1233,12 @@ async fn live_revoke_and_rotation_preserve_other_subject_and_its_totals() {
         admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await,
         (
             200,
-            json!({"epoch": applied["epoch"], "generation": applied["generation"], "ready": true})
+            json!({
+                "epoch": applied["epoch"],
+                "generation": applied["generation"],
+                "ready": true,
+                "anti_dpi_failures": 0
+            })
         )
     );
     assert_eq!(
