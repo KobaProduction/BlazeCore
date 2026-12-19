@@ -257,7 +257,7 @@ impl desktop_initial::Effects for Supervisor<'_> {
             _ = self.shutdown.recv() => Ok(None),
             _result = prepare_tracking(
                 &self.paths,
-                candidate.configs,
+                candidate,
                 None,
                 None,
                 &mut discovered,
@@ -271,8 +271,7 @@ impl desktop_initial::Effects for Supervisor<'_> {
                     egress: &self.egress,
                 },
             ) => _result.map(|mut prepared| {
-                prepared.file_source = candidate.source.clone();
-                prepared.config_source = candidate.source;
+                prepared.file_source = prepared.config_source.clone();
                 Some(prepared)
             }),
         }
@@ -634,6 +633,23 @@ impl Supervisor<'_> {
         )
         .await;
         use blazecore_domain::runtime::Replacement;
+        if matches!(&replacement, Replacement::Applied) {
+            // Accepted flows can outlive their listening task. Revoke removed
+            // scopes before unrelated outbound retirement or client cleanup.
+            if let Some((old, new)) = prepared
+                .generation
+                .as_ref()
+                .and_then(|generation| generation.managed_inbounds.as_deref())
+                .zip(
+                    candidate
+                        .generation
+                        .as_ref()
+                        .and_then(|generation| generation.managed_inbounds.as_deref()),
+                )
+            {
+                old.retire_replaced_by(new);
+            }
+        }
         #[cfg(all(
             any(unix, windows),
             any(feature = "flow-stack", not(target_os = "linux"))
@@ -797,9 +813,9 @@ async fn prepare_reload(
             edit_watcher = watches.watch_edit(paths, root);
         }
     };
-    let mut next = prepare_tracking(
+    let next = prepare_tracking(
         paths,
-        candidate.configs,
+        candidate,
         Some(&prepared.dns),
         Some(prepared),
         &mut discovered,
@@ -814,7 +830,6 @@ async fn prepare_reload(
         },
     )
     .await?;
-    next.config_source = candidate.source;
     Ok((next, edit_watcher?))
 }
 

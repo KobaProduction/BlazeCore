@@ -664,8 +664,11 @@ async fn start_tcp_servers(
         BindLocation::Address(addresses) => {
             // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
             let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-            let mut services =
-                super::tcp_server_handler_factory::HandlerServices::for_workers(factory, security);
+            let mut services = super::tcp_server_handler_factory::HandlerServices::for_listener(
+                factory,
+                security,
+                config.name.as_deref(),
+            );
             let mut listeners = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for address in addresses.into_vec() {
@@ -725,10 +728,13 @@ async fn start_tcp_servers(
                     tokio::fs::remove_file(&path_buf).await?;
                 }
                 let listener = crate::socket_util::new_unix_listener(path_buf, 4096)?;
-                let mut services = super::tcp_server_handler_factory::HandlerServices::for_workers(
-                    factory, security,
-                )
-                .with_unix_udp_control();
+                let mut services =
+                    super::tcp_server_handler_factory::HandlerServices::for_listener(
+                        factory,
+                        security,
+                        config.name.as_deref(),
+                    )
+                    .with_unix_udp_control();
                 let tcp_handler: Arc<dyn TcpServerHandler> =
                     super::tcp_server_handler_factory::create_tcp_server_handler_shared(
                         protocol,

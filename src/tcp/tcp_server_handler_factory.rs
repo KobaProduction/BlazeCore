@@ -65,6 +65,7 @@ impl ServerSecurity {
 pub(crate) struct HandlerServices {
     security: ServerSecurity,
     resources: Arc<crate::resources::ResourceScope>,
+    managed_vless: Result<Option<Arc<crate::inbound_access::InboundAccess>>, Arc<std::io::Error>>,
     workers: WorkerCount,
     egress: EgressSockets,
     unix_udp_control: bool,
@@ -92,6 +93,7 @@ impl HandlerServices {
         Self {
             security: security.clone(),
             resources: factory.resources().clone(),
+            managed_vless: Ok(None),
             workers: factory.workers(),
             egress: factory.egress().clone(),
             unix_udp_control: false,
@@ -100,6 +102,39 @@ impl HandlerServices {
         }
     }
 
+    pub(crate) fn for_listener(
+        factory: &ClientTransportFactory<'_>,
+        security: &ServerSecurity,
+        configured_name: Option<&str>,
+    ) -> Self {
+        let mut services = Self::for_workers(factory, security);
+        // Only managed VLESS consumes this binding; static authentication stays independent.
+        services.managed_vless = factory
+            .managed_access_for(configured_name)
+            .map_err(Arc::new);
+        services
+    }
+
+    pub(crate) fn resources(&self) -> &Arc<crate::resources::ResourceScope> {
+        &self.resources
+    }
+
+    fn managed_vless(&self) -> std::io::Result<Arc<crate::inbound_access::InboundAccess>> {
+        match &self.managed_vless {
+            Ok(Some(access)) => Ok(Arc::clone(access)),
+            Ok(None) => Ok(Arc::clone(self.resources.inbound_access())),
+            Err(error) => Err(std::io::Error::new(error.kind(), Arc::clone(error))),
+        }
+    }
+
+    fn nested_xhttp(&self) -> Self {
+        let mut services = Self::for_workers(&self.transport(), &self.security);
+        services.managed_vless = self.managed_vless.clone();
+        services.unix_udp_control = self.unix_udp_control;
+        services
+    }
+
+    #[cfg(target_family = "unix")]
     pub(crate) fn with_unix_udp_control(mut self) -> Self {
         self.unix_udp_control = true;
         self
@@ -285,12 +320,7 @@ fn create_handler(
             })
         }
         ResolvedServerProxyConfig::Xhttp(config) => {
-            let factory = ClientTransportFactory::new(
-                &resources,
-                scope.services.workers,
-                scope.services.security.clock(),
-                &scope.services.egress,
-            );
+            let nested = scope.services.nested_xhttp();
             let service = match scope.services.xhttp.entry(scope.path.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -299,9 +329,7 @@ fn create_handler(
                         client_proxy_selector,
                         resolver,
                         None,
-                        &factory,
-                        &scope.services.security,
-                        scope.services.unix_udp_control,
+                        nested,
                     )?)
                 }
             };
@@ -418,7 +446,7 @@ fn create_handler(
                 crate::vless::vless_server_handler::VlessUsers::for_runtime(
                     user_id.as_deref(),
                     managed_users,
-                    &resources,
+                    || scope.services.managed_vless(),
                 )?,
                 udp_enabled,
                 VlessRoutes {
@@ -619,7 +647,7 @@ fn create_handler(
 fn create_vision_vless_config(
     protocol: &ResolvedServerProxyConfig,
     selector: &Arc<ClientProxySelector>,
-    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+    services: &HandlerServices,
 ) -> std::io::Result<VisionVlessConfig> {
     crate::config::validate_resolved_server_vision(true, protocol)?;
     let ResolvedServerProxyConfig::Vless {
@@ -640,13 +668,17 @@ fn create_vision_vless_config(
         users: crate::vless::vless_server_handler::VlessUsers::for_runtime(
             user_id.as_deref(),
             *managed_users,
-            factory.resources(),
+            || services.managed_vless(),
         )?,
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
         fixed_udp: FixedUdpIngress::new(selector.clone()),
         session_udp: SessionUdpIngress::new(selector.clone()),
-        legacy_xudp_resolver: crate::xudp::legacy_resolver(*udp_enabled, selector, factory),
+        legacy_xudp_resolver: crate::xudp::legacy_resolver(
+            *udp_enabled,
+            selector,
+            &services.transport(),
+        ),
     })
 }
 
@@ -769,7 +801,7 @@ fn create_tls_server_target(
         InnerProtocol::VisionVless(create_vision_vless_config(
             &protocol,
             &effective_selector,
-            &scope.services.transport(),
+            scope.services,
         )?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
@@ -934,7 +966,7 @@ fn create_reality_server_target(
         InnerProtocol::VisionVless(create_vision_vless_config(
             &protocol,
             &effective_selector,
-            &scope.services.transport(),
+            scope.services,
         )?)
     } else {
         let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;

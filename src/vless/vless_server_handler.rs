@@ -70,11 +70,11 @@ impl VlessUsers {
     pub(crate) fn for_runtime(
         user_id: Option<&str>,
         managed: bool,
-        resources: &crate::resources::ResourceScope,
+        managed_access: impl FnOnce() -> std::io::Result<Arc<InboundAccess>>,
     ) -> std::io::Result<Self> {
         match (user_id, managed) {
             (Some(user_id), false) => Self::single(user_id),
-            (None, true) => Ok(Self::Managed(resources.inbound_access().clone())),
+            (None, true) => managed_access().map(Self::Managed),
             _ => Err(std::io::Error::other("invalid VLESS authentication policy")),
         }
     }

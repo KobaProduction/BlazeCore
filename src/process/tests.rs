@@ -57,7 +57,7 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
     std::fs::write(&path, config.to_string()).unwrap();
     let mut candidate = prepare_tracking(
         &paths,
-        config::load_config_files(&paths).await.unwrap(),
+        config::load_config_candidate(&paths, true).await.unwrap(),
         Some(&previous.dns),
         Some(&previous),
         &mut |_, _, _| {},

@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Body, error, json};
+use crate::control::runtime::ControlRuntime;
 use crate::inbound_access::{
-    ApplyError, CredentialInput, GrantChange, GrantInput, InboundAccess, PrepareError, Receipt,
-    Snapshot, SubjectSnapshot,
+    ApplyError, CredentialInput, GrantChange, GrantInput, InboundAccess, PrepareError,
+    PreparedChange, Receipt, Snapshot, SubjectSnapshot,
 };
 
 pub(super) fn route(method: &Method, access: &InboundAccess, body: &[u8]) -> Response<Body> {
@@ -14,6 +15,120 @@ pub(super) fn route(method: &Method, access: &InboundAccess, body: &[u8]) -> Res
         Method::GET => json(StatusCode::OK, &SnapshotResponse::from(access.snapshot())),
         Method::POST => mutate(access, body),
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
+    }
+}
+
+pub(super) fn scoped_route(
+    method: &Method,
+    tag: &str,
+    runtime: &ControlRuntime,
+    body: &[u8],
+) -> Response<Body> {
+    match *method {
+        Method::GET => with_scope(runtime, tag, None, |generation, access| {
+            let response = ScopedResponse {
+                tag,
+                generation,
+                inner: SnapshotResponse::from(access.active_snapshot()),
+            };
+            json(StatusCode::OK, &response)
+        }),
+        Method::POST => scoped_mutate(runtime, tag, body),
+        _ => error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
+    }
+}
+
+fn with_scope(
+    runtime: &ControlRuntime,
+    tag: &str,
+    expected: Option<u64>,
+    apply: impl FnOnce(u64, &InboundAccess) -> Response<Body>,
+) -> Response<Body> {
+    match runtime.with_ready_generation(expected, |active| {
+        match active.scoped_inbound_access(tag) {
+            Some(access) => apply(active.id, access),
+            None => error(StatusCode::NOT_FOUND, "managed inbound scope not found"),
+        }
+    }) {
+        Ok(response) => response,
+        Err(failure) if failure.kind() == std::io::ErrorKind::WouldBlock => error(
+            StatusCode::CONFLICT,
+            "active configuration generation changed",
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedMutation {
+    epoch: String,
+    generation: u64,
+    revision: u64,
+    change: MutationKind,
+}
+
+#[derive(Serialize)]
+struct ScopedResponse<'a, T> {
+    tag: &'a str,
+    generation: u64,
+    #[serde(flatten)]
+    inner: T,
+}
+
+fn scoped_mutate(runtime: &ControlRuntime, tag: &str, body: &[u8]) -> Response<Body> {
+    let Some(input) = serde_json::from_slice::<ScopedMutation>(body)
+        .ok()
+        .filter(|input| scoped_change_supported(&input.change))
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid scoped VLESS access request",
+        );
+    };
+    let (change, fingerprint) = match prepare_change(input.change, body) {
+        Ok(prepared) => prepared,
+        Err(failure) => return prepare_error(failure),
+    };
+    with_scope(
+        runtime,
+        tag,
+        Some(input.generation),
+        |generation, access| {
+            let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
+            scoped_receipt(tag, generation, receipt)
+        },
+    )
+}
+
+fn scoped_receipt(
+    tag: &str,
+    generation: u64,
+    receipt: Result<Receipt<'_>, ApplyError>,
+) -> Response<Body> {
+    match receipt {
+        Ok(receipt) => json(
+            StatusCode::OK,
+            &ScopedResponse {
+                tag,
+                generation,
+                inner: MutationResponse::from(receipt),
+            },
+        ),
+        Err(failure) => apply_error(failure),
+    }
+}
+
+fn scoped_change_supported(change: &MutationKind) -> bool {
+    match change {
+        MutationKind::Revoke { .. } => true,
+        MutationKind::Replace { grants } => grants.iter().all(|grant| {
+            grant
+                .credentials
+                .iter()
+                .all(|item| matches!(item, CredentialFields::Vless { .. }))
+        }),
+        MutationKind::Upsert { .. } => false,
     }
 }
 
@@ -150,25 +265,32 @@ fn mutate(access: &InboundAccess, body: &[u8]) -> Response<Body> {
     let Ok(input) = serde_json::from_slice::<Mutation>(body) else {
         return error(StatusCode::BAD_REQUEST, "invalid inbound access request");
     };
-    let change = match GrantChange::from(input.change).prepare() {
-        Ok(change) => change,
-        Err(PrepareError::VmessCapacity) => return apply_error(ApplyError::VmessCapacity),
-        Err(PrepareError::InvalidCredential) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid subject or protocol credential",
-            );
-        }
+    let (change, fingerprint) = match prepare_change(input.change, body) {
+        Ok(prepared) => prepared,
+        Err(failure) => return prepare_error(failure),
     };
-    let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
-    match access.apply(
-        &input.epoch,
-        input.revision,
-        fingerprint.as_ref().try_into().expect("SHA256 length"),
-        change,
-    ) {
+    match access.apply(&input.epoch, input.revision, fingerprint, change) {
         Ok(receipt) => json(StatusCode::OK, &MutationResponse::from(receipt)),
         Err(failure) => apply_error(failure),
+    }
+}
+
+fn prepare_change(
+    change: MutationKind,
+    body: &[u8],
+) -> Result<(PreparedChange, [u8; 32]), PrepareError> {
+    let change = GrantChange::from(change).prepare()?;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
+    Ok((change, digest.as_ref().try_into().expect("SHA256 length")))
+}
+
+fn prepare_error(failure: PrepareError) -> Response<Body> {
+    match failure {
+        PrepareError::VmessCapacity => apply_error(ApplyError::VmessCapacity),
+        PrepareError::InvalidCredential => error(
+            StatusCode::BAD_REQUEST,
+            "invalid subject or protocol credential",
+        ),
     }
 }
 
@@ -241,5 +363,30 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn scoped_changes_require_generation_and_authorize_only_vless_replace_or_revoke() {
+        let wire =
+            |change| json!({"epoch":"fixture", "generation":2, "revision":0, "change":change});
+        let empty = wire(json!({"op":"replace", "grants":[]}));
+        let mutation = serde_json::from_value::<ScopedMutation>(empty.clone()).unwrap();
+        assert_eq!(mutation.generation, 2);
+        assert!(scoped_change_supported(&mutation.change));
+        let rejected = wire(json!({"op":"replace", "grants":[{
+            "subject":"fixture", "expires_at":10,
+            "credentials":[{"protocol":"trojan","password":"synthetic"}]
+        }]}));
+        assert!(!scoped_change_supported(
+            &serde_json::from_value::<ScopedMutation>(rejected)
+                .unwrap()
+                .change
+        ));
+        let mut missing_generation = empty;
+        missing_generation
+            .as_object_mut()
+            .unwrap()
+            .remove("generation");
+        assert!(serde_json::from_value::<ScopedMutation>(missing_generation).is_err());
     }
 }

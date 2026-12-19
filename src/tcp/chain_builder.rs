@@ -23,6 +23,7 @@ pub(crate) struct ClientTransportFactory<'a> {
     ))]
     pub(crate) routes: Option<crate::routing::live::Table>,
     resources: &'a Arc<ResourceScope>,
+    managed_inbounds: Option<&'a crate::inbound_access::ScopedInboundAccess>,
     workers: WorkerCount,
     client_tls: ClientTls<'a>,
     egress: &'a EgressSockets,
@@ -51,6 +52,7 @@ impl<'a> ClientTransportFactory<'a> {
             ))]
             routes: None,
             resources,
+            managed_inbounds: None,
             workers,
             client_tls,
             egress,
@@ -68,6 +70,32 @@ impl<'a> ClientTransportFactory<'a> {
 
     pub(crate) fn resources(&self) -> &'a Arc<ResourceScope> {
         self.resources
+    }
+
+    pub(crate) fn with_managed_inbounds(
+        mut self,
+        catalog: Option<&'a crate::inbound_access::ScopedInboundAccess>,
+    ) -> Self {
+        self.managed_inbounds = catalog;
+        self
+    }
+
+    pub(crate) fn managed_access_for(
+        &self,
+        tag: Option<&str>,
+    ) -> std::io::Result<Option<Arc<crate::inbound_access::InboundAccess>>> {
+        let Some(catalog) = self.managed_inbounds else {
+            return Ok(None);
+        };
+        tag.and_then(|name| catalog.get(name))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unbound tagged managed inbound",
+                )
+            })
     }
 
     pub(crate) fn workers(&self) -> WorkerCount {

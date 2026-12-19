@@ -258,6 +258,7 @@ pub(crate) async fn start_quic_servers_for_workers(
     ))]
     let selector = selector.with_live_route(factory, config.name.as_deref());
     let client_proxy_selector = Arc::new(selector);
+    let configured_name = config.name.as_deref();
 
     let mut handles = vec![];
 
@@ -274,6 +275,7 @@ pub(crate) async fn start_quic_servers_for_workers(
                     resolver: &resolver,
                     factory,
                     security,
+                    configured_name,
                 },
             );
         }
@@ -355,6 +357,7 @@ pub(crate) async fn start_quic_servers_for_workers(
                     resolver: &resolver,
                     factory,
                     security,
+                    configured_name,
                 },
             )
             .await;
@@ -397,11 +400,12 @@ async fn start_generic_quic_listeners(
         resolver,
         factory,
         security,
+        configured_name,
     } = services;
     // Construct every handler before spawning listeners so errors cannot detach tasks.
     // Share protocol state across ports and retain a handler per local IP.
     let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-    let mut services = HandlerServices::for_workers(factory, security);
+    let mut services = HandlerServices::for_listener(factory, security, configured_name);
     for address in &bind_addresses {
         if let std::collections::hash_map::Entry::Vacant(entry) = handlers.entry(address.ip()) {
             entry.insert(
@@ -438,6 +442,7 @@ struct QuicServices<'a> {
     resolver: &'a Arc<dyn Resolver>,
     factory: &'a ClientTransportFactory<'a>,
     security: &'a crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    configured_name: Option<&'a str>,
 }
 
 fn start_xhttp_h3(
@@ -464,9 +469,11 @@ fn start_xhttp_h3(
         services.selector,
         services.resolver,
         None,
-        services.factory,
-        services.security,
-        false,
+        HandlerServices::for_listener(
+            services.factory,
+            services.security,
+            services.configured_name,
+        ),
     )?);
     let mut endpoints = Vec::new();
     for address in bind_addresses {

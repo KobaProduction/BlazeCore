@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::resources::ResourceScope;
-use crate::tcp::chain_builder::ClientTransportFactory;
+use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
@@ -272,24 +272,14 @@ impl Drop for DownloadGuard {
 }
 
 impl XhttpServer {
-    pub fn new(
+    pub(crate) fn new(
         config: ResolvedXhttpServerConfig,
         selector: &Arc<ClientProxySelector>,
         resolver: &Arc<dyn Resolver>,
         bind_ip: Option<IpAddr>,
-        factory: &ClientTransportFactory<'_>,
-        security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
-        unix_udp_control: bool,
+        mut services: HandlerServices,
     ) -> io::Result<Self> {
-        use crate::tcp::tcp_server_handler_factory::{
-            HandlerServices, create_tcp_server_handler_shared,
-        };
-
         config.validate()?;
-        let mut services = HandlerServices::for_workers(factory, security);
-        if unix_udp_control {
-            services = services.with_unix_udp_control();
-        }
         let inner = create_tcp_server_handler_shared(
             *config.protocol.clone(),
             selector,
@@ -299,7 +289,7 @@ impl XhttpServer {
         )?
         .into();
         let state = Arc::new(State {
-            resources: factory.resources().clone(),
+            resources: services.resources().clone(),
             path: Path::new(&config.path, config.metadata().uses_path())?,
             inner,
             resolver: resolver.clone(),

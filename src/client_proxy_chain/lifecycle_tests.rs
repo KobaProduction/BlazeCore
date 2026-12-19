@@ -104,6 +104,7 @@ fn build(
     (
         Arc::new(Generation {
             id,
+            managed_inbounds: None,
             catalog: validated.catalog.take().unwrap(),
             rules: Vec::new(),
             probes: crate::control::probes::ProbeState::new(resolver, Vec::new(), resources),

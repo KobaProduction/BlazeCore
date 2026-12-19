@@ -71,7 +71,9 @@ pub(crate) fn activation_conflicts(before: &Value, after: &Value) -> Vec<String>
 /// A change to framing, credentials, bind addresses or certificates must
 /// go through the listener reservation lifecycle.
 pub(crate) fn same_listeners(before: &Value, after: &Value) -> bool {
-    if before["certificates"] != after["certificates"] {
+    if before["certificates"] != after["certificates"]
+        || (before["managed_access"] == "tagged") != (after["managed_access"] == "tagged")
+    {
         return false;
     }
     let old = &before["inbounds"];

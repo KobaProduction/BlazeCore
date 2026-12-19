@@ -194,6 +194,7 @@ mod tests {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
+            managed_inbounds: None,
             leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
@@ -248,6 +249,7 @@ mod tests {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
+            managed_inbounds: None,
             leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
@@ -299,6 +301,7 @@ mod tests {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
+            managed_inbounds: None,
             leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),

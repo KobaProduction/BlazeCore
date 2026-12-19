@@ -19,6 +19,7 @@ pub(super) struct Management {
 
 pub(super) enum Endpoint {
     InboundAccess,
+    ScopedInboundAccess(String),
     Runtime,
     Reload,
     EditConfig,
@@ -36,7 +37,10 @@ pub(super) enum Action {
 
 impl Endpoint {
     pub(super) fn inbound_write(&self, method: &Method, config: &ClashApiConfig) -> bool {
-        (matches!(self, Self::InboundAccess | Self::ConfigAction(_)) && method == Method::POST
+        (matches!(
+            self,
+            Self::InboundAccess | Self::ScopedInboundAccess(_) | Self::ConfigAction(_)
+        ) && method == Method::POST
             || matches!(self, Self::EditConfig) && method == Method::PUT)
             && config.management_api
             && matches!(config.bind, BindLocation::Path(_))
@@ -49,6 +53,9 @@ impl Endpoint {
                 "runtime" => Some(Self::Runtime),
                 _ => None,
             },
+            [version, name, tag] if version == "v1" && name == "inbound-access" => {
+                Some(Self::ScopedInboundAccess(tag.clone()))
+            }
             [version, name, action] if version == "v1" && name == "runtime" => {
                 match action.as_str() {
                     "capabilities" => Some(Self::Capabilities),
@@ -117,21 +124,18 @@ impl Endpoint {
                 &value!({"epoch":management.access.epoch(), "generation":generation, "ready":ready}),
             ),
             Self::Runtime => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
-            Self::Capabilities if method == Method::GET => json(
-                StatusCode::OK,
-                &value!({
-                    "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
-                    "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
-                    "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
-                    "tun_stacks":["flow"],"selective_flow_close":false
-                }),
-            ),
+            Self::Capabilities if method == Method::GET => {
+                json(StatusCode::OK, &runtime_capabilities(&state.runtime))
+            }
             Self::Capabilities => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
             Self::Reload | Self::ConfigAction(_) if method != Method::POST => {
                 error(StatusCode::METHOD_NOT_ALLOWED, "use POST")
             }
             _ if !ready => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
             Self::InboundAccess => super::inbound_access::route(method, &management.access, body),
+            Self::ScopedInboundAccess(tag) => {
+                super::inbound_access::scoped_route(method, &tag, &state.runtime, body)
+            }
             Self::Reload => management.reload(body).await,
             Self::EditConfig if method == Method::GET => {
                 management
@@ -155,6 +159,22 @@ impl Endpoint {
             Self::ConfigAction(action) => management.restore(body, action).await,
         }
     }
+}
+
+fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
+    let mut capabilities = value!({
+        "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
+        "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
+        "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
+        "tun_stacks":["flow"],"selective_flow_close":false
+    });
+    if runtime
+        .with_ready_generation(None, |active| active.has_scoped_inbound_access())
+        .unwrap_or(false)
+    {
+        capabilities["scoped_inbound_access"] = value!(1);
+    }
+    capabilities
 }
 
 #[derive(Deserialize)]

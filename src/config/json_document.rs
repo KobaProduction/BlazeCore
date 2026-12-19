@@ -118,7 +118,50 @@ impl Source {
     pub(super) fn compile(&self) -> Result<Vec<Config>, String> {
         let document = Document::deserialize(&self.document)
             .map_err(|_| "invalid_config_field at #".to_owned())?;
-        Lowerer::new(&self.origins).lower(document)
+        let mode = document.managed_access;
+        let configs = Lowerer::new(&self.origins).lower(document)?;
+        if mode == ManagedAccessMode::Tagged {
+            Self::checked_managed_access_tags(&configs)?;
+        }
+        Ok(configs)
+    }
+
+    pub(super) fn managed_access_tags(
+        &self,
+        configs: &[Config],
+    ) -> Result<Option<Vec<ValidatedInboundTag>>, String> {
+        if !self.has_tagged_managed_access() {
+            return Ok(None);
+        }
+        Self::checked_managed_access_tags(configs).map(Some)
+    }
+
+    pub(super) fn has_tagged_managed_access(&self) -> bool {
+        self.document["managed_access"] == "tagged"
+    }
+
+    fn checked_managed_access_tags(configs: &[Config]) -> Result<Vec<ValidatedInboundTag>, String> {
+        let mut tags = Vec::new();
+        for server in configs.iter().filter_map(|config| match config {
+            Config::Server(server) => Some(server),
+            _ => None,
+        }) {
+            if scoped_managed_vless(&server.protocol)? {
+                tags.push(ValidatedInboundTag::new(
+                    server.name.as_deref().unwrap_or_default(),
+                )?);
+            }
+        }
+        if !configs
+            .iter()
+            .any(|config| matches!(config, Config::ClashApi(api) if api.management_api))
+        {
+            return Err("tagged_managed_access_needs_management_listener at /management".into());
+        }
+        if tags.is_empty() || tags.len() > 64 {
+            return Err("invalid_managed_inbound_count at /inbounds".into());
+        }
+        Ok(tags)
     }
 
     pub(super) fn edit(&mut self, edits: Vec<super::runtime_edit::Edit>) -> std::io::Result<()> {
@@ -345,6 +388,8 @@ fn is_preset_expression(fields: &Map<String, Value>) -> bool {
 struct Document {
     version: u64,
     #[serde(default)]
+    managed_access: ManagedAccessMode,
+    #[serde(default)]
     inbounds: BTreeMap<String, Value>,
     #[serde(default)]
     outbounds: BTreeMap<String, Value>,
@@ -365,6 +410,90 @@ struct Document {
     dns: Dns,
     #[serde(default)]
     management: Management,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ManagedAccessMode {
+    #[default]
+    LegacyGlobal,
+    Tagged,
+}
+
+/// Only a name from a strictly validated configured server may key a managed scope.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedInboundTag(String);
+
+fn scoped_managed_vless(protocol: &super::ServerProxyConfig) -> Result<bool, String> {
+    use super::ServerProxyConfig as P;
+    match protocol {
+        P::Vless { managed_users, .. } => Ok(*managed_users),
+        P::Trojan { managed_users, .. }
+        | P::Vmess { managed_users, .. }
+        | P::Anytls { managed_users, .. }
+        | P::Hysteria2 { managed_users, .. }
+        | P::TuicV5 { managed_users, .. }
+        | P::Naiveproxy { managed_users, .. } => {
+            if *managed_users {
+                Err("unsupported_tagged_managed_protocol at /inbounds".into())
+            } else {
+                Ok(false)
+            }
+        }
+        P::Tls {
+            tls_targets,
+            default_tls_target,
+            shadowtls_targets,
+            reality_targets,
+            ..
+        } => scoped_managed_children(
+            tls_targets
+                .values()
+                .map(|target| &target.protocol)
+                .chain(default_tls_target.iter().map(|target| &target.protocol))
+                .chain(shadowtls_targets.values().map(|target| &target.protocol))
+                .chain(reality_targets.values().map(|target| &target.protocol)),
+        ),
+        P::Websocket { targets } => {
+            scoped_managed_children(targets.iter().map(|target| &target.protocol))
+        }
+        P::SudokuMask(config) => scoped_managed_vless(&config.protocol),
+        P::Xhttp(config) => scoped_managed_vless(&config.protocol),
+        P::Wireguard(_)
+        | P::Http { .. }
+        | P::Socks { .. }
+        | P::Shadowsocks { .. }
+        | P::Snell { .. }
+        | P::PortForward { .. }
+        | P::Mixed { .. } => Ok(false),
+    }
+}
+
+fn scoped_managed_children<'a>(
+    mut children: impl Iterator<Item = &'a super::ServerProxyConfig>,
+) -> Result<bool, String> {
+    // All branches must be checked, even after finding one managed VLESS leaf.
+    children.try_fold(false, |found, child| {
+        Ok(scoped_managed_vless(child)? || found)
+    })
+}
+
+impl ValidatedInboundTag {
+    fn new(name: &str) -> Result<Self, String> {
+        if !(1..=64).contains(&name.len())
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err("invalid_managed_inbound_tag at /inbounds".into());
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1169,7 +1298,8 @@ fn parse(input: &str) -> Result<Vec<Config>, String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::{Batch, ValidatedInboundTag};
+    use serde_json::{Value, json};
 
     #[test]
     fn canonical_document_lowers_expanded_outbound_and_explicit_default() {
@@ -1208,6 +1338,70 @@ mod tests {
             entry["client_group"] == "proxy"
                 && entry.to_string().contains(r#""username":"fixture""#)
         }));
+    }
+
+    fn compile_managed_inbound(
+        mode: Option<&str>,
+        tag: &str,
+        protocol: Value,
+    ) -> Result<Option<Vec<ValidatedInboundTag>>, String> {
+        let admin_path = if cfg!(windows) {
+            r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdef"
+        } else {
+            "/tmp/test-admin.sock"
+        };
+        let mut document = json!({
+            "version": 1,
+            "inbounds": {
+                (tag): {"listen":"127.0.0.1:8080","routing":"main","protocol":protocol},
+                "static-proxy": {"listen":"127.0.0.1:8081","routing":"main","protocol":{"type":"mixed"}},
+            },
+            "routing":{"main":{"default":{"type":"route","target":"direct"}}},
+            "management":{"listeners":{"admin":{"path":admin_path,"secret":"x".repeat(32),"management_api":true}}},
+        });
+        if let Some(mode) = mode {
+            document["managed_access"] = json!(mode);
+        }
+        let mut batch = Batch::default();
+        batch.add(&document.to_string(), None)?;
+        let source = batch.resolve()?;
+        let configs = source.compile()?;
+        source.managed_access_tags(&configs)
+    }
+
+    #[test]
+    fn managed_inbound_tagging_requires_explicit_native_mode_and_exact_valid_name() {
+        let protocol = json!({"type":"vless","managed_users":true});
+        assert!(
+            compile_managed_inbound(None, "name", protocol.clone())
+                .unwrap()
+                .is_none()
+        );
+        let tags = compile_managed_inbound(Some("tagged"), "Exact.tag-A", protocol.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tags.iter()
+                .map(ValidatedInboundTag::as_str)
+                .collect::<Vec<_>>(),
+            ["Exact.tag-A"]
+        );
+        assert!(compile_managed_inbound(Some("typo"), "name", protocol.clone()).is_err());
+        assert!(compile_managed_inbound(Some("tagged"), "invalid/name", protocol).is_err());
+    }
+
+    #[test]
+    fn tagged_mode_rejects_managed_non_vless_instead_of_falling_back() {
+        let trojan = json!({"type":"trojan","managed_users":true});
+        assert!(
+            compile_managed_inbound(None, "legacy", trojan.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            compile_managed_inbound(Some("tagged"), "legacy", trojan).unwrap_err(),
+            "unsupported_tagged_managed_protocol at /inbounds"
+        );
     }
 
     #[test]

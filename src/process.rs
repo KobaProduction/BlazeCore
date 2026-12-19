@@ -282,7 +282,7 @@ async fn prepare(
     );
     prepare_tracking(
         paths,
-        config::load_config_files(paths).await?,
+        config::load_config_candidate(paths, true).await?,
         previous.map(|previous| &previous.dns),
         None,
         &mut |_, _, _| {},
@@ -502,7 +502,7 @@ impl preparation::ProcessCandidate for ProcessPreparation<'_, '_> {
 
 async fn prepare_tracking(
     paths: &[String],
-    configs: Vec<Config>,
+    candidate: config::ConfigCandidate,
     previous: Option<&DnsRegistry>,
     previous_servers: Option<&PreparedServers>,
     discovered: &mut DiscoverDependencies<'_>,
@@ -517,6 +517,10 @@ async fn prepare_tracking(
         resources,
         workers,
     } = services;
+    let tags = candidate.managed_access_tags()?;
+    let managed_inbounds = stage_managed_inbounds(resources, previous_servers, tags.as_deref())?;
+    let config_source = candidate.source;
+    let configs = candidate.configs;
     let factory = ClientTransportFactory::new(resources, workers, security.clock(), egress);
     let accepted_configs = configs.clone();
     let mut cache_lease = previous_servers.and_then(|previous| previous.cache_lease.clone());
@@ -581,6 +585,7 @@ async fn prepare_tracking(
         let leaf_udp_support = crate::clash_api::dto::leaf_udp_support(&catalog);
         let generation = std::sync::Arc::new(crate::control::runtime::Generation {
             id,
+            managed_inbounds,
             catalog,
             rules,
             leaf_udp_support,
@@ -593,6 +598,11 @@ async fn prepare_tracking(
         crate::clash_api::json_bytes(&crate::clash_api::dto::proxies(&generation))?;
         Some(generation)
     } else {
+        if managed_inbounds.is_some() {
+            return Err(io::Error::other(
+                "tagged managed inbounds require a controller generation",
+            ));
+        }
         None
     };
     #[cfg(unix)]
@@ -609,7 +619,7 @@ async fn prepare_tracking(
         .collect();
     Ok(PreparedServers {
         accepted_configs,
-        config_source: None,
+        config_source,
         file_source: None,
         browser: browser.clone(),
         egress: egress.clone(),
@@ -642,6 +652,28 @@ async fn prepare_tracking(
         #[cfg(unix)]
         tun_fds,
     })
+}
+
+fn stage_managed_inbounds(
+    resources: &resources::ResourceScope,
+    previous: Option<&PreparedServers>,
+    tags: Option<&[config::ValidatedInboundTag]>,
+) -> io::Result<Option<Arc<crate::inbound_access::ScopedInboundAccess>>> {
+    use crate::inbound_access::ScopedInboundAccess;
+    let old = previous.and_then(|servers| servers.generation.as_ref()?.managed_inbounds.as_deref());
+    if previous.is_some() && old.is_some() != tags.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "changing managed access mode requires restart",
+        ));
+    }
+    Ok(tags.map(|tags| {
+        Arc::new(ScopedInboundAccess::stage(
+            resources.inbound_access(),
+            old,
+            tags.iter().map(config::ValidatedInboundTag::as_str),
+        ))
+    }))
 }
 
 #[derive(Default)]
@@ -956,6 +988,12 @@ impl RunningServers {
             prepared.workers,
             prepared.security.clock(),
             &prepared.egress,
+        );
+        let factory = factory.with_managed_inbounds(
+            prepared
+                .generation
+                .as_ref()
+                .and_then(|generation| generation.managed_inbounds.as_deref()),
         );
         #[cfg(all(
             any(unix, windows),
@@ -1891,7 +1929,7 @@ pub(crate) async fn run_with_inherited_tun(
     inherited_tun_fds: InheritedTunFds,
 ) -> io::Result<()> {
     if dry_run {
-        let configs = config::load_config_files(&paths).await?;
+        let configs = config::load_config_candidate(&paths, true).await?.configs;
         let validated =
             validate_configs(&paths, configs, &mut |_, _, _| {}, workers, &browser).await?;
         validated.log_data_plane_plan();

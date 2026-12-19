@@ -104,7 +104,18 @@ pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
 pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Config>> {
     load_config_candidate(args, false)
         .await
-        .map(|candidate| candidate.configs)
+        .and_then(|candidate| {
+            if candidate
+                .source
+                .as_ref()
+                .is_some_and(|source| source.has_tagged_managed_access())
+            {
+                return Err(invalid_document(
+                    "tagged managed access requires the native process".into(),
+                ));
+            }
+            Ok(candidate.configs)
+        })
 }
 
 pub(crate) struct ConfigCandidate {
@@ -112,7 +123,7 @@ pub(crate) struct ConfigCandidate {
     pub source: Option<std::sync::Arc<ConfigSource>>,
 }
 
-pub(crate) use json_document::Source as ConfigSource;
+pub(crate) use json_document::{Source as ConfigSource, ValidatedInboundTag};
 
 impl ConfigCandidate {
     #[cfg(any(
@@ -125,21 +136,35 @@ impl ConfigCandidate {
         blocking_compile(move || {
             let mut batch = json_document::Batch::default();
             batch.add(&text, None).map_err(invalid_document)?;
-            Ok(std::sync::Arc::new(
-                batch.resolve().map_err(invalid_document)?,
-            ))
+            let source = batch.resolve().map_err(invalid_document)?;
+            if source.has_tagged_managed_access() {
+                return Err(invalid_document(
+                    "tagged managed access requires the native process".into(),
+                ));
+            }
+            Ok(std::sync::Arc::new(source))
         })
         .await
     }
 
     fn new(source: ConfigSource, retain: bool) -> std::io::Result<Self> {
         let configs = source.compile().map_err(invalid_document)?;
-        let source = (retain
-            && configs
-                .iter()
-                .any(|config| matches!(config, Config::ClashApi(config) if config.management_api)))
+        let source = (source.has_tagged_managed_access()
+            || (retain
+                && configs.iter().any(
+                    |config| matches!(config, Config::ClashApi(config) if config.management_api),
+                )))
         .then(|| std::sync::Arc::new(source));
         Ok(Self { configs, source })
+    }
+
+    pub(crate) fn managed_access_tags(&self) -> std::io::Result<Option<Vec<ValidatedInboundTag>>> {
+        match &self.source {
+            Some(source) => source
+                .managed_access_tags(&self.configs)
+                .map_err(invalid_document),
+            None => Ok(None),
+        }
     }
 
     pub(crate) async fn edited(

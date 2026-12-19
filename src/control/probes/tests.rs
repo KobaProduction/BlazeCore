@@ -2135,6 +2135,7 @@ fn generation_with_resources(
 ) -> Generation {
     Generation {
         id: 1,
+        managed_inbounds: None,
         catalog,
         rules: Vec::new(),
         probes: ProbeState::new(resolver, Vec::new(), resources),

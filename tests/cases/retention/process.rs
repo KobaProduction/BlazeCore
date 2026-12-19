@@ -301,7 +301,7 @@ async fn prepare_retention(
     );
     prepare_tracking(
         paths,
-        config::load_config_files(paths).await?,
+        config::load_config_candidate(paths, true).await?,
         previous.map(|previous| &previous.dns),
         None,
         &mut |_, _, _| {},

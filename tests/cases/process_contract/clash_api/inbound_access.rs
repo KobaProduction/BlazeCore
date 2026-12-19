@@ -1282,3 +1282,47 @@ async fn live_revoke_and_rotation_preserve_other_subject_and_its_totals() {
     assert_eq!(fixture.post(add).await.0, 409);
     closed(&mut vless(fixture.entry, tcp, NEW_KEY, 1).await).await;
 }
+
+fn write_tagged_vless_pair(fixture: &Fixture) {
+    let source = std::fs::read(&fixture.config).unwrap();
+    let mut document: Value = serde_json::from_slice(&source).unwrap();
+    let first = document["inbounds"]["managed"].clone();
+    document["managed_access"] = json!("tagged");
+    let mut second = first.clone();
+    // Reuse the second reserved local socket as another VLESS inbound.
+    second["listen"] = json!(fixture.trojan.to_string());
+    document["inbounds"] = json!({"scope-a": first, "scope-b": second});
+    std::fs::write(&fixture.config, serde_json::to_string(&document).unwrap()).unwrap();
+}
+
+async fn grant_tagged_vless(fixture: &Fixture, tag: &str, subject: &str, key: &str) {
+    let endpoint = format!("{ENDPOINT}/{tag}");
+    let (status, before) = admin_at(&fixture.socket, "GET", &endpoint, Value::Null, &[AUTH]).await;
+    assert_eq!(status, 200, "read initial access scope {tag}");
+    assert_eq!(before["tag"], tag);
+    let mut write = mutation(
+        &before,
+        json!({"op":"replace","grants":[grant(subject,key)]}),
+    );
+    write["generation"] = before["generation"].clone();
+    let (status, applied) = admin_at(&fixture.socket, "POST", &endpoint, write, &[AUTH]).await;
+    assert_eq!(status, 200, "write access scope {tag}");
+    assert_eq!(applied["tag"], tag);
+}
+
+#[tokio::test]
+async fn scoped_vless_credentials_follow_only_their_own_listener() {
+    let mut fixture = Fixture::new();
+    write_tagged_vless_pair(&fixture);
+    let (tcp, _, _echo) = echoes().await;
+    let _core = fixture.start().await;
+    grant_tagged_vless(&fixture, "scope-a", FIRST, FIRST_KEY).await;
+    grant_tagged_vless(&fixture, "scope-b", SECOND, SECOND_KEY).await;
+
+    let mut first = vless(fixture.entry, tcp, FIRST_KEY, 1).await;
+    exchange(&mut first, b"a", b"\0\0a").await;
+    let mut second = vless(fixture.trojan, tcp, SECOND_KEY, 1).await;
+    exchange(&mut second, b"b", b"\0\0b").await;
+    closed(&mut vless(fixture.trojan, tcp, FIRST_KEY, 1).await).await;
+    closed(&mut vless(fixture.entry, tcp, SECOND_KEY, 1).await).await;
+}

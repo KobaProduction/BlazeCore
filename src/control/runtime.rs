@@ -16,10 +16,24 @@ use crate::config::{ControlConfig, ValidatedConfigs};
 
 pub struct Generation {
     pub id: u64,
+    pub(crate) managed_inbounds: Option<Arc<crate::inbound_access::ScopedInboundAccess>>,
     pub catalog: Catalog,
     pub rules: Vec<serde_json::Value>,
     pub probes: super::probes::ProbeState,
     pub leaf_udp_support: std::collections::HashMap<String, bool>,
+}
+
+impl Generation {
+    pub(crate) fn scoped_inbound_access(
+        &self,
+        tag: &str,
+    ) -> Option<&crate::inbound_access::InboundAccess> {
+        self.managed_inbounds.as_ref()?.get(tag).map(Arc::as_ref)
+    }
+
+    pub(crate) fn has_scoped_inbound_access(&self) -> bool {
+        self.managed_inbounds.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -162,6 +176,31 @@ impl ControlRuntime {
             ));
         }
         Ok(apply())
+    }
+
+    /// Keep publication and activation fenced through the complete synchronous use.
+    /// Callers must do no I/O while the active-generation lock is held.
+    pub(crate) fn with_ready_generation<T>(
+        &self,
+        expected: Option<u64>,
+        use_active: impl FnOnce(&Generation) -> T,
+    ) -> io::Result<T> {
+        let active = self.active.read();
+        let generation = active
+            .generation
+            .as_deref()
+            .filter(|_| active.ready)
+            .ok_or_else(unavailable)?;
+        if self.shutdown.is_cancelled() || self.activating.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        if expected.is_some_and(|expected| expected != generation.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "active configuration generation changed",
+            ));
+        }
+        Ok(use_active(generation))
     }
 
     async fn request(&self, make: impl FnOnce(Reply) -> Command) -> io::Result<()> {
@@ -555,6 +594,7 @@ mod tests {
             .unwrap();
         Arc::new(Generation {
             id,
+            managed_inbounds: None,
             catalog: Catalog {
                 nodes: Default::default(),
                 selection,
