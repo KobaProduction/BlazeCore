@@ -64,6 +64,7 @@ struct SelectionCommand {
     generation: u64,
     group: String,
     member: String,
+    preserve: bool,
     reply: Reply,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -255,7 +256,19 @@ impl ControlRuntime {
         self.active.write().ready = false;
     }
 
+    #[cfg(test)]
     pub async fn select(&self, generation: u64, group: String, member: String) -> io::Result<()> {
+        self.select_with_policy(generation, group, member, false)
+            .await
+    }
+
+    pub(crate) async fn select_with_policy(
+        &self,
+        generation: u64,
+        group: String,
+        member: String,
+        preserve: bool,
+    ) -> io::Result<()> {
         let permit = self
             .selections
             .clone()
@@ -266,6 +279,7 @@ impl ControlRuntime {
                 generation,
                 group,
                 member,
+                preserve,
                 reply,
                 _permit: permit,
             })
@@ -380,6 +394,7 @@ async fn select_member(
         generation,
         group,
         member,
+        preserve,
         reply,
         _permit,
     } = selection;
@@ -396,7 +411,7 @@ async fn select_member(
     }
     // File sync must not block a Tokio worker or the forwarding tasks on it.
     let (owner, result) = tokio::task::spawn_blocking(move || {
-        let result = owner.select(&group, &member);
+        let result = owner.select_with_policy(&group, &member, preserve);
         (owner, result)
     })
     .await

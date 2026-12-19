@@ -65,6 +65,7 @@ pub(super) fn with_callback<T>(call: impl FnOnce() -> T) -> T {
 pub struct TunServiceHandle {
     pub id: std::ffi::c_long,
     pub(super) selection: Arc<super::selection::SessionSelection>,
+    resources: Arc<crate::resources::ResourceScope>,
     network: crate::resources::NetworkRevision,
     /// Tokio runtime running the service.
     pub runtime: tokio::runtime::Runtime,
@@ -198,7 +199,7 @@ impl ServiceStart {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let running = Arc::new(AtomicBool::new(true));
         let selection = super::selection::SessionSelection::new();
-        let (network, work) = run_with_selection(
+        let (resources, work) = run_with_selection(
             config.into(),
             shutdown_rx,
             source,
@@ -223,7 +224,8 @@ impl ServiceStart {
             .lock() = Some(TunServiceHandle {
             id: self.id,
             selection,
-            network,
+            network: resources.network_revision().clone(),
+            resources,
             runtime,
             shutdown_tx: Some(shutdown_tx),
             running,
@@ -772,7 +774,15 @@ impl blazecore_application::runtime::Effects for MobileEffects<'_> {
             self.egress,
         );
         match step {
-            Step::Publish => self.selection.publish(prepared.catalog.take())?,
+            Step::Publish => {
+                let probes = crate::control::probes::ProbeState::for_workers(
+                    runtime.dns.get_for_server(None),
+                    runtime.dns.forbidden_ranges().to_vec(),
+                    &transport,
+                );
+                self.selection
+                    .publish_with(prepared.catalog.take(), Some(probes), || ())?;
+            }
             Step::StartClock => {
                 running.ntp = start_ntp(
                     prepared.ntp.take(),
@@ -854,6 +864,12 @@ fn interrupted_worker_failure_is_not_clock_cancellation() {
     assert!(startup_cancelled(&failure));
 }
 
+/// One owner per embedded runtime. All concurrent measurements on that
+/// runtime share its admission limits and network revision.
+pub(super) fn mobile_resources() -> io::Result<Arc<crate::resources::ResourceScope>> {
+    crate::resources::ResourceScope::new(crate::config::GlobalLimits::default())
+}
+
 fn run_with_selection<'a>(
     config_json: Cow<'a, str>,
     shutdown_rx: oneshot::Receiver<()>,
@@ -861,12 +877,11 @@ fn run_with_selection<'a>(
     selection: Arc<super::selection::SessionSelection>,
     egress: EgressSockets,
 ) -> io::Result<(
-    crate::resources::NetworkRevision,
+    Arc<crate::resources::ResourceScope>,
     futures::future::BoxFuture<'a, io::Result<()>>,
 )> {
-    let runtime_scope =
-        crate::resources::ResourceScope::new(crate::config::GlobalLimits::default())?;
-    let network = runtime_scope.network_revision().clone();
+    let resources = mobile_resources()?;
+    let runtime_scope = resources.clone();
     let work = Box::pin(async move {
         run_with_security(
             config_json,
@@ -879,7 +894,7 @@ fn run_with_selection<'a>(
         )
         .await
     });
-    Ok((network, work))
+    Ok((resources, work))
 }
 
 async fn run_with_security<'a>(

@@ -21,6 +21,12 @@ fn submit(handle: c_long, input: &[u8]) -> Result<serde_json::Value, &'static st
     if input.len() > 4 * 1024 * 1024 {
         return Err("too_large");
     }
+    if let Some(probe) = serde_json::from_slice::<serde_json::Value>(input)
+        .ok()
+        .and_then(|mut request| request.get_mut("probe").map(serde_json::Value::take))
+    {
+        return probe_profile(handle, probe);
+    }
     let sender = {
         let service = super::super::TUN_SERVICE.get().ok_or("not_running")?;
         let slot = service.try_lock().ok_or("busy")?;
@@ -44,6 +50,52 @@ fn submit(handle: c_long, input: &[u8]) -> Result<serde_json::Value, &'static st
             mpsc::RecvTimeoutError::Disconnected => "not_running",
             mpsc::RecvTimeoutError::Timeout => "unknown",
         })
+}
+
+fn probe_profile(
+    handle: c_long,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    use super::super::{MOBILE_WORKERS, TUN_SERVICE};
+    use crate::tcp::chain_builder::ClientTransportFactory;
+    use std::sync::Arc;
+    let active = if let Some(service) = TUN_SERVICE.get() {
+        let slot = service.try_lock().ok_or("busy")?;
+        slot.as_ref()
+            .filter(|s| s.running.load(Ordering::Acquire))
+            .map(|s| {
+                (
+                    s.id,
+                    s.runtime.handle().clone(),
+                    s.egress.clone(),
+                    s.resources.clone(),
+                    s.selection.clone(),
+                )
+            })
+    } else {
+        None
+    };
+    let (runtime, egress, resources, selection) = match active {
+        Some((id, runtime, egress, resources, selection)) if handle > 0 && id == handle => {
+            (runtime, egress, resources, selection)
+        }
+        _ => return Err("not_running"),
+    };
+    if request.get("member").is_some() {
+        let observer = selection.observer().ok_or("starting")?;
+        return Ok(runtime.block_on(
+            observer
+                .probes
+                .profile(&observer.catalog, request.to_string().as_bytes()),
+        ));
+    }
+    let clock = Arc::default();
+    let factory = ClientTransportFactory::new(&resources, MOBILE_WORKERS, &clock, &egress);
+    Ok(runtime.block_on(crate::control::probes::profile::execute(
+        request.to_string().as_bytes(),
+        &factory,
+        &[],
+    )))
 }
 
 /// Apply one UTF-8 JSON command to a live embedded session off the runtime

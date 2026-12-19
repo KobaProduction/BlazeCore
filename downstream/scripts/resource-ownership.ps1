@@ -70,7 +70,7 @@ function Assert-ResourceOwnershipSource {
     }
     $entries = @{
         'src/process/supervisor.rs' = 'run'
-        'src/ffi/common.rs' = 'run_with_selection'
+        'src/ffi/common.rs' = 'mobile_resources'
         'src/process.rs' = 'validate_configs'
         'src/config/mod.rs' = 'compile_configs'
         'src/config/validate.rs' = 'create_server_configs'

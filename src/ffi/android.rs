@@ -19,6 +19,8 @@
 //! The JNI function would be:
 //! `Java_com_blazecore_BlazeCoreNative_init`
 
+mod offline;
+
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

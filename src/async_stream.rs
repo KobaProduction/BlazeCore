@@ -352,7 +352,6 @@ impl AsyncStream for TcpStream {
     }
 }
 
-#[cfg(test)]
 impl AsyncPing for tokio::io::DuplexStream {
     fn supports_ping(&self) -> bool {
         false
@@ -363,7 +362,6 @@ impl AsyncPing for tokio::io::DuplexStream {
     }
 }
 
-#[cfg(test)]
 impl AsyncStream for tokio::io::DuplexStream {}
 
 #[cfg(target_family = "unix")]

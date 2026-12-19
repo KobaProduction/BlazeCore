@@ -1037,8 +1037,7 @@ mod tests {
         assert!(matches!(flight, Flight::ClientHello { previous: None, .. }));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn configured_quic_repeat_budget_starts_on_accepted_original() {
+    fn client_initial() -> Vec<u8> {
         let mut endpoint = quinn_proto::Endpoint::new(
             Arc::new(quinn_proto::EndpointConfig::default()),
             None,
@@ -1057,6 +1056,61 @@ mod tests {
         let mut packet = Vec::new();
         let transmit = connection.poll_transmit(now, 1, &mut packet).unwrap();
         packet.truncate(transmit.size);
+        packet
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn required_udp_repeats_a_real_initial_and_blocks_inapplicable_packets() {
+        use blazecore_domain::anti_dpi::UdpProfiles;
+        let packet = client_initial();
+        let quic = QuicRepeatBudget::default();
+        let mapped = UdpProfiles::ByProtocol(
+            UdpProtocolProfiles::new(Some(quic), None, UnmatchedProtocol::Pass).unwrap(),
+        );
+        let fixed = UdpProfiles::Fixed(DatagramStrategy::QuicInitialRepeat(quic));
+        let reorder = UdpProfiles::Fixed(DatagramStrategy::QuicInitialReorder(
+            QuicReorderBudget::default(),
+        ));
+        for profiles in [fixed, mapped, reorder] {
+            let operations = Arc::new(Mutex::new(Vec::new()));
+            let socket = || {
+                Box::new(RecordedSocket {
+                    operations: Arc::clone(&operations),
+                    writes: [Poll::Ready(Ok(())), Poll::Ready(Ok(()))].into(),
+                })
+            };
+            let cx = &mut Context::from_waker(Waker::noop());
+            let mut denied = crate::anti_dpi::wrap_required_udp(socket(), profiles, None);
+            for payload in [b"ordinary".as_slice(), packet.as_slice()] {
+                assert!(matches!(
+                    Pin::new(&mut *denied).poll_write_message(cx, payload),
+                    Poll::Ready(Err(_))
+                ));
+            }
+            assert_eq!(
+                std::mem::take(&mut *operations.lock().unwrap()),
+                [Operation::Drop]
+            );
+            if profiles != reorder {
+                let mut stream = crate::anti_dpi::wrap_required_udp(socket(), profiles, None);
+                assert!(matches!(
+                    Pin::new(&mut *stream).poll_write_message(cx, &packet),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(
+                    *operations.lock().unwrap(),
+                    [
+                        Operation::Write(packet.clone()),
+                        Operation::Write(packet.clone())
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_quic_repeat_budget_starts_on_accepted_original() {
+        let packet = client_initial();
 
         let mut stream = QuicInitialRepeat::new(
             Box::new(RecordedSocket {

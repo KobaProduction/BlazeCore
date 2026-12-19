@@ -164,6 +164,7 @@ pub(super) struct QuicInitialReorder {
     budget: QuicReorderBudget,
     flight: FirstFlight,
     retry: Option<Box<RetryWatch>>,
+    required: Option<super::required_udp::Required>,
 }
 
 impl QuicInitialReorder {
@@ -188,7 +189,19 @@ impl QuicInitialReorder {
                 terminal_write_error,
             },
             retry: None,
+            required: None,
         }
+    }
+
+    pub(super) fn required(mut self, policy: super::required_udp::Required) -> Self {
+        self.required = Some(policy);
+        self
+    }
+
+    fn reject(&mut self, policy: super::required_udp::Required) -> Poll<io::Result<()>> {
+        self.flight = FirstFlight::Failed;
+        self.retry = None;
+        Poll::Ready(Err(policy.reject()))
     }
 
     fn start_cold(&mut self, bytes: &[u8]) -> bool {
@@ -317,6 +330,12 @@ impl QuicInitialReorder {
                 _ => Poll::Ready(Ok(())),
             };
         };
+        if !queue.reordered
+            && queue.pacing.is_none()
+            && let Some(policy) = self.required.take()
+        {
+            return self.reject(policy);
+        }
         for packet in &mut queue.originals.packets {
             let Some(original) = packet else {
                 continue;
@@ -411,6 +430,9 @@ impl AsyncWriteMessage for QuicInitialReorder {
             } => {
                 if self.start_cold(bytes) {
                     return Poll::Ready(Ok(()));
+                }
+                if let Some(policy) = self.required.take() {
+                    return self.reject(policy);
                 }
                 if terminal_write_error {
                     self.flight = FirstFlight::StrictPassthrough;

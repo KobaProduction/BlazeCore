@@ -126,12 +126,6 @@ pub(crate) struct ConfigCandidate {
 pub(crate) use json_document::{Source as ConfigSource, ValidatedInboundTag};
 
 impl ConfigCandidate {
-    #[cfg(any(
-        target_os = "android",
-        target_os = "ios",
-        all(target_os = "macos", feature = "ffi"),
-        all(test, unix, feature = "ffi")
-    ))]
     pub(crate) async fn embedded(text: String) -> std::io::Result<std::sync::Arc<ConfigSource>> {
         blocking_compile(move || {
             let mut batch = json_document::Batch::default();

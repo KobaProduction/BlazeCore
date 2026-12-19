@@ -26,6 +26,7 @@ use crate::thread_util::WorkerCount;
 
 mod attempt;
 mod executor;
+pub(crate) mod profile;
 pub(crate) use executor::request_handshaken_http_sample;
 mod scheduler;
 #[cfg(test)]

@@ -5,6 +5,15 @@ use std::{io, sync::Arc};
 
 pub(super) mod overrides;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FlowPolicy {
+    #[default]
+    Recheck,
+    Drain,
+    Close,
+}
+
 pub(crate) enum Change {
     Patch(Vec<crate::config::runtime_edit::Edit>),
     Replace(serde_json::Value),

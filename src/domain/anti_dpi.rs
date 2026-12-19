@@ -523,6 +523,7 @@ impl StrategyKind {
 /// Strategies bound to one route, optionally with a separate profile for UDP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileStrategies {
+    required: bool,
     selected: Option<Strategy>,
     tcp: Option<TcpProtocolMap>,
     udp_override: Option<UdpProfiles>,
@@ -860,6 +861,7 @@ impl ProfileStrategies {
             tcp: None,
             udp_override: None,
             tcp_inspection_budget: None,
+            required: false,
             tcp_inspection_limit: None,
         }
     }
@@ -870,6 +872,7 @@ impl ProfileStrategies {
             tcp: None,
             udp_override: Some(UdpProfiles::Fixed(udp)),
             tcp_inspection_budget: None,
+            required: false,
             tcp_inspection_limit: None,
         })
     }
@@ -925,6 +928,7 @@ impl ProfileStrategies {
             }),
             udp_override: udp.map(UdpProfiles::Fixed),
             tcp_inspection_budget: None,
+            required: false,
             tcp_inspection_limit: None,
         })
     }
@@ -935,6 +939,7 @@ impl ProfileStrategies {
             tcp: None,
             udp_override: None,
             tcp_inspection_budget: None,
+            required: false,
             tcp_inspection_limit: None,
         });
         if profiles.udp().is_some() {
@@ -950,8 +955,17 @@ impl ProfileStrategies {
             .is_some_and(|strategy| !strategy.is_udp())
     }
 
+    pub fn require_processing(&mut self) {
+        self.required = true;
+    }
+
+    pub fn is_required(&self) -> bool {
+        self.required
+    }
+
     pub fn needs_tcp_inspection(&self) -> bool {
-        self.tcp.is_some()
+        self.required
+            || self.tcp.is_some()
             || self
                 .fixed()
                 .is_some_and(|strategy| strategy.needs_tcp_inspection())
@@ -985,7 +999,7 @@ impl ProfileStrategies {
         self.needs_tcp_inspection().then(|| TcpInspectionSettings {
             timeout: self.tcp_inspection_budget.unwrap_or_default(),
             limit: self.tcp_inspection_limit.unwrap_or_default(),
-            reject_before_dial: self.tcp_reject_before_dial(),
+            reject_before_dial: self.required || self.tcp_reject_before_dial(),
         })
     }
 

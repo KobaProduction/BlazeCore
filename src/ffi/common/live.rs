@@ -44,6 +44,8 @@ pub(crate) struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Command {
+    #[serde(default)]
+    flow_policy: crate::config::runtime_change::FlowPolicy,
     op: Action,
     generation: Option<u64>,
     config: Option<Value>,
@@ -152,7 +154,7 @@ impl Session {
     }
 
     fn report(&self, status: &str) -> Value {
-        json!({"status":status,"generation":self.generation,"dirty":self.initial != self.active,"can_rollback":self.previous.is_some()})
+        json!({"status":status,"generation":self.generation,"anti_dpi_failures":self.flows.anti_dpi_failures(),"dirty":self.initial != self.active,"can_rollback":self.previous.is_some()})
     }
 
     async fn handle(
@@ -169,6 +171,7 @@ impl Session {
         if command.generation != Some(self.generation) {
             return Ok(self.report("stale"));
         }
+        let policy = command.flow_policy;
         let preview = matches!(command.op, Action::Validate | Action::Preview);
         let candidate = command
             .change()?
@@ -213,7 +216,12 @@ impl Session {
             .wireguard
             .stage_clients(&mut prepared.dns, &running.wireguard)
             .await?;
-        let mut retired = selection.publish_with(prepared.catalog, || {
+        let probes = crate::control::probes::ProbeState::for_workers(
+            prepared.dns.get_for_server(None),
+            prepared.dns.forbidden_ranges().to_vec(),
+            factory,
+        );
+        let mut retired = selection.publish_with(prepared.catalog, Some(probes), || {
             let retired = prepared
                 .wireguard
                 .commit_clients(&mut running.wireguard, staged);
@@ -224,9 +232,11 @@ impl Session {
             self.routes.publish(prepared.routes);
             retired
         })?;
-        self.routes
-            .retire_flows(&self.flows, next, before, after)
-            .await;
+        if !self.flows.switch(policy, next, &mut retired) {
+            self.routes
+                .retire_flows(&self.flows, next, before, after)
+                .await;
+        }
         self.previous = Some(std::mem::replace(&mut self.active, source));
         self.generation = next;
         retired.stop().await;

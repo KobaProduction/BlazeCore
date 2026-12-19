@@ -107,7 +107,9 @@ async fn dispatch(
             );
         }
     };
-    let body = match read_body(request.body_mut(), inbound_write).await {
+    let large_body = inbound_write
+        || matches!(&management, Some(super::management::Endpoint::Probe)) && config.management_api;
+    let body = match read_body(request.body_mut(), large_body).await {
         Ok(body) => body,
         Err((status, message)) => return error(status, message),
     };
@@ -305,7 +307,12 @@ async fn route(
             };
             match state
                 .runtime
-                .select(generation.id, (*name).into(), selection.name)
+                .select_with_policy(
+                    generation.id,
+                    (*name).into(),
+                    selection.name,
+                    query.get("preserve").is_some_and(|v| v == "true"),
+                )
                 .await
             {
                 Ok(()) => no_content(),

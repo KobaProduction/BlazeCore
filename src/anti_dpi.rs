@@ -25,6 +25,8 @@ mod one_shot_repeat;
 mod paced_repeat;
 mod quic_reorder;
 mod quic_repeat;
+mod required_udp;
+pub(crate) use required_udp::wrap_required_udp;
 mod tcp;
 mod tls_record;
 

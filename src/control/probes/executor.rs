@@ -84,6 +84,7 @@ fn invalid_range() -> io::Error {
 #[derive(Clone, Copy)]
 pub(crate) enum BodySampling<'a> {
     Head,
+    GetHeaders,
     FirstChunk,
     Prefix(&'a [u8]),
     Range {
@@ -96,7 +97,9 @@ impl<'a> BodySampling<'a> {
     pub(crate) fn method(self) -> http::Method {
         match self {
             Self::Head => http::Method::HEAD,
-            Self::FirstChunk | Self::Prefix(_) | Self::Range { .. } => http::Method::GET,
+            Self::GetHeaders | Self::FirstChunk | Self::Prefix(_) | Self::Range { .. } => {
+                http::Method::GET
+            }
         }
     }
 
@@ -156,7 +159,7 @@ impl<'a> BodySampling<'a> {
 
     pub(crate) fn sampler(self) -> Option<BodySampler<'a>> {
         let (remaining_prefix, range_length) = match self {
-            Self::Head => return None,
+            Self::Head | Self::GetHeaders => return None,
             Self::FirstChunk => (None, None),
             Self::Prefix(prefix) => (Some(prefix), None),
             Self::Range { range, prefix } => (prefix, Some(range.byte_count())),
@@ -355,6 +358,17 @@ pub(crate) async fn request_http_sample(
     tls_config: impl FnOnce() -> rustls::ClientConfig,
     mut observe: impl FnMut(HttpSampleEvent),
 ) -> io::Result<HttpSample> {
+    let stream = open_stream(setup, url, version, tls_config, &mut observe).await?;
+    request_handshaken_http_sample(stream, url, version, sampling, observe).await
+}
+
+pub(super) async fn open_stream(
+    setup: TcpClientSetupResult,
+    url: &url::Url,
+    version: HttpVersion,
+    tls_config: impl FnOnce() -> rustls::ClientConfig,
+    mut observe: impl FnMut(HttpSampleEvent),
+) -> io::Result<Box<dyn AsyncStream>> {
     if setup
         .early_data
         .as_ref()
@@ -397,7 +411,7 @@ pub(crate) async fn request_http_sample(
     } else {
         setup.client_stream
     };
-    request_handshaken_http_sample(stream, url, version, sampling, observe).await
+    Ok(stream)
 }
 
 pub(crate) async fn request_handshaken_http_sample(
@@ -574,7 +588,7 @@ pub(super) struct ProbeResolver {
 }
 
 impl ProbeResolver {
-    fn for_query(
+    pub(super) fn for_query(
         inner: Arc<dyn Resolver>,
         forbidden_ranges: &[ipnetwork::IpNetwork],
         query: &ProbeQuery,

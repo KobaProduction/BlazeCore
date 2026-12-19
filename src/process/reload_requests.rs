@@ -18,6 +18,7 @@ pub(crate) use crate::config::runtime_change::Change;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Apply,
+    Switch(crate::config::runtime_change::FlowPolicy),
     Validate,
     Preview,
 }

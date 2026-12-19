@@ -73,7 +73,7 @@ impl History {
         if !blocked.is_empty() {
             return Err(Outcome::RestartRequired(blocked));
         }
-        if mode != Mode::Apply {
+        if !matches!(mode, Mode::Apply | Mode::Switch(_)) {
             config::compile_for_runtime(
                 candidate.configs,
                 None,
@@ -144,6 +144,8 @@ pub(super) async fn prepare_update(
     any(feature = "flow-stack", not(target_os = "linux"))
 ))]
 pub(super) async fn retire_outbounds(
+    policy: crate::config::runtime_change::FlowPolicy,
+    retired: &mut crate::wireguard::Running,
     routes: &crate::routing::live::Table,
     control: Option<&crate::control::runtime::ControlService>,
     old: &PreparedServers,
@@ -155,6 +157,9 @@ pub(super) async fn retire_outbounds(
         &new.config_source,
         &new.generation,
     ) {
+        if service.runtime.flows.switch(policy, generation.id, retired) {
+            return;
+        }
         routes
             .retire_flows(
                 &service.runtime.flows,

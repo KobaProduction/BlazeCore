@@ -404,6 +404,13 @@ impl Supervisor<'_> {
                 continue;
             }
             self.recovery.attempting(&trigger);
+            let policy = match &trigger {
+                ReloadTrigger::Api(ApiReload {
+                    operation: Operation::Change(_, Mode::Switch(policy)),
+                    ..
+                }) => *policy,
+                _ => Default::default(),
+            };
             let input = match history.input(&mut trigger, prepared, &self.paths).await {
                 Ok(input) => input,
                 Err(outcome) => {
@@ -446,6 +453,7 @@ impl Supervisor<'_> {
                 prepared,
                 &mut candidate,
                 trigger.recovery_epoch(),
+                policy,
             ))
             .await?
             {
@@ -616,6 +624,7 @@ impl Supervisor<'_> {
         prepared: &mut PreparedServers,
         candidate: &mut PreparedServers,
         recovery_epoch: Option<u64>,
+        _policy: crate::config::runtime_change::FlowPolicy,
     ) -> io::Result<ReloadActivation> {
         let replacement = blazecore_application::runtime::replace(
             &mut super::CancellableReplacement {
@@ -657,6 +666,8 @@ impl Supervisor<'_> {
         if let Some(mut update) = running.pending_update.take() {
             if matches!(&replacement, Replacement::Applied) {
                 transactions::retire_outbounds(
+                    _policy,
+                    &mut update.clients,
                     &running.routes,
                     self.control.as_ref(),
                     prepared,

@@ -293,6 +293,7 @@ struct RegistryState {
     closed_udp_repeats: UdpRepeatCounts,
     closed_tcp_write_boundaries: TcpWriteBoundaryCounts,
     anti_dpi_rejects: AntiDpiRejectCounts,
+    anti_dpi_failures: u64,
 }
 
 #[derive(Debug, Default)]
@@ -470,6 +471,54 @@ impl FlowRegistry {
         any(unix, windows),
         any(feature = "flow-stack", not(target_os = "linux"))
     ))]
+    pub(crate) fn switch(
+        self: &Arc<Self>,
+        policy: crate::config::runtime_change::FlowPolicy,
+        next: u64,
+        retired: &mut crate::wireguard::Running,
+    ) -> bool {
+        use crate::config::runtime_change::FlowPolicy;
+        match policy {
+            FlowPolicy::Recheck => return false,
+            FlowPolicy::Close => {
+                let prior: Vec<_> = self
+                    .state
+                    .lock()
+                    .entries
+                    .values()
+                    .filter(|flow| flow.generation < next)
+                    .map(|flow| flow.cancel.clone())
+                    .collect();
+                for token in prior {
+                    token.cancel();
+                }
+            }
+            FlowPolicy::Drain if retired.has_clients() => {
+                let flows = Arc::downgrade(self);
+                let mut clients = std::mem::take(retired);
+                tokio::spawn(async move {
+                    while flows.upgrade().is_some_and(|registry| {
+                        registry
+                            .state
+                            .lock()
+                            .entries
+                            .values()
+                            .any(|flow| flow.generation < next && !flow.cancel.is_cancelled())
+                    }) {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    clients.stop().await;
+                });
+            }
+            FlowPolicy::Drain => {}
+        }
+        true
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
     pub(crate) fn prior_policies(&self, generation: u64) -> Vec<Arc<FlowEntry>> {
         self.state
             .lock()
@@ -550,6 +599,15 @@ impl FlowRegistry {
             blazecore_tcp_write_boundaries: tcp_write_boundaries,
             blazecore_anti_dpi_rejects: rejects,
         }
+    }
+
+    pub(crate) fn record_required_failure(&self) {
+        let mut state = self.state.lock();
+        state.anti_dpi_failures = state.anti_dpi_failures.saturating_add(1);
+    }
+
+    pub(crate) fn anti_dpi_failures(&self) -> u64 {
+        self.state.lock().anti_dpi_failures
     }
 
     pub(crate) fn record_anti_dpi_tcp_reject(&self, reason: TcpRejectReason) {

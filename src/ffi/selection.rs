@@ -28,12 +28,18 @@ pub enum SelectorStatus {
     Internal = -8,
 }
 
+pub(super) struct Observer {
+    pub(super) catalog: Catalog,
+    pub(super) probes: crate::control::probes::ProbeState,
+}
+
 enum State {
     Starting,
     Ready {
         owner: SelectionOwner,
         groups: HashSet<String>,
         selectors: HashSet<String>,
+        observer: Option<Arc<Observer>>,
     },
     Closed,
 }
@@ -52,13 +58,22 @@ impl SessionSelection {
         })
     }
 
+    pub(super) fn observer(&self) -> Option<Arc<Observer>> {
+        match &*self.state.lock() {
+            State::Ready { observer, .. } => observer.clone(),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn publish(&self, catalog: Option<Catalog>) -> std::io::Result<()> {
-        self.publish_with(catalog, || ())
+        self.publish_with(catalog, None, || ())
     }
 
     pub(super) fn publish_with<T>(
         &self,
         catalog: Option<Catalog>,
+        probes: Option<crate::control::probes::ProbeState>,
         commit: impl FnOnce() -> T,
     ) -> std::io::Result<T> {
         let view = catalog
@@ -70,6 +85,9 @@ impl SessionSelection {
             .map(|catalog| catalog.nodes.keys().cloned().collect())
             .unwrap_or_default();
         let selectors = view.definitions().keys().cloned().collect();
+        let observer = catalog
+            .zip(probes)
+            .map(|(catalog, probes)| Arc::new(Observer { catalog, probes }));
         let mut state = self.state.lock();
         match &mut *state {
             State::Closed => {
@@ -85,16 +103,19 @@ impl SessionSelection {
                     owner,
                     groups,
                     selectors,
+                    observer,
                 };
             }
             State::Ready {
                 owner,
                 groups: active,
                 selectors: entries,
+                observer: current,
             } => {
                 owner.activate(view)?;
                 *active = groups;
                 *entries = selectors;
+                *current = observer;
             }
         }
         Ok(commit())
@@ -115,6 +136,7 @@ impl SessionSelection {
                 owner,
                 groups,
                 selectors,
+                ..
             } => select(owner, groups, selectors, group, member),
         }
     }
@@ -133,7 +155,7 @@ fn select(
     if !selectors.contains(group) {
         return SelectorStatus::NotSelector;
     }
-    match owner.select(group, member) {
+    match owner.select_with_policy(group, member, true) {
         Ok(()) => SelectorStatus::Applied,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
             SelectorStatus::UnknownMember

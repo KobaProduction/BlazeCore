@@ -199,6 +199,17 @@ pub(super) struct PreparedEndpoint {
 }
 
 impl Prepared {
+    pub(crate) async fn probe_echo(
+        &self,
+        address: IpAddr,
+        timeout: std::time::Duration,
+    ) -> stdio::Result<std::time::Duration> {
+        let [endpoint] = self.endpoints.as_slice() else {
+            return Err(stdio::ErrorKind::Unsupported.into());
+        };
+        endpoint.connector.echo(address, timeout).await
+    }
+
     pub(super) async fn prepare_endpoints(
         validated: &mut ValidatedConfigs,
         resolver: Arc<dyn Resolver>,
@@ -358,6 +369,10 @@ impl Running {
 }
 
 impl PreparedEndpoint {
+    pub(super) fn is_inbound(&self) -> bool {
+        self.config.inbound.is_some()
+    }
+
     fn transport(&self) -> ClientTransportFactory<'_> {
         ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress)
     }

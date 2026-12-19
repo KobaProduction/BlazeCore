@@ -76,6 +76,34 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn validate_probe(&self) -> stdio::Result<()> {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        if !self.echo_probes.is_empty()
+            || self.endpoints.iter().any(|endpoint| endpoint.is_inbound())
+        {
+            return Err(stdio::ErrorKind::InvalidInput.into());
+        }
+        if self.packet.is_some() {
+            return Err(stdio::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    )))]
+    pub(crate) async fn probe_echo(
+        &self,
+        _: std::net::IpAddr,
+        _: std::time::Duration,
+    ) -> stdio::Result<std::time::Duration> {
+        Err(stdio::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(all(test, feature = "wireguard"))]
     pub async fn new(
         validated: &mut ValidatedConfigs,
@@ -316,6 +344,17 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    pub(crate) fn has_clients(&self) -> bool {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        if !self.endpoints.is_empty() {
+            return true;
+        }
+        self.packet.is_some()
+    }
+
     pub async fn stop(&mut self) {
         if let Some(packet) = &mut self.packet {
             packet.stop().await;

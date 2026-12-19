@@ -298,7 +298,9 @@ impl<'de> Deserialize<'de> for RuleConfig {
             conditions: serde_json::Value,
             #[serde(default)]
             no_resolve: bool,
-            anti_dpi: Option<String>,
+            anti_dpi: Option<crate::config::anti_dpi::ProfileBinding>,
+            #[serde(default)]
+            require_anti_dpi: bool,
             anti_dpi_auto: Option<Box<AutoProfileConfig>>,
             // Action fields (from RuleActionConfig)
             #[serde(default)]
@@ -354,14 +356,19 @@ impl<'de> Deserialize<'de> for RuleConfig {
         }
         let temp: RuleConfigTemp = serde_json::from_value(value).map_err(D::Error::custom)?;
 
+        if temp.require_anti_dpi && temp.anti_dpi.is_none() {
+            return Err(D::Error::custom(
+                "require_anti_dpi needs an explicit strategy",
+            ));
+        }
         let expression = Expression::from_config(temp.conditions).map_err(D::Error::custom)?;
         let criteria = RuleCriteria {
             description: None,
             expression,
             no_resolve: temp.no_resolve,
-            anti_dpi: temp
-                .anti_dpi
-                .map(|name| Box::new(AntiDpiProfileRef::named(name))),
+            anti_dpi: temp.anti_dpi.map(|binding| {
+                Box::new(AntiDpiProfileRef::for_rule(binding, temp.require_anti_dpi))
+            }),
             anti_dpi_auto: temp.anti_dpi_auto,
             compiled: None,
         };
@@ -457,6 +464,9 @@ impl<C: Serialize, A: Serialize> Serialize for RuleRecord<C, A> {
         }
         if let Some(profile) = &self.criteria.anti_dpi {
             map.serialize_entry("anti_dpi", profile)?;
+            if profile.required {
+                map.serialize_entry("require_anti_dpi", &true)?;
+            }
         }
         if let Some(auto) = &self.criteria.anti_dpi_auto {
             map.serialize_entry("anti_dpi_auto", auto)?;

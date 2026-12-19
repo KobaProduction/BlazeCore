@@ -30,13 +30,15 @@ impl SelectionView {
         &self.definitions
     }
 
-    fn publish_choices(&self, choices: Arc<Choices>) {
+    fn publish_choices(&self, choices: Arc<Choices>, preserve: bool) {
         let mut previous = self.choices.write();
         // Preserves the snapshot identity when effective choices have not changed.
         if **previous == *choices {
             return;
         }
-        let retired = {
+        let retired = if preserve {
+            Vec::new()
+        } else {
             let mut flows = self.flows.lock();
             previous
                 .iter()
@@ -165,16 +167,26 @@ impl SelectionOwner {
             .state
             .reconcile(&candidate.definitions, &self.store)
             .map_err(selection_error)?;
-        candidate.publish_choices(Arc::new(choices));
+        candidate.publish_choices(Arc::new(choices), false);
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn select(&mut self, group: &str, member: &str) -> io::Result<()> {
+        self.select_with_policy(group, member, false)
+    }
+
+    pub(crate) fn select_with_policy(
+        &mut self,
+        group: &str,
+        member: &str,
+        preserve: bool,
+    ) -> io::Result<()> {
         let choices = self
             .state
             .select(&self.active.definitions, group, member, &mut self.store)
             .map_err(selection_error)?;
-        self.active.publish_choices(Arc::new(choices));
+        self.active.publish_choices(Arc::new(choices), preserve);
         Ok(())
     }
 }

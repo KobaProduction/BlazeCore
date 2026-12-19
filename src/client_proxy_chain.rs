@@ -948,6 +948,22 @@ impl ClientChainGroup {
         self
     }
 
+    fn record_required_failure(&self) {
+        if let Some((_, context)) = self.tracking() {
+            context.registry.record_required_failure();
+        }
+    }
+
+    fn record_selection_error(&self, error: &std::io::Error) {
+        use std::io::ErrorKind;
+        if matches!(
+            error.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::NotConnected | ErrorKind::Unsupported
+        ) {
+            self.record_required_failure();
+        }
+    }
+
     pub(crate) fn needs_tcp_inspection(&self) -> bool {
         self.anti_dpi_auto
             .as_deref()
@@ -1038,12 +1054,17 @@ impl ClientChainGroup {
     ) -> std::io::Result<ConnectedTcp> {
         let path = self.select_tcp_path(&info)?;
         if let Some(auto) = self.anti_dpi_auto.as_deref() {
-            let prefix = prefix.ok_or_else(auto_requires_tls)?;
-            auto.check_client_hello(&prefix)?;
+            let prefix = prefix
+                .ok_or_else(auto_requires_tls)
+                .inspect_err(|_| self.record_required_failure())?;
+            auto.check_client_hello(&prefix)
+                .inspect_err(|_| self.record_required_failure())?;
             let selected = self
                 .select_auto_tcp(auto, &path, remote_location, resolver, &info)
-                .await?;
-            let prepared = crate::anti_dpi::prepare_auto_tcp(*selected.strategy, prefix)?;
+                .await
+                .inspect_err(|error| self.record_selection_error(error))?;
+            let prepared = crate::anti_dpi::prepare_auto_tcp(*selected.strategy, prefix)
+                .inspect_err(|_| self.record_required_failure())?;
             let mut dialed = auto
                 .connect_current(
                     selected.checkpoint,
@@ -1055,6 +1076,7 @@ impl ClientChainGroup {
             }
             return Ok(dialed.finish_with_bound_addr(Some(*selected.strategy), prepared));
         }
+        let length = prefix.as_ref().map_or(0, |p| p.bytes.len());
         let protocol = prefix.as_ref().and_then(|prefix| prefix.protocol);
         let strategy = select_tcp_profile(self.anti_dpi.as_deref(), protocol, |reason| {
             if let Some((_, context)) = self.tracking() {
@@ -1064,6 +1086,8 @@ impl ClientChainGroup {
         let prepared = strategy.map_or_else(PreparedSplits::default, |strategy| {
             crate::anti_dpi::prepare_tcp_splits(*strategy, prefix, path.is_direct_only())
         });
+        require_preparation(self.anti_dpi.as_deref(), strategy, prepared, length)
+            .inspect_err(|_| self.record_required_failure())?;
         let dialed = self
             .dial_tcp_path(&path, remote_location, resolver, info)
             .await?;
@@ -1111,6 +1135,13 @@ impl ClientChainGroup {
             .as_deref()
             .is_some_and(|profiles| !profiles.supports_tcp())
         {
+            if self
+                .anti_dpi
+                .as_deref()
+                .is_some_and(ProfileStrategies::is_required)
+            {
+                self.record_required_failure();
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "the selected anti_dpi profile requires UDP",
@@ -1171,6 +1202,10 @@ impl ClientChainGroup {
             .anti_dpi
             .as_deref()
             .map(|profiles| {
+                if profiles.is_required() && profiles.udp().is_none() {
+                    self.record_required_failure();
+                    return Err(required_profile_error());
+                }
                 profiles.udp().ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::Unsupported,
@@ -1189,7 +1224,8 @@ impl ClientChainGroup {
                 &info,
                 |target, strategy| path.connect_udp(resolver, target, Some(strategy)),
             ))
-            .await?;
+            .await
+            .inspect_err(|error| self.record_selection_error(error))?;
             (
                 selected.target,
                 Some(selected.strategy),
@@ -1208,7 +1244,7 @@ impl ClientChainGroup {
             dial.await?
         };
         let Some((description, context)) = tracking else {
-            return Ok(crate::anti_dpi::wrap_udp(stream, strategy, None));
+            return Ok(self.wrap_policy_udp(stream, strategy, None));
         };
         info.auto_selection = confirmation.map(|(_, _, selection)| selection.for_tracking());
         let names = path.route_names();
@@ -1225,11 +1261,24 @@ impl ClientChainGroup {
             bind_selectors(&mut guard, path.origins.iter().flatten());
         }
         let stream = crate::control::tracked_stream::TrackedMessageStream::new(stream, guard);
-        Ok(crate::anti_dpi::wrap_udp(
-            Box::new(stream),
-            strategy,
-            Some(&context.registry),
-        ))
+        Ok(self.wrap_policy_udp(Box::new(stream), strategy, Some(&context.registry)))
+    }
+
+    fn wrap_policy_udp(
+        &self,
+        stream: Box<dyn AsyncMessageStream>,
+        strategy: Option<UdpProfiles>,
+        registry: Option<&Arc<crate::control::flows::FlowRegistry>>,
+    ) -> Box<dyn AsyncMessageStream> {
+        let required = self.anti_dpi_auto.is_some()
+            || self
+                .anti_dpi
+                .as_deref()
+                .is_some_and(ProfileStrategies::is_required);
+        if required && let Some(strategy) = strategy {
+            return crate::anti_dpi::wrap_required_udp(stream, strategy, registry);
+        }
+        crate::anti_dpi::wrap_udp(stream, strategy, registry)
     }
 
     #[cfg(test)]
@@ -1317,6 +1366,28 @@ struct TcpRegistration<'a> {
     info: FlowInfo,
 }
 
+fn required_profile_error() -> std::io::Error {
+    log::warn!("required anti_dpi strategy cannot process the initial payload");
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "required anti_dpi strategy cannot process the initial payload",
+    )
+}
+
+fn require_preparation(
+    profiles: Option<&ProfileStrategies>,
+    strategy: Option<&Strategy>,
+    prepared: PreparedSplits,
+    length: usize,
+) -> std::io::Result<()> {
+    if profiles.is_some_and(ProfileStrategies::is_required)
+        && !strategy.is_some_and(|s| length > 0 && prepared.applies_to_client_hello(*s, length))
+    {
+        return Err(required_profile_error());
+    }
+    Ok(())
+}
+
 fn select_tcp_profile(
     profiles: Option<&ProfileStrategies>,
     protocol: Option<TcpProtocol>,
@@ -1373,6 +1444,7 @@ impl DialedTcp<'_> {
         prefix: TcpPrefix<'_>,
         protocol: Option<crate::rules::Protocol>,
     ) -> std::io::Result<TcpClientSetupResult> {
+        let length = prefix.bytes.len();
         let strategy = select_tcp_profile(self.profiles, prefix.protocol, |reason| {
             if let Some(registration) = &self.registration {
                 registration
@@ -1384,6 +1456,11 @@ impl DialedTcp<'_> {
         let prepared = strategy.map_or_else(PreparedSplits::default, |strategy| {
             crate::anti_dpi::prepare_tcp_splits(*strategy, Some(prefix), self.direct)
         });
+        require_preparation(self.profiles, strategy, prepared, length).inspect_err(|_| {
+            if let Some(registration) = &self.registration {
+                registration.context.registry.record_required_failure();
+            }
+        })?;
         if let Some(registration) = &mut self.registration {
             registration.info.sniff_protocol = protocol;
         }

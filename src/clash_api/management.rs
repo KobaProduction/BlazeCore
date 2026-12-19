@@ -23,6 +23,7 @@ pub(super) enum Endpoint {
     Runtime,
     Reload,
     EditConfig,
+    Probe,
     Capabilities,
     ConfigAction(Action),
 }
@@ -61,6 +62,7 @@ impl Endpoint {
                     "capabilities" => Some(Self::Capabilities),
                     "reload" => Some(Self::Reload),
                     "config" => Some(Self::EditConfig),
+                    "probe" => Some(Self::Probe),
                     _ => None,
                 }
             }
@@ -106,6 +108,19 @@ impl Endpoint {
         response
     }
 
+    async fn probe(state: &ApiState, body: &[u8]) -> Response<Body> {
+        let Ok(_permit) = state.runtime.probes.acquire().await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "probe stopped");
+        };
+        let Ok(active) = state.runtime.generation() else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "session stopped");
+        };
+        json(
+            StatusCode::OK,
+            &active.probes.profile(&active.catalog, body).await,
+        )
+    }
+
     async fn route(
         self,
         method: &Method,
@@ -121,14 +136,14 @@ impl Endpoint {
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
                 },
-                &value!({"epoch":management.access.epoch(), "generation":generation, "ready":ready}),
+                &value!({"epoch":management.access.epoch(), "generation":generation, "ready":ready, "anti_dpi_failures":state.runtime.flows.anti_dpi_failures()}),
             ),
             Self::Runtime => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
             Self::Capabilities if method == Method::GET => {
                 json(StatusCode::OK, &runtime_capabilities(&state.runtime))
             }
             Self::Capabilities => error(StatusCode::METHOD_NOT_ALLOWED, "use GET"),
-            Self::Reload | Self::ConfigAction(_) if method != Method::POST => {
+            Self::Reload | Self::Probe | Self::ConfigAction(_) if method != Method::POST => {
                 error(StatusCode::METHOD_NOT_ALLOWED, "use POST")
             }
             _ if !ready => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
@@ -137,6 +152,7 @@ impl Endpoint {
                 super::inbound_access::scoped_route(method, &tag, &state.runtime, body)
             }
             Self::Reload => management.reload(body).await,
+            Self::Probe => Self::probe(state, body).await,
             Self::EditConfig if method == Method::GET => {
                 management
                     .apply(
@@ -150,13 +166,17 @@ impl Endpoint {
                 management.change(body, Mode::Apply, Some(method)).await
             }
             Self::EditConfig => error(StatusCode::METHOD_NOT_ALLOWED, "use GET, PATCH or PUT"),
-            Self::ConfigAction(Action::Preview) => {
-                management.change(body, Mode::Preview, None).await
-            }
-            Self::ConfigAction(Action::Validate) => {
-                management.change(body, Mode::Validate, None).await
-            }
-            Self::ConfigAction(action) => management.restore(body, action).await,
+            Self::ConfigAction(action) => action.execute(management, body).await,
+        }
+    }
+}
+
+impl Action {
+    async fn execute(self, management: &Management, body: &[u8]) -> Response<Body> {
+        match self {
+            Self::Preview => management.change(body, Mode::Preview, None).await,
+            Self::Validate => management.change(body, Mode::Validate, None).await,
+            action => management.restore(body, action).await,
         }
     }
 }
@@ -187,6 +207,7 @@ struct Reload {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditConfig {
+    flow_policy: Option<crate::config::runtime_change::FlowPolicy>,
     epoch: String,
     generation: u64,
     changes: Option<Vec<crate::config::runtime_edit::Edit>>,
@@ -227,6 +248,11 @@ impl Management {
     async fn change(&self, body: &[u8], mode: Mode, method: Option<&Method>) -> Response<Body> {
         let Some(request) = crate::config::runtime_edit::decode_request::<EditConfig>(body) else {
             return error(StatusCode::BAD_REQUEST, "invalid config edit request");
+        };
+        let mode = match (mode, request.flow_policy) {
+            (Mode::Apply, Some(policy)) => Mode::Switch(policy),
+            (mode, None) => mode,
+            _ => return error(StatusCode::BAD_REQUEST, "expected apply"),
         };
         let change = match (request.changes, request.config) {
             (Some(edits), None) if method != Some(&Method::PUT) => Change::Patch(edits),

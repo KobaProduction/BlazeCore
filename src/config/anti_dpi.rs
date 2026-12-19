@@ -897,19 +897,25 @@ impl From<UnmatchedProtocolConfig> for UnmatchedProtocol {
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct AntiDpiProfileRef {
+    #[serde(skip)]
+    pub(super) required: bool,
     binding: ProfileBinding,
     #[serde(skip)]
     strategies: Option<ProfileStrategies>,
 }
 
 impl AntiDpiProfileRef {
-    pub(super) fn named(name: String) -> Self {
-        Self::new(ProfileBinding::Named(name))
+    pub(super) fn for_rule(binding: ProfileBinding, required: bool) -> Self {
+        Self {
+            required,
+            ..Self::new(binding)
+        }
     }
 
     pub(super) fn new(binding: ProfileBinding) -> Self {
         Self {
             binding,
+            required: false,
             strategies: None,
         }
     }
@@ -918,7 +924,7 @@ impl AntiDpiProfileRef {
         &mut self,
         profiles: &BTreeMap<String, AntiDpiProfileConfig>,
     ) -> io::Result<()> {
-        let strategies = match &self.binding {
+        let mut strategies = match &self.binding {
             ProfileBinding::Named(name) => {
                 ProfileStrategies::single(resolve_profile(profiles, name)?)
             }
@@ -933,6 +939,9 @@ impl AntiDpiProfileRef {
             }
             ProfileBinding::ByUdpProtocol(names) => bind_udp_protocol_profiles(profiles, names)?,
         };
+        if self.required {
+            strategies.require_processing();
+        }
         self.strategies = Some(strategies);
         Ok(())
     }
@@ -1411,6 +1420,27 @@ fn bind_udp_protocol_profiles(
 mod tests {
     use super::*;
     use blazecore_domain::anti_dpi::StrategyKind;
+
+    #[test]
+    fn required_udp_rule_resolves_transport_pair_and_quic_map() {
+        let profiles = serde_json::from_value(json!({
+            "tls":{"strategy":"tls_record_split"},
+            "h3":{"strategy":"quic_initial_repeat"}
+        }))
+        .unwrap();
+        for binding in [
+            json!({"tcp":"tls","udp":"h3"}),
+            json!({"tcp":"tls","udp":{"quic":"h3"}}),
+        ] {
+            let mut profile =
+                AntiDpiProfileRef::for_rule(serde_json::from_value(binding).unwrap(), true);
+            profile.bind(&profiles).unwrap();
+            let strategies = profile.strategies().unwrap();
+            assert!(
+                strategies.is_required() && strategies.supports_tcp() && strategies.udp().is_some()
+            );
+        }
+    }
 
     #[test]
     fn udp_repeat_hop_limit_is_typed_and_requires_linux_or_windows() {

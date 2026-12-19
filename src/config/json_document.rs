@@ -583,7 +583,8 @@ struct Rule {
     predicate: Value,
     action: Action,
     no_resolve: Option<bool>,
-    anti_dpi: Option<String>,
+    anti_dpi: Option<Value>,
+    require_anti_dpi: Option<bool>,
     anti_dpi_auto: Option<Value>,
 }
 
@@ -1197,7 +1198,12 @@ impl Rule {
             .action
             .lower(self.predicate, targets, &child(path, "action"))?;
         optional_field(&mut result, "no_resolve", self.no_resolve.map(Value::Bool));
-        optional_field(&mut result, "anti_dpi", self.anti_dpi.map(Value::String));
+        optional_field(
+            &mut result,
+            "require_anti_dpi",
+            self.require_anti_dpi.map(Value::Bool),
+        );
+        optional_field(&mut result, "anti_dpi", self.anti_dpi);
         optional_field(&mut result, "anti_dpi_auto", self.anti_dpi_auto);
         Ok(Value::Object(result))
     }
