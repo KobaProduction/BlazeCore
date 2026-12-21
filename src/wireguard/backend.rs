@@ -38,14 +38,22 @@ fn gotatun_peer(settings: PeerSettings) -> Peer {
     peer
 }
 
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux")),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
+pub(super) struct Delta {
+    pub remove: std::collections::HashSet<[u8; 32]>,
+    pub add: Vec<PeerSettings>,
+    pub valid: Box<dyn FnOnce() -> bool + Send>,
+}
+
 pub(super) enum Backend {
     #[cfg(feature = "wireguard")]
     Wireguard(Device<(Factory, IpSink, IpSource)>),
     #[cfg(feature = "amneziawg")]
-    Amnezia(
-        JoinSet<()>,
-        tokio::sync::mpsc::Sender<Vec<PeerEndpointUpdate>>,
-    ),
+    Amnezia(JoinSet<()>, tokio::sync::mpsc::Sender<amnezia::Update>),
 }
 
 impl Backend {
@@ -57,6 +65,8 @@ impl Backend {
         sink: IpSink,
         source: IpSource,
     ) -> io::Result<Self> {
+        #[cfg(feature = "wireguard")]
+        let empty = peers.is_empty();
         let backend = match (provider, &config.amnezia) {
             #[cfg(feature = "amneziawg")]
             (WireguardProvider::AwgTun, Some(profile)) => {
@@ -97,6 +107,18 @@ impl Backend {
             #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
             _ => Err(backend_unavailable(provider == WireguardProvider::AwgTun)),
         }?;
+        // GotaTun defers transport setup for an empty builder. Trigger its
+        // initial bind exactly once, before publishing an empty listener.
+        #[cfg(feature = "wireguard")]
+        if empty {
+            match &backend {
+                Self::Wireguard(device) => {
+                    device.clear_peers().await.map_err(io::Error::other)?;
+                }
+                #[cfg(feature = "amneziawg")]
+                Self::Amnezia(..) => {}
+            }
+        }
         let (protocol, provider) = match provider {
             WireguardProvider::GotaTun => ("WireGuard", "GotaTun"),
             WireguardProvider::AwgTun => ("AmneziaWG 3.1", "awgtun"),
@@ -137,8 +159,48 @@ impl Backend {
                     .reserve_owned()
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                permit.send(updates);
+                permit.send(amnezia::Update::Endpoints(updates));
                 Ok(())
+            }
+        }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    pub(super) async fn change_peers(&mut self, delta: Delta) -> Result<(), super::live::Error> {
+        use super::live::Error;
+        match self {
+            #[cfg(feature = "wireguard")]
+            Self::Wireguard(device) => {
+                let Delta { remove, add, valid } = delta;
+                // The device write guard excludes packet processing. Remove
+                // session indices as well as routes, even on a PSK change.
+                device
+                    .write(async move |device| {
+                        if !valid() {
+                            return Err(Error::Stale);
+                        }
+                        for key in remove {
+                            device.remove_peer(&PublicKey::from(key)).await;
+                        }
+                        for peer in add {
+                            device.add_peer(gotatun_peer(peer));
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|_| Error::Offline)?
+            }
+            #[cfg(feature = "amneziawg")]
+            Self::Amnezia(_, tx) => {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                tx.send(amnezia::Update::Peers(delta, reply))
+                    .await
+                    .map_err(|_| Error::Offline)?;
+                result.await.map_err(|_| Error::Offline)?
             }
         }
     }

@@ -625,6 +625,13 @@ struct DeviceValidation<'a> {
 
 impl DeviceValidation<'_> {
     fn validate_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
+        if self.peers.is_empty()
+            && (self.listen.is_none() || self.role != Role::Server || traffic != Traffic::TcpUdp)
+        {
+            return Err(invalid(
+                "WireGuard requires peers except on direct flow servers",
+            ));
+        }
         if traffic == Traffic::RawIp
             && crate::config::raw_tun::has_flow_limits(
                 self.resource_limits,
@@ -647,8 +654,8 @@ impl DeviceValidation<'_> {
     }
 
     fn validate_settings(&self) -> io::Result<()> {
-        if self.peers.is_empty() || self.addresses.is_empty() {
-            return Err(invalid("WireGuard requires local addresses and peers"));
+        if self.addresses.is_empty() {
+            return Err(invalid("WireGuard requires local addresses"));
         }
         if !(1280..=1420).contains(&self.mtu) {
             return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
@@ -706,13 +713,8 @@ impl DeviceValidation<'_> {
             let mut keys = HashSet::new();
             let mut ranges: Vec<(usize, IpNetwork)> = Vec::new();
             for (index, peer) in self.peers.iter().enumerate() {
-                if !secret
-                    .diffie_hellman(&PublicKey::from(peer.public_key.0))
-                    .was_contributory()
-                {
-                    return Err(invalid("WireGuard peer key is non-contributory"));
-                }
-                if peer.public_key.0 == *own_key.as_bytes() || !keys.insert(peer.public_key.0) {
+                validate_peer_key(&secret, &own_key, &peer.public_key)?;
+                if !keys.insert(peer.public_key.0) {
                     return Err(invalid(
                         "WireGuard peer key is duplicated or equals the local public key",
                     ));
@@ -752,6 +754,26 @@ impl DeviceValidation<'_> {
         }
         Ok(())
     }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn validate_peer_key(
+    secret: &x25519_dalek::StaticSecret,
+    own_key: &x25519_dalek::PublicKey,
+    key: &WireguardKey,
+) -> io::Result<()> {
+    if !secret
+        .diffie_hellman(&x25519_dalek::PublicKey::from(key.0))
+        .was_contributory()
+    {
+        return Err(invalid("WireGuard peer key is non-contributory"));
+    }
+    if key.0 == *own_key.as_bytes() {
+        return Err(invalid(
+            "WireGuard peer key is duplicated or equals the local public key",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]

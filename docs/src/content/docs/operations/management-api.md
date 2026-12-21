@@ -75,13 +75,115 @@ inside the container because the host maps these IDs to different values.
 
 Admission belongs to the inner proxy protocol. TLS, REALITY, and XHTTP carry its
 authenticated session. XHTTP over QUIC uses the same grants as XHTTP over TCP.
-[WireGuard and AmneziaWG](/protocols/wireguard/) authenticate configured peer
-public keys and enforce allowed IP ranges. Add, remove, or rotate peer keys
-through [runtime configuration edits](#edit-the-running-configuration) or
-apply updated source files through `/v1/runtime/reload`.
-Activation recreates the tunnel endpoints, so existing peers reconnect.
-The subject snapshots apply to managed proxy sessions. WireGuard diagnostics
-report peer handshake age and tunnel counters separately.
+[WireGuard and AmneziaWG](/protocols/wireguard/) use a separate live peer
+directory. The subject counters below cover managed proxy sessions only.
+
+## WireGuard and AmneziaWG peers for WayLane Node
+
+Use the authenticated local listener described above. A direct userspace
+WireGuard inbound with `traffic: "tcp_udp"` (the default) and a UDP listen
+socket can start with `peers: []`. The same contract applies with an AmneziaWG
+profile. Give every server a distinct `wireguard_name` when sharing a server
+key. Raw IP routing tables, native interfaces, clients and proxy-carried
+tunnels are outside this API. Their topology still belongs to the runtime
+configuration.
+
+1. Check `GET /v1/runtime/capabilities` for `wireguard_peers: 1`. When absent,
+   keep the peer sync pending and check server configuration and readiness.
+2. Call `GET /v1/wireguard-peers`. Match the WayLane `inbound` to an exact,
+   unique `tag`. Use the returned opaque `server_id` as one URL path segment.
+   The list includes `protocol` (`wireguard` or `amneziawg`) and a per-server
+   `revision` (null if offline). A missing or ambiguous tag requires explicit
+   operator mapping.
+3. Read `GET /v1/wireguard-peers/{server_id}` and calculate a diff against
+   the desired state. Keep the process `epoch`, runtime `generation`, server
+   ID and directory `revision` from that snapshot together.
+4. Send one `POST /v1/wireguard-peers/{server_id}` per server. The following
+   illustrative request rotates a key while transferring its IPs. For a new
+   peer or an update omit `revoke`. For revocation alone omit `upsert`.
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 12,
+  "upsert": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
+  }],
+  "revoke": ["3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="]
+}
+```
+
+A successful POST returns HTTP 200 with the same shape as the scoped GET.
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 13,
+  "peers": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
+    "has_pre_shared_key": false,
+    "persistent_keepalive": 0,
+    "endpoint": null
+  }]
+}
+```
+
+Each upsert supplies the complete peer configuration for its public key.
+Keys use standard padded base64 for 32 bytes. Optional fields are
+`pre_shared_key` (omission clears the PSK), `endpoint` (literal socket
+address, omitted for roaming) and `persistent_keepalive` (seconds, default
+zero). Snapshots show configured endpoints only and never return PSKs. Keep
+PSKs in a secret store and resupply them on updates. Each key may occur once
+across both arrays. Provide canonical IPv4 or IPv6 networks. The final set
+must be disjoint and exclude local addresses. Different servers may use
+identical keys and networks. Each batch accepts 1–8192 combined entries,
+up to 256 prefixes per submitted peer and 65536 total prefixes per server.
+The request limit is 4 MiB.
+
+An accepted batch increments just this server's revision once, even for an
+identical upsert. Identical and untouched peers retain their live sessions.
+Changes to a peer can require that peer to handshake again. The provider
+removes revoked session indices and routes before acknowledging the change.
+Previously delivered bytes cannot be recalled. No interface restart or
+runtime generation change is involved. Atomicity covers one server per POST.
+
+| HTTP | Action for Node |
+| --- | --- |
+| 400 | Correct the request, invalid key, duplicate operation, endpoint or prefix. |
+| 401 / 403 | Check the bearer secret and local listener. Omit Origin. |
+| 404 / 405 | Rediscover servers and check the API version and method. |
+| 409 | Fetch a fresh snapshot. Check epoch, generation, ID, revision, unknown revocations and IP conflicts. Recompute the diff before retrying. |
+| 413 | Reduce the request size without splitting an atomic transfer. |
+| 503 | Wait for readiness or write capacity, then read the current state. |
+
+### Node reconciliation
+
+Use the Node driver's private Unix-socket HTTP client and define separate
+strict response types for the list (`epoch`, `generation`, `servers`) and
+snapshot. Decode generation and revision as unsigned 64-bit JSON numbers.
+Keep WayLane's `profile_revision`, `sync_id` and lease `expires_at` in Node.
+The peer revision is independent of the profile revision. Group by inbound,
+preserve operator keys from the confirmed base document and send only
+Node-owned changes. Continue checking subscriber address pools and lease
+expiry in Node. Expiry requires an explicit revoke. Record sync completion
+only after all targeted servers have acknowledged their diffs. An empty
+base peer list is valid in BlazeCore and should be accepted by the Node
+pool validator.
+
+The directory is volatile. An unchanged retained listener keeps its overlay
+on route-only reload. A new listener or process starts from the configured
+peers. Start with an empty subscriber overlay and reconcile after restart,
+replacement or a lost response. Persist only the operator base configuration
+in the runtime document. A timed-out POST may have committed. Read back the
+server state before retrying, including when a previous revoke already
+removed the key. Never send a complete runtime document to apply a peer-only
+change.
 
 ## Inbound grants and traffic totals
 

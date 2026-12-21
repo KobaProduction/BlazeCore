@@ -6,6 +6,12 @@ mod management;
 pub(crate) mod probes;
 mod router;
 mod streams;
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux")),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
+mod wireguard;
 
 use std::io;
 use std::sync::Arc;

@@ -105,6 +105,12 @@ fn build(
         Arc::new(Generation {
             id,
             managed_inbounds: None,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            wireguard_servers: Default::default(),
             catalog: validated.catalog.take().unwrap(),
             rules: Vec::new(),
             probes: crate::control::probes::ProbeState::new(resolver, Vec::new(), resources),

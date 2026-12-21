@@ -13,6 +13,13 @@ mod datagrams;
 mod impairment;
 #[path = "wireguard/load.rs"]
 mod load;
+#[cfg(all(
+    feature = "wireguard",
+    feature = "amneziawg",
+    any(feature = "flow-stack", not(target_os = "linux"))
+))]
+#[path = "wireguard/management.rs"]
+mod management;
 #[cfg(all(unix, feature = "wireguard"))]
 #[path = "wireguard/policy.rs"]
 mod policy;

@@ -586,6 +586,12 @@ async fn prepare_tracking(
         let generation = std::sync::Arc::new(crate::control::runtime::Generation {
             id,
             managed_inbounds,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            wireguard_servers: wireguard.server_directory(),
             catalog,
             rules,
             leaf_udp_support,

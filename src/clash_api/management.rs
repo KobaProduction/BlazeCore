@@ -20,6 +20,12 @@ pub(super) struct Management {
 pub(super) enum Endpoint {
     InboundAccess,
     ScopedInboundAccess(String),
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    Wireguard(Option<String>),
     Runtime,
     Reload,
     EditConfig,
@@ -38,10 +44,19 @@ pub(super) enum Action {
 
 impl Endpoint {
     pub(super) fn inbound_write(&self, method: &Method, config: &ClashApiConfig) -> bool {
-        (matches!(
-            self,
-            Self::InboundAccess | Self::ScopedInboundAccess(_) | Self::ConfigAction(_)
-        ) && method == Method::POST
+        let mutating = match self {
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(Some(_)) => true,
+            _ => matches!(
+                self,
+                Self::InboundAccess | Self::ScopedInboundAccess(_) | Self::ConfigAction(_)
+            ),
+        };
+        (mutating && method == Method::POST
             || matches!(self, Self::EditConfig) && method == Method::PUT)
             && config.management_api
             && matches!(config.bind, BindLocation::Path(_))
@@ -51,9 +66,23 @@ impl Endpoint {
         match parts {
             [version, name] if version == "v1" => match name.as_str() {
                 "inbound-access" => Some(Self::InboundAccess),
+                #[cfg(all(
+                    any(unix, windows),
+                    any(feature = "flow-stack", not(target_os = "linux")),
+                    any(feature = "wireguard", feature = "amneziawg")
+                ))]
+                "wireguard-peers" => Some(Self::Wireguard(None)),
                 "runtime" => Some(Self::Runtime),
                 _ => None,
             },
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            [version, name, id] if version == "v1" && name == "wireguard-peers" => {
+                Some(Self::Wireguard(Some(id.clone())))
+            }
             [version, name, tag] if version == "v1" && name == "inbound-access" => {
                 Some(Self::ScopedInboundAccess(tag.clone()))
             }
@@ -151,6 +180,21 @@ impl Endpoint {
             Self::ScopedInboundAccess(tag) => {
                 super::inbound_access::scoped_route(method, &tag, &state.runtime, body)
             }
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(id) => {
+                super::wireguard::route(
+                    method,
+                    id.as_deref(),
+                    &state.runtime,
+                    management.access.epoch(),
+                    body,
+                )
+                .await
+            }
             Self::Reload => management.reload(body).await,
             Self::Probe => Self::probe(state, body).await,
             Self::EditConfig if method == Method::GET => {
@@ -193,6 +237,17 @@ fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> se
         .unwrap_or(false)
     {
         capabilities["scoped_inbound_access"] = value!(1);
+    }
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    if runtime
+        .with_ready_generation(None, |active| !active.wireguard_servers.is_empty())
+        .unwrap_or(false)
+    {
+        capabilities["wireguard_peers"] = value!(1);
     }
     capabilities
 }

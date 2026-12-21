@@ -62,7 +62,67 @@ TUIC 入站应选择 `managed_users: true` 或一组静态的 `uuid` 和 `passwo
 
 OCI 镜像使用 UID 和 GID `65532` 运行。若将套接字放在卷中，请在容器内将套接字目录的所有权授予该 UID，并将权限设为 `0700`。共享套接字的控制器需要对应的用户身份，并且必须提供 bearer 令牌。使用 rootless Docker 时，请在容器内检查所有权，因为宿主机会将这些 ID 映射为其他值。
 
-访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 验证配置中的对等端公钥，并限制允许的 IP 范围。在服务端配置中添加、移除或轮换公钥，通过 `/v1/runtime/reload` 应用配置。激活时会重建隧道端点，现有对等端需要重连。主体快照统计受管代理会话。WireGuard 诊断单独报告对等端握手时间及隧道计数。
+访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 使用独立的动态对等端目录。下文的主体流量统计仅涵盖受管代理会话。
+
+## WayLane Node 的 WireGuard 和 AmneziaWG 对等端
+
+使用上述经过身份验证的本地监听器。直接监听 UDP 的用户态 WireGuard 入站在默认的 `traffic: "tcp_udp"` 模式下可以用 `peers: []` 启动。AmneziaWG 配置使用相同的 API。共用服务器密钥时，请为每个服务器提供不同的 `wireguard_name`。原始 IP 路由表、原生接口、客户端和代理承载的隧道仍通过运行时配置管理。
+
+1. 通过 `GET /v1/runtime/capabilities` 检查 `wireguard_peers: 1`。若不存在，请保持待同步状态并检查服务器配置及就绪状态。
+2. 调用 `GET /v1/wireguard-peers`。按 WayLane 的 `inbound` 精确匹配唯一的 `tag`，然后将返回的 `server_id` 原样作为一个 URL 路径段使用。列表包括 `protocol`（`wireguard` 或 `amneziawg`）以及各服务器的 `revision`（离线时为 null）。缺少标签或匹配不唯一时需要管理员明确指定映射。
+3. 调用 `GET /v1/wireguard-peers/{server_id}`，计算与期望状态的差异。保留同一快照中的进程 `epoch`、运行时 `generation`、服务器 ID 和目录 `revision`。
+4. 对每台服务器分别调用 `POST /v1/wireguard-peers/{server_id}`。以下示例在轮换密钥时将 IP 转给新密钥。仅添加或更新时省略 `revoke`，仅撤销时省略 `upsert`。
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 12,
+  "upsert": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
+  }],
+  "revoke": ["3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="]
+}
+```
+
+POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 13,
+  "peers": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
+    "has_pre_shared_key": false,
+    "persistent_keepalive": 0,
+    "endpoint": null
+  }]
+}
+```
+
+每次更新必须按公钥提交完整的对等端配置。密钥为 32 字节，采用带填充的标准 base64 编码。可选字段包括 `pre_shared_key`（省略将清除预共享密钥）、`endpoint`（字面 IP 和端口，漫游时省略）及 `persistent_keepalive`（秒，默认为零）。快照仅显示配置的端点，不返回预共享密钥。请安全保存预共享密钥，并在更新时重新提交。一个公钥在两个数组中合计只能出现一次。使用规范的 IPv4 或 IPv6 网络前缀。最终范围不得重叠，也不得包含服务器的本地地址。不同服务器可复用密钥和网段。每批共 1–8192 项，每个提交的对等端最多 256 个前缀，每台服务器最多 65536 个前缀。请求上限为 4 MiB。
+
+每个成功批次仅将指定服务器的版本加一，即使提交的内容与当前相同。未变更的对等端保留现有会话。已修改的对等端可能需要重新握手。提供程序在确认前移除已撤销会话的索引和路由。已交付的字节无法收回。接口不会重启，运行时配置代次也不会改变。每次 POST 的原子性仅覆盖一台服务器。
+
+| HTTP | Node 应采取的操作 |
+| --- | --- |
+| 400 | 检查请求、密钥、重复操作、端点和前缀。 |
+| 401 / 403 | 检查令牌和本地监听器，省略 Origin。 |
+| 404 / 405 | 重新发现服务器，核对 API 版本和方法。 |
+| 409 | 读取新快照，检查进程、代次、ID、版本、未知撤销和 IP 冲突。重算差异后再试。 |
+| 413 | 减小请求，保持同一次地址转移的原子性。 |
+| 503 | 等待就绪或释放写入容量，重新读取状态。 |
+
+### Node 状态同步
+
+使用 Node 驱动程序的私有 Unix 套接字 HTTP 客户端，分别为列表（`epoch`、`generation`、`servers`）和快照定义严格的响应类型。代次和版本按无符号 64 位 JSON 数字解析。WayLane 的 `profile_revision`、`sync_id` 和租约 `expires_at` 由 Node 管理。对等端版本与配置版本独立。按入站分组，保留基础文档中管理员的密钥，仅提交 Node 管理的变更。Node 继续检查地址池和租约，到期时明确撤销。所有目标服务器均确认后才能标记同步完成。Node 的地址池验证器应允许 BlazeCore 的空初始列表。
+
+目录仅在内存中生效。仅更新路由且监听器被复用时保留动态配置。新监听器或进程从配置中的对等端启动。订阅者初始列表应为空，在重启、替换或响应丢失后重新核对。运行时文档中只保留管理员的基础配置。POST 超时后变更仍可能已提交，重试前先读取服务器状态，检查是否已撤销目标密钥。仅修改对等端时无需发送完整运行时文档。
 
 <a id="inbound-grants-and-traffic-totals"></a>
 ## 入站授权和累计流量

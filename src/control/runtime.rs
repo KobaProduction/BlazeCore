@@ -15,6 +15,12 @@ use super::selection::{SelectionOwner, SelectionView};
 use crate::config::{ControlConfig, ValidatedConfigs};
 
 pub struct Generation {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    pub(crate) wireguard_servers: crate::wireguard::live::Directory,
     pub id: u64,
     pub(crate) managed_inbounds: Option<Arc<crate::inbound_access::ScopedInboundAccess>>,
     pub catalog: Catalog,
@@ -610,6 +616,12 @@ mod tests {
         Arc::new(Generation {
             id,
             managed_inbounds: None,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            wireguard_servers: Default::default(),
             catalog: Catalog {
                 nodes: Default::default(),
                 selection,

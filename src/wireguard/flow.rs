@@ -30,6 +30,7 @@ use crate::{
     thread_util::WorkerCount,
 };
 
+use super::live::{self, Server};
 use super::peer::{PreparedPeer, build_outer_chain, open_outer_udp};
 use super::{Prepared, Running, backend, canonical_socket_addr, io, report_backend_fallback};
 
@@ -43,6 +44,7 @@ mod replacement;
 mod tests;
 
 pub(super) struct Connector {
+    server: Option<Arc<Server>>,
     name: String,
     active: Mutex<Option<ActiveEndpoint>>,
     addresses: Vec<IpAddr>,
@@ -174,6 +176,7 @@ pub(super) fn test_active_connector(
     carrier: Arc<crate::client_proxy_chain::ClientProxyChain>,
 ) -> Arc<dyn SocketConnector> {
     Arc::new(Connector {
+        server: None,
         name: "demand".into(),
         active: Mutex::new(Some(ActiveEndpoint {
             handle,
@@ -199,6 +202,16 @@ pub(super) struct PreparedEndpoint {
 }
 
 impl Prepared {
+    pub(crate) fn server_directory(&self) -> live::Directory {
+        self.endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                let server = endpoint.connector.server.as_ref()?;
+                Some((endpoint.config.id.clone(), server.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) async fn probe_echo(
         &self,
         address: IpAddr,
@@ -216,6 +229,12 @@ impl Prepared {
         transport: &ClientTransportFactory<'_>,
         previous: Option<&Self>,
     ) -> stdio::Result<Self> {
+        let managed = !transport.egress().requires_protection()
+            && validated
+                .control
+                .listeners
+                .iter()
+                .any(|listener| listener.management_api);
         let plans = flow_endpoints(validated)
             .map(WireguardDeviceConfig::prepare_backend)
             .collect::<stdio::Result<Vec<_>>>()?;
@@ -227,7 +246,7 @@ impl Prepared {
             for peer_config in &config.peers {
                 peers.push(PreparedPeer::resolve(config, peer_config, &resolver).await?);
             }
-            let addresses = config
+            let addresses: Vec<IpAddr> = config
                 .addresses
                 .iter()
                 .map(|address| {
@@ -241,6 +260,11 @@ impl Prepared {
                 .and_then(|previous| previous.reusable_connector(config))
                 .unwrap_or_else(|| {
                     Arc::new(Connector {
+                        server: if managed {
+                            Server::new(config, &peers, &addresses)
+                        } else {
+                            None
+                        },
                         name: config.id.clone(),
                         active: Mutex::new(None),
                         addresses,
@@ -278,6 +302,7 @@ impl Prepared {
                                     .cloned()
                                     .unwrap_or_else(|| {
                                         Arc::new(Connector {
+                                            server: None,
                                             name: reference.endpoint_id.clone(),
                                             active: Mutex::new(None),
                                             addresses: Vec::new(),
@@ -429,6 +454,8 @@ impl PreparedEndpoint {
         let resolver = self.outer_resolver.clone();
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
+        let server = self.connector.server.clone();
+        let restored = server.as_ref().map(|server| server.current().prepared());
         let super::peer::OuterUdp {
             factory: udp,
             released,
@@ -436,7 +463,7 @@ impl PreparedEndpoint {
             mut refresh,
         } = open_outer_udp(
             config,
-            &self.peers,
+            restored.as_deref().unwrap_or(&self.peers),
             outer_chain.clone(),
             resolver,
             &self.transport(),
@@ -461,6 +488,7 @@ impl PreparedEndpoint {
             },
         )
         .await?;
+        let mut commands = server.as_ref().map(|server| server.bind());
         *self.connector.active.lock() = Some(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
@@ -491,6 +519,11 @@ impl PreparedEndpoint {
                 tokio::select! {
                     _ = shutdown.cancelled() => break false,
                     _ = device.wait() => break true,
+                    Some(_command) = live::receive(&mut commands) => {
+                        if let Some(server) = &server {
+                            server.execute(&mut device, _command).await;
+                        }
+                    }
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
                     _updates = super::peer_refresh::next_updates(&mut refresh) => {
