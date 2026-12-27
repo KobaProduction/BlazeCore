@@ -130,3 +130,76 @@ async fn automatic_profile_cache_reprobes_at_success_and_exhaustion_deadlines() 
         check(selected, checkpoint, address, step, &attempts);
     }
 }
+
+fn pinned_profile() -> (AutoProfile, ResolvedLocation) {
+    let address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let location = NetLocation::from_ip_addr(address.ip(), address.port());
+    let (profile, _) = monitored(location.clone());
+    (profile, ResolvedLocation::with_resolved(location, address))
+}
+
+async fn reject_after_header(plan: &ProbePlan) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let (stream, mut peer) = tokio::io::duplex(5);
+    let dial = ready(Ok(TcpClientSetupResult {
+        client_stream: Box::new(stream),
+        early_data: None,
+    }));
+    let close = async move {
+        let mut header = [0; 5];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 22);
+        drop(peer);
+    };
+    let (result, ()) = tokio::join!(probe::request(plan, PRIMARY, dial), close);
+    result
+}
+
+fn promote_fallback_to_candidate(profile: &mut AutoProfile) {
+    let plan = Arc::get_mut(&mut profile.plan).unwrap();
+    let second = plan.fallback.take().unwrap();
+    plan.candidates.push(second);
+}
+
+#[tokio::test]
+async fn broken_pipe_writing_client_hello_advances_to_the_next_candidate() {
+    let (mut profile, target) = pinned_profile();
+    promote_fallback_to_candidate(&mut profile);
+    let plan = &profile.plan;
+    let resolver: Arc<dyn Resolver> = Arc::new(NoResolution);
+    let route = Resolution {
+        resolver: &resolver,
+        family: None,
+    };
+    let verify = |strategy, _| async move {
+        if strategy == PRIMARY {
+            return reject_after_header(plan).await;
+        }
+        assert_eq!(strategy, RESCUE);
+        Ok(())
+    };
+    let selected = profile.select(target, route, None, verify).await.unwrap();
+    assert_eq!(*selected.strategy, RESCUE);
+    assert!(matches!(selected.selection.outcome, Verified));
+}
+
+#[tokio::test]
+async fn local_and_policy_errors_during_dial_do_not_enable_fallback() {
+    let resolver: Arc<dyn Resolver> = Arc::new(NoResolution);
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidData,
+    ] {
+        let (profile, target) = pinned_profile();
+        let route = Resolution {
+            resolver: &resolver,
+            family: None,
+        };
+        let dial = |_| ready(Err(io::Error::from(kind)));
+        let result = profile.select_tcp(target, route, None, dial).await;
+        assert!(matches!(result, Err(error) if error.kind() == kind));
+    }
+}

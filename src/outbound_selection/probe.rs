@@ -25,7 +25,7 @@ pub(super) async fn request(
 ) -> io::Result<()> {
     let (session, hello) = client_hello(plan)?;
     let mut stream = connect(dial, strategy, hello).await?;
-    stream.flush().await.map_err(upstream_handshake_error)?;
+    stream.flush().await.map_err(client_hello_write_error)?;
     let tls = CryptoTlsStream::handshake(
         stream,
         TlsConnection::new(session),
@@ -85,7 +85,7 @@ async fn connect(
     stream
         .write_all(&hello)
         .await
-        .map_err(upstream_handshake_error)?;
+        .map_err(client_hello_write_error)?;
     Ok(stream)
 }
 
@@ -151,6 +151,14 @@ fn limited(setup: TcpClientSetupResult) -> io::Result<BudgetStream> {
         read: MAX_READ_BYTES,
         write: MAX_WRITE_BYTES,
     })
+}
+
+fn client_hello_write_error(error: io::Error) -> io::Error {
+    // A peer can close after a record header, before the rest of ClientHello is written.
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return super::incompatible("upstream closed during the TLS probe ClientHello");
+    }
+    upstream_handshake_error(error)
 }
 
 fn upstream_handshake_error(error: io::Error) -> io::Error {
@@ -226,4 +234,20 @@ fn byte_limit() -> io::Error {
         io::ErrorKind::InvalidData,
         "HTTPS probe exceeded its byte limit",
     )
+}
+
+#[test]
+fn tls_authentication_and_local_stream_errors_stop_selection() {
+    let invalid_certificate =
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    for error in [
+        crate::crypto::tls_error(invalid_certificate),
+        io::ErrorKind::BrokenPipe.into(),
+        io::ErrorKind::Interrupted.into(),
+    ] {
+        let kind = error.kind();
+        let error = upstream_handshake_error(error);
+        assert_eq!(error.kind(), kind);
+        assert!(!super::is_exhaustible(&error));
+    }
 }

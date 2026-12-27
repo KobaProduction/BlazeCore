@@ -112,17 +112,68 @@ pub(super) async fn request_https(proxy: SocketAddr, name: &'static str, connect
     tls.shutdown().await.unwrap();
 }
 
+#[derive(Default)]
+pub(super) struct ClientHelloRecords {
+    pub(super) wire: Vec<u8>,
+    pub(super) payload: Vec<u8>,
+    pub(super) record_lengths: Vec<usize>,
+}
+
+pub(super) async fn read_client_hello(
+    io: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> ClientHelloRecords {
+    let mut hello = ClientHelloRecords::default();
+    loop {
+        append_hello_record(io, &mut hello).await;
+        if let Some(&[kind, hi, mid, lo]) = hello.payload.first_chunk::<4>() {
+            assert_eq!(kind, 1);
+            let expected = 4 + u32::from_be_bytes([0, hi, mid, lo]) as usize;
+            assert!(hello.payload.len() <= expected);
+            if hello.payload.len() == expected {
+                return hello;
+            }
+        }
+    }
+}
+
+async fn append_hello_record(
+    io: &mut (impl tokio::io::AsyncRead + Unpin),
+    hello: &mut ClientHelloRecords,
+) {
+    let mut header = [0; 5];
+    io.read_exact(&mut header).await.unwrap();
+    assert_eq!(&header[..2], &[22, 3]);
+    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    let start = hello.payload.len();
+    assert!(len != 0 && start + len <= 64 * 1024);
+    hello.payload.resize(start + len, 0);
+    io.read_exact(&mut hello.payload[start..]).await.unwrap();
+    hello.wire.extend_from_slice(&header);
+    hello.wire.extend_from_slice(&hello.payload[start..]);
+    hello.record_lengths.push(len);
+}
+
 pub(super) async fn relay_tls_record(
     gateway: &TcpListener,
     origin: SocketAddr,
     filter: bool,
 ) -> u16 {
-    let (mut inbound, _) = gateway.accept().await.unwrap();
+    let (inbound, _) = gateway.accept().await.unwrap();
+    relay_tls_stream(inbound, origin, filter).await
+}
+
+async fn relay_tls_stream(
+    mut inbound: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    origin: SocketAddr,
+    filter: bool,
+) -> u16 {
     let mut record_header = [0; 5];
     inbound.read_exact(&mut record_header).await.unwrap();
     assert_eq!(&record_header[..2], &[22, 3]);
     let len = u16::from_be_bytes([record_header[3], record_header[4]]);
     if filter && len > 4 {
+        // Split writes can still be in flight. Reject only after consuming the whole ClientHello.
+        read_client_hello(&mut record_header.as_slice().chain(&mut inbound)).await;
         inbound.shutdown().await.unwrap();
         return len;
     }
@@ -132,4 +183,23 @@ pub(super) async fn relay_tls_record(
         .await
         .unwrap();
     len
+}
+
+#[tokio::test]
+async fn filter_waits_for_the_last_client_hello_fragment_before_rejecting() {
+    use futures::FutureExt;
+    let (mut client, gateway) = tokio::io::duplex(32);
+    let relay = relay_tls_stream(gateway, "127.0.0.1:0".parse().unwrap(), true);
+    tokio::pin!(relay);
+    client.write_all(&[22, 3, 1, 0, 8]).await.unwrap();
+    assert!(relay.as_mut().now_or_never().is_none());
+    client.write_all(&[1, 0, 0, 8, 3, 3, 1, 2]).await.unwrap();
+    assert!(relay.as_mut().now_or_never().is_none());
+    assert!(client.read_u8().now_or_never().is_none());
+    client
+        .write_all(&[22, 3, 1, 0, 4, 3, 4, 5, 6])
+        .await
+        .unwrap();
+    assert_eq!(relay.as_mut().now_or_never(), Some(8));
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
 }

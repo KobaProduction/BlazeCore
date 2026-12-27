@@ -12,7 +12,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use super::{
     Process, RESPONSE,
     diagnostics::{SECRET, connections_snapshot},
-    relay_tls_record, replace_config, tls_pair_for_names, try_socks_connection_at,
+    read_client_hello, relay_tls_record, replace_config, tls_pair_for_names,
+    try_socks_connection_at,
 };
 
 #[path = "outbound_auto/http3.rs"]
@@ -41,13 +42,45 @@ fn config(proxy: SocketAddr, gateway: SocketAddr, dns: SocketAddr, ca: &str) -> 
 }
 
 async fn request(proxy: SocketAddr, port: u16, connector: &TlsConnector) -> io::Result<Vec<u8>> {
-    let stream = try_socks_connection_at(proxy, HOST, port).await?;
+    let (client, tap) = tokio::io::duplex(64 * 1024);
+    let (response, ()) = tokio::try_join!(
+        https_request(client, connector),
+        relay_application(proxy, port, tap)
+    )?;
+    Ok(response)
+}
+
+async fn relay_application(
+    proxy: SocketAddr,
+    port: u16,
+    mut tap: tokio::io::DuplexStream,
+) -> io::Result<()> {
+    // Prepare the hello outside the inspection window, but send it only after SOCKS success.
+    let hello = read_client_hello(&mut tap).await;
+    let mut socks = try_socks_connection_at(proxy, HOST, port).await?;
+    socks.write_all(&hello.wire).await?;
+    tokio::io::copy_bidirectional(&mut tap, &mut socks).await?;
+    Ok(())
+}
+
+async fn https_request(
+    stream: tokio::io::DuplexStream,
+    connector: &TlsConnector,
+) -> io::Result<Vec<u8>> {
     let mut tls = connector.connect(HOST.try_into().unwrap(), stream).await?;
     tls.write_all(USER_REQUEST).await?;
     let mut response = Vec::new();
     tls.read_to_end(&mut response).await?;
     tls.shutdown().await?;
     Ok(response)
+}
+
+async fn assert_request(proxy: SocketAddr, port: u16, connector: &TlsConnector) {
+    // Fail inside the joined client future before a server waits for a connection that cannot arrive.
+    let response = request(proxy, port, connector)
+        .await
+        .unwrap_or_else(|error| panic!("HTTPS via SOCKS {proxy} to {HOST}:{port} failed: {error}"));
+    assert_eq!(response, RESPONSE);
 }
 
 async fn serve_request(origin: &TcpListener, acceptor: &TlsAcceptor, path: &str) {
@@ -307,9 +340,9 @@ impl HttpsStand {
     }
     async fn check_selection(&self, view: SelectionView) {
         let deadline = Duration::from_secs(8);
-        let (response, ()) = timeout(deadline, async {
+        timeout(deadline, async {
             tokio::join!(
-                request(self.proxy, self.selected.port(), &self.connector),
+                assert_request(self.proxy, self.selected.port(), &self.connector),
                 async {
                     serve_candidate_round(&self.gateway, &self.origin, &self.acceptor).await;
                     serve_selected_flow(&self.gateway, &self.origin, &self.acceptor, Some(view))
@@ -319,14 +352,13 @@ impl HttpsStand {
         })
         .await
         .expect("automatic profile selection over local SOCKS did not finish");
-        assert_eq!(response.unwrap(), RESPONSE);
     }
     async fn check_cached(&self) {
         let deadline = Duration::from_secs(8);
 
-        let (response, ()) = timeout(deadline, async {
+        timeout(deadline, async {
             tokio::join!(
-                request(self.proxy, self.selected.port(), &self.connector),
+                assert_request(self.proxy, self.selected.port(), &self.connector),
                 async {
                     if !HAS_NETWORK_OBSERVER {
                         serve_candidate_round(&self.gateway, &self.origin, &self.acceptor).await;
@@ -337,22 +369,20 @@ impl HttpsStand {
         })
         .await
         .expect("a second request to the selected authority did not finish");
-        assert_eq!(response.unwrap(), RESPONSE);
     }
     async fn check_ordinary(&self, ordinary_gateway: &TcpListener) {
         let port = ordinary_gateway.local_addr().unwrap().port();
         let deadline = Duration::from_secs(8);
 
-        let (response, record, ()) = timeout(deadline, async {
+        let ((), record, ()) = timeout(deadline, async {
             tokio::join!(
-                request(self.proxy, port, &self.connector),
+                assert_request(self.proxy, port, &self.connector),
                 relay_tls_record(ordinary_gateway, self.origin.local_addr().unwrap(), false),
                 serve_request(&self.origin, &self.acceptor, "/app"),
             )
         })
         .await
         .expect("the request to a different authority did not finish");
-        assert_eq!(response.unwrap(), RESPONSE);
         assert!(
             record > 8,
             "the other port must get an ordinary TLS connection"
@@ -413,8 +443,8 @@ impl Running {
 
 impl HttpsStand {
     async fn request_fallback(&self, view: Option<SelectionView>) {
-        let (response, ()) = tokio::join!(
-            request(self.proxy, self.selected.port(), &self.connector),
+        tokio::join!(
+            assert_request(self.proxy, self.selected.port(), &self.connector),
             async {
                 if view.is_some() || !HAS_NETWORK_OBSERVER {
                     serve_rejected_probe(&self.gateway, &self.origin, &self.acceptor).await;
@@ -422,7 +452,6 @@ impl HttpsStand {
                 serve_selected_flow(&self.gateway, &self.origin, &self.acceptor, view).await;
             }
         );
-        assert_eq!(response.unwrap(), RESPONSE);
     }
 }
 

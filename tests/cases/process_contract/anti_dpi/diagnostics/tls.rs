@@ -1,3 +1,4 @@
+use super::super::tls::{ClientHelloRecords, read_client_hello};
 use super::*;
 
 pub(super) async fn logical_upload() {
@@ -102,21 +103,6 @@ async fn assert_live_tls_upload(controller: SocketAddr, source_port: &str, expec
     }
 }
 
-async fn read_client_hello(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> ClientHelloRecords {
-    let mut hello = ClientHelloRecords::default();
-    loop {
-        append_hello_record(io, &mut hello).await;
-        if let Some(&[kind, hi, mid, lo]) = hello.payload.first_chunk::<4>() {
-            assert_eq!(kind, 1);
-            let expected = 4 + u32::from_be_bytes([0, hi, mid, lo]) as usize;
-            assert!(hello.payload.len() <= expected);
-            if hello.payload.len() == expected {
-                return hello;
-            }
-        }
-    }
-}
-
 async fn check_coalesced_https(
     proxy: SocketAddr,
     (gateway, origin): (&TcpListener, &TcpListener),
@@ -175,13 +161,6 @@ fn coalesce_config(proxy: SocketAddr, destination: SocketAddr) -> Value {
             ],
         },
     ])
-}
-
-#[derive(Default)]
-struct ClientHelloRecords {
-    wire: Vec<u8>,
-    payload: Vec<u8>,
-    record_lengths: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -297,23 +276,6 @@ async fn observe_coalescing(
         &outgoing.wire,
     )
     .await;
-}
-
-async fn append_hello_record(
-    io: &mut (impl tokio::io::AsyncRead + Unpin),
-    hello: &mut ClientHelloRecords,
-) {
-    let mut header = [0; 5];
-    io.read_exact(&mut header).await.unwrap();
-    assert_eq!(&header[..2], &[22, 3]);
-    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let start = hello.payload.len();
-    assert!(len != 0 && start + len <= 64 * 1024);
-    hello.payload.resize(start + len, 0);
-    io.read_exact(&mut hello.payload[start..]).await.unwrap();
-    hello.wire.extend_from_slice(&header);
-    hello.wire.extend_from_slice(&hello.payload[start..]);
-    hello.record_lengths.push(len);
 }
 
 fn coalescing_profiles() -> Value {
