@@ -56,7 +56,7 @@ pub(super) async fn reload() {
     configure(&mut previous, &mut candidate);
     let (mut workers, retained) = attach(&mut previous, &mut candidate).await;
     let mut running = RunningServers::default();
-    running.start(&mut previous).await.unwrap();
+    Box::pin(running.start(&mut previous)).await.unwrap();
     assert_eq!(running.tun.len(), 1);
     replace(
         &mut running,
@@ -168,16 +168,15 @@ async fn replace(
     retained: &Probe,
 ) {
     let mut effects = ReloadEffects::default();
-    runtime::reserve(&mut effects, previous, candidate, running)
+    Box::pin(runtime::reserve(&mut effects, previous, candidate, running))
         .await
         .unwrap();
-    let (replacement, ()) = tokio::join!(
-        runtime::replace(&mut effects, previous, candidate, running),
-        async {
-            finish_worker(workers.initial_stop.take().unwrap(), retained, 1).await;
-            finish_worker(workers.partial_stop.take().unwrap(), retained, 2).await;
-        },
-    );
+    // Keep the worker restart and rollback state out of the join's stack frame.
+    let replacement = Box::pin(runtime::replace(&mut effects, previous, candidate, running));
+    let (replacement, ()) = tokio::join!(replacement, async {
+        finish_worker(workers.initial_stop.take().unwrap(), retained, 1).await;
+        finish_worker(workers.partial_stop.take().unwrap(), retained, 2).await;
+    });
     verify(
         replacement,
         retained,
@@ -214,7 +213,7 @@ async fn shutdown(
     } = workers;
     let configurations = [&previous, &candidate];
     let (shutdown, ()) = tokio::join!(
-        running.shutdown(&configurations),
+        Box::pin(running.shutdown(&configurations)),
         finish_worker(restored_stop, &retained, 3),
     );
     shutdown.unwrap();

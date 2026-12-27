@@ -90,10 +90,15 @@ fn scoped_mutate(runtime: &ControlRuntime, tag: &str, body: &[u8]) -> Response<B
         Ok(prepared) => prepared,
         Err(failure) => return preparation_error(failure),
     };
-    with_scope(runtime, tag, Some(input.generation), |generation, access| {
-        let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
-        scoped_receipt(tag, generation, receipt)
-    })
+    with_scope(
+        runtime,
+        tag,
+        Some(input.generation),
+        |generation, access| {
+            let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
+            scoped_receipt(tag, generation, receipt)
+        },
+    )
 }
 
 fn scoped_receipt(
@@ -380,7 +385,10 @@ mod tests {
                 .change
         ));
         let mut missing_generation = empty;
-        missing_generation.as_object_mut().unwrap().remove("generation");
+        missing_generation
+            .as_object_mut()
+            .unwrap()
+            .remove("generation");
         assert!(serde_json::from_value::<ScopedMutation>(missing_generation).is_err());
     }
 

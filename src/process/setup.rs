@@ -221,7 +221,15 @@ pub(super) async fn prepare_with_scope(
     };
     let candidate = config::load_config_candidate(paths, true).await?;
     let dns = previous.map(|previous| &previous.dns);
-    prepare_tracking(paths, candidate, dns, &mut |_, _, _| {}, &mut None, services).await
+    prepare_tracking(
+        paths,
+        candidate,
+        dns,
+        &mut |_, _, _| {},
+        &mut None,
+        services,
+    )
+    .await
 }
 
 pub(super) async fn prepare_tracking(

@@ -162,12 +162,12 @@ async fn reject(
         running.shutdown(&[previous, candidate]).await.unwrap();
     } else {
         // Covers failure after listener startup but before activation commits.
-        blazecore_application::runtime::restore(
+        Box::pin(blazecore_application::runtime::restore(
             &mut ReloadEffects::default(),
             previous,
             candidate,
             running,
-        )
+        ))
         .await
         .unwrap();
     }

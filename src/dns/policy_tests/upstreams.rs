@@ -32,12 +32,18 @@ async fn respond(socket: &UdpSocket, name: &str, id: u8) {
 
 fn split_tun() -> ValidatedConfigs {
     let mut document = fixture(document());
-    document["inbounds"] = json!({"vpn":{
-        "tun":{"device_name":"test0","addresses":["10.233.0.1/30"],"dns_hijack":true},
-        "routing":"main"
-    }});
+    let tun = crate::config::test_support::tun_config_for_platform(json!({
+        "device_fd":42, "address":"10.233.0.1", "dns_hijack":true
+    }));
+    document["inbounds"] = json!({"vpn":{"tun":tun,"routing":"main"}});
     let raw = crate::config::load_config_str(&document.to_string()).unwrap();
-    crate::config::create_server_configs(raw).unwrap()
+    let config = crate::config::create_server_configs(raw).unwrap();
+    let [crate::config::ResolvedConfig::TunServer(tun)] = config.configs.as_slice() else {
+        panic!("expected one TUN inbound");
+    };
+    assert_eq!(tun.dns_hijack, Some(true));
+    assert!(tun.dns.is_none());
+    config
 }
 
 #[tokio::test]

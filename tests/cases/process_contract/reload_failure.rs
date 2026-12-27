@@ -33,16 +33,32 @@ async fn await_dns(
     blackhole: &tokio::net::UdpSocket,
 ) {
     let mut pending: serde_json::Value = serde_json::from_str(valid).unwrap();
-    pending["dns"]["groups"]["pending"] = serde_json::json!({
-        "servers":[{"url":"https://pending.test/dns-query",
-                    "bootstrap_url":format!("udp://{}", blackhole.local_addr().unwrap())}]
-    });
+    // An unused DNS group is lazy. A new, uncached rule source must resolve
+    // its hostname before this candidate can replace the active listeners.
+    pending["routing"]["fixture-policy-1"]["rules"] = serde_json::json!([{
+        "match": {
+            "url": "https://pending.example.org/rules.json",
+            "download": {
+                "client_chain": "direct",
+                "bootstrap_url": format!("udp://{}", blackhole.local_addr().unwrap())
+            }
+        },
+        "action": {"type": "reject"}
+    }]);
     std::fs::write(path, pending.to_string()).unwrap();
     child.signal(libc::SIGHUP);
-    timeout(Duration::from_secs(3), blackhole.recv(&mut [0; 512]))
+    await_bootstrap_query(blackhole).await;
+}
+
+async fn await_bootstrap_query(blackhole: &tokio::net::UdpSocket) {
+    let mut packet = [0; 512];
+    let len = timeout(Duration::from_secs(3), blackhole.recv(&mut packet))
         .await
-        .unwrap()
+        .expect("reload did not start the rule bootstrap lookup")
         .unwrap();
+    let message = hickory_resolver::proto::op::Message::from_vec(&packet[..len]).unwrap();
+    let name = message.queries[0].name().to_string();
+    assert!(name.eq_ignore_ascii_case("pending.example.org."), "{name}");
 }
 
 async fn assert_interrupted(child: &mut Process) {

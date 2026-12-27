@@ -280,7 +280,12 @@ impl InboundAccess {
             .iter()
             .filter(|(_, account)| now.is_none_or(|now| account.active_at(now)))
             .map(|(subject, account)| {
-                account.snapshot(state.directory.grant(*subject).map(|grant| grant.expires_at))
+                account.snapshot(
+                    state
+                        .directory
+                        .grant(*subject)
+                        .map(|grant| grant.expires_at),
+                )
             })
             .collect();
         Snapshot {

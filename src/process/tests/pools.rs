@@ -1,4 +1,5 @@
 use super::*;
+use blazecore_application::runtime;
 use hickory_resolver::proto::op::ResponseCode;
 async fn fake(path: &Path, paths: &[String]) -> PreparedServers {
     std::fs::write(
@@ -78,9 +79,14 @@ pub(super) async fn rollback() {
     let mut running = RunningServers::default();
     let mut effects = ReloadEffects::default();
     hidden(&candidate, &candidate).await;
-    blazecore_application::runtime::restore(&mut effects, &mut live, &mut candidate, &mut running)
-        .await
-        .unwrap();
+    Box::pin(runtime::restore(
+        &mut effects,
+        &mut live,
+        &mut candidate,
+        &mut running,
+    ))
+    .await
+    .unwrap();
     hidden(&candidate, &live).await;
     let synthetic = "198.18.0.0/15".parse().unwrap();
     assert!(!live.dns.synthetic_ranges().contains(&synthetic));
@@ -126,7 +132,7 @@ async fn publish(
         (ResponseCode::ServFail, 0)
     );
     assert!(matches!(
-        blazecore_application::runtime::replace(effects, live, &mut candidate, running,).await,
+        Box::pin(runtime::replace(effects, live, &mut candidate, running)).await,
         blazecore_domain::runtime::Replacement::Applied
     ));
     assert_eq!(

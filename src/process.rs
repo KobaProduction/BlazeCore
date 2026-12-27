@@ -93,7 +93,11 @@ async fn prepare(
         .map(|s| s.resources.clone())
         .unwrap_or_else(|| resources::test_support::new_scope(config::GlobalLimits::default()));
     let security = previous.map_or_else(default_security, |previous| previous.security.clone());
-    setup::prepare_with_scope(paths, previous, &resources, &security).await
+    // Keep candidate preparation out of the enclosing reload test's future.
+    Box::pin(setup::prepare_with_scope(
+        paths, previous, &resources, &security,
+    ))
+    .await
 }
 
 fn default_security() -> crate::tcp::tcp_server_handler_factory::ServerSecurity {

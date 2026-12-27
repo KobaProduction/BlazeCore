@@ -360,10 +360,7 @@ type VisionUsers = (
     Option<crate::address::NetLocation>,
 );
 
-fn vision_users(
-    protocol: &Protocol,
-    services: &HandlerServices,
-) -> io::Result<VisionUsers> {
+fn vision_users(protocol: &Protocol, services: &HandlerServices) -> io::Result<VisionUsers> {
     let Protocol::Vless {
         user_id,
         managed_users,

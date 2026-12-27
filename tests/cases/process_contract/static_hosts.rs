@@ -161,7 +161,7 @@ async fn change_destination(
     process: &mut Process,
     front: std::net::SocketAddr,
 ) {
-    config[0]["dns"]["hosts"]["destination.invalid"] = json!("198.51.100.1");
+    config["inbounds"]["front"]["dns"]["hosts"]["destination.invalid"] = json!("198.51.100.1");
     save(path, &config);
     process.signal(libc::SIGHUP);
     process.wait_for("Servers ready").await;
@@ -248,10 +248,10 @@ fn proxy_config(
     dns: String,
     (fingerprint, cert_path, key_path): (String, std::path::PathBuf, std::path::PathBuf),
 ) -> Value {
-    json!([
+    let records = json!([
         {"address": format!("0.0.0.0:{}", front.port()),
          "protocol": {"type": "forward", "target": format!("destination.invalid:{}", target.local_addr().unwrap().port())},
-         "dns": {"servers": dns, "hosts": {"proxy.invalid": ["::1", "127.0.0.1"], "destination.invalid": "192.0.2.99"}},
+         "dns": {"servers": dns, "hosts": {"destination.invalid": "192.0.2.99"}},
          "rules": [{"mask": "0.0.0.0/0", "client_chain": {
              "address": format!("proxy.invalid:{}", proxy.port()),
              "protocol": {"type": "tls", "verify": false, "server_fingerprints": [fingerprint],
@@ -263,7 +263,17 @@ fn proxy_config(
              "protocol": {"type": "socks", "username": "static-user", "password": "static-secret"}
          }}},
          "dns": {"servers": dns, "hosts": {"destination.invalid": "127.0.0.1"}}}
-    ])
+    ]);
+    with_proxy_bootstrap(&records, dns)
+}
+
+fn with_proxy_bootstrap(records: &Value, dns: String) -> Value {
+    let mut config = blazecore_test_support::config::document(records);
+    config["dns"] = json!({
+        "proxy_bootstrap": "startup",
+        "groups": {"startup": {"servers": dns, "hosts": {"proxy.invalid": ["::1", "127.0.0.1"]}}}
+    });
+    config
 }
 
 fn ip_config(
@@ -271,8 +281,8 @@ fn ip_config(
     trap: &tokio::net::UdpSocket,
     target: std::net::SocketAddr,
 ) -> Value {
-    json!([
-        {"address": format!("0.0.0.0:{}", front.port()),
+    let records = json!([
+        {"name": "front", "address": format!("0.0.0.0:{}", front.port()),
          "protocol": {"type": "forward", "target": "destination.invalid:443"},
          "dns": {"servers": format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port()),
                  "hosts": {"destination.invalid": "192.0.2.1"}},
@@ -280,7 +290,14 @@ fn ip_config(
              {"mask": "192.0.2.0/24", "action": "block"},
              {"mask": "0.0.0.0/0", "override_address": format!("127.0.0.1:{}", target.port())}
          ]}
-    ])
+    ]);
+    let mut config = blazecore_test_support::config::document(&records);
+    let policy = config["inbounds"]["front"]["routing"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    config["routing"][policy]["domain_strategy"] = json!("IPOnDemand");
+    config
 }
 
 fn save(path: &std::path::Path, config: &Value) {
