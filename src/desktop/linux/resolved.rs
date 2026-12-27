@@ -148,8 +148,10 @@ impl Resolved {
         }
         Ok(Some(index))
     }
+}
 
-    #[cfg(feature = "flow-stack")]
+#[cfg(feature = "flow-stack")]
+impl Resolved {
     pub(super) async fn activate(
         &self,
         handle: &rtnetlink::Handle,
@@ -207,7 +209,9 @@ impl Resolved {
         }
         Ok(())
     }
+}
 
+impl Resolved {
     pub(super) async fn revert(
         &self,
         handle: &rtnetlink::Handle,
