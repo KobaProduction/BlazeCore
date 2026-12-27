@@ -78,6 +78,7 @@ async fn verify_udp_fake_dns(
     if protocol == "native" {
         assert_native_hostname_destinations(&association, &fake_addresses[0]).await?;
     }
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -85,17 +86,21 @@ async fn check_upstream(
     association: &blazecore_test_support::socks5::Socks5UdpAssociation,
     exchanges: &AtomicUsize,
 ) -> Result<()> {
-    let reply = send(
-        association,
-        SocksDestination::Ip("192.0.2.1:53".parse()?),
-        &question("txt.example.", RecordType::TXT),
-    )
-    .await?;
-    assert_eq!(
-        Message::from_vec(&reply)?.metadata.response_code,
-        ResponseCode::NXDomain
-    );
-    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    use ResponseCode::{NXDomain, NoError, Refused};
+
+    let target = SocksDestination::Ip("192.0.2.1:53".parse()?);
+    for (name, kind, expected, calls) in [
+        ("txt.example.", RecordType::TXT, Refused, 0),
+        ("blocked.example.", RecordType::HTTPS, Refused, 0),
+        ("first.example.", RecordType::TXT, NoError, 0),
+        ("first.example.", RecordType::HTTPS, NXDomain, 1),
+    ] {
+        let reply = send(association, target.clone(), &question(name, kind)).await?;
+        let message = Message::from_vec(&reply)?;
+        assert_eq!(message.metadata.response_code, expected, "{name} {kind:?}");
+        assert!(message.answers.is_empty());
+        assert_eq!(exchanges.load(Ordering::SeqCst), calls);
+    }
     Ok(())
 }
 
@@ -278,6 +283,9 @@ async fn upstream_server(upstream: tokio::net::UdpSocket, calls: Arc<AtomicUsize
         let (len, peer) = upstream.recv_from(&mut bytes).await.unwrap();
         calls.fetch_add(1, Ordering::SeqCst);
         let mut response = Message::from_vec(&bytes[..len]).unwrap().into_response();
+        let name = Name::from_ascii("first.example.").unwrap();
+        assert_eq!(response.queries.len(), 1);
+        assert_eq!(response.queries[0], Query::query(name, RecordType::HTTPS));
         response.metadata.response_code = ResponseCode::NXDomain;
         upstream
             .send_to(&response.to_vec().unwrap(), peer)
@@ -351,7 +359,8 @@ fn shared_config(
     rules: serde_json::Value,
 ) -> serde_json::Value {
     json!([
-        {"dns_group":"shared", "dns_servers":format!("udp://127.0.0.1:{upstream_port}"), "fake_ip":true},
+        {"dns_group":"shared", "dns_servers":format!("udp://127.0.0.1:{upstream_port}"),
+         "fake_ip":{"https_records":"forward"}},
         ingress,
         {"address":format!("0.0.0.0:{shared_port}"), "protocol":{"type":"socks"},
          "dns":{"servers":"shared"}, "rules":rules}

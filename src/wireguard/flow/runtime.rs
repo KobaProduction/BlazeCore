@@ -54,15 +54,18 @@ impl PreparedEndpoint {
             task,
         })
     }
+    fn restored_peers(&self) -> Option<Vec<PreparedPeer>> {
+        self.connector
+            .server
+            .as_ref()
+            .map(|server| server.current().prepared())
+    }
+
     fn open(&self, stack: &PacketStack) -> stdio::Result<(OuterUdp, ActiveEndpoint)> {
         let config = &self.config;
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
-        let restored = self
-            .connector
-            .server
-            .as_ref()
-            .map(|server| server.current().prepared());
+        let restored = self.restored_peers();
         let outer = OuterRoute {
             config,
             peers: restored.as_deref().unwrap_or(&self.peers),
@@ -119,6 +122,12 @@ impl EndpointTask {
         self.stop().await;
     }
 
+    async fn execute(&mut self, command: live::Command) {
+        if let Some(server) = &self.connector.server {
+            server.execute(&mut self.device, command).await;
+        }
+    }
+
     async fn monitor(
         &mut self,
         shutdown: CancellationToken,
@@ -131,11 +140,7 @@ impl EndpointTask {
             tokio::select! {
                 _ = shutdown.cancelled() => return false,
                 _ = self.device.wait() => return true,
-                Some(command) = live::receive(&mut self.commands) => {
-                    if let Some(server) = &self.connector.server {
-                        server.execute(&mut self.device, command).await;
-                    }
-                }
+                Some(command) = live::receive(&mut self.commands) => self.execute(command).await,
                 _ = &mut self.stack.done => return true,
                 _ = tasks.join_next(), if !tasks.is_empty() => return true,
                 updates = next_updates(&mut self.refresh) => {

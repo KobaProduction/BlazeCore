@@ -169,6 +169,22 @@ fn bind_clients(validated: &mut ValidatedConfigs, connectors: &Connectors) -> st
     bind_catalog(validated, connectors)
 }
 
+// Endpoint chains share the prepared handles used by ordinary listeners and DNS.
+fn prepare_chains(
+    pending: Vec<Pending>,
+    validated: &ValidatedConfigs,
+    resolver: &Arc<dyn Resolver>,
+    transport: &ClientTransportFactory<'_>,
+) -> stdio::Result<Vec<PreparedEndpoint>> {
+    pending
+        .into_iter()
+        .zip(flow_endpoints(validated))
+        .map(|(endpoint, config)| {
+            endpoint.prepare(config, validated.global_limits, resolver, transport)
+        })
+        .collect()
+}
+
 impl Prepared {
     pub(in crate::wireguard) async fn prepare_endpoints(
         validated: &mut ValidatedConfigs,
@@ -185,16 +201,7 @@ impl Prepared {
         let (pending, connectors) =
             resolve_endpoints(validated, &resolver, previous, managed).await?;
         bind_clients(validated, &connectors)?;
-        // Endpoint chains share the prepared handles used by ordinary listeners and DNS.
-        let mut endpoints = Vec::with_capacity(pending.len());
-        for (endpoint, config) in pending.into_iter().zip(flow_endpoints(validated)) {
-            endpoints.push(endpoint.prepare(
-                config,
-                validated.global_limits,
-                &resolver,
-                transport,
-            )?);
-        }
+        let endpoints = prepare_chains(pending, validated, &resolver, transport)?;
         let echo_probes = echo_probe::prepare(validated, &connectors)?;
         Ok(Self {
             endpoints,

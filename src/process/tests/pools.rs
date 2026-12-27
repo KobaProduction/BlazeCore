@@ -78,20 +78,24 @@ pub(super) async fn rollback() {
     let mut candidate = prepare(&paths, Some(&live)).await.unwrap();
     let mut running = RunningServers::default();
     let mut effects = ReloadEffects::default();
-    hidden(&candidate, &candidate).await;
-    Box::pin(runtime::restore(
-        &mut effects,
-        &mut live,
-        &mut candidate,
-        &mut running,
-    ))
-    .await
-    .unwrap();
-    hidden(&candidate, &live).await;
-    let synthetic = "198.18.0.0/15".parse().unwrap();
-    assert!(!live.dns.synthetic_ranges().contains(&synthetic));
+    restore_pools(&mut effects, &mut live, &mut candidate, &mut running).await;
     drop(candidate);
     publish(&paths, &mut live, &mut running, &mut effects).await;
+}
+
+async fn restore_pools(
+    effects: &mut ReloadEffects<'_>,
+    live: &mut PreparedServers,
+    candidate: &mut PreparedServers,
+    running: &mut RunningServers,
+) {
+    hidden(candidate, candidate).await;
+    Box::pin(runtime::restore(effects, live, candidate, running))
+        .await
+        .unwrap();
+    hidden(candidate, live).await;
+    let synthetic = "198.18.0.0/15".parse().unwrap();
+    assert!(!live.dns.synthetic_ranges().contains(&synthetic));
 }
 async fn shared(path: &Path, paths: &[String]) -> PreparedServers {
     let shared = json!({"servers": "udp://127.0.0.1:9", "fake_ip": {

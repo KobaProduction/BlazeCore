@@ -108,28 +108,16 @@ fn selection() -> Arc<SelectionView> {
         .unwrap()
 }
 fn generation(id: u64, resources: &Arc<crate::resources::ResourceScope>) -> Arc<Generation> {
-    let selection = selection();
-    Arc::new(Generation {
-        id,
-        managed_inbounds: None,
-        #[cfg(all(
-            any(unix, windows),
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        ))]
-        wireguard_servers: Default::default(),
-        catalog: Catalog {
-            nodes: Default::default(),
-            selection,
-        },
-        rules: Vec::new(),
-        probes: crate::clash_api::probes::ProbeState::new(
-            Arc::new(crate::resolver::NativeResolver::new()),
-            Vec::new(),
-            resources,
-        ),
-        leaf_udp_support: Default::default(),
-    })
+    let catalog = Catalog {
+        nodes: Default::default(),
+        selection: selection(),
+    };
+    let probes = crate::clash_api::probes::ProbeState::new(
+        Arc::new(crate::resolver::NativeResolver::new()),
+        Vec::new(),
+        resources,
+    );
+    Generation::for_test(id, catalog, probes)
 }
 
 #[tokio::test]

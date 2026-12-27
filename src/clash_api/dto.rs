@@ -173,10 +173,25 @@ mod tests {
     use super::*;
     use crate::control::selection::SelectionOwner;
     use std::sync::Arc;
+
     fn fixture(value: Value) -> (Generation, SelectionOwner) {
         let catalog = read_catalog(value);
         let resources = crate::resources::test_support::new_scope(Default::default());
-        let generation = Generation {
+        let probes = super::super::probes::ProbeState::new(
+            Arc::new(crate::resolver::NativeResolver::new()),
+            Vec::new(),
+            &resources,
+        );
+        let generation = test_generation(catalog, probes);
+        let mut owner = SelectionOwner::new(None).unwrap();
+        owner
+            .activate(generation.catalog.selection.clone())
+            .unwrap();
+        (generation, owner)
+    }
+
+    fn test_generation(catalog: Catalog, probes: super::super::probes::ProbeState) -> Generation {
+        Generation {
             id: 1,
             managed_inbounds: None,
             #[cfg(all(
@@ -188,17 +203,8 @@ mod tests {
             leaf_udp_support: leaf_udp_support(&catalog),
             catalog,
             rules: Vec::new(),
-            probes: super::super::probes::ProbeState::new(
-                Arc::new(crate::resolver::NativeResolver::new()),
-                Vec::new(),
-                &resources,
-            ),
-        };
-        let mut owner = SelectionOwner::new(None).unwrap();
-        owner
-            .activate(generation.catalog.selection.clone())
-            .unwrap();
-        (generation, owner)
+            probes,
+        }
     }
 
     fn read_catalog(value: Value) -> Catalog {

@@ -27,6 +27,19 @@ impl DeviceValidation<'_> {
                 "WireGuard requires peers except on direct flow servers",
             ));
         }
+        self.validate_traffic_limits(traffic)?;
+        let backend = resolve_backend_for(
+            self.backend,
+            self.amnezia,
+            self.has_carrier,
+            self.role,
+            traffic,
+        )?;
+        self.validate_settings()?;
+        Ok(backend)
+    }
+
+    fn validate_traffic_limits(&self, traffic: Traffic) -> io::Result<()> {
         if traffic == Traffic::RawIp
             && crate::config::raw_tun::has_flow_limits(
                 self.resource_limits,
@@ -37,15 +50,7 @@ impl DeviceValidation<'_> {
                 "raw IP WireGuard does not accept flow resource controls",
             ));
         }
-        let backend = resolve_backend_for(
-            self.backend,
-            self.amnezia,
-            self.has_carrier,
-            self.role,
-            traffic,
-        )?;
-        self.validate_settings()?;
-        Ok(backend)
+        Ok(())
     }
 
     pub(super) fn validate_settings(&self) -> io::Result<()> {
@@ -97,6 +102,17 @@ impl DeviceValidation<'_> {
     }
 
     #[cfg(any(unix, windows))]
+    fn validate_peer_network(&self, peer: &WireguardPeer) -> io::Result<()> {
+        if peer.allowed_ips.is_empty() {
+            return Err(invalid("WireGuard peer requires allowed_ips"));
+        }
+        if let Some(endpoint) = &peer.endpoint {
+            validate_endpoint(endpoint, self.listen)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
     fn validate_networks(&self) -> io::Result<()> {
         validate_addresses(self.addresses)?;
         let secret = StaticSecret::from(self.private_key.0);
@@ -110,12 +126,7 @@ impl DeviceValidation<'_> {
                     "WireGuard peer key is duplicated or equals the local public key",
                 ));
             }
-            if peer.allowed_ips.is_empty() {
-                return Err(invalid("WireGuard peer requires allowed_ips"));
-            }
-            if let Some(endpoint) = &peer.endpoint {
-                validate_endpoint(endpoint, self.listen)?;
-            }
+            self.validate_peer_network(peer)?;
             register_prefixes(peer, index, &mut ranges)?;
         }
         Ok(())

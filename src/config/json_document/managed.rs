@@ -61,26 +61,34 @@ fn require_management(configs: &[Config]) -> Result<(), String> {
 }
 
 fn scoped_managed_vless(protocol: &Protocol) -> Result<bool, String> {
-    use crate::config::ServerProxyConfig as P;
+    use Protocol::*;
     match protocol {
-        P::Vless { managed_users, .. } => Ok(*managed_users),
-        P::Trojan { managed_users, .. }
-        | P::Vmess { managed_users, .. }
-        | P::Anytls { managed_users, .. }
-        | P::Hysteria2 { managed_users, .. }
-        | P::TuicV5 { managed_users, .. }
-        | P::Naiveproxy { managed_users, .. } => unsupported_managed(*managed_users),
-        P::Tls { .. } => scoped_tls(protocol),
-        P::Websocket { targets } => scoped_managed_children(targets.iter().map(|t| &t.protocol)),
-        P::SudokuMask(config) => scoped_managed_vless(&config.protocol),
-        P::Xhttp(config) => scoped_managed_vless(&config.protocol),
-        P::Wireguard(_)
-        | P::Http { .. }
-        | P::Socks { .. }
-        | P::Shadowsocks { .. }
-        | P::Snell { .. }
-        | P::PortForward { .. }
-        | P::Mixed { .. } => Ok(false),
+        Vless { managed_users, .. } => Ok(*managed_users),
+        Trojan { managed_users, .. }
+        | Vmess { managed_users, .. }
+        | Anytls { managed_users, .. }
+        | Hysteria2 { managed_users, .. }
+        | TuicV5 { managed_users, .. }
+        | Naiveproxy { managed_users, .. } => unsupported_managed(*managed_users),
+        Tls { .. } | Websocket { .. } | SudokuMask(_) | Xhttp(_) => scoped_transport(protocol),
+        Wireguard(_)
+        | Http { .. }
+        | Socks { .. }
+        | Shadowsocks { .. }
+        | Snell { .. }
+        | PortForward { .. }
+        | Mixed { .. } => Ok(false),
+    }
+}
+
+fn scoped_transport(protocol: &Protocol) -> Result<bool, String> {
+    match protocol {
+        Protocol::Websocket { targets } => {
+            scoped_managed_children(targets.iter().map(|t| &t.protocol))
+        }
+        Protocol::SudokuMask(config) => scoped_managed_vless(&config.protocol),
+        Protocol::Xhttp(config) => scoped_managed_vless(&config.protocol),
+        _ => scoped_tls(protocol),
     }
 }
 

@@ -186,21 +186,39 @@ async fn check_managed_dns_modes(
     dns_target: std::net::IpAddr,
     observed: &DnsTranscript,
 ) -> io::Result<()> {
-    for (label, tcp_client, answer, transports) in [
-        ("udp-only", false, "udp-only", vec![false]),
-        ("fallback-udp", false, "tcp-only", vec![false, true]),
-        ("fallback-tcp", true, "tcp-only", vec![false, true]),
+    for (label, tcp_client, transports) in [
+        ("udp-only", false, vec![false]),
+        ("fallback-udp", false, vec![false, true]),
+        ("fallback-tcp", true, vec![false, true]),
     ] {
         let name = format!("{label}-{redirect}-{ipv6}.test.");
-        let query = text_query(&name);
+        let query = address_query(&name, ipv6);
         let request = query.to_vec().map_err(io::Error::other)?;
         let counts = redirect_counts(session).await?;
         let response = read_managed_dns_response(dns_target, tcp_client, &request).await?;
-        check_answer(&response, query, answer)?;
+        let tcp = transports.last() == Some(&true);
+        check_answer(&response, query, expected_address(ipv6, tcp))?;
         check_transports(observed, &name, transports);
         if tcp_client {
             check_managed_dns_redirect(session, ipv6, counts).await?;
         }
+    }
+    check_local_txt(dns_target, observed, redirect).await
+}
+
+async fn check_local_txt(
+    target: std::net::IpAddr,
+    observed: &DnsTranscript,
+    redirect: bool,
+) -> io::Result<()> {
+    for tcp in [false, true] {
+        let name = format!("local-{tcp}-{redirect}.test.");
+        let query = dns_query(&name, RecordType::TXT);
+        let wire = query.to_vec().map_err(io::Error::other)?;
+        let bytes = read_managed_dns_response(target, tcp, &wire).await?;
+        let answer = checked_reply(&bytes, query)?;
+        assert!(answer.answers.is_empty(), "{answer:?}");
+        check_transports(observed, &name, vec![]);
     }
     Ok(())
 }
@@ -283,21 +301,42 @@ async fn bootstrap_echo(echo: tokio::net::TcpListener) {
     stream.write_all(&bytes).await.unwrap();
 }
 use hickory_resolver::proto::{
-    op::{Message, Query},
+    op::{Message, Query, ResponseCode},
     rr::{Name, RData, Record, RecordType, rdata},
 };
 fn answer_data(kind: RecordType, remote: std::net::IpAddr, tcp: bool) -> Option<RData> {
-    match (kind, remote) {
+    // A UDP success must be distinguishable from the TCP retry and bootstrap response.
+    let address = if tcp {
+        remote
+    } else {
+        udp_marker(remote.is_ipv6())
+    };
+    match (kind, address) {
         (RecordType::A, std::net::IpAddr::V4(address)) => Some(RData::A(rdata::A(address))),
         (RecordType::AAAA, std::net::IpAddr::V6(address)) => {
             Some(RData::AAAA(rdata::AAAA(address)))
         }
-        (RecordType::TXT, _) => Some(RData::TXT(rdata::TXT::new(vec![
-            if tcp { "tcp-only" } else { "udp-only" }.into(),
-        ]))),
         _ => None,
     }
 }
+fn udp_marker(ipv6: bool) -> std::net::IpAddr {
+    if ipv6 { "2001:db8::17" } else { "203.0.113.17" }
+        .parse()
+        .unwrap()
+}
+
+fn expected_address(ipv6: bool, tcp: bool) -> RData {
+    let address = if tcp {
+        dns_targets(ipv6).0
+    } else {
+        udp_marker(ipv6)
+    };
+    match address {
+        std::net::IpAddr::V4(ip) => RData::A(rdata::A(ip)),
+        std::net::IpAddr::V6(ip) => RData::AAAA(rdata::AAAA(ip)),
+    }
+}
+
 async fn managed_registry(
     session: &Session,
     resources: &Arc<crate::resources::ResourceScope>,
@@ -321,26 +360,35 @@ async fn managed_registry(
     )
     .await
 }
-fn text_query(name: &str) -> Message {
+fn address_query(name: &str, ipv6: bool) -> Message {
+    let kind = if ipv6 {
+        RecordType::AAAA
+    } else {
+        RecordType::A
+    };
+    dns_query(name, kind)
+}
+
+fn dns_query(name: &str, kind: RecordType) -> Message {
     let mut query = Message::query();
     query.metadata.id = 123;
     query.metadata.recursion_desired = true;
-    query.add_query(Query::query(
-        Name::from_ascii(name).unwrap(),
-        RecordType::TXT,
-    ));
+    query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
     query
 }
-fn check_answer(response: &[u8], query: Message, answer: &str) -> io::Result<()> {
+fn checked_reply(response: &[u8], query: Message) -> io::Result<Message> {
     let reply = Message::from_vec(response).map_err(io::Error::other)?;
     assert_eq!(reply.metadata.id, query.metadata.id);
+    assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
     assert_eq!(reply.queries, query.queries);
     assert!(!reply.metadata.truncation);
-    assert_eq!(reply.answers.len(), 1);
-    assert_eq!(
-        reply.answers[0].data,
-        RData::TXT(rdata::TXT::new(vec![answer.into()]))
-    );
+    Ok(reply)
+}
+
+fn check_answer(response: &[u8], query: Message, answer: RData) -> io::Result<()> {
+    let reply = checked_reply(response, query)?;
+    assert_eq!(reply.answers.len(), 1, "{reply:?}");
+    assert_eq!(reply.answers[0].data, answer);
     Ok(())
 }
 fn check_transports(observed: &DnsTranscript, name: &str, transports: Vec<bool>) {

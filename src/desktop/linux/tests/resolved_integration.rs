@@ -33,13 +33,13 @@ async fn check_resolved_replies(
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(
         Name::from_ascii(format!("managed{udp_limit}-{redirect}.example.")).unwrap(),
-        RecordType::TXT,
+        RecordType::A,
     ));
     let socket = check_udp(&query).await?;
     if udp_limit == 2 {
         query.queries[0] = Query::query(
             Name::from_ascii(format!("tcp{udp_limit}-{redirect}.example.")).unwrap(),
-            RecordType::TXT,
+            RecordType::A,
         );
         check_resolved_tcp_reply(query).await?;
     }
@@ -57,11 +57,7 @@ async fn check_resolved_tcp_reply(query: hickory_resolver::proto::op::Message) -
         let mut bytes = vec![0; length];
         tcp.read_exact(&mut bytes).await?;
         let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
-        assert_eq!(reply.answers.len(), 1, "{reply:?}");
-        assert_eq!(
-            reply.answers[0].data,
-            RData::TXT(rdata::TXT::new(vec!["x".repeat(255); 8]))
-        );
+        check_addresses(&reply, LARGE_ANSWER);
         Ok::<_, io::Error>(())
     })
     .await?
@@ -116,20 +112,50 @@ impl crate::resolver::Resolver for Answer {
             let mut reply = Message::from_vec(&request)
                 .map_err(io::Error::other)?
                 .into_response();
-            let texts = if reply.queries[0].name().to_ascii().starts_with("tcp") {
-                vec!["x".repeat(255); 8]
+            let name = reply.queries[0].name().clone();
+            let count = if name.to_ascii().starts_with("tcp") {
+                LARGE_ANSWER
             } else {
-                vec!["real-answer".into()]
+                1
             };
-            reply.add_answer(Record::from_rdata(
-                reply.queries[0].name().clone(),
-                60,
-                RData::TXT(rdata::TXT::new(texts)),
-            ));
+            for ip in addresses(count) {
+                let data = RData::A(rdata::A(ip));
+                reply.add_answer(Record::from_rdata(name.clone(), 60, data));
+            }
             reply.to_vec().map_err(io::Error::other)
         })
     }
 }
+// Even with DNS name compression, 128 distinct A records occupy at least 2 KiB.
+// The intercepted UDP leg must truncate so resolved retries over TCP.
+const LARGE_ANSWER: u8 = 128;
+
+fn addresses(count: u8) -> impl Iterator<Item = std::net::Ipv4Addr> {
+    (1..=count).map(|id| std::net::Ipv4Addr::new(203, 0, 113, id))
+}
+
+fn check_addresses(reply: &Message, count: u8) {
+    assert_eq!(
+        reply.metadata.response_code,
+        hickory_resolver::proto::op::ResponseCode::NoError
+    );
+    assert!(!reply.metadata.truncation, "{reply:?}");
+    assert_eq!(reply.answers.len(), usize::from(count), "{reply:?}");
+    let mut actual: Vec<_> = reply
+        .answers
+        .iter()
+        .map(|record| {
+            let RData::A(ip) = &record.data else {
+                panic!("unexpected DNS answer: {record:?}")
+            };
+            ip.0
+        })
+        .collect();
+    // systemd-resolved can reorder an RRset.
+    actual.sort_unstable();
+    assert!(actual.into_iter().eq(addresses(count)), "{reply:?}");
+}
+
 fn resolved_config(
     redirect: bool,
     udp_limit: usize,
@@ -154,11 +180,7 @@ async fn check_udp(query: &Message) -> io::Result<tokio::net::UdpSocket> {
     let (length, _) =
         tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut bytes)).await??;
     let reply = Message::from_vec(&bytes[..length]).map_err(io::Error::other)?;
-    assert_eq!(reply.answers.len(), 1, "{reply:?}");
-    assert_eq!(
-        &reply.answers[0].data,
-        &RData::TXT(rdata::TXT::new(vec!["real-answer".into()]))
-    );
+    check_addresses(&reply, 1);
     Ok(socket)
 }
 fn set_link_domains(index: u32) -> io::Result<()> {

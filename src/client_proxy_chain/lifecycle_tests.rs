@@ -117,23 +117,9 @@ fn build(
     let mut validated = crate::config::create_server_configs(configs).unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let chain = chain(&validated.configs[0], &resolver, resources);
-    (
-        Arc::new(Generation {
-            id,
-            managed_inbounds: None,
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
-            wireguard_servers: Default::default(),
-            catalog: validated.catalog.take().unwrap(),
-            rules: Vec::new(),
-            probes: crate::control::probes::ProbeState::new(resolver, Vec::new(), resources),
-            leaf_udp_support: Default::default(),
-        }),
-        chain,
-    )
+    let catalog = validated.catalog.take().unwrap();
+    let probes = crate::control::probes::ProbeState::new(resolver, Vec::new(), resources);
+    (Generation::for_test(id, catalog, probes), chain)
 }
 fn chain(
     config: &crate::config::ResolvedConfig,

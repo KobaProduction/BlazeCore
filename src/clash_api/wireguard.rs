@@ -9,7 +9,7 @@ use super::{Body, error, json};
 use crate::{
     config::wireguard::{WireguardKey, WireguardPeer},
     control::runtime::ControlRuntime,
-    wireguard::live::{Error, Snapshot},
+    wireguard::live::{Directory, Error, Server, Snapshot},
 };
 
 #[derive(Deserialize)]
@@ -62,6 +62,12 @@ fn snapshot(id: &str, epoch: &str, generation: u64, state: &Snapshot) -> Respons
     )
 }
 
+pub(super) fn available(runtime: &ControlRuntime) -> bool {
+    runtime
+        .with_ready_generation(None, |active| !active.wireguard_servers.is_empty())
+        .unwrap_or(false)
+}
+
 pub(super) async fn route(
     method: &Method,
     id: Option<&str>,
@@ -75,52 +81,99 @@ pub(super) async fn route(
         return failure(Error::Offline);
     };
     let Some(id) = id else {
-        if *method != Method::GET {
-            return error(StatusCode::METHOD_NOT_ALLOWED, "use GET");
-        }
-        let servers: Vec<_> = servers
-            .iter()
-            .map(|(id, server)| {
-                value!({
-                    "server_id": id, "tag":server.tag, "protocol":server.protocol,
-                    "revision":server.snapshot().ok().map(|state| state.revision)
-                })
-            })
-            .collect();
-        return json(
-            StatusCode::OK,
-            &value!({"epoch":epoch,"generation":generation,"servers":servers}),
-        );
+        return list_servers(method, epoch, generation, &servers);
     };
     let Some(server) = servers.get(id) else {
         return error(StatusCode::NOT_FOUND, "WireGuard server not found");
     };
-    let result = match *method {
-        Method::GET => server.snapshot(),
-        Method::POST => {
-            let Ok(input) = serde_json::from_slice::<Mutation>(body) else {
-                return failure(Error::Invalid);
-            };
-            if input.epoch != epoch || input.generation != generation || input.server_id != id {
-                return failure(Error::Stale);
-            }
-            let runtime = Arc::downgrade(runtime);
-            let valid = Box::new(move || {
-                runtime.upgrade().is_some_and(|runtime| {
-                    runtime
-                        .with_ready_generation(Some(generation), |_| ())
-                        .is_ok()
-                })
-            });
-            server
-                .clone()
-                .apply(input.revision, input.upsert, input.revoke, valid)
-                .await
-        }
-        _ => return error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
+    let version = ServerVersion {
+        id,
+        epoch,
+        generation,
     };
-    match result {
-        Ok(state) => snapshot(id, epoch, generation, &state),
-        Err(reason) => failure(reason),
+    version.route(method, server, runtime, body).await
+}
+
+fn list_servers(
+    method: &Method,
+    epoch: &str,
+    generation: u64,
+    servers: &Directory,
+) -> Response<Body> {
+    if *method != Method::GET {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "use GET");
     }
+    let servers: Vec<_> = servers
+        .iter()
+        .map(|(id, server)| {
+            value!({
+                "server_id": id, "tag":server.tag, "protocol":server.protocol,
+                "revision":server.snapshot().ok().map(|state| state.revision)
+            })
+        })
+        .collect();
+    json(
+        StatusCode::OK,
+        &value!({"epoch":epoch,"generation":generation,"servers":servers}),
+    )
+}
+
+struct ServerVersion<'a> {
+    id: &'a str,
+    epoch: &'a str,
+    generation: u64,
+}
+
+impl ServerVersion<'_> {
+    async fn route(
+        &self,
+        method: &Method,
+        server: &Arc<Server>,
+        runtime: &Arc<ControlRuntime>,
+        body: &[u8],
+    ) -> Response<Body> {
+        let result = match *method {
+            Method::GET => server.snapshot(),
+            Method::POST => self.apply(server, runtime, body).await,
+            _ => return error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
+        };
+        match result {
+            Ok(state) => snapshot(self.id, self.epoch, self.generation, &state),
+            Err(reason) => failure(reason),
+        }
+    }
+
+    async fn apply(
+        &self,
+        server: &Arc<Server>,
+        runtime: &Arc<ControlRuntime>,
+        body: &[u8],
+    ) -> Result<Arc<Snapshot>, Error> {
+        let input: Mutation = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
+        if input.epoch != self.epoch
+            || input.generation != self.generation
+            || input.server_id != self.id
+        {
+            return Err(Error::Stale);
+        }
+        let valid = generation_check(runtime, self.generation);
+        server
+            .clone()
+            .apply(input.revision, input.upsert, input.revoke, valid)
+            .await
+    }
+}
+
+fn generation_check(
+    runtime: &Arc<ControlRuntime>,
+    generation: u64,
+) -> Box<dyn FnOnce() -> bool + Send> {
+    let runtime = Arc::downgrade(runtime);
+    Box::new(move || {
+        runtime.upgrade().is_some_and(|runtime| {
+            runtime
+                .with_ready_generation(Some(generation), |_| ())
+                .is_ok()
+        })
+    })
 }

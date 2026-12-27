@@ -1,5 +1,6 @@
 //! Listener lifetimes, TUN descriptors and orderly shutdown.
 use super::*;
+use crate::tcp::tcp_server::start_servers_with_listeners;
 impl RunningServers {
     #[cfg(all(
         any(unix, windows),
@@ -169,25 +170,16 @@ impl RunningServers {
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
         let resolver = resolve_server(&mut prepared.dns, &config);
+        let security = &prepared.security;
         let factory = self.transport(
             &prepared.resources,
             prepared.workers,
-            prepared.security.clock(),
+            security.clock(),
             &prepared.egress,
+            prepared.generation.as_deref(),
         );
-        let factory = factory.with_managed_inbounds(
-            prepared
-                .generation
-                .as_ref()
-                .and_then(|generation| generation.managed_inbounds.as_deref()),
-        );
-        let startup = crate::tcp::tcp_server::start_servers_with_listeners(
-            config,
-            resolver,
-            &mut prepared.tcp,
-            &factory,
-            &prepared.security,
-        );
+        let tcp = &mut prepared.tcp;
+        let startup = start_servers_with_listeners(config, resolver, tcp, &factory, security);
         self.listeners
             .extend(self.quic_retirements.track(startup).await?);
         Ok(())
@@ -198,6 +190,7 @@ impl RunningServers {
         workers: WorkerCount,
         clock: &'a Arc<crate::clock::RuntimeClock>,
         egress: &'a EgressSockets,
+        generation: Option<&'a crate::control::runtime::Generation>,
     ) -> ClientTransportFactory<'a> {
         let factory = ClientTransportFactory::new(resources, workers, clock, egress);
         #[cfg(all(
@@ -205,7 +198,7 @@ impl RunningServers {
             any(feature = "flow-stack", not(target_os = "linux"))
         ))]
         let factory = factory.with_routes(self.routes.clone());
-        factory
+        factory.with_managed_inbounds(generation.and_then(|g| g.managed_inbounds.as_deref()))
     }
     #[cfg(any(unix, windows))]
     async fn start_tun(
@@ -262,6 +255,7 @@ impl RunningServers {
             prepared.workers,
             prepared.security.clock(),
             &prepared.egress,
+            None,
         );
         self.dispatch_tun(config, resolver, &mut prepared.services, &factory)
             .await

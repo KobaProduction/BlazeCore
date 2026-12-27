@@ -205,24 +205,17 @@ async fn runtime_snapshot(fixture: &Fixture) -> (Value, Value) {
     (runtime, reload)
 }
 
+async fn reload_runtime(fixture: &Fixture, body: Value) -> (u16, Value) {
+    admin_at(&fixture.socket, "POST", "/v1/runtime/reload", body, &[AUTH]).await
+}
+
 async fn reject_invalid(
     fixture: &Fixture,
     runtime: &serde_json::Value,
     reload: &serde_json::Value,
 ) {
     std::fs::write(&fixture.config, b"{").unwrap();
-    assert_eq!(
-        admin_at(
-            &fixture.socket,
-            "POST",
-            "/v1/runtime/reload",
-            reload.clone(),
-            &[AUTH]
-        )
-        .await
-        .0,
-        422
-    );
+    assert_eq!(reload_runtime(fixture, reload.clone()).await.0, 422);
     assert_eq!(
         admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await,
         (200, runtime.clone())
@@ -231,14 +224,7 @@ async fn reject_invalid(
 
 async fn reload_valid(fixture: &Fixture, runtime: &serde_json::Value, reload: &serde_json::Value) {
     fixture.write("managed-reloaded");
-    let (status, applied) = admin_at(
-        &fixture.socket,
-        "POST",
-        "/v1/runtime/reload",
-        reload.clone(),
-        &[AUTH],
-    )
-    .await;
+    let (status, applied) = reload_runtime(fixture, reload.clone()).await;
     assert_eq!(status, 200);
     assert_ne!(runtime["generation"], applied["generation"]);
     assert_eq!(
@@ -256,18 +242,7 @@ async fn reload_valid(fixture: &Fixture, runtime: &serde_json::Value, reload: &s
 }
 
 async fn check_stale(fixture: &Fixture, reload: serde_json::Value) {
-    assert_eq!(
-        admin_at(
-            &fixture.socket,
-            "POST",
-            "/v1/runtime/reload",
-            reload,
-            &[AUTH]
-        )
-        .await
-        .0,
-        409
-    );
+    assert_eq!(reload_runtime(fixture, reload).await.0, 409);
 }
 
 async fn rotate_first(

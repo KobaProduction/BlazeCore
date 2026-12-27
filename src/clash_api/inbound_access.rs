@@ -76,11 +76,16 @@ struct ScopedResponse<'a, T> {
     inner: T,
 }
 
+impl ScopedMutation {
+    fn parse(body: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(body)
+            .ok()
+            .filter(|input| scoped_change_supported(&input.change))
+    }
+}
+
 fn scoped_mutate(runtime: &ControlRuntime, tag: &str, body: &[u8]) -> Response<Body> {
-    let Some(input) = serde_json::from_slice::<ScopedMutation>(body)
-        .ok()
-        .filter(|input| scoped_change_supported(&input.change))
-    else {
+    let Some(input) = ScopedMutation::parse(body) else {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid scoped VLESS access request",
@@ -90,15 +95,11 @@ fn scoped_mutate(runtime: &ControlRuntime, tag: &str, body: &[u8]) -> Response<B
         Ok(prepared) => prepared,
         Err(failure) => return preparation_error(failure),
     };
-    with_scope(
-        runtime,
-        tag,
-        Some(input.generation),
-        |generation, access| {
-            let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
-            scoped_receipt(tag, generation, receipt)
-        },
-    )
+    let expected = Some(input.generation);
+    with_scope(runtime, tag, expected, |generation, access| {
+        let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
+        scoped_receipt(tag, generation, receipt)
+    })
 }
 
 fn scoped_receipt(
@@ -379,12 +380,12 @@ mod tests {
             "subject":"fixture", "expires_at":10,
             "credentials":[{"protocol":"trojan","password":"synthetic"}]
         }]}));
-        assert!(!scoped_change_supported(
-            &serde_json::from_value::<ScopedMutation>(rejected)
-                .unwrap()
-                .change
-        ));
-        let mut missing_generation = empty;
+        let rejected = serde_json::from_value::<ScopedMutation>(rejected).unwrap();
+        assert!(!scoped_change_supported(&rejected.change));
+        assert_generation_required(empty);
+    }
+
+    fn assert_generation_required(mut missing_generation: serde_json::Value) {
         missing_generation
             .as_object_mut()
             .unwrap()

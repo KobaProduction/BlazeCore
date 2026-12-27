@@ -181,31 +181,12 @@ impl Backend {
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     pub(super) async fn change_peers(&mut self, delta: Delta) -> Result<(), super::live::Error> {
-        use super::live::Error;
         match self {
             #[cfg(feature = "wireguard")]
-            Self::Wireguard(device) => {
-                let Delta { remove, add, valid } = delta;
-                // The device write guard excludes packet processing. Remove
-                // session indices as well as routes, even on a PSK change.
-                device
-                    .write(async move |device| {
-                        if !valid() {
-                            return Err(Error::Stale);
-                        }
-                        for key in remove {
-                            device.remove_peer(&PublicKey::from(key)).await;
-                        }
-                        for peer in add {
-                            device.add_peer(gotatun_peer(peer));
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|_| Error::Offline)?
-            }
+            Self::Wireguard(device) => Self::apply_wireguard_delta(device, delta).await,
             #[cfg(feature = "amneziawg")]
             Self::Amnezia(_, tx) => {
+                use super::live::Error;
                 let (reply, result) = tokio::sync::oneshot::channel();
                 tx.send(amnezia::Update::Peers(delta, reply))
                     .await
@@ -213,6 +194,36 @@ impl Backend {
                 result.await.map_err(|_| Error::Offline)?
             }
         }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        feature = "wireguard"
+    ))]
+    // The device write guard excludes packet processing. Remove
+    // session indices as well as routes, even on a PSK change.
+    async fn apply_wireguard_delta(
+        device: &mut Device<(Factory, IpSink, IpSource)>,
+        delta: Delta,
+    ) -> Result<(), super::live::Error> {
+        use super::live::Error;
+        let Delta { remove, add, valid } = delta;
+        device
+            .write(async move |device| {
+                if !valid() {
+                    return Err(Error::Stale);
+                }
+                for key in remove {
+                    device.remove_peer(&PublicKey::from(key)).await;
+                }
+                for peer in add {
+                    device.add_peer(gotatun_peer(peer));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Offline)?
     }
 
     pub async fn wait(&mut self) {

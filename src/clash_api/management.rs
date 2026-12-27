@@ -17,15 +17,18 @@ pub(super) struct Management {
     pub inbound_writes: Semaphore,
 }
 
-pub(super) enum Endpoint {
-    InboundAccess,
-    ScopedInboundAccess(String),
+pub(super) enum AccessEndpoint {
+    Inbound(Option<String>),
     #[cfg(all(
         any(unix, windows),
         any(feature = "flow-stack", not(target_os = "linux")),
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     Wireguard(Option<String>),
+}
+
+pub(super) enum Endpoint {
+    Access(AccessEndpoint),
     Runtime,
     Reload,
     EditConfig,
@@ -45,16 +48,9 @@ pub(super) enum Action {
 impl Endpoint {
     pub(super) fn inbound_write(&self, method: &Method, config: &ClashApiConfig) -> bool {
         let mutating = match self {
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
-            Self::Wireguard(Some(_)) => true,
-            _ => matches!(
-                self,
-                Self::InboundAccess | Self::ScopedInboundAccess(_) | Self::ConfigAction(_)
-            ),
+            Self::Access(endpoint) => endpoint.supports_mutation(),
+            Self::ConfigAction(_) => true,
+            _ => false,
         };
         (mutating && method == Method::POST
             || matches!(self, Self::EditConfig) && method == Method::PUT)
@@ -63,25 +59,18 @@ impl Endpoint {
     }
 
     pub(super) fn from_path(parts: &[String]) -> Option<Self> {
-        let (version, path) = parts.split_first()?;
+        let [version, name, tail @ ..] = parts else {
+            return None;
+        };
         if version != "v1" {
             return None;
         }
-        match path {
-            [name] if name == "inbound-access" => Some(Self::InboundAccess),
-            [name, tag] if name == "inbound-access" => Some(Self::ScopedInboundAccess(tag.clone())),
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
-            [name, tail @ ..] if name == "wireguard-peers" && tail.len() <= 1 => {
-                Some(Self::Wireguard(tail.first().cloned()))
-            }
-            [name, rest @ ..] if name == "runtime" => Self::runtime_path(rest),
-            _ => None,
+        if name == "runtime" {
+            return Self::runtime_path(tail);
         }
+        AccessEndpoint::from_path(name, tail).map(Self::Access)
     }
+
     fn runtime_path(path: &[String]) -> Option<Self> {
         match path {
             [] => Some(Self::Runtime),
@@ -161,25 +150,7 @@ impl Endpoint {
             Self::Runtime => Self::readiness(method, state, management, generation, ready),
             Self::Capabilities => Self::capabilities(method, state),
             _ if !ready => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
-            Self::InboundAccess => super::inbound_access::route(method, &management.access, body),
-            Self::ScopedInboundAccess(tag) => {
-                super::inbound_access::scoped_route(method, &tag, &state.runtime, body)
-            }
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
-            Self::Wireguard(id) => {
-                super::wireguard::route(
-                    method,
-                    id.as_deref(),
-                    &state.runtime,
-                    management.access.epoch(),
-                    body,
-                )
-                .await
-            }
+            Self::Access(endpoint) => endpoint.route(method, state, management, body).await,
             Self::Reload => management.reload(body).await,
             Self::Probe => Self::probe(state, body).await,
             Self::EditConfig => management.edit(method, body, generation).await,
@@ -216,13 +187,72 @@ impl Endpoint {
     }
 }
 
-fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
-    let mut capabilities = value!({
+impl AccessEndpoint {
+    fn from_path(name: &str, tail: &[String]) -> Option<Self> {
+        if tail.len() > 1 {
+            return None;
+        }
+        match name {
+            "inbound-access" => Some(Self::Inbound(tail.first().cloned())),
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            "wireguard-peers" => Some(Self::Wireguard(tail.first().cloned())),
+            _ => None,
+        }
+    }
+
+    fn supports_mutation(&self) -> bool {
+        match self {
+            Self::Inbound(_) => true,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(id) => id.is_some(),
+        }
+    }
+
+    async fn route(
+        self,
+        method: &Method,
+        state: &ApiState,
+        management: &Management,
+        body: &[u8],
+    ) -> Response<Body> {
+        let runtime = &state.runtime;
+        match self {
+            Self::Inbound(None) => super::inbound_access::route(method, &management.access, body),
+            Self::Inbound(Some(tag)) => {
+                super::inbound_access::scoped_route(method, &tag, runtime, body)
+            }
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(id) => {
+                let epoch = management.access.epoch();
+                super::wireguard::route(method, id.as_deref(), runtime, epoch, body).await
+            }
+        }
+    }
+}
+
+fn config_capabilities() -> serde_json::Value {
+    value!({
         "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
         "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
         "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
         "tun_stacks":["flow"],"selective_flow_close":false
-    });
+    })
+}
+
+fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
+    let mut capabilities = config_capabilities();
     if runtime
         .with_ready_generation(None, |active| active.has_scoped_inbound_access())
         .unwrap_or(false)
@@ -234,10 +264,7 @@ fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> se
         any(feature = "flow-stack", not(target_os = "linux")),
         any(feature = "wireguard", feature = "amneziawg")
     ))]
-    if runtime
-        .with_ready_generation(None, |active| !active.wireguard_servers.is_empty())
-        .unwrap_or(false)
-    {
+    if super::wireguard::available(runtime) {
         capabilities["wireguard_peers"] = value!(1);
     }
     capabilities

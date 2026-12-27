@@ -33,8 +33,25 @@ fn control_path(_directory: &Path) -> PathBuf {
     }
 }
 
-async fn request(path: &Path, uri: &str, body: Option<Value>) -> (u16, Value) {
-    let stream = loop {
+fn control_request(uri: &str, body: Option<Value>) -> hyper::Request<Full<Bytes>> {
+    hyper::Request::builder()
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .uri(uri)
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {SECRET}"))
+        .body(Full::new(Bytes::from(
+            body.map(|b| b.to_string()).unwrap_or_default(),
+        )))
+        .unwrap()
+}
+
+#[cfg(windows)]
+type ControlStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type ControlStream = tokio::net::UnixStream;
+
+async fn control_stream(path: &Path) -> ControlStream {
+    loop {
         #[cfg(windows)]
         let result = tokio::net::windows::named_pipe::ClientOptions::new().open(path);
         #[cfg(unix)]
@@ -43,20 +60,16 @@ async fn request(path: &Path, uri: &str, body: Option<Value>) -> (u16, Value) {
             break stream;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
+}
+
+async fn request(path: &Path, uri: &str, body: Option<Value>) -> (u16, Value) {
+    let stream = control_stream(path).await;
     let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
     let _task = AbortOnDropHandle::new(tokio::spawn(connection));
-    let req = hyper::Request::builder()
-        .method(if body.is_some() { "POST" } else { "GET" })
-        .uri(uri)
-        .header("Host", "localhost")
-        .header("Authorization", format!("Bearer {SECRET}"))
-        .body(Full::new(Bytes::from(
-            body.map(|b| b.to_string()).unwrap_or_default(),
-        )))
-        .unwrap();
+    let req = control_request(uri, body);
     let response = client.send_request(req).await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -110,15 +123,7 @@ async fn update_second(path: &Path, uri: &str, state: &Value) -> Value {
     state
 }
 
-async fn invalid_changes(path: &Path, uri: &str, state: &Value) {
-    for prefix in ["10.77.0.2/31", "fd77::2/127", "10.77.0.1/32"] {
-        let mut bad = peer(45, 5);
-        bad["allowed_ips"] = json!([prefix]);
-        let body = change(state, json!([bad]), json!([config::public(44)]));
-        post(path, uri, body, 409).await;
-    }
-    let body = change(state, json!([peer(42, 2)]), json!([config::public(42)]));
-    post(path, uri, body, 400).await;
+async fn stale_changes(path: &Path, uri: &str, state: &Value) {
     let mut stale = change(state, json!([]), json!([config::public(42)]));
     for (field, value) in [
         ("generation", json!(999999)),
@@ -129,6 +134,18 @@ async fn invalid_changes(path: &Path, uri: &str, state: &Value) {
         post(path, uri, stale.clone(), 409).await;
         stale[field] = state[field].clone();
     }
+}
+
+async fn invalid_changes(path: &Path, uri: &str, state: &Value) {
+    for prefix in ["10.77.0.2/31", "fd77::2/127", "10.77.0.1/32"] {
+        let mut bad = peer(45, 5);
+        bad["allowed_ips"] = json!([prefix]);
+        let body = change(state, json!([bad]), json!([config::public(44)]));
+        post(path, uri, body, 409).await;
+    }
+    let body = change(state, json!([peer(42, 2)]), json!([config::public(42)]));
+    post(path, uri, body, 400).await;
+    stale_changes(path, uri, state).await;
     let body = change(state, json!([peer(41, 5)]), json!([config::public(42)]));
     post(path, uri, body, 400).await;
     assert_eq!(&get(path, uri).await, state);
@@ -143,6 +160,18 @@ struct Flow {
 }
 
 impl Flow {
+    async fn open_tcp(entry: u16) -> io::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = support::target(false, listener.local_addr()?.port());
+        let mut source = connect(entry, target).await?;
+        source.write_all(b"open").await?;
+        let (mut destination, _) = listener.accept().await?;
+        let mut bytes = [0; 4];
+        destination.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"open");
+        Ok((source, destination))
+    }
+
     async fn start(port: u16, awg: bool, key: u8, host: u8) -> io::Result<Self> {
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
@@ -155,14 +184,7 @@ impl Flow {
         }
         let process = support::start(&json!([client, config::socks(entry)]))?;
         ports.wait_for_all_ports().await?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let target = support::target(false, listener.local_addr()?.port());
-        let mut source = connect(entry, target).await?;
-        source.write_all(b"open").await?;
-        let (mut destination, _) = listener.accept().await?;
-        let mut bytes = [0; 4];
-        destination.read_exact(&mut bytes).await?;
-        assert_eq!(&bytes, b"open");
+        let (source, destination) = Self::open_tcp(entry).await?;
         Ok(Self {
             _process: process,
             udp: Socks5UdpAssociation::connect("127.0.0.1", entry).await?,
@@ -244,9 +266,7 @@ impl Connected {
         let state = update_second(path, &uri, &state).await;
         a.round_trip(10).await?;
         let mut b = Flow::start(port, awg, 44, 3).await?;
-        invalid_changes(path, &uri, &state).await;
-        a.round_trip(11).await?;
-        b.round_trip(12).await?;
+        Self::verify_rejections(path, &uri, &state, &mut a, &mut b).await?;
         Ok(Self {
             uri,
             port,
@@ -255,6 +275,18 @@ impl Connected {
             a,
             b,
         })
+    }
+
+    async fn verify_rejections(
+        path: &Path,
+        uri: &str,
+        state: &Value,
+        a: &mut Flow,
+        b: &mut Flow,
+    ) -> io::Result<()> {
+        invalid_changes(path, uri, state).await;
+        a.round_trip(11).await?;
+        b.round_trip(12).await
     }
 
     async fn revoke(mut self, path: &Path) -> io::Result<()> {

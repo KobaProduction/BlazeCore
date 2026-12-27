@@ -131,14 +131,16 @@ pub(super) fn sniff_rules(sniff: bool, kind: &str) -> serde_json::Value {
     let route = serde_json::json!({"type":"route","target":"exit"});
     let reject = serde_json::json!({"type":"reject"});
     let (restored_action, sniff_action) = if sniff && matches!(kind, "tls" | "http") {
-        (reject.clone(), route)
+        (&reject, &route)
     } else {
-        (route, reject.clone())
+        (&route, &reject)
     };
     serde_json::json!({
         "main":{
             "rules":[
-                {"match":"0.0.0.0/0:53","action":reject.clone()},
+                {"match":"0.0.0.0/0:53","action":reject},
+                // DNS may synthesize a shared IP for HTTP. Only the rules below can admit port 443.
+                {"match":"restored.invalid:80","action":route},
                 {"match":"restored.invalid","action":restored_action},
                 {"match":"sniff.invalid","action":sniff_action}
             ],

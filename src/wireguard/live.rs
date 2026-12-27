@@ -23,6 +23,7 @@ use crate::config::wireguard::{
 
 pub(crate) type Directory = BTreeMap<String, Arc<Server>>;
 type Key = [u8; 32];
+type Entries = BTreeMap<Key, Arc<Entry>>;
 
 pub(crate) struct Server {
     pub tag: Option<String>,
@@ -36,7 +37,7 @@ pub(crate) struct Server {
 
 pub(crate) struct Snapshot {
     pub revision: u64,
-    entries: BTreeMap<Key, Arc<Entry>>,
+    entries: Entries,
 }
 
 struct Entry {
@@ -45,6 +46,27 @@ struct Entry {
 }
 
 impl Snapshot {
+    fn initial(config: &WireguardDeviceConfig, peers: &[PreparedPeer]) -> Arc<Self> {
+        let entries = config
+            .peers
+            .iter()
+            .zip(peers)
+            .map(|(peer, prepared)| {
+                (
+                    peer.public_key.0,
+                    Arc::new(Entry {
+                        peer: peer.clone(),
+                        prepared: prepared.clone(),
+                    }),
+                )
+            })
+            .collect();
+        Arc::new(Self {
+            revision: 0,
+            entries,
+        })
+    }
+
     pub fn peers(&self) -> impl Iterator<Item = &WireguardPeer> {
         self.entries.values().map(|item| &item.peer)
     }
@@ -79,20 +101,6 @@ impl Server {
     ) -> Option<Arc<Self>> {
         let inbound = config.inbound.as_ref()?;
         let listen = config.listen?;
-        let entries = config
-            .peers
-            .iter()
-            .zip(peers)
-            .map(|(peer, prepared)| {
-                (
-                    peer.public_key.0,
-                    Arc::new(Entry {
-                        peer: peer.clone(),
-                        prepared: prepared.clone(),
-                    }),
-                )
-            })
-            .collect();
         Some(Arc::new(Self {
             tag: inbound.name.clone(),
             protocol: if config.amnezia.is_some() {
@@ -103,10 +111,7 @@ impl Server {
             private: config.private_key.clone(),
             local: local.to_vec(),
             listen,
-            state: RwLock::new(Arc::new(Snapshot {
-                revision: 0,
-                entries,
-            })),
+            state: RwLock::new(Snapshot::initial(config, peers)),
             commands: Mutex::new(None),
         }))
     }
@@ -165,79 +170,67 @@ impl Server {
         if base.revision != revision {
             return Err(Error::Stale);
         }
-        let count = upsert.len() + revoke.len();
-        let touched: HashSet<_> = upsert
-            .iter()
-            .map(|peer| peer.public_key.0)
-            .chain(revoke.iter().map(|key| key.0))
-            .collect();
-        if count == 0 || count > 8192 || touched.len() != count {
-            return Err(Error::Invalid);
-        }
-        let mut entries = base.entries.clone();
-        let mut remove = HashSet::new();
-        for key in revoke {
-            entries.remove(&key.0).ok_or(Error::Conflict)?;
-            remove.insert(key.0);
-        }
-        let mut add = Vec::new();
-        for peer in upsert {
-            let key = peer.public_key.0;
-            if entries.get(&key).is_some_and(|old| old.peer == peer) {
-                continue;
-            }
-            let prepared = self.prepare_peer(&peer)?;
-            add.push(
-                prepared
-                    .for_socket(Some(self.listen))
-                    .map_err(|_| Error::Invalid)?,
-            );
-            if entries
-                .insert(key, Arc::new(Entry { peer, prepared }))
-                .is_some()
-            {
-                remove.insert(key);
-            }
-        }
-        check_ranges(&entries, &self.local)?;
+        validate_batch(&upsert, &revoke)?;
+        let mut delta = Delta {
+            remove: HashSet::new(),
+            add: Vec::new(),
+            valid,
+        };
+        let entries = self.stage_entries(&base, upsert, revoke, &mut delta)?;
         let revision = revision.checked_add(1).ok_or(Error::Conflict)?;
         let next = Arc::new(Snapshot { revision, entries });
-        Ok(Command {
-            next,
-            delta: Delta { remove, add, valid },
-            reply,
-        })
+        Ok(Command { next, delta, reply })
+    }
+
+    fn stage_entries(
+        &self,
+        base: &Snapshot,
+        upsert: Vec<WireguardPeer>,
+        revoke: Vec<WireguardKey>,
+        delta: &mut Delta,
+    ) -> Result<Entries, Error> {
+        let mut entries = base.entries.clone();
+        for key in revoke {
+            entries.remove(&key.0).ok_or(Error::Conflict)?;
+            delta.remove.insert(key.0);
+        }
+        for peer in upsert {
+            self.upsert(&mut entries, peer, delta)?;
+        }
+        check_ranges(&entries, &self.local)?;
+        Ok(entries)
+    }
+
+    fn upsert(
+        &self,
+        entries: &mut Entries,
+        peer: WireguardPeer,
+        delta: &mut Delta,
+    ) -> Result<(), Error> {
+        let key = peer.public_key.0;
+        if entries.get(&key).is_some_and(|old| old.peer == peer) {
+            return Ok(());
+        }
+        let prepared = self.prepare_peer(&peer)?;
+        let settings = prepared
+            .for_socket(Some(self.listen))
+            .map_err(|_| Error::Invalid)?;
+        delta.add.push(settings);
+        if entries
+            .insert(key, Arc::new(Entry { peer, prepared }))
+            .is_some()
+        {
+            delta.remove.insert(key);
+        }
+        Ok(())
     }
 
     fn prepare_peer(&self, peer: &WireguardPeer) -> Result<PreparedPeer, Error> {
         let secret = StaticSecret::from(self.private.0);
         validate_peer_key(&secret, &PublicKey::from(&secret), &peer.public_key)
             .map_err(|_| Error::Invalid)?;
-        if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > 256 {
-            return Err(Error::Invalid);
-        }
-        let allowed_ips = peer
-            .allowed_ips
-            .iter()
-            .map(|prefix| {
-                let net: IpNetwork = prefix.parse().map_err(|_| Error::Invalid)?;
-                if net.ip() != net.network() || net.ip().to_canonical() != net.ip() {
-                    return Err(Error::Invalid);
-                }
-                Ok(net)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let endpoint = peer
-            .endpoint
-            .as_deref()
-            .map(str::parse::<SocketAddr>)
-            .transpose()
-            .map_err(|_| Error::Invalid)?;
-        if endpoint
-            .is_some_and(|addr| addr.port() == 0 || !crate::address::is_unicast_ip(addr.ip()))
-        {
-            return Err(Error::Invalid);
-        }
+        let allowed_ips = peer_networks(peer)?;
+        let endpoint = peer_endpoint(peer)?;
         Ok(PreparedPeer {
             config: PeerSettings {
                 public_key: peer.public_key.clone(),
@@ -266,7 +259,49 @@ impl Server {
     }
 }
 
-fn check_ranges(entries: &BTreeMap<Key, Arc<Entry>>, local: &[IpAddr]) -> Result<(), Error> {
+fn validate_batch(upsert: &[WireguardPeer], revoke: &[WireguardKey]) -> Result<(), Error> {
+    let count = upsert.len() + revoke.len();
+    let touched: HashSet<_> = upsert
+        .iter()
+        .map(|peer| peer.public_key.0)
+        .chain(revoke.iter().map(|key| key.0))
+        .collect();
+    if count == 0 || count > 8192 || touched.len() != count {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn peer_networks(peer: &WireguardPeer) -> Result<Vec<IpNetwork>, Error> {
+    if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > 256 {
+        return Err(Error::Invalid);
+    }
+    peer.allowed_ips
+        .iter()
+        .map(|prefix| {
+            let net: IpNetwork = prefix.parse().map_err(|_| Error::Invalid)?;
+            if net.ip() != net.network() || net.ip().to_canonical() != net.ip() {
+                return Err(Error::Invalid);
+            }
+            Ok(net)
+        })
+        .collect()
+}
+
+fn peer_endpoint(peer: &WireguardPeer) -> Result<Option<SocketAddr>, Error> {
+    let endpoint = peer
+        .endpoint
+        .as_deref()
+        .map(str::parse::<SocketAddr>)
+        .transpose()
+        .map_err(|_| Error::Invalid)?;
+    if endpoint.is_some_and(|addr| addr.port() == 0 || !crate::address::is_unicast_ip(addr.ip())) {
+        return Err(Error::Invalid);
+    }
+    Ok(endpoint)
+}
+
+fn check_ranges(entries: &Entries, local: &[IpAddr]) -> Result<(), Error> {
     let mut ranges = Vec::new();
     for entry in entries.values() {
         for net in &entry.prepared.config.allowed_ips {

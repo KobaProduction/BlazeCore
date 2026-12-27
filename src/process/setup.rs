@@ -1,6 +1,8 @@
 //! Prepare DNS, endpoints and control state before activation.
 use super::*;
 use crate::control::runtime::{ControlService, Generation};
+mod generation;
+use generation::{generation_for, stage_access};
 type PendingGeneration = Option<(u64, Vec<serde_json::Value>)>;
 type Components<'a, 'b> = preparation::Prepared<ProcessPreparation<'a, 'b>>;
 pub(super) async fn resolve_listener_bindings(
@@ -219,6 +221,15 @@ pub(super) async fn prepare_with_scope(
         resources,
         workers: previous.map_or(WorkerCount::STANDALONE, |previous| previous.workers),
     };
+    prepare_test_candidate(paths, previous, services).await
+}
+
+#[cfg(test)]
+async fn prepare_test_candidate(
+    paths: &[String],
+    previous: Option<&PreparedServers>,
+    services: PreparationServices<'_>,
+) -> io::Result<PreparedServers> {
     let candidate = config::load_config_candidate(paths, true).await?;
     let dns = previous.map(|previous| &previous.dns);
     prepare_tracking(
@@ -241,9 +252,7 @@ pub(super) async fn prepare_tracking(
     services: PreparationServices<'_>,
 ) -> io::Result<PreparedServers> {
     let previous_servers = services.previous_servers;
-    let tags = candidate.managed_access_tags()?;
-    let managed_inbounds =
-        stage_managed_inbounds(services.resources, previous_servers, tags.as_deref())?;
+    let access = stage_access(&services, &candidate)?;
     let configs = candidate.configs.clone();
     let mut cache_lease =
         previous_servers.and_then(|previous| previous.services.cache_lease.clone());
@@ -255,13 +264,7 @@ pub(super) async fn prepare_tracking(
     let pending = services.control(&mut validated, control, previous).await?;
     let factory = services.factory();
     let mut parts = components(&factory, &mut validated, previous, previous_servers).await?;
-    let generation = generation_for(
-        pending,
-        &mut validated,
-        &mut parts,
-        &factory,
-        managed_inbounds,
-    )?;
+    let generation = generation_for(pending, &mut validated, &mut parts, &factory, access)?;
     let runtime = services.runtime(&validated, cache_lease, snapshot, memory)?;
     Ok(services.servers(validated, candidate, runtime, generation, parts))
 }
@@ -403,66 +406,7 @@ fn retained_guard(error: io::Error) -> io::Error {
         format!("{error}; guard retained from the running configuration until restart"),
     )
 }
-fn stage_managed_inbounds(
-    resources: &resources::ResourceScope,
-    previous: Option<&PreparedServers>,
-    tags: Option<&[config::ValidatedInboundTag]>,
-) -> io::Result<Option<Arc<crate::inbound_access::ScopedInboundAccess>>> {
-    use crate::inbound_access::ScopedInboundAccess;
-    let old = previous.and_then(|servers| servers.generation.as_ref()?.managed_inbounds.as_deref());
-    if previous.is_some() && old.is_some() != tags.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "changing managed access mode requires restart",
-        ));
-    }
-    Ok(tags.map(|tags| {
-        Arc::new(ScopedInboundAccess::stage(
-            resources.inbound_access(),
-            old,
-            tags.iter().map(config::ValidatedInboundTag::as_str),
-        ))
-    }))
-}
 
-fn generation_for(
-    control_generation: PendingGeneration,
-    validated: &mut ValidatedConfigs,
-    parts: &mut Components<'_, '_>,
-    factory: &ClientTransportFactory<'_>,
-    managed_inbounds: Option<Arc<crate::inbound_access::ScopedInboundAccess>>,
-) -> io::Result<Option<Arc<Generation>>> {
-    let (Some((id, rules)), Some(catalog)) = (control_generation, validated.catalog.take()) else {
-        if managed_inbounds.is_some() {
-            return Err(io::Error::other(
-                "tagged managed inbounds require a controller generation",
-            ));
-        }
-        return Ok(None);
-    };
-    let dns = &mut parts.dns;
-    let leaf_udp_support = crate::clash_api::dto::leaf_udp_support(&catalog);
-    let generation = std::sync::Arc::new(crate::control::runtime::Generation {
-        id,
-        managed_inbounds,
-        #[cfg(all(
-            any(unix, windows),
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        ))]
-        wireguard_servers: parts.wireguard.server_directory(),
-        catalog,
-        rules,
-        leaf_udp_support,
-        probes: crate::control::probes::ProbeState::for_workers(
-            dns.get_for_probes(),
-            dns.forbidden_ranges().to_vec(),
-            factory,
-        ),
-    });
-    crate::clash_api::json_bytes(&crate::clash_api::dto::proxies(&generation))?;
-    Ok(Some(generation))
-}
 #[cfg(unix)]
 fn retained_fds(
     validated: &ValidatedConfigs,

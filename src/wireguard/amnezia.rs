@@ -198,16 +198,22 @@ impl Device {
                     self.handle_datagram(received?, &mut input, &mut output, &outputs).await?;
                 }
                 packet = source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
-                Some(_update) = updates.recv() => match _update {
-                    Update::Endpoints(items) => self.update_endpoints(items),
-                    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
-                    Update::Peers(delta, reply) => { let _ = reply.send(self.change_peers(delta)); }
-                },
+                Some(update) = updates.recv() => self.apply_update(update),
                 _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,
                 _ = report.tick() => self.report(name),
             }
         }
     }
+    fn apply_update(&mut self, update: Update) {
+        match update {
+            Update::Endpoints(items) => self.update_endpoints(items),
+            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+            Update::Peers(delta, reply) => {
+                let _ = reply.send(self.change_peers(delta));
+            }
+        }
+    }
+
     async fn send_packet(
         &mut self,
         packet: Option<crate::ip_stack::packet::PacketBuffer>,
