@@ -172,9 +172,7 @@ impl Flow {
         Ok((source, destination))
     }
 
-    async fn start(port: u16, awg: bool, key: u8, host: u8) -> io::Result<Self> {
-        let mut ports = PortHelper::new();
-        let (_, entry) = ports.get_localhost_listener_port();
+    fn client_config(port: u16, awg: bool, key: u8, host: u8) -> Value {
         let mut client = config::client(port);
         let protocol = &mut client["client_chains"][0]["protocol"];
         protocol["private_key"] = json!(config::key(key));
@@ -182,6 +180,13 @@ impl Flow {
         if awg {
             protocol["amnezia"] = amnezia_profile();
         }
+        client
+    }
+
+    async fn start(port: u16, awg: bool, key: u8, host: u8) -> io::Result<Self> {
+        let mut ports = PortHelper::new();
+        let (_, entry) = ports.get_localhost_listener_port();
+        let client = Self::client_config(port, awg, key, host);
         let process = support::start(&json!([client, config::socks(entry)]))?;
         ports.wait_for_all_ports().await?;
         let (source, destination) = Self::open_tcp(entry).await?;
@@ -260,13 +265,7 @@ impl Connected {
         assert_eq!(server["tag"], if awg { "west" } else { "east" });
         let port = ports[usize::from(awg)];
         let uri = format!("{ROOT}/{}", server["server_id"].as_str().unwrap());
-        let state = populate(path, &uri).await;
-        let mut a = Flow::start(port, awg, 42, 2).await?;
-        a.round_trip(9).await?;
-        let state = update_second(path, &uri, &state).await;
-        a.round_trip(10).await?;
-        let mut b = Flow::start(port, awg, 44, 3).await?;
-        Self::verify_rejections(path, &uri, &state, &mut a, &mut b).await?;
+        let (state, a, b) = Self::open_peers(path, &uri, port, awg).await?;
         Ok(Self {
             uri,
             port,
@@ -275,6 +274,22 @@ impl Connected {
             a,
             b,
         })
+    }
+
+    async fn open_peers(
+        path: &Path,
+        uri: &str,
+        port: u16,
+        awg: bool,
+    ) -> io::Result<(Value, Flow, Flow)> {
+        let state = populate(path, uri).await;
+        let mut a = Flow::start(port, awg, 42, 2).await?;
+        a.round_trip(9).await?;
+        let state = update_second(path, uri, &state).await;
+        a.round_trip(10).await?;
+        let mut b = Flow::start(port, awg, 44, 3).await?;
+        Self::verify_rejections(path, uri, &state, &mut a, &mut b).await?;
+        Ok((state, a, b))
     }
 
     async fn verify_rejections(

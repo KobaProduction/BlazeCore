@@ -80,7 +80,7 @@ impl blazecore_application::runtime::Effects for WorkerEffects {
             Step::StartReporting => running.start_reporting(prepared),
             Step::StartWireguard | Step::StopWireguard => {
                 #[cfg(any(unix, windows))]
-                Self::wireguard(step, prepared, running).await?;
+                Box::pin(Self::wireguard(step, prepared, running)).await?;
             }
             Step::StopClock => running.stop_clock().await,
             Step::StartListeners | Step::StopListeners => {
@@ -126,7 +126,8 @@ impl WorkerEffects {
             return Ok(());
         }
         if matches!(step, Step::StartListeners) {
-            return running.start_listeners(prepared).await;
+            // Keep TUN and socket startup state out of every nested reload and rollback step.
+            return Box::pin(running.start_listeners(prepared)).await;
         }
         Self::stop_listeners(running).await;
         Ok(())

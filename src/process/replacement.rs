@@ -99,7 +99,7 @@ impl blazecore_application::runtime::Effects for ReloadEffects<'_> {
                 prepared.certificates.shutdown().await;
                 Ok(())
             }
-            _ => self.transition(step, prepared, running).await,
+            _ => Box::pin(self.transition(step, prepared, running)).await,
         }
     }
 }

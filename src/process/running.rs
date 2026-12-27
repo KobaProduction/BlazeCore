@@ -160,7 +160,7 @@ impl RunningServers {
             if self.pending_update.is_some() {
                 return Ok(());
             }
-            return self.start_tun(config, prepared).await;
+            return Box::pin(self.start_tun(config, prepared)).await;
         }
         self.start_socket(config, prepared).await
     }
@@ -328,7 +328,7 @@ impl RunningServers {
         // Initial synchronization must not consume the listener rebind budget.
         let mut deadline = None;
         loop {
-            let error = match self.start(prepared).await {
+            let error = match Box::pin(self.start(prepared)).await {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };

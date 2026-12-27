@@ -227,10 +227,8 @@ impl Supervisor<'_> {
             let Some((input, reload)) = self.request(trigger, prepared, &history).await else {
                 continue;
             };
-            if !self
-                .reload(running, prepared, input, reload, &mut history)
-                .await?
-            {
+            let attempt = self.reload(running, prepared, input, reload, &mut history);
+            if !Box::pin(attempt).await? {
                 break;
             }
         }
@@ -279,7 +277,7 @@ impl Supervisor<'_> {
             Err(error) => return reload.reject(error),
         };
         let stage = reload.stage(prepared, &mut candidate.0, running, self.control.as_ref());
-        if let Err(error) = stage.await {
+        if let Err(error) = Box::pin(stage).await {
             return reload.reject(error);
         }
         self.apply(running, prepared, candidate, reload, history)

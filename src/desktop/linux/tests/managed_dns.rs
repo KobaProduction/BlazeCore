@@ -196,8 +196,7 @@ async fn check_managed_dns_modes(
         let request = query.to_vec().map_err(io::Error::other)?;
         let counts = redirect_counts(session).await?;
         let response = read_managed_dns_response(dns_target, tcp_client, &request).await?;
-        let tcp = transports.last() == Some(&true);
-        check_answer(&response, query, expected_address(ipv6, tcp))?;
+        check_answer(&response, query, transports.last() == Some(&true))?;
         check_transports(observed, &name, transports);
         if tcp_client {
             check_managed_dns_redirect(session, ipv6, counts).await?;
@@ -325,7 +324,12 @@ fn udp_marker(ipv6: bool) -> std::net::IpAddr {
         .unwrap()
 }
 
-fn expected_address(ipv6: bool, tcp: bool) -> RData {
+fn expected_address(kind: RecordType, tcp: bool) -> RData {
+    let ipv6 = match kind {
+        RecordType::A => false,
+        RecordType::AAAA => true,
+        _ => panic!("unexpected address query: {kind:?}"),
+    };
     let address = if tcp {
         dns_targets(ipv6).0
     } else {
@@ -385,7 +389,8 @@ fn checked_reply(response: &[u8], query: Message) -> io::Result<Message> {
     Ok(reply)
 }
 
-fn check_answer(response: &[u8], query: Message, answer: RData) -> io::Result<()> {
+fn check_answer(response: &[u8], query: Message, tcp: bool) -> io::Result<()> {
+    let answer = expected_address(query.queries[0].query_type(), tcp);
     let reply = checked_reply(response, query)?;
     assert_eq!(reply.answers.len(), 1, "{reply:?}");
     assert_eq!(reply.answers[0].data, answer);
