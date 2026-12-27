@@ -73,6 +73,13 @@ async fn assert_forbidden(
         .err()
         .unwrap();
     assert_eq!(error.kind(), expected);
+    if expected == stdio::ErrorKind::InvalidData {
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::dns::SyntheticDnsAnswer>())
+        );
+    }
 }
 async fn check_resolver(
     candidate: &Value,
@@ -91,12 +98,22 @@ async fn check_resolver(
             .is_err()
     );
 }
+async fn check_active_tun(mut raw: Value, tun_endpoint: bool, resources: &Arc<ResourceScope>) {
+    if tun_endpoint {
+        // Disabling Fake-IP does not make the active TUN address a safe bootstrap result.
+        assert_forbidden(&raw, &[], resources, stdio::ErrorKind::InvalidData).await;
+        check_proxy(&mut raw.clone(), resources).await;
+        let tun = raw.as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(tun["device_name"], "unused");
+    }
+    let mut configs = validate(&raw.to_string()).unwrap();
+    Prepared::new(&mut configs, resources).await.unwrap();
+}
+
 async fn check_disabled(mut raw: Value, tun_endpoint: bool, resources: &Arc<ResourceScope>) {
     raw[3]["fake_ip"] = false.into();
     raw[1]["client_chains"][0]["address"] = json!("localhost:51820");
-    let mut configs = validate(&raw.to_string()).unwrap();
-    Prepared::new(&mut configs, resources).await.unwrap();
-
+    check_active_tun(raw.clone(), tun_endpoint, resources).await;
     let inherited = [if tun_endpoint {
         "127.0.0.1/32"
     } else {
