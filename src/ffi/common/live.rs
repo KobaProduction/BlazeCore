@@ -312,7 +312,7 @@ impl Candidate {
         factory: &ClientTransportFactory<'_>,
     ) -> crate::control::probes::ProbeState {
         crate::control::probes::ProbeState::for_workers(
-            self.dns.get_for_server(None),
+            self.dns.get_for_probes(),
             self.dns.forbidden_ranges().to_vec(),
             factory,
         )

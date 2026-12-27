@@ -27,9 +27,6 @@ impl ClientProxySelector {
             context,
         }
     }
-    pub(crate) fn fake_dns_enabled(&self) -> bool {
-        self.fake_dns.is_some()
-    }
 
     pub(crate) async fn judge_prepared<'a>(
         &'a self,

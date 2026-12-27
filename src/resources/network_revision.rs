@@ -30,6 +30,10 @@ pub(crate) struct NetworkCheckpoint {
 }
 
 impl NetworkCheckpoint {
+    pub(crate) fn epoch(self) -> u64 {
+        self.revision
+    }
+
     pub(crate) fn cacheable(self) -> bool {
         self.observation == Observation::Watching
     }
@@ -44,7 +48,7 @@ impl NetworkCheckpoint {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct NetworkRevision {
+pub struct NetworkRevision {
     state: watch::Sender<NetworkCheckpoint>,
     #[cfg(any(test, target_os = "linux", windows))]
     next_observer: Arc<AtomicU64>,
@@ -92,7 +96,7 @@ impl NetworkRevision {
         target_os = "android",
         target_os = "ios",
         all(target_os = "macos", feature = "ffi"),
-        all(test, unix, feature = "ffi")
+        test
     ))]
     pub(crate) fn embedded_path_changed(&self) {
         self.state.send_modify(|current| {

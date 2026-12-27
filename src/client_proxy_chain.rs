@@ -45,7 +45,9 @@ mod carrier;
 mod group;
 mod path;
 mod stream;
+mod target;
 mod udp;
+pub(crate) use udp::UdpSelection;
 
 pub(crate) use stream::{ConnectedTcp, DialedTcp};
 use stream::{auto_requires_tls, required_profile_error};
@@ -329,7 +331,7 @@ impl ClientProxyChain {
     ) -> std::io::Result<TcpClientSetupResult> {
         let path = self.select(false)?;
         path.with_route_activity(async {
-            let mut route = path.selected_route(resolver);
+            let mut route = path.selected_route(&path.destination_dns(resolver));
             route.pin_proxies().await?;
             route.connect(target).await
         })
@@ -360,7 +362,7 @@ impl ClientProxyChain {
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let path = self.select(true)?;
-        path.with_route_activity(path.connect_udp(resolver, target, None))
+        path.with_route_activity(path.connect_udp(resolver, target, None, None))
             .await
     }
 }

@@ -7,7 +7,7 @@ use blazecore_domain::route_preparation::{
     CachePolicy, DestinationError, DestinationOrigin, HostInspection, RequestedAddress,
     RouteEndpoint, RuleAction, RuleKey, intercept_local_dns, override_target,
 };
-use blazecore_domain::routing::RuleEvaluation;
+use blazecore_domain::routing::{DomainStrategy, RuleEvaluation};
 
 use crate::routing::{RouteContext, match_rule};
 
@@ -163,18 +163,34 @@ fn validate_address<E: TargetEffects>(effects: &E, ip: IpAddr) -> Result<(), E::
 
 pub struct MatchFacts<'a, T> {
     pub hostname: Option<&'a str>,
-    pub ip: Option<IpAddr>,
+    pub ips: &'a [IpAddr],
     pub connection_target: &'a Endpoint,
     pub traffic: T,
 }
 
 pub trait RouteEffects<L, T>: TargetEffects + Sync {
     fn rule_count(&self) -> usize;
+    fn strategy(&self) -> DomainStrategy;
+    fn fallback(&self) -> Option<usize>;
     fn evaluate_rule(&self, index: usize, facts: MatchFacts<'_, T>) -> RuleEvaluation;
     fn resolve_target<'a>(
         &'a self,
         target: &'a L,
-    ) -> impl Future<Output = Result<SocketAddr, Self::Error>> + Send + 'a;
+    ) -> impl Future<Output = Result<Vec<SocketAddr>, Self::Error>> + Send + 'a;
+    fn mixed_route(&self, _rule: usize) -> bool {
+        false
+    }
+    fn direct_answers(
+        &self,
+        _rule: usize,
+        _target: &L,
+        _traffic: T,
+        _hint: Option<&str>,
+        _answers: Vec<SocketAddr>,
+    ) -> impl Future<Output = Result<Option<Vec<SocketAddr>>, Self::Error>> + Send {
+        async { Ok(None) }
+    }
+
     fn cached_rule(&self, endpoint: &L) -> Option<RuleKey>;
     fn remember_rule(&self, endpoint: &L, rule: RuleKey);
     fn action(&self, rule_index: usize) -> RuleAction<'_>;
@@ -244,14 +260,40 @@ where
     if cacheable && let Some(key) = effects.cached_rule(endpoint) {
         return Ok(key);
     }
-    let (key, pin) = select_uncached(effects, target, hint, traffic).await?;
+    let (key, answers) = select_uncached(effects, target, hint, traffic).await?;
     if cacheable {
         effects.remember_rule(endpoint, key);
     }
-    if let Some(pin) = pin {
-        target.set_resolved(pin);
+    if let (RuleKey::Match(index), Some(answers)) = (key, answers) {
+        constrain_direct(effects, target, traffic, hint, index, answers).await?;
     }
     Ok(key)
+}
+
+async fn constrain_direct<L, T, E>(
+    effects: &E,
+    target: &mut ResolvedEndpoint<L>,
+    traffic: T,
+    hint: Option<&str>,
+    index: usize,
+    answers: Vec<SocketAddr>,
+) -> Result<(), E::Error>
+where
+    L: RouteEndpoint + Sync,
+    T: Copy + Send,
+    E: RouteEffects<L, T>,
+{
+    if let Some(eligible) = effects
+        .direct_answers(index, target.endpoint(), traffic, hint, answers)
+        .await?
+    {
+        if effects.mixed_route(index) {
+            target.set_route_filter(eligible);
+        } else {
+            target.set_route_candidates(eligible);
+        }
+    }
+    Ok(())
 }
 
 fn normalize_target<'a, E: TargetEffects>(
@@ -274,7 +316,7 @@ async fn select_uncached<L, T, E>(
     target: &ResolvedEndpoint<L>,
     hint: Option<&str>,
     traffic: T,
-) -> Result<(RuleKey, Option<SocketAddr>), E::Error>
+) -> Result<(RuleKey, Option<Vec<SocketAddr>>), E::Error>
 where
     L: RouteEndpoint + Sync,
     T: Copy + Send,
@@ -283,28 +325,30 @@ where
     let endpoint = target.endpoint();
     let normalized = normalize_target(effects, endpoint.as_endpoint(), hint)?;
     let hostname = hint.or_else(|| normalized.as_ref().map(AsRef::as_ref));
-    let pinned = target.resolved_addr();
-    let ip = pinned
+    let ip = target
+        .resolved_addr()
         .or_else(|| endpoint.as_endpoint().socket_addr())
         .map(|address| address.ip().to_canonical());
     let mut attempt = RuleAttempt {
         effects,
         endpoint,
         hostname,
-        pinned,
-        ip,
+        known: ip,
+        answers: None,
+        sockets: None,
         traffic,
     };
     let key = match_rule(&mut attempt).await?.into();
-    Ok((key, attempt.pinned))
+    Ok((key, attempt.sockets))
 }
 
 struct RuleAttempt<'a, L, E, T> {
     effects: &'a E,
     endpoint: &'a L,
     hostname: Option<&'a str>,
-    pinned: Option<SocketAddr>,
-    ip: Option<IpAddr>,
+    known: Option<IpAddr>,
+    answers: Option<Vec<IpAddr>>,
+    sockets: Option<Vec<SocketAddr>>,
     traffic: T,
 }
 
@@ -316,6 +360,14 @@ where
 {
     type Error = E::Error;
 
+    fn strategy(&self) -> DomainStrategy {
+        self.effects.strategy()
+    }
+
+    fn fallback(&self) -> Option<usize> {
+        self.effects.fallback()
+    }
+
     fn rule_count(&self) -> usize {
         self.effects.rule_count()
     }
@@ -326,7 +378,7 @@ where
             index,
             MatchFacts {
                 hostname: self.hostname,
-                ip: self.ip,
+                ips: self.answers.as_deref().unwrap_or(self.known.as_slice()),
                 connection_target: endpoint,
                 traffic: self.traffic,
             },
@@ -334,11 +386,18 @@ where
     }
 
     async fn resolve_target(&mut self) -> Result<(), Self::Error> {
-        if self.pinned.is_none() {
-            let resolved = self.effects.resolve_target(self.endpoint).await?;
-            self.ip = Some(resolved.ip().to_canonical());
-            self.pinned = Some(resolved);
+        if self.answers.is_some() || self.known.is_some() {
+            return Ok(());
         }
+        let resolved = self.effects.resolve_target(self.endpoint).await?;
+        let mut ips = Vec::with_capacity(resolved.len());
+        for address in &resolved {
+            let ip = address.ip().to_canonical();
+            validate_address(self.effects, ip)?;
+            ips.push(ip);
+        }
+        self.sockets = Some(resolved);
+        self.answers = Some(ips);
         Ok(())
     }
 }

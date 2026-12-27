@@ -150,7 +150,8 @@ impl Prepared {
     ) -> stdio::Result<Self> {
         let ranges = validated_ranges(validated, inherited)?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
-        let resolver = crate::dns::wireguard_endpoint_resolver(validated, &ranges, transport)?;
+        let resolver =
+            crate::dns::wireguard_endpoint_resolver(validated, &ranges, transport).await?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
         let mut prepared =
             Self::prepare_endpoints(validated, resolver.clone(), transport, previous).await?;

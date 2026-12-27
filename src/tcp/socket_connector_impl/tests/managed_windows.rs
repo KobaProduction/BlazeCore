@@ -12,23 +12,26 @@ fn egress() -> EgressSockets {
         .unwrap(),
     ))
 }
-fn managed(endpoint: Arc<QuicEndpoint>) -> SocketConnectorImpl {
-    let egress = egress();
-    SocketConnectorImpl {
-        egress: egress.clone(),
-        bind_interface: None,
-        direct_udp_options: DirectUdpOptions::default(),
-        direct_ip_family: None,
-        transport: TransportConfig::Quic {
-            endpoints: QuicEndpoints::Shared {
-                egress,
-                endpoints: vec![endpoint],
-                next_index: AtomicU8::new(0),
-            },
-            sni_hostname: None,
-            native: true,
+fn managed() -> (SocketConnectorImpl, Arc<QuicEndpoint>) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let config = super::verification::local_config();
+    let mut connector =
+        SocketConnectorImpl::from_config(&config, Some(&config.address), &resources).unwrap();
+    connector.egress = egress();
+    let TransportConfig::Quic {
+        endpoints: QuicEndpoints::Shared {
+            egress, endpoints, ..
         },
-    }
+        native,
+        ..
+    } = &mut connector.transport
+    else {
+        unreachable!();
+    };
+    *native = true;
+    *egress = connector.egress.clone();
+    let endpoint = endpoints.first();
+    (connector, endpoint)
 }
 fn check_rotation(
     connector: &SocketConnectorImpl,
@@ -53,9 +56,7 @@ fn check_rotation(
 async fn managed_shared_quic_rejects_resolved_peer_before_endpoint_selection() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let endpoint = Arc::new(QuicEndpoint::new(None, socket, 0, resources).unwrap());
-    let connector = managed(endpoint.clone());
+    let (connector, endpoint) = managed();
     let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![address]));
     let target = NetLocation::from_str("resolved-quic.test:443", None)
         .unwrap()

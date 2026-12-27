@@ -201,8 +201,7 @@ impl QuicEndpoint {
         self.inner.local_addr()
     }
 
-    #[cfg(test)]
-    async fn wait_idle(&self) {
+    pub(crate) async fn wait_idle(&self) {
         self.inner.wait_idle().await;
     }
 }

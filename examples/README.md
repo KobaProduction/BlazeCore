@@ -14,6 +14,10 @@ describes the version 1 document and its named sections.
   WebRTC UDP traffic.
 - [rule_sources.json](rule_sources.json) uses repository rule fixtures at paths
   relative to the example file.
+- [dns_split.json](dns_split.json) selects separate Direct, Proxy and bootstrap
+  resolvers. [dns_split_protected.json](dns_split_protected.json) also routes
+  IP-rule lookups through the proxy. Replace the example hostname, TLS name and
+  VMess user ID before connecting.
 - [dns_tuning.json](dns_tuning.json) covers native resolver cache settings,
   direct resolver timeouts, and DNS through a proxy. The
   [DNS reference](../docs/src/content/docs/dns/configuration.md) explains the

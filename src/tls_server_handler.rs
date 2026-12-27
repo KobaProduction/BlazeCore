@@ -26,7 +26,6 @@ pub struct VisionVlessConfig {
     pub fallback: Option<NetLocation>,
     pub(crate) fixed_udp: crate::routing::ingress::fixed::FixedUdpIngress,
     pub(crate) session_udp: crate::routing::ingress::session::SessionUdpIngress,
-    pub(crate) legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
 }
 
 /// Configuration for NaiveProxy inner protocol

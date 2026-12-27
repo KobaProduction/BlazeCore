@@ -161,11 +161,9 @@ fn compile_rule(
     let predicate = criteria
         .compiled
         .ok_or_else(|| invalid("routing predicates must be compiled during config preparation"))?;
-    Ok(ConnectRule::compiled(
-        predicate,
-        criteria.no_resolve,
-        action,
-    ))
+    let mut rule = ConnectRule::compiled(predicate, criteria.no_resolve, action);
+    rule.policy_default = criteria.policy_default;
+    Ok(rule)
 }
 
 type Criteria = crate::config::rules::RuleCriteria<crate::config::ResolvedAutoProfileConfig>;

@@ -11,6 +11,7 @@ fn create_test_client_config() -> ClientConfig {
     ClientConfig {
         name: None,
         control: None,
+        target_strategy: Default::default(),
         bind_interface: crate::option_util::NoneOrOne::One("eth0".to_string()),
         address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1080),
         protocol: ClientProxyConfig::Socks {
@@ -60,6 +61,7 @@ fn http_member() -> ClientGroupMember {
     ConfigSelection::Config(ClientConfig {
         name: None,
         control: None,
+        target_strategy: Default::default(),
         bind_interface: crate::option_util::NoneOrOne::None,
         address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
         protocol: ClientProxyConfig::Http {

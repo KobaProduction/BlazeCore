@@ -87,11 +87,14 @@ impl HttpTcpClientHandler {
         remote_location: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
         // The supplied carrier already embodies the selected route and wrappers.
+        let epoch = self.epoch();
         let session = H2ClientSession::new(client_stream).await?;
         let reservation = session.reserve();
         // Only eligible first-hop routes probe reuse before building a carrier.
         if self.reuse_enabled.load(Ordering::Relaxed) {
-            *self.session.lock() = Some(session.clone());
+            let mut slot = self.session.lock();
+            self.session_epoch.store(epoch, Ordering::Relaxed);
+            *slot = Some(session.clone());
         }
         self.open_h2(session, reservation, remote_location, false)
             .await

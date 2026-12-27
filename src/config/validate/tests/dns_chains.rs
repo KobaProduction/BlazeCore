@@ -5,6 +5,9 @@ use serde_json::json;
 
 fn chained(url: &str, chain: ClientChain) -> DnsServerSpec {
     DnsServerSpec::WithOptions {
+        domains: Vec::new(),
+        skip_fallback: false,
+        final_query: false,
         url: url.into(),
         client_chain: NoneOrSome::One(chain),
         bootstrap_url: None,
@@ -19,6 +22,7 @@ fn chained(url: &str, chain: ClientChain) -> DnsServerSpec {
 
 fn dns(spec: DnsServerSpec) -> Config {
     Config::DnsConfigGroup(DnsConfigGroup {
+        policy: Default::default(),
         hosts: Default::default(),
         fake_ip: None,
         dns_group: "test-dns".into(),
@@ -137,6 +141,16 @@ fn check_native_cache(url: &str, seconds: u32) {
         assert_eq!(group.specs[0].native_cache_secs, seconds);
     }
 }
+#[test]
+fn test_dns_split_examples_validate() {
+    for profile in [
+        include_str!("../../../../examples/dns_split.json"),
+        include_str!("../../../../examples/dns_split_protected.json"),
+    ] {
+        create_server_configs(crate::config::load_config_str(profile).unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn test_dns_tuning_example_validates() {
     create_server_configs(

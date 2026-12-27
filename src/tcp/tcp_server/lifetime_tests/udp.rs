@@ -199,14 +199,18 @@ async fn setup_error(resources: Arc<ResourceScope>, handler: Arc<UdpHandler>) ->
         .unwrap_err()
 }
 fn pending() -> Arc<ClientProxySelector> {
+    use crate::address::NetLocationMask;
+    let mut fallback = ConnectRule::new(vec![NetLocationMask::ANY], ConnectAction::Block);
+    fallback.policy_default = Some(blazecore_domain::routing::DomainStrategy::IpOnDemand);
     let chain = ClientProxyChain::new(
         vec![InitialHopEntry::Direct(Arc::new(PendingConnector))],
         vec![],
     );
-    Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
-        vec![crate::address::NetLocationMask::from("192.0.2.0/24").unwrap()],
+    let network = ConnectRule::new(
+        vec![NetLocationMask::from("192.0.2.0/24").unwrap()],
         ConnectAction::new_allow(None, ClientChainGroup::new(vec![chain])),
-    )]))
+    );
+    Arc::new(ClientProxySelector::new(vec![network, fallback]))
 }
 #[tokio::test(start_paused = true)]
 async fn udp_setup_and_error_cleanup_have_deadlines() {

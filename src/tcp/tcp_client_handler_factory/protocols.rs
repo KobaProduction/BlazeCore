@@ -48,12 +48,11 @@ impl Hop<'_> {
         http_version: crate::config::HttpVersion,
     ) -> io::Result<Handler> {
         let credentials = create_auth_credentials(username, password);
-        let resolver = resolve_hostname.then_some(self.resolver);
-        Ok(Box::new(HttpTcpClientHandler::new(
-            credentials,
-            resolver,
-            http_version,
-        )))
+        let resolver = resolve_hostname.then(|| self.resolver.clone());
+        Ok(Box::new(
+            HttpTcpClientHandler::new(credentials, resolver, http_version)
+                .with_network(self.resolver),
+        ))
     }
     fn password_protocol(self, protocol: Protocol) -> io::Result<Handler> {
         match protocol {

@@ -22,6 +22,7 @@ enum Event {
     ResolveForward(Endpoint),
     OpenLocal,
     Acquire(SocketAddr),
+    AcquireHostname(Endpoint),
 }
 
 struct Fixture<'a> {
@@ -32,6 +33,7 @@ struct Fixture<'a> {
     reject_buffered: bool,
     peek: Option<(Vec<u8>, bool)>,
     pin: Option<SocketAddr>,
+    remote_dns: bool,
 }
 
 impl<'a> Fixture<'a> {
@@ -44,6 +46,7 @@ impl<'a> Fixture<'a> {
             reject_buffered: false,
             peek: None,
             pin: None,
+            remote_dns: false,
         }
     }
 
@@ -146,11 +149,16 @@ impl Context for Fixture<'_> {
         Ok(SocketAddr::new("192.0.2.10".parse().unwrap(), wire.port()))
     }
 
+    fn pin_reply_address(&self, _: &Self::Route) -> bool {
+        !self.remote_dns
+    }
+
     async fn resolve_forward_reply(
         &mut self,
         _: &mut (),
-        target: &Endpoint,
+        target: &mut ResolvedEndpoint<Endpoint>,
     ) -> Result<SocketAddr, Error> {
+        let target = target.endpoint();
         self.record(Event::ResolveForward(target.clone()));
         Ok(SocketAddr::new(
             "192.0.2.20".parse().unwrap(),
@@ -164,7 +172,10 @@ impl Context for Fixture<'_> {
     }
 
     async fn acquire(&mut self, (): (), target: ResolvedEndpoint) -> Result<bool, Error> {
-        self.record(Event::Acquire(target.resolved_addr().unwrap()));
+        self.record(match target.resolved_addr() {
+            Some(ip) => Event::Acquire(ip),
+            None => Event::AcquireHostname(target.endpoint().clone()),
+        });
         Ok(true)
     }
 }
@@ -201,6 +212,20 @@ fn ready<F: Future>(future: F) -> F::Output {
         Poll::Ready(result) => result,
         Poll::Pending => panic!("fixture effects unexpectedly suspended"),
     }
+}
+
+#[test]
+fn ip_only_reply_keeps_proxy_hostname_for_remote_resolution() {
+    let trace = Mutex::default();
+    let mut context = Fixture::new(&trace);
+    context.remote_dns = true;
+    let setup = context
+        .run(DeadlineProfile::Caller, EarlyAction::Flush)
+        .unwrap();
+    let address = "192.0.2.20:5353".parse().unwrap();
+    assert_eq!(setup.reply_identity.socket_addr(), Some(address));
+    let expected = Event::AcquireHostname(context.target);
+    assert_eq!(trace.lock().unwrap().last(), Some(&expected));
 }
 
 #[test]

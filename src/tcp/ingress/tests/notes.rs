@@ -6,6 +6,12 @@ use futures::FutureExt;
 #[derive(Debug)]
 struct Fixture(&'static str);
 impl Resolver for Fixture {
+    fn route_resolver(&self, route: crate::dns::DnsRoute) -> Option<Arc<dyn Resolver>> {
+        // A protected routing resolver surfaces lookup failures to the ingress.
+        (route == crate::dns::DnsRoute::Unknown)
+            .then(|| Arc::new(Self(self.0)) as Arc<dyn Resolver>)
+    }
+
     fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
         let mode = self.0;
         Box::pin(async move {
@@ -81,11 +87,18 @@ pub(super) fn notes_fixture(mode: &'static str) -> NotesFixture {
         vec![NetLocationMask::from("192.0.2.1").unwrap()],
         ConnectAction::new_allow(None, group),
     ));
+    rules.push(default_block());
     (
         ClientProxySelector::new(rules),
         Arc::new(Fixture(mode)),
         registry,
     )
+}
+
+fn default_block() -> ConnectRule {
+    let mut fallback = ConnectRule::new(vec![NetLocationMask::ANY], ConnectAction::Block);
+    fallback.policy_default = Some(blazecore_domain::routing::DomainStrategy::IpOnDemand);
+    fallback
 }
 
 fn check_active(registry: &FlowRegistry) {

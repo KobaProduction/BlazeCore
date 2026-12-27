@@ -94,7 +94,6 @@ pub struct VmessTcpServerHandler {
     fixed_udp: FixedUdpIngress,
     session_udp: SessionUdpIngress,
     resolver: Arc<dyn Resolver>,
-    legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
 }
 
 pub(crate) struct VmessRoutes {
@@ -249,11 +248,6 @@ impl VmessTcpServerHandler {
     ) -> std::io::Result<Self> {
         Ok(Self {
             resources: factory.resources().clone(),
-            legacy_xudp_resolver: crate::xudp::legacy_resolver(
-                udp_enabled,
-                &routes.selector,
-                factory,
-            ),
             replay,
             data_cipher: DataCipher::try_from(cipher_name)?,
             authentication,

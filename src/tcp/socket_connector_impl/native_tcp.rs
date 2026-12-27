@@ -50,6 +50,41 @@ impl SocketConnectorImpl {
         address: &ResolvedLocation,
         options: &TcpSocketOptions,
     ) -> io::Result<tokio::net::TcpStream> {
+        self.connect_prepared(resolver, address, options, |stream| {
+            std::future::ready(Ok(stream))
+        })
+        .await
+    }
+
+    pub(super) async fn greet_tcp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        options: &TcpSocketOptions,
+        greeting: &dyn crate::tcp::proxy_connector::Greeting,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        self.connect_prepared(resolver, address, options, |stream| async move {
+            let mut stream: Box<dyn AsyncStream> = Box::new(stream);
+            match greeting.exchange(&mut stream).await {
+                Ok(()) => Ok(Ok(stream)),
+                Err(error) if retry_greeting(&error) => Err(error),
+                // A protocol rejection terminates the race, including a rejected auth method.
+                Err(error) => Ok(Err(error)),
+            }
+        })
+        .await?
+    }
+
+    async fn connect_prepared<T, F>(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        options: &TcpSocketOptions,
+        prepare: impl Fn(TcpStream) -> F + Copy,
+    ) -> io::Result<T>
+    where
+        F: std::future::Future<Output = io::Result<T>>,
+    {
         let mut target_addrs = self
             .egress
             .resolve_tcp_candidates(resolver, address, self.direct_ip_family)
@@ -57,15 +92,25 @@ impl SocketConnectorImpl {
         if self.direct_ip_family == Some(DirectIpFamily::Ipv4Only) || options.hop_limit.is_some() {
             canonicalize_mapped_tcp_candidates(&mut target_addrs);
         }
-        let stream = connect_tcp_candidates(target_addrs, |address| {
+        connect_tcp_candidates(target_addrs, |address| {
             let socket = self.egress.tcp_for(self.bind_interface.clone(), address)?;
             options.configure(&socket, address)?;
-            Ok(socket.connect(address))
+            Ok(async move {
+                let stream = socket.connect(address).await?;
+                options.connected(&stream);
+                prepare(stream).await
+            })
         })
-        .await?;
-        options.connected(&stream);
-        Ok(stream)
+        .await
     }
+}
+
+fn retry_greeting(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | TimedOut | WriteZero
+    )
 }
 
 fn set_tcp_max_segment_size(

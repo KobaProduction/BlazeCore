@@ -1,21 +1,15 @@
 use super::*;
 type Pair = [crate::dns::builder::plans::HickoryResolverPlan; 2];
-async fn pair(registry: &DnsRegistry, spec_a: &ExpandedDnsSpec, spec_b: &ExpandedDnsSpec) -> Pair {
+fn pair(registry: &DnsRegistry, spec_a: &ExpandedDnsSpec, spec_b: &ExpandedDnsSpec) -> Pair {
     let mut bootstraps = FxHashMap::default();
-    let (_, plan_a) = build_entry_and_plan(spec_a, registry, &mut bootstraps)
-        .await
-        .unwrap();
-    let (_, plan_b) = build_entry_and_plan(spec_b, registry, &mut bootstraps)
-        .await
-        .unwrap();
-    [plan_a.unwrap(), plan_b.unwrap()]
+    [spec_a, spec_b].map(|spec| build_plan(spec, registry, &mut bootstraps).unwrap())
 }
 pub(super) async fn equivalent() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     let registry = DnsRegistry::new(&resources);
     let spec_a = make_spec("udp://8.8.8.8");
     let spec_b = make_spec("udp://8.8.4.4");
-    let plans = pair(&registry, &spec_a, &spec_b).await;
+    let plans = pair(&registry, &spec_a, &spec_b);
     let resolver = build_hickory_resolver_group(&plans).await.unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
@@ -37,7 +31,7 @@ pub(super) async fn selector() {
     let specs = &validated.dns_groups[0].specs;
     assert_distinct_chains(&specs[0], &specs[1]);
     let registry = DnsRegistry::new(&resources);
-    let plans = pair(&registry, &specs[0], &specs[1]).await;
+    let plans = pair(&registry, &specs[0], &specs[1]);
     check_distinct(&plans).await;
     interfaces(&plans, "east", "west");
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
@@ -168,7 +162,7 @@ pub(super) async fn fallback() {
     let spec_a = make_spec("udp://8.8.8.8");
     let mut spec_b = make_spec("udp://8.8.4.4");
     spec_b.attempts = 3;
-    let plans = pair(&registry, &spec_a, &spec_b).await;
+    let plans = pair(&registry, &spec_a, &spec_b);
     let resolver = build_hickory_resolver_group(&plans).await.unwrap();
     let debug = format!("{:?}", resolver);
     assert!(

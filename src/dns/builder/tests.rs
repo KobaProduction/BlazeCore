@@ -35,6 +35,7 @@ fn make_entry(
 
 pub(super) fn make_spec(url: &str) -> ExpandedDnsSpec {
     ExpandedDnsSpec {
+        policy: Default::default(),
         url: url.to_string(),
         server_name: None,
         client_chains: vec![],
@@ -60,6 +61,7 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
 
 pub(super) fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
     vec![ExpandedDnsGroup {
+        policy: Default::default(),
         hosts: Default::default(),
         name: "fake".into(),
         specs: vec![make_spec("system")],

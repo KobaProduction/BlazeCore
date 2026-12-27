@@ -337,8 +337,7 @@ impl VmessTcpServerHandler {
     }
     fn xudp(&self, vmess_stream: VmessStream) -> TcpServerSetupResult {
         // Wrap VmessStream with XudpMessageStream for session multiplexing
-        let xudp_stream = XudpMessageStream::new(Box::new(vmess_stream))
-            .with_legacy_resolution(self.legacy_xudp_resolver.clone());
+        let xudp_stream = XudpMessageStream::new(Box::new(vmess_stream));
 
         // No unparsed data to feed since VmessStream already consumed it
         // (XUDP framing starts after VMess header)

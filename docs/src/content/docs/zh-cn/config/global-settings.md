@@ -44,7 +44,7 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 
 内联默认配置会创建一个共享的解析器组。如果启用 Fake IP，所有继承该配置的入站将共享一个映射池和状态文件，由共享解析器拥有，与监听器身份无关。
 
-独立的 DNS 引导、NTP、规则下载、ACME、WireGuard 对等端准备和控制器探测不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
+后台代理探测使用 `dns.proxy`，未指定代理 DNS 组时使用 `dns.default`。入站自身的 DNS 设置不影响探测。独立的 DNS 引导、NTP、规则下载、ACME 和 WireGuard 对等端准备不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
 
 ## NTP
 

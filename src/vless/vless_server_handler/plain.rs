@@ -179,8 +179,7 @@ impl VlessTcpServerHandler {
         // MUX/XUDP: Destination comes in XUDP frames, not VLESS header
         let unparsed_data = stream_reader.unparsed_data();
         write_all(&mut server_stream, SERVER_RESPONSE_HEADER).await?;
-        let mut xudp_stream = XudpMessageStream::new(server_stream)
-            .with_legacy_resolution(self.legacy_xudp_resolver.clone());
+        let mut xudp_stream = XudpMessageStream::new(server_stream);
         if !unparsed_data.is_empty() {
             xudp_stream.feed_initial_read_data(unparsed_data)?;
         }

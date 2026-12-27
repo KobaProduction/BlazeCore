@@ -271,6 +271,8 @@ struct Fields {
     #[serde(default = "unspecified_address")]
     address: NetLocation,
     protocol: ClientProxyConfig,
+    #[serde(default)]
+    target_strategy: TargetStrategy,
     #[serde(default, deserialize_with = "explicit_transport")]
     transport: Option<Transport>,
     tcp_settings: Option<TcpConfig>,
@@ -285,6 +287,7 @@ impl<'de> Deserialize<'de> for ClientConfig {
         Ok(Self {
             name: fields.name,
             control: None,
+            target_strategy: fields.target_strategy,
             bind_interface: fields.bind_interface,
             address: fields.address,
             protocol: fields.protocol,

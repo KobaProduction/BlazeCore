@@ -26,7 +26,7 @@ pub(super) async fn bootstrap() {
     let (sent, mut calls) = tokio::sync::mpsc::unbounded_channel();
     let mut registry = DnsRegistry::new(&resources);
     registry.register("system".into(), Arc::new(Bootstrap(sent)));
-    let provider = provider(&validated, &registry, &resources).await;
+    let provider = provider(&validated, &registry, &resources);
     tokio::select! {
         _result = provider.connect_tcp("192.0.2.53:53".parse().unwrap(), None, None) => {
             panic!("connection finished before using configured bootstrap: {:?}", _result.err());
@@ -57,7 +57,7 @@ fn proxy_config() -> crate::config::ValidatedConfigs {
     .unwrap();
     crate::config::create_server_configs(configs).unwrap()
 }
-async fn provider(
+fn provider(
     validated: &crate::config::ValidatedConfigs,
     registry: &DnsRegistry,
     resources: &Arc<ResourceScope>,
@@ -68,10 +68,7 @@ async fn provider(
         .find(|group| group.name == "dns")
         .unwrap()
         .specs[0];
-    let (_, plan) = build_entry_and_plan(spec, registry, &mut FxHashMap::default())
-        .await
-        .unwrap();
-    let plan = plan.unwrap();
+    let plan = build_plan(spec, registry, &mut FxHashMap::default()).unwrap();
     crate::dns::proxy_runtime::ProxyRuntimeProvider::with_bootstrap(
         plan.chain_group,
         plan.bootstrap_resolver,

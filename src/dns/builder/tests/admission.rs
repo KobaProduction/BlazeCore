@@ -55,14 +55,18 @@ fn groups(mut server: serde_json::Value) -> Vec<ExpandedDnsGroup> {
 async fn check(server: serde_json::Value, candidate: GlobalLimits, resources: &Arc<ResourceScope>) {
     let groups = groups(server);
     let rejected = resources.snapshot().quic_buffer_bytes.rejected;
-    assert!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            build_dns_registry_with_limits(groups, candidate, resources)
-        )
+    let registry = build_dns_registry_with_limits(groups, candidate, resources)
         .await
-        .unwrap()
-        .is_err()
+        .unwrap();
+    assert_eq!(resources.snapshot().quic_buffer_bytes.rejected, rejected);
+    let resolver = registry.get_by_name("candidate").unwrap();
+    let target = crate::address::NetLocation::from_str("app.test:80", None).unwrap();
+    let query = resolver.resolve_location(&target);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .unwrap()
+            .is_err()
     );
     assert!(resources.snapshot().quic_buffer_bytes.rejected > rejected);
     assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);

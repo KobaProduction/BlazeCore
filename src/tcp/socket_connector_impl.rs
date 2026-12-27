@@ -95,7 +95,7 @@ struct QuicBuffers {
 enum QuicEndpoints {
     Shared {
         egress: EgressSockets,
-        endpoints: Vec<Arc<QuicEndpoint>>,
+        endpoints: Box<quic::SharedPool>,
         next_index: AtomicU8,
     },
     Hopping(Box<HoppingEndpoint>),
@@ -139,6 +139,8 @@ struct HoppingEndpoint {
 /// - `quic_settings`
 #[derive(Debug)]
 pub struct SocketConnectorImpl {
+    target_strategy: crate::config::client::TargetStrategy,
+    revision: crate::resources::NetworkRevision,
     egress: EgressSockets,
     bind_interface: Option<String>,
     transport: TransportConfig,
@@ -191,14 +193,11 @@ impl SocketConnectorImpl {
             };
         Ok(Self {
             egress: factory.egress().clone(),
+            target_strategy: config.target_strategy,
+            revision: factory.resources().network_revision().clone(),
             bind_interface,
             transport,
-            direct_udp_options: DirectUdpOptions {
-                fragmentation: UdpFragmentation::from_config(&config.protocol),
-                hop_limit: config.protocol.udp_hop_limit(),
-                hop_limit_datagrams: config.protocol.udp_hop_limit_datagrams(),
-                ipv4_option_padding: config.protocol.udp_ipv4_option_padding_bytes(),
-            },
+            direct_udp_options: DirectUdpOptions::from_protocol(&config.protocol),
             direct_ip_family: config.protocol.direct_ip_family(),
         })
     }
@@ -221,11 +220,21 @@ impl SocketConnectorImpl {
             }),
             direct_udp_options: DirectUdpOptions::default(),
             direct_ip_family: None,
+            target_strategy: Default::default(),
+            revision: Default::default(),
         }
     }
 }
 #[async_trait]
 impl SocketConnector for SocketConnectorImpl {
+    fn target_strategy(&self) -> crate::config::client::TargetStrategy {
+        self.target_strategy
+    }
+
+    fn network_revision(&self) -> Option<&crate::resources::NetworkRevision> {
+        Some(&self.revision)
+    }
+
     fn direct_ip_family(&self) -> Option<DirectIpFamily> {
         self.direct_ip_family
     }
@@ -237,6 +246,20 @@ impl SocketConnector for SocketConnectorImpl {
     ) -> std::io::Result<super::carrier_dialer::QuicCarrier> {
         self.connect_quic_candidates(resolver, address, async |carrier| Ok(carrier))
             .await
+    }
+
+    async fn connect_greeted(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        greeting: &dyn super::proxy_connector::Greeting,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        if let TransportConfig::Tcp(options) = &self.transport {
+            return self.greet_tcp(resolver, address, options, greeting).await;
+        }
+        let mut stream = self.connect(resolver, address).await?;
+        greeting.exchange(&mut stream).await?;
+        Ok(stream)
     }
 
     async fn connect(
@@ -308,6 +331,17 @@ struct DirectUdpOptions {
     hop_limit: Option<NonZeroU8>,
     hop_limit_datagrams: Option<NonZeroU16>,
     ipv4_option_padding: Option<Ipv4OptionPadding>,
+}
+
+impl DirectUdpOptions {
+    fn from_protocol(protocol: &ResolvedClientProxyConfig) -> Self {
+        Self {
+            fragmentation: UdpFragmentation::from_config(protocol),
+            hop_limit: protocol.udp_hop_limit(),
+            hop_limit_datagrams: protocol.udp_hop_limit_datagrams(),
+            ipv4_option_padding: protocol.udp_ipv4_option_padding_bytes(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

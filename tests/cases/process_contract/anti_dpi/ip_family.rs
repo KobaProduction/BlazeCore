@@ -316,6 +316,14 @@ fn family_config(
     ])
 }
 
+fn route_by_ip(fixtures: &Value) -> Value {
+    let mut config = blazecore_test_support::config::document(fixtures);
+    for policy in config["routing"].as_object_mut().unwrap().values_mut() {
+        policy["domain_strategy"] = json!("IPOnDemand");
+    }
+    config
+}
+
 async fn start_family(
     origins: &[Origin; 2],
     ports: [u16; 2],
@@ -329,7 +337,8 @@ async fn start_family(
         pinned.local_addr().unwrap(),
     );
     let listeners = [ipv4_proxy, ipv6_proxy, pinned_proxy];
-    let config = family_config(listeners, ports, dns, origins[1].tcp.local_addr().unwrap());
+    let fixtures = family_config(listeners, ports, dns, origins[1].tcp.local_addr().unwrap());
+    let config = route_by_ip(&fixtures);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     replace_config(&path, &config);

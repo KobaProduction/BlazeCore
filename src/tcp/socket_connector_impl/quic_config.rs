@@ -156,12 +156,14 @@ impl<'a> Profile<'a> {
         }
         let count = shared_quic_endpoint_count(factory.workers(), self.is_native);
         let sockets = SharedSockets {
-            target: target_address,
-            bind_interface,
-            obfs: self.obfs.as_ref(),
+            target: target_address.clone(),
+            bind_interface: bind_interface.map(str::to_owned),
+            obfs: self.obfs,
             buffers,
+            config,
+            resources: factory.resources().clone(),
         };
-        QuicEndpoints::shared(sockets, count, config, factory)
+        QuicEndpoints::shared(sockets, count, factory.egress().clone())
     }
 }
 

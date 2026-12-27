@@ -402,7 +402,7 @@ fn generation_for(
         rules,
         leaf_udp_support,
         probes: crate::control::probes::ProbeState::for_workers(
-            dns.get_or_create_default(),
+            dns.get_for_probes(),
             dns.forbidden_ranges().to_vec(),
             factory,
         ),

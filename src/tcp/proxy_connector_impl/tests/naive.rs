@@ -95,6 +95,7 @@ async fn serve(peer: DuplexStream, server_config: rustls::ServerConfig) {
 
 fn naive_proxy(client_config: Arc<rustls::ClientConfig>) -> ProxyConnectorImpl {
     ProxyConnectorImpl {
+        target_strategy: Default::default(),
         xhttp: None,
         requires_udp_carrier: false,
         location: NetLocation::from_str("localhost:443", None).unwrap(),

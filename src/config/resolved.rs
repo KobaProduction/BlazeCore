@@ -242,6 +242,7 @@ impl Default for ResolvedClientConfig {
         Self {
             name: None,
             control: None,
+            target_strategy: Default::default(),
             bind_interface: crate::option_util::NoneOrOne::None,
             address: super::types::common::unspecified_address(),
             protocol: default_direct(),

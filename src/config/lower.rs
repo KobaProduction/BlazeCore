@@ -64,6 +64,7 @@ pub(super) fn client(
     ResolvedClientConfig {
         name: source.name,
         control: source.control,
+        target_strategy: source.target_strategy,
         bind_interface: source.bind_interface,
         address: source.address,
         protocol: client_protocol(source.protocol, carrier),

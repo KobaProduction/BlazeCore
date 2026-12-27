@@ -1762,11 +1762,9 @@ patterns are unsupported. Typed ports are 1-65535. Empty sets match nothing;
 empty `all`/`any` nodes and empty `masks` lists are rejected.
 
 Policies still use first-match order. Inside one policy, a known OR match or AND
-miss can avoid DNS, regardless of predicate order. An earlier unresolved policy
-cannot be bypassed by a later domain rule. IP predicates use the selected local
-DNS answer, pinning it for direct dialing; lookup failure aborts routing. Direct
-multi-address fallback is disabled after this pinning. Hostname-forwarding proxy
-protocols may still resolve independently at the exit.
+miss can avoid DNS, regardless of predicate order. The policy’s [domain_strategy](/dns/configuration/#dns-by-route)
+controls lookup timing. IP predicates can match any returned address. Routing
+does not pin a single address for dialing.
 
 `no_resolve: true` on a rule prohibits initiating DNS, but consumes an address
 already supplied/resolved. Without an address, IP predicates remain unknown,

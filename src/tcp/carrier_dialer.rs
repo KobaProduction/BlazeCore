@@ -13,6 +13,36 @@ use crate::{
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RouteKey(pub Vec<usize>);
 
+#[derive(Clone, Debug)]
+pub struct RouteNetwork {
+    revision: crate::resources::NetworkRevision,
+    checkpoint: crate::resources::NetworkCheckpoint,
+}
+
+impl RouteNetwork {
+    pub(crate) fn capture(revision: &crate::resources::NetworkRevision) -> Self {
+        Self {
+            revision: revision.clone(),
+            checkpoint: revision.checkpoint(),
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.checkpoint.epoch()
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.revision.checkpoint() == self.checkpoint
+    }
+
+    pub(crate) async fn guard<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> io::Result<T> {
+        self.revision.while_current(self.checkpoint, work).await
+    }
+}
+
 pub struct QuicCarrier {
     pub connection: quinn::Connection,
     pub(crate) _endpoint: Arc<QuicEndpoint>,
@@ -21,6 +51,9 @@ pub struct QuicCarrier {
 #[async_trait]
 pub trait CarrierDialer: Debug + Send + Sync {
     fn route_key(&self) -> &RouteKey;
+    fn network(&self) -> Option<RouteNetwork> {
+        None
+    }
     fn native_socket_resolver(&self) -> io::Result<&Arc<dyn crate::resolver::Resolver>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

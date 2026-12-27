@@ -43,7 +43,6 @@ pub struct VlessTcpServerHandler {
     fixed_udp: FixedUdpIngress,
     session_udp: SessionUdpIngress,
     resolver: Arc<dyn Resolver>,
-    legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
     fallback: Option<NetLocation>,
     encryption: Option<Arc<ServerEncryption>>,
     vision: bool,
@@ -176,11 +175,6 @@ impl VlessTcpServerHandler {
             egress: factory.egress().clone(),
             users,
             udp_enabled,
-            legacy_xudp_resolver: crate::xudp::legacy_resolver(
-                udp_enabled,
-                &routes.selector,
-                factory,
-            ),
             proxy_selector: routes.selector,
             fixed_udp: routes.fixed_udp,
             session_udp: routes.session_udp,
@@ -249,7 +243,6 @@ impl VlessTcpServerHandler {
                 session_udp: self.session_udp.clone(),
             },
             fallback: None,
-            legacy_xudp_resolver: self.legacy_xudp_resolver.clone(),
             policy: VisionWriteErrorPolicy::AcknowledgeAccepted,
         }
     }
@@ -271,8 +264,6 @@ pub(crate) async fn setup_custom_tls_vision_vless_server_stream<S: VisionTranspo
         fallback,
         fixed_udp: FixedUdpIngress::new(proxy_selector.clone()),
         session_udp: SessionUdpIngress::new(proxy_selector.clone()),
-        legacy_xudp_resolver: (udp_enabled && !proxy_selector.fake_dns_enabled())
-            .then(|| Arc::new(crate::resolver::NativeResolver::new()) as Arc<dyn Resolver>),
     };
     setup_tls_vision_with_egress(
         tls_stream,
@@ -306,7 +297,6 @@ where
             resolver,
             egress,
         }),
-        legacy_xudp_resolver: config.legacy_xudp_resolver.clone(),
         policy: VisionWriteErrorPolicy::Legacy,
     }
     .accept(tls_stream, &config.users)

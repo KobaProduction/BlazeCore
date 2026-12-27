@@ -113,6 +113,7 @@ impl<'a> Inline<'a> {
             servers = NoneOrSome::One(DnsServerSpec::Simple("system".into()));
         }
         let group = DnsConfigGroup {
+            policy: config.policy.clone(),
             hosts: std::mem::take(&mut config.hosts),
             fake_ip: config.fake_ip.take(),
             dns_group: name.clone(),

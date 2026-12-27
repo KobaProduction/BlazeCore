@@ -54,12 +54,7 @@ impl AutoProfile {
         if self.transport() == ProbeTransport::Http3 {
             let peer = self
                 .egress
-                .resolve_direct_udp_peer(
-                    resolver,
-                    target.location(),
-                    target.resolved_addr(),
-                    family,
-                )
+                .resolve_direct_udp_target(resolver, target, family)
                 .await?;
             return Ok(vec![peer]);
         }

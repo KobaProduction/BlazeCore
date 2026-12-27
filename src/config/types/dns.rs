@@ -40,6 +40,12 @@ pub enum DnsServerSpec {
     /// Object with URL and optional client_chain, bootstrap_url, server_name, ip_strategy.
     WithOptions {
         url: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "super::common::is_false")]
+        skip_fallback: bool,
+        #[serde(default, skip_serializing_if = "super::common::is_false")]
+        final_query: bool,
         #[serde(default, alias = "client_chains")]
         client_chain: NoneOrSome<ClientChain>,
         /// Bootstrap resolver for hostname resolution.
@@ -49,7 +55,7 @@ pub enum DnsServerSpec {
         /// SNI server name override for TLS/HTTPS. Defaults to hostname from URL.
         #[serde(default)]
         server_name: Option<String>,
-        /// IP lookup strategy for DNS resolution. Defaults to ipv4_then_ipv6.
+        /// IP lookup strategy for DNS resolution. Defaults to ipv4_and_ipv6.
         #[serde(default)]
         ip_strategy: IpStrategy,
         /// Timeout for DNS resolution in seconds. Defaults to 5. Set to 0 to disable.
@@ -75,7 +81,30 @@ pub enum DnsServerSpec {
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ServerPolicy {
+    pub domains: Vec<String>,
+    pub skip_fallback: bool,
+    pub final_query: bool,
+}
+
 impl DnsServerSpec {
+    pub(crate) fn policy(&self) -> ServerPolicy {
+        match self {
+            Self::Simple(_) => ServerPolicy::default(),
+            Self::WithOptions {
+                domains,
+                skip_fallback,
+                final_query,
+                ..
+            } => ServerPolicy {
+                domains: domains.clone(),
+                skip_fallback: *skip_fallback,
+                final_query: *final_query,
+            },
+        }
+    }
+
     /// Check if a string looks like a DNS URL (has known scheme) vs a group reference.
     fn is_url_string(s: &str) -> bool {
         s == "system" || s.contains("://")
@@ -131,7 +160,7 @@ impl DnsServerSpec {
         }
     }
 
-    /// Get the ip_strategy (defaults to Ipv4ThenIpv6 for Simple variant).
+    /// Get the ip_strategy (defaults to Ipv4AndIpv6 for Simple variant).
     pub fn ip_strategy(&self) -> IpStrategy {
         if let Self::WithOptions { ip_strategy, .. } = self {
             *ip_strategy
@@ -185,10 +214,29 @@ impl DnsServerSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsRole {
+    Direct,
+    Proxy,
+    Routing,
+    ProxyBootstrap,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GroupPolicy {
+    pub(crate) probe_default: bool,
+    pub roles: Vec<DnsRole>,
+    pub disable_fallback: bool,
+    pub disable_fallback_if_match: bool,
+    pub enable_parallel_query: bool,
+}
+
 /// DNS group configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfigGroup {
+    #[serde(skip)]
+    pub policy: GroupPolicy,
     pub dns_group: String,
     #[serde(default, skip_serializing_if = "crate::dns::StaticHosts::is_empty")]
     pub hosts: crate::dns::StaticHosts,
@@ -204,6 +252,8 @@ pub struct DnsConfigGroup {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
+    #[serde(skip)]
+    pub policy: GroupPolicy,
     #[serde(default, skip_serializing_if = "crate::dns::StaticHosts::is_empty")]
     pub hosts: crate::dns::StaticHosts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +284,7 @@ impl DnsConfig {
 /// Client chains contain actual ClientConfig objects, not group names.
 #[derive(Debug, Clone)]
 pub struct ExpandedDnsSpec {
+    pub policy: ServerPolicy,
     pub url: String,
     pub server_name: Option<String>,
     /// Client chains with all group refs resolved to configs.
@@ -254,6 +305,7 @@ pub struct ExpandedDnsSpec {
 /// A DNS group with all specs expanded.
 #[derive(Debug, Clone)]
 pub struct ExpandedDnsGroup {
+    pub policy: GroupPolicy,
     pub name: String,
     pub hosts: crate::dns::StaticHosts,
     pub specs: Vec<ExpandedDnsSpec>,

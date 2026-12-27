@@ -6,7 +6,6 @@ use bytes::{Buf, BufMut, BytesMut};
 use futures::ready;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -17,7 +16,6 @@ use crate::async_stream::{
 };
 
 use super::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
-use crate::resolver::{Resolver, ResolverCache};
 
 pub(crate) const MAX_XUDP_ROUTES: usize = 1024;
 type Incoming = (Vec<u8>, NetLocation, u16);
@@ -46,7 +44,6 @@ pub struct XudpMessageStream {
 
     /// Buffered incoming message that did not fit the caller's buffer.
     incoming_message: Option<Incoming>,
-    resolver_cache: Option<ResolverCache>,
 
     /// EOF flag
     is_eof: bool,
@@ -73,26 +70,7 @@ impl XudpMessageStream {
             routes: HashMap::new(),
             closed_routes: VecDeque::new(),
             incoming_message: None,
-            resolver_cache: None,
             is_eof: false,
-        }
-    }
-
-    pub(crate) fn with_legacy_resolution(mut self, resolver: Option<Arc<dyn Resolver>>) -> Self {
-        self.resolver_cache = resolver.map(ResolverCache::new);
-        self
-    }
-
-    fn poll_routing_destination(
-        &mut self,
-        cx: &mut Context<'_>,
-        destination: &NetLocation,
-    ) -> Poll<std::io::Result<NetLocation>> {
-        if let Some(resolver) = &mut self.resolver_cache {
-            let address = ready!(resolver.poll_resolve_location(cx, destination))?;
-            Poll::Ready(Ok(NetLocation::from_ip_addr(address.ip(), address.port())))
-        } else {
-            Poll::Ready(Ok(destination.clone()))
         }
     }
 
@@ -343,7 +321,7 @@ impl AsyncReadSessionMessage for XudpMessageStream {
 
         if let Some(message) = this.incoming_message.take() {
             let message = this.check_capacity(message, buf.remaining())?;
-            if let Some(result) = ready!(this.deliver(cx, buf, message))? {
+            if let Some(result) = this.deliver(buf, message)? {
                 return Poll::Ready(Ok(result));
             }
         }
@@ -355,7 +333,7 @@ impl AsyncReadSessionMessage for XudpMessageStream {
                 ready!(this.poll_input(cx))?;
                 continue;
             };
-            if let Some(result) = ready!(this.deliver(cx, buf, message))? {
+            if let Some(result) = this.deliver(buf, message)? {
                 return Poll::Ready(Ok(result));
             }
         }
@@ -371,28 +349,20 @@ fn eof() -> std::io::Error {
 impl XudpMessageStream {
     fn deliver(
         &mut self,
-        cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
         message: Incoming,
-    ) -> Poll<std::io::Result<Option<Destination>>> {
+    ) -> std::io::Result<Option<Destination>> {
         let Some(session_id) = self.get_or_create_route(message.2, &message.1)? else {
             log::warn!(
                 "[XUDP SESSION READ] Dropping data without an admitted route for session {}",
                 message.2
             );
-            return Poll::Ready(Ok(None));
-        };
-        let target = match self.poll_routing_destination(cx, &message.1) {
-            Poll::Ready(target) => target?,
-            Poll::Pending => {
-                self.incoming_message = Some(message);
-                return Poll::Pending;
-            }
+            return Ok(None);
         };
         let message = self.check_capacity(message, buf.remaining())?;
         buf.put_slice(&message.0);
         Self::log_delivery(&message, session_id);
-        Poll::Ready(Ok(Some((session_id, target))))
+        Ok(Some((session_id, message.1)))
     }
 
     fn log_delivery(message: &Incoming, session_id: MessageSessionId) {

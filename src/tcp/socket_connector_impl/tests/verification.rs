@@ -246,13 +246,7 @@ fn install_test_quic_trust(
 ) {
     let mut config = trusted_config(endpoints, send_sni, verifier);
     match endpoints {
-        QuicEndpoints::Shared { endpoints, .. } => {
-            for endpoint in endpoints {
-                Arc::get_mut(endpoint)
-                    .unwrap()
-                    .set_default_client_config(config.clone());
-            }
-        }
+        QuicEndpoints::Shared { endpoints, .. } => endpoints.set_config(config),
         QuicEndpoints::ChromeInitial(endpoint) => {
             let mut transport = quinn::TransportConfig::default();
             quic_profile::configure_transport(&mut transport, GlobalLimits::default());
@@ -264,7 +258,30 @@ fn install_test_quic_trust(
     }
 }
 
-fn local_config() -> ResolvedClientConfig {
+#[tokio::test]
+async fn shared_quic_replaces_sockets_on_network_change_and_preserves_old_handles() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    resources.network_revision().monitor_started();
+    let config = local_config();
+    let connector =
+        SocketConnectorImpl::from_config(&config, Some(&config.address), &resources).unwrap();
+    let TransportConfig::Quic { endpoints, .. } = connector.transport else {
+        unreachable!();
+    };
+    let peer = "127.0.0.1:443".parse().unwrap();
+    let open = || endpoints.open(peer, None).unwrap();
+    let before = open();
+    let local = before.local_addr().unwrap();
+    assert!(Arc::ptr_eq(&before, &open()));
+    resources.network_revision().advance();
+    let after = open();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(Arc::ptr_eq(&after, &open()));
+    assert_eq!(before.local_addr().unwrap(), local);
+    assert_ne!(after.local_addr().unwrap(), local);
+}
+
+pub(super) fn local_config() -> ResolvedClientConfig {
     crate::config::test_support::from_json(serde_json::json!({
     "address":"localhost:443","transport":"quic","quic_settings":{"verify":false},
     "protocol":{"type":"socks"}

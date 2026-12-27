@@ -31,9 +31,18 @@ pub enum MissingFamily {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HttpsRecords {
+    /// Preserve ordinary Fake-IP forwarding, suppress when DNS interception is routed.
     #[default]
+    #[serde(skip)]
+    Inherit,
     Forward,
     Suppress,
+}
+
+impl HttpsRecords {
+    fn is_inherited(&self) -> bool {
+        *self == Self::Inherit
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -44,6 +53,7 @@ pub struct FakeIpOptions {
     pub max_entries: usize,
     pub bypass_domains: Vec<String>,
     pub missing_family: MissingFamily,
+    #[serde(skip_serializing_if = "HttpsRecords::is_inherited")]
     pub https_records: HttpsRecords,
     pub state_file: Option<PathBuf>,
 }
@@ -56,7 +66,7 @@ impl Default for FakeIpOptions {
             max_entries: 65_536,
             bypass_domains: Vec::new(),
             missing_family: MissingFamily::Forward,
-            https_records: HttpsRecords::Forward,
+            https_records: HttpsRecords::default(),
             state_file: None,
         }
     }

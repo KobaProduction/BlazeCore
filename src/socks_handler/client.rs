@@ -1,4 +1,5 @@
 use super::*;
+use crate::tcp::proxy_connector::Greeting;
 impl SocksTcpClientHandler {
     pub fn new(auth_info: Option<(String, String)>) -> std::io::Result<Self> {
         match auth_info.as_ref() {
@@ -62,19 +63,54 @@ pub(crate) fn validate_socks_client_credentials(
     }
 }
 
+#[async_trait]
+impl Greeting for SocksTcpClientHandler {
+    async fn exchange(&self, stream: &mut Box<dyn AsyncStream>) -> io::Result<()> {
+        write_all(stream, &[VER_SOCKS5, 1, self.method]).await?;
+        stream.flush().await?;
+        let mut reply = [0; 2];
+        // Bound read-ahead to this stage while retaining StreamReader's EOF semantics.
+        StreamReader::new_with_buffer_size(reply.len())
+            .read_slice_into(stream, &mut reply)
+            .await?;
+        self.validate_method(reply)
+    }
+
+    async fn finish(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: &ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        self.send_command(stream, CMD_CONNECT, target.location())
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn finish_udp(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        route: &dyn crate::tcp::carrier_dialer::CarrierDialer,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        if self.udp_mode != SocksUdpMode::Associate {
+            return self.finish_uot(stream, target).await;
+        }
+        let wildcard = NetLocation::from_ip_addr(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let (control, bound) = self
+            .send_command(stream, CMD_UDP_ASSOCIATE, &wildcard)
+            .await?;
+        crate::socks5_udp_client::associate(route, control, bound, target.into_location()).await
+    }
+}
+
 impl SocksTcpClientHandler {
-    async fn negotiate(
+    async fn authenticate(
         &self,
         stream: &mut Box<dyn AsyncStream>,
         stream_reader: &mut StreamReader,
     ) -> io::Result<()> {
-        // A server can discard bytes sent before it acknowledges the preceding request.
-        write_all(stream, &[VER_SOCKS5, 1, self.method]).await?;
-        stream.flush().await?;
-        let mut reply = [0; 2];
-        stream_reader.read_slice_into(stream, &mut reply).await?;
-        self.validate_method(reply)?;
         if let Some(auth_request) = &self.auth_request {
+            let mut reply = [0; 2];
             write_all(stream, auth_request).await?;
             stream.flush().await?;
             stream_reader.read_slice_into(stream, &mut reply).await?;
@@ -127,8 +163,18 @@ impl SocksTcpClientHandler {
         command: u8,
         remote: &NetLocation,
     ) -> io::Result<(TcpClientSetupResult, NetLocation)> {
+        self.exchange(&mut client_stream).await?;
+        self.send_command(client_stream, command, remote).await
+    }
+
+    async fn send_command(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+        command: u8,
+        remote: &NetLocation,
+    ) -> io::Result<(TcpClientSetupResult, NetLocation)> {
         let mut stream_reader = StreamReader::new_with_buffer_size(400);
-        self.negotiate(&mut client_stream, &mut stream_reader)
+        self.authenticate(&mut client_stream, &mut stream_reader)
             .await?;
         let mut connect_request = vec![VER_SOCKS5, command, 0];
         connect_request.extend(write_location_to_vec(remote)?);
@@ -196,6 +242,10 @@ async fn reply_header(
 
 #[async_trait]
 impl TcpClientHandler for SocksTcpClientHandler {
+    fn greeting(&self) -> Option<&dyn Greeting> {
+        Some(self)
+    }
+
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
@@ -215,23 +265,10 @@ impl TcpClientHandler for SocksTcpClientHandler {
         transport: ClientTransport<'_>,
         target: ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
-        let client_stream = transport.open.await?;
-        if self.udp_mode != SocksUdpMode::Associate {
-            return self
-                .setup_client_udp_bidirectional(client_stream, target)
-                .await;
-        }
-        let wildcard = NetLocation::from_ip_addr(Ipv4Addr::UNSPECIFIED.into(), 0);
-        let (control, bound) = self
-            .command(client_stream, CMD_UDP_ASSOCIATE, &wildcard)
-            .await?;
-        crate::socks5_udp_client::associate(
-            transport.route.as_ref(),
-            control,
-            bound,
-            target.into_location(),
-        )
-        .await
+        let mut stream = transport.open.await?;
+        self.exchange(&mut stream).await?;
+        self.finish_udp(stream, transport.route.as_ref(), target)
+            .await
     }
 
     async fn setup_client_udp_bidirectional(
@@ -245,11 +282,27 @@ impl TcpClientHandler for SocksTcpClientHandler {
                 "SOCKS UoT is disabled",
             ));
         }
+        let mut stream = client_stream;
+        self.exchange(&mut stream).await?;
+        self.finish_uot(stream, target).await
+    }
+}
+
+impl SocksTcpClientHandler {
+    async fn finish_uot(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        if self.udp_mode != SocksUdpMode::UotV2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SOCKS UoT is disabled",
+            ));
+        }
         let destination = write_location_to_vec(target.location())?;
         let magic = NetLocation::new(Address::Hostname(UOT_V2_MAGIC_ADDRESS.to_owned()), 0);
-        let setup = self
-            .setup_client_tcp_stream(client_stream, magic.into())
-            .await?;
+        let setup = self.finish(stream, &magic.into()).await?;
         connect_uot(setup, &destination).await
     }
 }

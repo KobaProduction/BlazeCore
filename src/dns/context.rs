@@ -15,8 +15,25 @@ use super::message::UDP_PAYLOAD_LIMIT;
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug)]
+pub(super) fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + EXCHANGE_TIMEOUT
+}
+
+type RouteLookup = dyn Fn(&str) -> super::DnsRoute + Send + Sync;
+
+#[derive(Clone)]
+struct Routing(Arc<RouteLookup>);
+
+impl std::fmt::Debug for Routing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Routing")
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DnsContext {
+    routing: Option<Routing>,
+    forward_bindings: bool,
     responder: Option<Arc<FakeDnsResponder>>,
     hosts: Arc<super::StaticHosts>,
     real: Arc<dyn Resolver>,
@@ -26,6 +43,8 @@ impl DnsContext {
     pub fn real(real: Arc<dyn Resolver>) -> Self {
         Self {
             responder: None,
+            forward_bindings: false,
+            routing: None,
             hosts: Arc::default(),
             real,
         }
@@ -44,7 +63,9 @@ impl DnsContext {
         pool: Arc<FakeIpPool>,
     ) -> io::Result<Self> {
         Ok(Self {
+            forward_bindings: options.https_records == super::fake_ip::HttpsRecords::Forward,
             responder: Some(Arc::new(FakeDnsResponder::new(options, pool)?)),
+            routing: None,
             hosts: Arc::default(),
             real,
         })
@@ -53,6 +74,23 @@ impl DnsContext {
     pub(super) fn with_hosts(mut self, hosts: Arc<super::StaticHosts>) -> Self {
         self.hosts = hosts;
         self
+    }
+
+    pub(super) fn with_resolver(&self, real: Arc<dyn Resolver>) -> Self {
+        Self {
+            real,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn with_routing(
+        &self,
+        route: impl Fn(&str) -> super::DnsRoute + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            routing: Some(Routing(Arc::new(route))),
+            ..self.clone()
+        })
     }
 
     pub fn restore(&self, address: IpAddr) -> io::Result<Option<String>> {
@@ -85,92 +123,68 @@ impl DnsContext {
             Ok(request) => request,
             Err(_) => return Ok(None),
         };
-        let may_allocate = request.queries.len() == 1
-            && matches!(
-                request.queries[0].query_type,
-                RecordType::A | RecordType::AAAA
-            );
-        let decision = if let Some(decision) = precheck(&request) {
-            decision
-        } else if let Some(decision) = self.hosts.decide(&request) {
-            decision
-        } else if let Some(responder) = self
-            .responder
-            .as_ref()
-            .filter(|r| r.pool.persistent() && may_allocate)
-        {
-            let responder = responder.clone();
-            let request = request.clone();
-            let failure = response(&request, ResponseCode::ServFail);
-            let decision = async move {
-                let permit = responder
-                    .pool
-                    .persistence_admission
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(io::Error::other)?;
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    responder.decide(&request)
-                })
-                .await
-                .map_err(io::Error::other)
-            };
-            match tokio::time::timeout(EXCHANGE_TIMEOUT, decision).await {
-                Ok(Ok(decision)) => decision,
-                _ => DnsDecision::Answer(failure),
-            }
-        } else {
-            self.responder
-                .as_ref()
-                .map_or(DnsDecision::Forward, |responder| responder.decide(&request))
-        };
+        let decision = self.decide(&request).await;
         let answer = match decision {
             DnsDecision::Drop => return Ok(None),
             DnsDecision::Answer(answer) => answer,
-            DnsDecision::Forward => {
-                let deadline = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
-                let exchange = self.real.exchange_with_deadline(bytes, deadline).await;
-                match exchange {
-                    Ok(reply) => self
-                        .check_response(&request, &reply)
-                        .unwrap_or_else(|_| response(&request, ResponseCode::ServFail)),
-                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                        response(&request, ResponseCode::Refused)
-                    }
-                    _ => response(&request, ResponseCode::ServFail),
-                }
-            }
+            DnsDecision::Forward => self.forward(&request, bytes).await,
         };
-        let mut encoded = answer.to_vec().map_err(io::Error::other)?;
-        let udp_payload_limit = request.max_payload().min(UDP_PAYLOAD_LIMIT);
-        if !tcp && encoded.len() > usize::from(udp_payload_limit) {
-            let mut truncated = answer.truncate();
-            truncated.metadata.authentic_data = false;
-            if let Some(edns) = &mut truncated.edns {
-                *edns.options_mut() = Default::default();
-                edns.set_max_payload(udp_payload_limit);
-            }
-            encoded = truncated.to_vec().map_err(io::Error::other)?;
-            if encoded.len() > usize::from(udp_payload_limit) {
-                truncated.queries.clear();
-                encoded = truncated.to_vec().map_err(io::Error::other)?;
-            }
-            if encoded.len() > usize::from(udp_payload_limit) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "DNS reply exceeds UDP limit",
-                ));
-            }
+        encode(&request, &answer, tcp).map(Some)
+    }
+
+    fn route(&self, request: &Message) -> Option<super::DnsRoute> {
+        let policy = self.routing.as_ref()?;
+        let name = request.queries.first()?.name.to_ascii();
+        Some((policy.0)(&name.trim_end_matches('.').to_ascii_lowercase()))
+    }
+
+    async fn decide(&self, request: &Message) -> DnsDecision {
+        if let Some(decision) = precheck(request) {
+            return decision;
         }
-        if encoded.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DNS response exceeds TCP frame size",
-            ));
+        if self.route(request) == Some(super::DnsRoute::Block) {
+            return DnsDecision::Answer(response(request, ResponseCode::Refused));
         }
-        Ok(Some(encoded))
+        if let Some(decision) = self.hosts.decide(request) {
+            return decision;
+        }
+        let Some(responder) = &self.responder else {
+            return DnsDecision::Forward;
+        };
+        if responder.pool.persistent() && is_ip(request) {
+            return persistent_decision(responder.clone(), request).await;
+        }
+        responder.decide(request)
+    }
+
+    fn allow_forward(&self, request: &Message) -> bool {
+        if self.routing.is_none() || is_ip(request) {
+            return true;
+        }
+        self.forward_bindings
+            && matches!(
+                request.queries[0].query_type,
+                RecordType::HTTPS | RecordType::SVCB
+            )
+    }
+
+    async fn forward(&self, request: &Message, bytes: Vec<u8>) -> Message {
+        if !self.allow_forward(request) {
+            return response(request, ResponseCode::NoError);
+        }
+        let real = match self.route(request) {
+            None => self.real.clone(),
+            Some(route) => super::resolver_for(&self.real, route),
+        };
+        match real.exchange_with_deadline(bytes, deadline()).await {
+            Ok(reply) => self
+                .check_response(request, &reply)
+                .unwrap_or_else(|_| response(request, ResponseCode::ServFail)),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                response(request, ResponseCode::Refused)
+            }
+            Err(_) => response(request, ResponseCode::ServFail),
+        }
     }
 
     fn check_response(&self, request: &Message, bytes: &[u8]) -> io::Result<Message> {
@@ -195,6 +209,73 @@ impl DnsContext {
     }
 }
 
+fn is_ip(request: &Message) -> bool {
+    matches!(
+        request.queries[0].query_type,
+        RecordType::A | RecordType::AAAA
+    )
+}
+
+async fn persistent_decision(responder: Arc<FakeDnsResponder>, request: &Message) -> DnsDecision {
+    let decision = allocate(responder, request.clone());
+    match tokio::time::timeout(EXCHANGE_TIMEOUT, decision).await {
+        Ok(Ok(decision)) => decision,
+        _ => DnsDecision::Answer(response(request, ResponseCode::ServFail)),
+    }
+}
+
+async fn allocate(responder: Arc<FakeDnsResponder>, request: Message) -> io::Result<DnsDecision> {
+    let permit = responder
+        .pool
+        .persistence_admission
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        responder.decide(&request)
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
+fn encode(request: &Message, answer: &Message, tcp: bool) -> io::Result<Vec<u8>> {
+    let encoded = answer.to_vec().map_err(io::Error::other)?;
+    let limit = request.max_payload().min(UDP_PAYLOAD_LIMIT);
+    if !tcp && encoded.len() > usize::from(limit) {
+        return truncate(answer, limit);
+    }
+    if encoded.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response exceeds TCP frame size",
+        ));
+    }
+    Ok(encoded)
+}
+
+fn truncate(answer: &Message, limit: u16) -> io::Result<Vec<u8>> {
+    let mut truncated = answer.truncate();
+    truncated.metadata.authentic_data = false;
+    if let Some(edns) = &mut truncated.edns {
+        *edns.options_mut() = Default::default();
+        edns.set_max_payload(limit);
+    }
+    let mut encoded = truncated.to_vec().map_err(io::Error::other)?;
+    if encoded.len() > usize::from(limit) {
+        truncated.queries.clear();
+        encoded = truncated.to_vec().map_err(io::Error::other)?;
+    }
+    if encoded.len() > usize::from(limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS reply exceeds UDP limit",
+        ));
+    }
+    Ok(encoded)
+}
+
 #[derive(Debug)]
 pub struct FakeDnsResolver {
     real: Arc<dyn Resolver>,
@@ -208,6 +289,10 @@ impl FakeDnsResolver {
 }
 
 impl Resolver for FakeDnsResolver {
+    fn network_epoch(&self) -> u64 {
+        self.real.network_epoch()
+    }
+
     fn resolve_location(
         &self,
         location: &crate::address::NetLocation,

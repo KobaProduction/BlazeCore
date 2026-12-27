@@ -1,18 +1,23 @@
 use super::*;
+use crate::tcp::carrier_dialer::RouteNetwork;
 
 impl SelectedRoute {
     fn socket(&self) -> &dyn SocketConnector {
         self.socket.as_ref()
     }
 
+    fn first_proxy(&self) -> Option<&dyn ProxyConnector> {
+        match self.initial.as_deref() {
+            Some(InitialHopEntry::Proxy { proxy, .. }) => Some(proxy.as_ref()),
+            _ => None,
+        }
+    }
+
     fn last_proxy(&self) -> Option<&dyn ProxyConnector> {
         self.subsequent
             .last()
             .map(|p| p.as_ref())
-            .or_else(|| match self.initial.as_deref() {
-                Some(InitialHopEntry::Proxy { proxy, .. }) => Some(proxy.as_ref()),
-                _ => None,
-            })
+            .or_else(|| self.first_proxy())
     }
 
     #[cfg(any(unix, test))]
@@ -30,11 +35,9 @@ impl SelectedRoute {
     async fn resolve_proxies(
         &self,
     ) -> std::io::Result<std::collections::HashMap<NetLocation, Vec<std::net::SocketAddr>>> {
-        let initial = match self.initial.as_deref() {
-            Some(InitialHopEntry::Proxy { proxy, .. }) => Some(proxy.as_ref()),
-            _ => None,
-        };
+        let initial = self.first_proxy();
         let mut pinned = std::collections::HashMap::new();
+        let bootstrap = target::bootstrap(&self.resolver);
         for proxy in initial
             .into_iter()
             .chain(self.subsequent.iter().map(AsRef::as_ref))
@@ -45,13 +48,14 @@ impl SelectedRoute {
             if pinned.contains_key(location) {
                 continue;
             }
-            let addresses = crate::resolver::resolve_addresses(&self.resolver, location).await?;
+            let addresses = crate::resolver::resolve_addresses(&bootstrap, location).await?;
             pinned.insert(location.clone(), addresses);
         }
         Ok(pinned)
     }
     pub(super) fn prefix(&self, target: ResolvedLocation) -> Arc<dyn CarrierDialer> {
         let mut route = self.clone();
+        route.resolver = target::bootstrap(&self.resolver);
         let native_socket = route.subsequent.is_empty()
             && matches!(
                 route.initial.as_deref(),
@@ -61,15 +65,17 @@ impl SelectedRoute {
             // A pooled prefix must not retain the connector that owns its pool.
             route.initial = None;
         }
-        let key = route.key();
+        let network = route.socket.network_revision().map(RouteNetwork::capture);
+        let key = route.key(network.as_ref());
         Arc::new(PrefixDialer {
             route,
             target,
             key,
+            network,
             native_socket,
         })
     }
-    fn key(&self) -> RouteKey {
+    fn key(&self, network: Option<&RouteNetwork>) -> RouteKey {
         let mut identities = vec![Arc::as_ptr(&self.socket) as *const () as usize];
         if let Some(initial) = &self.initial {
             identities.push(Arc::as_ptr(initial) as usize);
@@ -79,6 +85,10 @@ impl SelectedRoute {
                 .iter()
                 .map(|p| Arc::as_ptr(p) as *const () as usize),
         );
+        if let Some(network) = network {
+            let epoch = network.epoch();
+            identities.extend([epoch as usize, (epoch >> 32) as usize]);
+        }
         RouteKey(identities)
     }
     pub(super) async fn connect_datagrams(
@@ -92,37 +102,63 @@ impl SelectedRoute {
                     "proxy route to the UDP relay has no datagram capability",
                 ));
             }
-            return proxy
-                .connect_udp_with_dialer(self.prefix(proxy.proxy_location().into()), target)
-                .await;
+            return self.proxy_datagrams(proxy, target).await;
         }
         self.socket()
             .connect_udp_bidirectional(&self.resolver, target)
             .await
     }
 
+    async fn proxy_datagrams(
+        &self,
+        proxy: &dyn ProxyConnector,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        let address: ResolvedLocation = proxy.proxy_location().into();
+        let route = self.prefix(address.clone());
+        if self.subsequent.is_empty()
+            && let Some(greeting) = proxy.greeting()
+        {
+            let dns = target::bootstrap(&self.resolver);
+            let stream = self
+                .socket
+                .connect_greeted(&dns, &address, greeting)
+                .await?;
+            return greeting.finish_udp(stream, route.as_ref(), target).await;
+        }
+        proxy.connect_udp_with_dialer(route, target).await
+    }
+
+    async fn connect_direct(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        Ok(TcpClientSetupResult {
+            client_stream: self.socket().connect(&self.resolver, target).await?,
+            early_data: None,
+        })
+    }
+
     pub(super) async fn connect(
         &self,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        match self.last_proxy() {
-            Some(proxy) => {
-                let target = proxy.prepare_target(target, &self.resolver).await?;
-                if self.subsequent.is_empty()
-                    && !proxy.needs_carrier_dialer()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&target).await?
-                {
-                    return Ok(result);
-                }
-                proxy
-                    .connect_tcp_with_dialer(self.prefix(proxy.proxy_location().into()), &target)
-                    .await
-            }
-            None => Ok(TcpClientSetupResult {
-                client_stream: self.socket().connect(&self.resolver, &target).await?,
-                early_data: None,
-            }),
+        let Some(proxy) = self.last_proxy() else {
+            return self.connect_direct(&target).await;
+        };
+        let target = target::stream_target(proxy, target, &self.resolver).await?;
+        if self.subsequent.is_empty()
+            && !proxy.needs_carrier_dialer()
+            && let Some(result) = proxy.try_reuse_tcp_stream(&target).await?
+        {
+            return Ok(result);
         }
+        if self.subsequent.is_empty() && proxy.greeting().is_some() {
+            return path::setup_proxy(&self.socket, proxy, &self.resolver, &target).await;
+        }
+        proxy
+            .connect_tcp_with_dialer(self.prefix(proxy.proxy_location().into()), &target)
+            .await
     }
 }
 
@@ -131,6 +167,7 @@ struct PrefixDialer {
     route: SelectedRoute,
     target: ResolvedLocation,
     key: RouteKey,
+    network: Option<RouteNetwork>,
     native_socket: bool,
 }
 
@@ -138,6 +175,10 @@ struct PrefixDialer {
 impl CarrierDialer for PrefixDialer {
     fn route_key(&self) -> &RouteKey {
         &self.key
+    }
+
+    fn network(&self) -> Option<RouteNetwork> {
+        self.network.clone()
     }
 
     fn native_socket_resolver(&self) -> std::io::Result<&Arc<dyn Resolver>> {

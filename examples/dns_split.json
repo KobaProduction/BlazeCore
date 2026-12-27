@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "inbounds": {
+    "local": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "socks",
+        "udp_enabled": true
+      },
+      "routing": "main"
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    },
+    "edge": {
+      "server": "edge.example:443",
+      "target_strategy": "AsIs",
+      "protocol": {
+        "type": "tls",
+        "sni_hostname": "edge.example",
+        "protocol": {
+          "type": "vmess",
+          "cipher": "aes-128-gcm",
+          "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+        }
+      }
+    }
+  },
+  "routing": {
+    "main": {
+      "domain_strategy": "AsIs",
+      "rules": [
+        {
+          "match": {
+            "domain_suffix": [
+              "blocked.example"
+            ]
+          },
+          "action": {
+            "type": "reject"
+          }
+        },
+        {
+          "match": {
+            "domain_suffix": [
+              "local.example"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        },
+        {
+          "match": {
+            "ip_cidr": [
+              "192.0.2.0/24"
+            ]
+          },
+          "action": {
+            "type": "route",
+            "target": "direct"
+          }
+        }
+      ],
+      "default": {
+        "type": "route",
+        "target": "edge"
+      }
+    }
+  },
+  "dns": {
+    "default": {
+      "servers": "shared"
+    },
+    "direct": "local-dns",
+    "proxy": "tunnel",
+    "proxy_bootstrap": "startup",
+    "disable_fallback_if_match": true,
+    "groups": {
+      "startup": {
+        "servers": [
+          {
+            "url": "tls://8.8.8.8",
+            "server_name": "dns.google",
+            "ip_strategy": "ipv4_and_ipv6"
+          }
+        ]
+      },
+      "local-dns": {
+        "servers": [
+          {
+            "url": "tls://8.8.8.8",
+            "server_name": "dns.google",
+            "ip_strategy": "ipv4_and_ipv6"
+          }
+        ]
+      },
+      "tunnel": {
+        "servers": [
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "client_chain": "edge",
+            "bootstrap_url": "startup",
+            "ip_strategy": "ipv4_and_ipv6"
+          }
+        ]
+      },
+      "shared": {
+        "servers": [
+          {
+            "url": "tls://8.8.8.8",
+            "server_name": "dns.google",
+            "ip_strategy": "ipv4_and_ipv6",
+            "domains": [
+              "domain:local.example"
+            ],
+            "skip_fallback": true
+          },
+          {
+            "url": "tls://1.1.1.1",
+            "server_name": "cloudflare-dns.com",
+            "client_chain": "edge",
+            "bootstrap_url": "startup",
+            "ip_strategy": "ipv4_and_ipv6"
+          }
+        ]
+      }
+    }
+  }
+}

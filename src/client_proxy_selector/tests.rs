@@ -32,14 +32,21 @@ async fn empty_rule_matching_still_validates_the_routing_hostname() {
     assert_eq!(error.to_string(), "invalid hostname label");
 }
 
+fn on_demand(mut selector: ClientProxySelector) -> ClientProxySelector {
+    selector.strategy = DomainStrategy::IpOnDemand;
+    selector
+}
+
 mod addresses;
 mod cache;
 mod cached_routes;
+mod dns_routes;
 mod fake;
 mod interception;
 mod policies;
 mod refresh;
 mod sniff;
+mod strategies;
 mod traffic;
 
 #[derive(Debug, Default)]

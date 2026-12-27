@@ -512,10 +512,13 @@ outbound inner flow needs one.
 
 Detoured destinations are fixed for the configuration generation. Their message
 streams do not expose source addresses, so arbitrary peer address roaming is not
-supported. Detoured peer hostname changes require reload. Peer and outer-proxy
-hostnames use the configured WireGuard bootstrap resolver, or the native
-resolver when no bootstrap is set. Keep the bootstrap server and encrypted
-transport endpoints reachable before the tunnel starts.
+supported. Detoured peer hostname changes require reload.
+
+The `dns.bootstrap` setting resolves only WireGuard peer hostnames. Proxies in `peer_client_chain` use
+`dns.proxy_bootstrap`. If the corresponding setting is absent, the session's
+native resolver enforces the same VPN socket protection rules. Required
+protection disables native hostname lookup. Keep bootstrap servers and
+encrypted transport endpoints reachable before the tunnel starts.
 
 Outer connect and blocked-write attempts time out after 10 seconds. Failed streams
 retry with backoff from 250 ms to 10 seconds, never falling back to direct UDP.

@@ -56,13 +56,6 @@ impl AsyncPing for PendingOnceWriter {
 
 impl AsyncStream for PendingOnceWriter {}
 
-#[derive(Debug)]
-struct FixedResolver;
-impl crate::resolver::Resolver for FixedResolver {
-    fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
-        Box::pin(async { Ok(vec!["203.0.113.9:443".parse().unwrap()]) })
-    }
-}
 fn idle() -> PendingOnceWriter {
     PendingOnceWriter {
         output: Arc::new(Mutex::new(Vec::new())),
@@ -70,11 +63,10 @@ fn idle() -> PendingOnceWriter {
     }
 }
 #[test]
-fn disabled_fake_dns_keeps_ip_routing_and_logical_reply_identity() {
+fn domain_keeps_routing_and_logical_reply_identity() {
     let original = NetLocation::from_str("original.example:443", None).unwrap();
     let inner = idle();
-    let mut stream = XudpMessageStream::new(Box::new(inner))
-        .with_legacy_resolution(Some(Arc::new(FixedResolver)));
+    let mut stream = XudpMessageStream::new(Box::new(inner));
     stream.start_wire_session(3, original.clone());
     stream.incoming_message = Some((vec![1], original.clone(), 3));
     let mut data = [0; 8];
@@ -85,10 +77,7 @@ fn disabled_fake_dns_keeps_ip_routing_and_logical_reply_identity() {
     else {
         panic!()
     };
-    assert_eq!(
-        target,
-        NetLocation::from_str("203.0.113.9:443", None).unwrap()
-    );
+    assert_eq!(target, original);
     assert_eq!(stream.routes[&id].original_destination, original);
 }
 

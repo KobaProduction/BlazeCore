@@ -198,7 +198,7 @@ async fn protocol_match_survives_dns_reevaluation_and_misses_skip_resolution() {
             Expression::Protocol(vec![Protocol::Stun]),
         ]))
         .unwrap();
-    let selector = ClientProxySelector::with_options(vec![rule], true);
+    let selector = on_demand(ClientProxySelector::with_options(vec![rule], true));
     for traffic in samples() {
         let expected = traffic.protocol == Some(Protocol::Stun);
         lookup_case(&selector, traffic, expected).await;
@@ -229,14 +229,11 @@ fn check_location(decision: ConnectDecision<'_>) {
             remote_location.location().to_string(),
             "unresolved.example:443"
         );
-        assert_eq!(
-            remote_location.resolved_addr(),
-            Some("192.0.2.9:443".parse().unwrap())
-        );
+        assert_eq!(remote_location.resolved_addr(), None);
     }
 }
 #[tokio::test]
-async fn same_policy_can_avoid_dns_but_later_policy_cannot() {
+async fn as_is_does_not_resolve_even_when_ip_rule_precedes_domain() {
     let no_dns: Arc<dyn Resolver> = Arc::new(NoDns);
     let location = NetLocation::from_str("allowed.example:443", None).unwrap();
     let selector =
@@ -246,12 +243,7 @@ async fn same_policy_can_avoid_dns_but_later_policy_cannot() {
         block_rule(vec!["10.0.0.0/8"]),
         allow_rule(vec!["allowed.example"]),
     ]);
-    assert!(
-        selector
-            .judge(location.into(), &mock_resolver())
-            .await
-            .is_err()
-    );
+    allowed(&selector, &no_dns, location).await;
 }
 fn no_resolve(expression: Expression) -> ClientProxySelector {
     let predicate = Compiler::default().compile(expression).unwrap();

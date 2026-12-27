@@ -157,6 +157,7 @@ fn test_dns_config_with_servers_group_ref() {
 fn test_dns_config_resolved_group() {
     // After validation, servers should be a single group name
     let config = DnsConfig {
+        policy: Default::default(),
         hosts: Default::default(),
         fake_ip: None,
         servers: NoneOrSome::One(DnsServerSpec::Simple("my-resolved-group".to_string())),
@@ -198,6 +199,9 @@ fn test_dns_server_spec_url_not_group_ref() {
 fn test_dns_server_spec_with_options_not_group_ref() {
     // WithOptions is never a group ref
     let spec = DnsServerSpec::WithOptions {
+        domains: Vec::new(),
+        skip_fallback: false,
+        final_query: false,
         url: "tls://dns.google".to_string(),
         client_chain: NoneOrSome::None,
         bootstrap_url: None,

@@ -107,7 +107,9 @@ async fn prepare_client(
         &clock,
         &egress,
     );
-    let resolver = crate::dns::wireguard_endpoint_resolver(&validated, &[], &transport).unwrap();
+    let resolver = crate::dns::wireguard_endpoint_resolver(&validated, &[], &transport)
+        .await
+        .unwrap();
     packet_provider::Prepared::new(config, resolver, &transport, &validated)
         .await
         .unwrap()

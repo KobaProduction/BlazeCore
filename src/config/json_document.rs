@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use super::{Config, presets};
 use presets::child;
 
+mod dns;
 mod inbound;
 mod outbound;
 mod paths;
@@ -204,6 +205,16 @@ struct Document {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dns {
+    direct: Option<String>,
+    proxy: Option<String>,
+    routing: Option<String>,
+    proxy_bootstrap: Option<String>,
+    #[serde(default)]
+    disable_fallback: bool,
+    #[serde(default)]
+    disable_fallback_if_match: bool,
+    #[serde(default)]
+    enable_parallel_query: bool,
     default: Option<Value>,
     bootstrap: Option<std::net::SocketAddr>,
     #[serde(default)]
@@ -295,8 +306,8 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn lower_settings(&mut self, settings: Option<Value>, dns: Dns) -> Result<(), String> {
-        self.lower_dns_groups(dns.groups)?;
+    fn lower_settings(&mut self, settings: Option<Value>, mut dns: Dns) -> Result<(), String> {
+        self.lower_dns_groups(&mut dns)?;
         if settings.is_none() && dns.default.is_none() && dns.bootstrap.is_none() {
             return Ok(());
         }
@@ -307,26 +318,12 @@ impl<'a> Lowerer<'a> {
             "/settings",
         )?;
         let mut settings: super::GlobalSettings = decode(Value::Object(fields), "/settings")?;
-        if let Some(default) = dns.default {
+        if let Some(default) = dns.default.take() {
             self.set_default_dns(&mut settings, default)?;
+            dns.configure(&mut settings.default_dns);
         }
         settings.wireguard_bootstrap_dns = dns.bootstrap;
         self.emit(Config::GlobalSettings(settings), "/settings");
-        Ok(())
-    }
-
-    fn lower_dns_groups(&mut self, groups: BTreeMap<String, Value>) -> Result<(), String> {
-        for (name, value) in groups {
-            let path = child("/dns/groups", &name);
-            let mut fields = object(value, &path)?;
-            reject_fields(&fields, &["dns_servers", "dns_server"], &path)?;
-            rename_field(&mut fields, "servers", "dns_servers", &path)?;
-            insert_field(&mut fields, "dns_group", Value::String(name), &path)?;
-            self.emit(
-                Config::DnsConfigGroup(decode(Value::Object(fields), &path)?),
-                &path,
-            );
-        }
         Ok(())
     }
 

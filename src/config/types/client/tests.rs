@@ -5,6 +5,7 @@ fn create_test_client_config() -> ClientConfig {
     ClientConfig {
         name: None,
         control: None,
+        target_strategy: Default::default(),
         bind_interface: NoneOrOne::One("eth0".to_string()),
         address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1080),
         protocol: ClientProxyConfig::Socks {

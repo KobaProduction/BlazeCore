@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use super::{Generation, ProbePolicyDenied, ProbeQuery, local_failure};
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
-use crate::resolver::Resolver;
+use crate::resolver::{ResolveFuture, Resolver};
 use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 mod sampling;
@@ -418,20 +418,50 @@ impl ProbeResolver {
         }
         Ok(())
     }
-}
 
-impl Resolver for ProbeResolver {
-    fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
-        let resolve = self.inner.resolve_location(location);
+    fn scoped(&self, inner: Arc<dyn Resolver>) -> Arc<dyn Resolver> {
+        Arc::new(Self {
+            inner,
+            ..self.clone()
+        })
+    }
+
+    fn guard(&self, location: &NetLocation, resolve: ResolveFuture, family: bool) -> ResolveFuture {
         if location != &self.target {
             return resolve;
         }
         let policy = self.clone();
         Box::pin(async move {
             let addresses = resolve.await?;
-            policy.check(&addresses)?;
+            if !family || !addresses.is_empty() {
+                policy.check(&addresses)?;
+            }
             Ok(addresses)
         })
+    }
+}
+
+impl Resolver for ProbeResolver {
+    fn network_epoch(&self) -> u64 {
+        self.inner.network_epoch()
+    }
+
+    fn route_resolver(&self, route: crate::dns::DnsRoute) -> Option<Arc<dyn Resolver>> {
+        self.inner
+            .route_resolver(route)
+            .map(|inner| self.scoped(inner))
+    }
+
+    fn proxy_bootstrap(&self) -> Option<Arc<dyn Resolver>> {
+        self.inner.proxy_bootstrap().map(|inner| self.scoped(inner))
+    }
+
+    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
+        self.guard(location, self.inner.resolve_location(location), false)
+    }
+
+    fn resolve_family(&self, location: &NetLocation, ipv6: bool) -> ResolveFuture {
+        self.guard(location, self.inner.resolve_family(location, ipv6), true)
     }
 }
 

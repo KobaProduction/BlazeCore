@@ -68,12 +68,12 @@ async fn check_family(
         .unwrap();
     assert_eq!(candidates, [mapped, ipv4]);
     let selected = egress
-        .resolve_direct_udp_peer(resolver, hostname, None, v4_only)
+        .resolve_direct_udp_target(resolver, &target, v4_only)
         .await
         .unwrap();
     assert_eq!(selected, mapped);
     let first = egress
-        .resolve_direct_udp_peer(resolver, hostname, None, None)
+        .resolve_direct_udp_target(resolver, &target, None)
         .await
         .unwrap();
     assert_eq!(first, ipv6);
@@ -92,11 +92,12 @@ async fn check_pins(
         .await;
     assert_eq!(tcp.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let udp = egress
-        .resolve_direct_udp_peer(resolver, hostname, Some(ipv6), v4_only)
+        .resolve_direct_udp_target(resolver, &pinned, v4_only)
         .await;
     assert_eq!(udp.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let pinned = ResolvedLocation::with_resolved(hostname.clone(), ipv4);
     let udp = egress
-        .resolve_direct_udp_peer(resolver, hostname, Some(ipv4), v4_only)
+        .resolve_direct_udp_target(resolver, &pinned, v4_only)
         .await;
     assert_eq!(udp.unwrap(), ipv4);
 }
@@ -208,22 +209,33 @@ mod deferred;
 #[cfg(any(target_os = "linux", windows))]
 mod tcp_options;
 
-async fn judge(
-    location: ResolvedLocation,
+fn direct_selector(
+    mask: &str,
     resolver: &Arc<dyn Resolver>,
     resources: &Arc<ResourceScope>,
-) -> ResolvedLocation {
+) -> crate::client_proxy_selector::ClientProxySelector {
     use crate::address::NetLocationMask;
-    use crate::client_proxy_selector::{
-        ClientProxySelector, ConnectAction, ConnectDecision, ConnectRule,
-    };
-    let selector = ClientProxySelector::new(vec![ConnectRule::new(
-        vec![NetLocationMask::from("127.0.0.0/8").unwrap()],
+    use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule};
+    let direct = ConnectRule::new(
+        vec![NetLocationMask::from(mask).unwrap()],
         ConnectAction::new_allow(
             None,
             super::super::chain_builder::build_direct_chain_group(resolver.clone(), resources),
         ),
-    )]);
+    );
+    let mut fallback = ConnectRule::new(vec![NetLocationMask::ANY], ConnectAction::Block);
+    fallback.policy_default = Some(blazecore_domain::routing::DomainStrategy::IpOnDemand);
+    ClientProxySelector::new(vec![direct, fallback])
+}
+
+async fn judge(
+    location: ResolvedLocation,
+    resolver: &Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+    mask: &str,
+) -> ResolvedLocation {
+    use crate::client_proxy_selector::ConnectDecision;
+    let selector = direct_selector(mask, resolver, resources);
     let ConnectDecision::Allow {
         remote_location, ..
     } = selector.judge(location, resolver).await.unwrap()
@@ -264,7 +276,9 @@ async fn routed_ip_pins_first_answer_instead_of_dialing_an_unjudged_fallback() {
     let location: ResolvedLocation = NetLocation::from_str("fallback.example:443", None)
         .unwrap()
         .into();
-    let remote_location = judge(location.clone(), &resolver, &resources).await;
+    let mut pinned = location.clone();
+    pinned.set_resolved(refused.local_addr().unwrap());
+    let remote_location = judge(pinned, &resolver, &resources, "127.0.0.0/8").await;
     assert_eq!(
         remote_location.resolved_addr(),
         Some(refused.local_addr().unwrap())
@@ -272,6 +286,7 @@ async fn routed_ip_pins_first_answer_instead_of_dialing_an_unjudged_fallback() {
     check_pin(&resolver, &reachable, remote_location, location).await;
 }
 mod fallback;
+mod routed;
 mod verification;
 
 #[test]

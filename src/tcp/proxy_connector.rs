@@ -24,6 +24,25 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::tcp::tcp_handler::TcpClientSetupResult;
 
+/// The race ends before any credentials, destination, or user data are written.
+#[async_trait]
+pub trait Greeting: Send + Sync {
+    async fn exchange(&self, stream: &mut Box<dyn AsyncStream>) -> std::io::Result<()>;
+
+    async fn finish(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult>;
+
+    async fn finish_udp(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        route: &dyn CarrierDialer,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>>;
+}
+
 /// Trait for proxy protocol connectors.
 ///
 /// Used to wrap protocols on existing streams. The stream may come from:
@@ -39,6 +58,14 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
     reason = "async-trait adds must_use to boxed futures"
 )]
 pub trait ProxyConnector: Send + Sync + Debug {
+    fn greeting(&self) -> Option<&dyn Greeting> {
+        None
+    }
+
+    fn target_strategy(&self) -> crate::config::client::TargetStrategy {
+        Default::default()
+    }
+
     async fn prepare_target(
         &self,
         target: ResolvedLocation,

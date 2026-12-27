@@ -185,11 +185,18 @@ impl fmt::Display for Endpoint {
     }
 }
 
+#[derive(Debug, Clone)]
+enum RouteAddresses {
+    Direct(Box<[SocketAddr]>),
+    Mixed(Box<[SocketAddr]>),
+}
+
 /// A selected logical destination with an optional already-resolved socket.
 #[derive(Debug, Clone)]
 pub struct ResolvedEndpoint<L = Endpoint> {
     endpoint: L,
     resolved: Option<SocketAddr>,
+    candidates: Option<RouteAddresses>,
 }
 
 impl<L> ResolvedEndpoint<L> {
@@ -197,6 +204,7 @@ impl<L> ResolvedEndpoint<L> {
         Self {
             endpoint,
             resolved: None,
+            candidates: None,
         }
     }
 
@@ -204,6 +212,7 @@ impl<L> ResolvedEndpoint<L> {
         Self {
             endpoint,
             resolved: Some(resolved),
+            candidates: None,
         }
     }
 
@@ -217,6 +226,35 @@ impl<L> ResolvedEndpoint<L> {
 
     pub fn resolved_addr(&self) -> Option<SocketAddr> {
         self.resolved
+    }
+
+    /// A Direct dial must stay within the addresses admitted by the selected rule.
+    pub fn route_candidates(&self) -> Option<&[SocketAddr]> {
+        match &self.candidates {
+            Some(RouteAddresses::Direct(addresses)) => Some(addresses),
+            _ => None,
+        }
+    }
+
+    pub fn set_route_candidates(&mut self, addresses: Vec<SocketAddr>) {
+        self.candidates = Some(RouteAddresses::Direct(addresses.into()));
+    }
+
+    pub fn route_filter(&self) -> Option<&[SocketAddr]> {
+        match &self.candidates {
+            Some(RouteAddresses::Mixed(addresses)) => Some(addresses),
+            _ => None,
+        }
+    }
+
+    pub fn set_route_filter(&mut self, addresses: Vec<SocketAddr>) {
+        self.candidates = Some(RouteAddresses::Mixed(addresses.into()));
+    }
+
+    pub fn clear_route_filter(&mut self) {
+        if self.route_filter().is_some() {
+            self.candidates = None;
+        }
     }
 
     pub fn set_resolved(&mut self, resolved: SocketAddr) {

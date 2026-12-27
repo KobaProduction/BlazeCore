@@ -87,15 +87,26 @@ impl PrepareEffects for Effects {
 }
 
 impl RouteEffects<Endpoint, ()> for Effects {
+    fn strategy(&self) -> DomainStrategy {
+        DomainStrategy::IpOnDemand
+    }
+
+    fn fallback(&self) -> Option<usize> {
+        None
+    }
+
     fn rule_count(&self) -> usize {
         1
     }
 
     fn evaluate_rule(&self, index: usize, facts: MatchFacts<'_, ()>) -> RuleEvaluation {
         assert_eq!(index, 0);
-        self.record(Event::Evaluate(facts.hostname.map(str::to_owned), facts.ip));
+        self.record(Event::Evaluate(
+            facts.hostname.map(str::to_owned),
+            facts.ips.first().copied(),
+        ));
         RuleEvaluation {
-            outcome: if self.needs_ip && facts.ip.is_none() {
+            outcome: if self.needs_ip && facts.ips.is_empty() {
                 Outcome::Unknown { may_resolve: true }
             } else {
                 Outcome::Match
@@ -104,12 +115,12 @@ impl RouteEffects<Endpoint, ()> for Effects {
         }
     }
 
-    async fn resolve_target(&self, target: &Endpoint) -> Result<SocketAddr, Error> {
+    async fn resolve_target(&self, target: &Endpoint) -> Result<Vec<SocketAddr>, Error> {
         self.record(Event::Resolve(target.clone()));
-        Ok(SocketAddr::new(
+        Ok(vec![SocketAddr::new(
             self.answer.unwrap_or_else(|| REAL.parse().unwrap()),
             target.port(),
-        ))
+        )])
     }
 
     fn cached_rule(&self, _: &Endpoint) -> Option<RuleKey> {
@@ -223,15 +234,15 @@ fn assert_resolution(effects: &Effects, target: ResolvedEndpoint) {
     let restored = hostname("restored.example", 8443);
     let real = REAL.parse::<IpAddr>().unwrap();
     assert_eq!(target.endpoint(), &restored);
-    assert_eq!(target.resolved_addr(), Some(SocketAddr::new(real, 8443)));
+    assert_eq!(target.resolved_addr(), None);
     assert_eq!(
         effects.take_events(),
         [
             Event::Normalize("hint.example".into()),
             Event::Evaluate(Some("hint.example".into()), None),
             Event::Resolve(restored),
-            Event::Evaluate(Some("hint.example".into()), Some(real)),
             Event::Outbound(real),
+            Event::Evaluate(Some("hint.example".into()), Some(real)),
         ],
     );
 }
@@ -312,7 +323,6 @@ fn assert_synthetic_rejected(effects: &Effects, fake: IpAddr) {
             Event::Normalize("supplied.example".into()),
             Event::Evaluate(Some("supplied.example".into()), None),
             Event::Resolve(hostname("supplied.example", 443)),
-            Event::Evaluate(Some("supplied.example".into()), Some(fake)),
             Event::Outbound(fake),
         ],
     );

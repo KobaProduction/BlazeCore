@@ -17,16 +17,66 @@ struct Plan<'a> {
 }
 type Stream = Box<dyn AsyncMessageStream>;
 
+/// Keep the same path for resolving an IP-only reply and sending the datagram.
+pub(crate) struct UdpSelection<'a> {
+    path: std::borrow::Cow<'a, SelectedPath>,
+    strategy: Option<UdpProfiles>,
+}
+
+impl UdpSelection<'_> {
+    pub(crate) fn direct(&self) -> bool {
+        self.path.is_direct_only()
+    }
+
+    pub(crate) fn family(&self) -> Option<DirectIpFamily> {
+        self.path.initial.socket().direct_ip_family()
+    }
+
+    pub(crate) async fn reply_target(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+        info: &FlowInfo,
+    ) -> io::Result<(Arc<dyn Resolver>, ResolvedLocation)> {
+        let target = target::constrain_route(target, resolver, self.direct()).await?;
+        let resolver = self.path.destination_dns(resolver);
+        let target = self
+            .path
+            .datagram_target(&resolver, target, info.original.as_ref())
+            .await?;
+        Ok((resolver, target))
+    }
+}
+
 impl ClientChainGroup {
+    pub(crate) fn select_udp(&self, info: &FlowInfo) -> io::Result<UdpSelection<'_>> {
+        let strategy = self.udp_profile()?;
+        let path = self.select_group_path(Purpose::Udp, self.tracking().map(|_| info))?;
+        Ok(UdpSelection { path, strategy })
+    }
+
     pub(crate) async fn connect_udp_with_info(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
         info: FlowInfo,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let strategy = self.udp_profile()?;
+        self.connect_selected_udp(resolver, target, info, None)
+            .await
+    }
+
+    pub(crate) async fn connect_selected_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+        info: FlowInfo,
+        selected: Option<Box<UdpSelection<'_>>>,
+    ) -> io::Result<Stream> {
+        let UdpSelection { path, strategy } = match selected {
+            Some(selection) => *selection,
+            None => self.select_udp(&info)?,
+        };
         let tracking = self.tracking();
-        let path = self.select_group_path(Purpose::Udp, tracking.map(|_| &info))?;
         let plan = self
             .plan_udp(&path, resolver, Plan::new(target, strategy), &info)
             .await?;
@@ -66,11 +116,13 @@ impl ClientChainGroup {
         let selected = Box::pin(auto.select_udp(
             target,
             Resolution {
-                resolver,
+                resolver: &path.destination_dns(resolver),
                 family: self.direct_ip_family(),
             },
             info,
-            |target, strategy| path.connect_udp(resolver, target, Some(strategy)),
+            |target, strategy| {
+                path.connect_udp(resolver, target, Some(strategy), info.original.as_ref())
+            },
         ))
         .await
         .inspect_err(|error| self.record_selection_error(error))?;
@@ -142,6 +194,7 @@ impl Plan<'_> {
             resolver,
             self.target.clone(),
             self.strategy,
+            info.original.as_ref(),
         ));
         match &self.confirmation {
             Some(c) => Box::pin(c.auto.connect_current(c.checkpoint, dial)).await,

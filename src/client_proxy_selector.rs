@@ -7,7 +7,7 @@ use blazecore_domain::route_preparation::{
     CachePolicy, CacheRules, DestinationError, DestinationOrigin, HostInspection, RuleAction,
     RuleKey,
 };
-use blazecore_domain::routing::{Outcome, RuleEvaluation, RuleStep};
+use blazecore_domain::routing::{DomainStrategy, Outcome, RuleEvaluation, RuleStep};
 use log::debug;
 
 #[cfg(test)]
@@ -28,12 +28,13 @@ use crate::client_proxy_chain::ClientChainGroup;
 use crate::control::connection_notes::{ConnectionNotes, Phase};
 use crate::control::flows::FlowRegistry;
 use crate::dns::DnsContext;
-use crate::resolver::{Resolver, resolve_single_address};
+use crate::resolver::Resolver;
 #[cfg(test)]
 use crate::rules::Compiler;
 use crate::rules::{Predicate, Protocol, Traffic, domain};
 
 mod cache;
+mod dns_policy;
 mod effects;
 mod inspection;
 mod preparation;
@@ -45,6 +46,7 @@ use inspection::Inspection;
 pub struct ConnectRule {
     pub predicate: Arc<Predicate>,
     pub no_resolve: bool,
+    pub(crate) policy_default: Option<DomainStrategy>,
     pub action: ConnectAction,
 }
 
@@ -64,6 +66,7 @@ impl ConnectRule {
         Self {
             predicate,
             no_resolve,
+            policy_default: None,
             action,
         }
     }
@@ -163,6 +166,7 @@ pub struct ClientProxySelector {
     pub(crate) live_route: Option<crate::routing::live::Route>,
     egress: crate::socket_util::EgressSockets,
     rules: Vec<ConnectRule>,
+    strategy: DomainStrategy,
     /// LRU cache for routing decisions. Speeds up repeated lookups for the same destination.
     /// Traffic-dependent rules disable it; DNS-dependent and sniffed routes bypass it.
     cache: Option<RoutingCache>,
@@ -215,6 +219,10 @@ impl PreparedDestination {
         }
     }
 
+    pub(crate) fn wire_destination(&self) -> &NetLocation {
+        self.destination.wire_destination()
+    }
+
     pub(crate) fn is_fake_dns(&self) -> bool {
         self.destination.origin() == DestinationOrigin::FakeDns
     }
@@ -233,6 +241,13 @@ pub enum ConnectDecision<'a> {
         remote_location: ResolvedLocation,
     },
     Block,
+}
+
+fn policy_strategy(rules: &[ConnectRule]) -> DomainStrategy {
+    rules
+        .last()
+        .and_then(|rule| rule.policy_default)
+        .unwrap_or_default()
 }
 
 impl ClientProxySelector {
@@ -254,6 +269,7 @@ impl ClientProxySelector {
     ) -> Self {
         let cache_policy = cache::policy(&rules, force_cache, cache_capacity);
         Self {
+            strategy: policy_strategy(&rules),
             inspection: Inspection::new(&rules),
             tracks_flows: rules.iter().any(ConnectRule::tracks_flows),
             notes_registry: rules.iter().find_map(ConnectRule::notes_registry),
@@ -302,14 +318,26 @@ impl ClientProxySelector {
         self
     }
 
+    pub(crate) fn udp_reply_format(
+        &self,
+        require_ip: bool,
+    ) -> blazecore_domain::datagram_setup::ReplyFormat {
+        use blazecore_domain::datagram_setup::ReplyFormat;
+        match (require_ip, self.fake_dns.is_some()) {
+            (true, _) => ReplyFormat::Ip,
+            (false, true) => ReplyFormat::Wire,
+            (false, false) => ReplyFormat::DirectIp,
+        }
+    }
+
     pub(crate) async fn resolve_direct_udp_peer(
         &self,
         resolver: &Arc<dyn Resolver>,
-        target: &NetLocation,
+        target: &ResolvedLocation,
         family: Option<DirectIpFamily>,
     ) -> std::io::Result<std::net::SocketAddr> {
         self.egress
-            .resolve_direct_udp_peer(resolver, target, None, family)
+            .resolve_direct_udp_target(resolver, target, family)
             .await
     }
 
@@ -329,7 +357,10 @@ impl ClientProxySelector {
     pub(crate) fn inherit_inbound_policy(mut self, parent: &Self) -> std::io::Result<Self> {
         self.sniff_enabled = parent.sniff_enabled;
         let mut selector = self.with_fake_dns_context(parent.fake_dns.clone())?;
-        selector.dns_interception = parent.dns_interception.clone();
+        selector.dns_interception = parent
+            .dns_interception
+            .as_ref()
+            .map(|context| selector.routed_dns(context));
         Ok(selector)
     }
 
@@ -346,9 +377,11 @@ impl ClientProxySelector {
         enabled: bool,
     ) -> Self {
         self.dns_interception = enabled.then(|| {
-            self.fake_dns
+            let context = self
+                .fake_dns
                 .clone()
-                .unwrap_or_else(|| Arc::new(DnsContext::real(resolver)))
+                .unwrap_or_else(|| Arc::new(DnsContext::real(resolver)));
+            self.routed_dns(&context)
         });
         self
     }
@@ -357,7 +390,7 @@ impl ClientProxySelector {
         mut self,
         context: Option<Arc<DnsContext>>,
     ) -> std::io::Result<Self> {
-        self.dns_interception = context.clone();
+        self.dns_interception = context.as_ref().map(|context| self.routed_dns(context));
         self.fake_dns = context;
         let effects = SelectorEffects {
             selector: &self,

@@ -108,7 +108,7 @@ impl<'a> MobileEffects<'a> {
             self.egress,
         );
         let probes = crate::control::probes::ProbeState::for_workers(
-            runtime.dns.get_for_server(None),
+            runtime.dns.get_for_probes(),
             runtime.dns.forbidden_ranges().to_vec(),
             &transport,
         );

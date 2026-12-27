@@ -9,7 +9,7 @@ use super::{
     UdpOptions, domain, get_unspecified_socket_addr, into_tokio_udp_socket, new_tcp_socket_inner,
     new_udp_socket_inner, prefer_ipv6_socket,
 };
-use crate::address::NetLocation;
+use crate::address::ResolvedLocation;
 use crate::resolver::{Resolver, resolve_addresses};
 
 /// Outbound socket construction for a standalone caller or a protected VPN service.
@@ -209,14 +209,16 @@ impl EgressSockets {
         Ok(())
     }
 
-    pub(crate) async fn resolve_direct_udp_peer(
+    pub(crate) async fn resolve_direct_udp_target(
         &self,
         resolver: &std::sync::Arc<dyn Resolver>,
-        target: &NetLocation,
-        pinned: Option<SocketAddr>,
+        target: &ResolvedLocation,
         family: Option<DirectIpFamily>,
     ) -> io::Result<SocketAddr> {
-        if let Some(address) = pinned.or_else(|| target.to_socket_addr_nonblocking()) {
+        if let Some(address) = target
+            .resolved_addr()
+            .or_else(|| target.location().to_socket_addr_nonblocking())
+        {
             self.check_outbound_address(address.ip())?;
             check_direct_ip_family(family, address)?;
             return Ok(address);
@@ -246,7 +248,7 @@ impl EgressSockets {
     pub(crate) async fn resolve_tcp_candidates(
         &self,
         resolver: &std::sync::Arc<dyn Resolver>,
-        target: &crate::address::ResolvedLocation,
+        target: &ResolvedLocation,
         family: Option<DirectIpFamily>,
     ) -> io::Result<Vec<SocketAddr>> {
         if let Some(address) = target
@@ -257,7 +259,7 @@ impl EgressSockets {
             check_direct_ip_family(family, address)?;
             return Ok(vec![address]);
         }
-        let mut addresses = resolve_family_candidates(resolver, target.location(), family).await?;
+        let mut addresses = resolve_family_candidates(resolver, target, family).await?;
         self.retain_tcp_candidates(&mut addresses)?;
         Ok(addresses)
     }
@@ -401,10 +403,14 @@ fn check_direct_ip_family(family: Option<DirectIpFamily>, address: SocketAddr) -
 
 async fn resolve_family_candidates(
     resolver: &std::sync::Arc<dyn Resolver>,
-    target: &NetLocation,
+    target: &ResolvedLocation,
     family: Option<DirectIpFamily>,
 ) -> io::Result<Vec<SocketAddr>> {
-    let mut addresses = resolve_addresses(resolver, target).await?;
+    let mut addresses = match target.route_candidates() {
+        Some([]) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Some(checked) => checked.to_vec(),
+        None => resolve_addresses(resolver, target.location()).await?,
+    };
     if let Some(family) = family {
         addresses.retain(|address| family.allows(address.ip()));
         if addresses.is_empty() {

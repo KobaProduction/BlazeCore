@@ -171,6 +171,17 @@ impl FakeTcpCase {
             Self::Unknown => Vec::new(),
         }
     }
+    fn local_selector() -> Arc<ClientProxySelector> {
+        // Block traffic to the resolver itself while allowing the queried
+        // domain. Blocking the query name must return REFUSED before FakeIP.
+        let resolver = NetLocationMask::from("198.18.0.1:53").unwrap();
+        let name = NetLocationMask::from("adapter.example").unwrap();
+        Arc::new(ClientProxySelector::new(vec![
+            ConnectRule::new(vec![resolver], ConnectAction::Block),
+            ConnectRule::new(vec![name], failed_action(io::ErrorKind::ConnectionRefused)),
+        ]))
+    }
+
     async fn proxy(
         self,
         payload: &[u8],
@@ -182,7 +193,7 @@ impl FakeTcpCase {
             Self::Plain => "restored.example",
             _ => {
                 return (
-                    failure_selector(true, None),
+                    Self::local_selector(),
                     Arc::new(crate::resolver::NativeResolver::new()),
                 );
             }

@@ -56,10 +56,17 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+mod network;
+
 fn endpoints() -> (quinn::Endpoint, Arc<Dialer>) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    endpoints_in(&resources, 1)
+}
+
+fn endpoints_in(resources: &Arc<ResourceScope>, memory: usize) -> (quinn::Endpoint, Arc<Dialer>) {
     let (server_config, roots) = tls();
     let server = quinn::Endpoint::server(server_config, "0.0.0.0:0".parse().unwrap()).unwrap();
-    let client = client_endpoint(roots);
+    let client = client_endpoint(roots, resources, memory);
     let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
     (
         server,
@@ -82,12 +89,15 @@ fn tls() -> (quinn::ServerConfig, rustls::RootCertStore) {
     .unwrap();
     (server_config, roots)
 }
-fn client_endpoint(roots: rustls::RootCertStore) -> QuicEndpoint {
-    let resources = crate::resources::test_support::new_scope(Default::default());
+fn client_endpoint(
+    roots: rustls::RootCertStore,
+    resources: &Arc<ResourceScope>,
+    memory: usize,
+) -> QuicEndpoint {
     let mut client = QuicEndpoint::new(
         None,
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
-        1,
+        memory,
         resources.clone(),
     )
     .unwrap();
@@ -398,6 +408,7 @@ async fn accept_tcp(
 fn udp_client() -> Client {
     Client {
         location: target(),
+        target_strategy: Default::default(),
         protocol: protocol(),
         sessions: Pool::default(),
     }

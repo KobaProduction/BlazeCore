@@ -1,5 +1,7 @@
 use super::*;
 
+mod roles;
+
 fn quic_generation() -> Generation {
     let mut catalog = catalog();
     catalog.nodes.insert(

@@ -1,61 +1,121 @@
 use super::*;
 use crate::tcp::carrier_dialer::QuicCarrier;
 
-pub(super) struct SharedSockets<'a> {
-    pub target: &'a NetLocation,
-    pub bind_interface: Option<&'a str>,
-    pub obfs: Option<&'a Obfuscation>,
+use crate::resources::NetworkCheckpoint;
+use parking_lot::RwLock;
+
+#[derive(Debug)]
+pub(super) struct SharedSockets {
+    pub target: NetLocation,
+    pub bind_interface: Option<String>,
+    pub obfs: Option<Obfuscation>,
     pub buffers: QuicBuffers,
+    pub config: quinn::ClientConfig,
+    pub resources: Arc<ResourceScope>,
 }
-impl SharedSockets<'_> {
-    fn socket(
-        &self,
-        factory: &ClientTransportFactory<'_>,
-    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-        let bind_interface = self.bind_interface.map(str::to_owned);
+
+#[derive(Debug)]
+struct Generation {
+    checkpoint: NetworkCheckpoint,
+    endpoints: Vec<Arc<QuicEndpoint>>,
+}
+
+#[derive(Debug)]
+pub(super) struct SharedPool {
+    sockets: SharedSockets,
+    current: RwLock<Generation>,
+}
+
+impl SharedSockets {
+    fn socket(&self, egress: &EgressSockets) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let bind_interface = self.bind_interface.clone();
         let udp_socket = if self.target.address().hostname().is_some() {
-            factory.egress().hostname_udp(bind_interface)?
+            egress.hostname_udp(bind_interface)?
         } else {
-            factory
-                .egress()
-                .udp(self.target.address().is_ipv6(), bind_interface)?
+            egress.udp(self.target.address().is_ipv6(), bind_interface)?
         };
         wrap_quic_socket(
             udp_socket.into_std()?,
             self.buffers.socket_buffer,
-            self.obfs,
+            self.obfs.as_ref(),
         )
     }
-    fn endpoint(
-        &self,
-        config: &quinn::ClientConfig,
-        factory: &ClientTransportFactory<'_>,
-    ) -> io::Result<Arc<QuicEndpoint>> {
+
+    fn endpoint(&self, egress: &EgressSockets) -> io::Result<Arc<QuicEndpoint>> {
         let mut endpoint = QuicEndpoint::with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
-            self.socket(factory)?,
+            self.socket(egress)?,
             self.buffers.memory_bytes,
-            factory.resources().clone(),
+            self.resources.clone(),
         )?;
-        endpoint.set_default_client_config(config.clone());
+        endpoint.set_default_client_config(self.config.clone());
         Ok(Arc::new(endpoint))
     }
+
+    fn generation(&self, egress: &EgressSockets, count: usize) -> io::Result<Generation> {
+        let checkpoint = self.resources.network_revision().checkpoint();
+        let endpoints = (0..count)
+            .map(|_| self.endpoint(egress))
+            .collect::<io::Result<_>>()?;
+        Ok(Generation {
+            checkpoint,
+            endpoints,
+        })
+    }
 }
+
+impl SharedPool {
+    fn refresh(&self, egress: &EgressSockets) -> io::Result<()> {
+        let revision = self.sockets.resources.network_revision();
+        if self.current.read().checkpoint == revision.checkpoint() {
+            return Ok(());
+        }
+        let mut current = self.current.write();
+        if current.checkpoint != revision.checkpoint() {
+            // Existing carriers keep the old socket alive until their last Arc drops.
+            let next = self.sockets.generation(egress, current.endpoints.len())?;
+            revision.if_current(next.checkpoint, || *current = next)?;
+        }
+        Ok(())
+    }
+
+    fn select(&self, egress: &EgressSockets, next: &AtomicU8) -> io::Result<Arc<QuicEndpoint>> {
+        self.refresh(egress)?;
+        let current = self.current.read();
+        let revision = self.sockets.resources.network_revision();
+        revision.if_current(current.checkpoint, || {
+            let index = next.fetch_add(1, Ordering::Relaxed) as usize % current.endpoints.len();
+            current.endpoints[index].clone()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_config(&mut self, config: quinn::ClientConfig) {
+        for endpoint in &mut self.current.get_mut().endpoints {
+            Arc::get_mut(endpoint)
+                .unwrap()
+                .set_default_client_config(config.clone());
+        }
+        self.sockets.config = config;
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn first(&self) -> Arc<QuicEndpoint> {
+        self.current.read().endpoints[0].clone()
+    }
+}
+
 impl QuicEndpoints {
     pub(super) fn shared(
-        sockets: SharedSockets<'_>,
+        sockets: SharedSockets,
         count: usize,
-        config: quinn::ClientConfig,
-        factory: &ClientTransportFactory<'_>,
+        egress: EgressSockets,
     ) -> io::Result<Self> {
-        let mut endpoints = Vec::with_capacity(count);
-        for _ in 0..count {
-            endpoints.push(sockets.endpoint(&config, factory)?);
-        }
+        let current = RwLock::new(sockets.generation(&egress, count)?);
         Ok(Self::Shared {
-            egress: factory.egress().clone(),
-            endpoints,
+            egress,
+            endpoints: Box::new(SharedPool { sockets, current }),
             next_index: AtomicU8::new(0),
         })
     }
@@ -72,8 +132,7 @@ impl QuicEndpoints {
                 next_index,
             } => {
                 egress.check_outbound_address(address.ip())?;
-                let index = next_index.fetch_add(1, Ordering::Relaxed) as usize % endpoints.len();
-                Ok(endpoints[index].clone())
+                endpoints.select(egress, next_index)
             }
             Self::Hopping(hopping) => hopping.open(address, bind_interface),
             Self::ChromeInitial(dedicated) => dedicated.open(address, bind_interface),
@@ -149,9 +208,10 @@ async fn candidates(
     resolver: &Arc<dyn Resolver>,
     address: &ResolvedLocation,
 ) -> io::Result<Vec<SocketAddr>> {
-    let mut addresses = match address.resolved_addr() {
-        Some(address) => vec![address],
-        None => resolve_addresses(resolver, address.location()).await?,
+    let mut addresses = match (address.resolved_addr(), address.route_candidates()) {
+        (Some(address), _) => vec![address],
+        (None, Some(checked)) => checked.to_vec(),
+        (None, None) => resolve_addresses(resolver, address.location()).await?,
     };
     if address.address().hostname().is_some() {
         addresses.sort_by_key(SocketAddr::is_ipv6);

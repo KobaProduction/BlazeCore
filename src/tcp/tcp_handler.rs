@@ -120,6 +120,10 @@ impl<'a> ClientTransport<'a> {
     reason = "async-trait adds must_use to boxed futures"
 )]
 pub trait TcpClientHandler: Send + Sync + Debug {
+    fn greeting(&self) -> Option<&dyn crate::tcp::proxy_connector::Greeting> {
+        None
+    }
+
     fn has_session_pool(&self) -> bool {
         false
     }

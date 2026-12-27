@@ -132,7 +132,7 @@ impl ClientChainGroup {
         self.plan.direct_only()
     }
 
-    pub(crate) fn direct_ip_family(&self) -> Option<DirectIpFamily> {
+    fn fixed_direct_path(&self) -> Option<&SelectedPath> {
         let [
             ClientProxyChain {
                 plan: ChainPlan::Fixed(path),
@@ -141,10 +141,30 @@ impl ClientChainGroup {
         else {
             return None;
         };
-        let InitialHopEntry::Direct(socket) = path.initial.as_ref() else {
+        path.is_direct_only().then_some(path)
+    }
+
+    pub(crate) fn direct_ip_family(&self) -> Option<DirectIpFamily> {
+        let InitialHopEntry::Direct(socket) = self.fixed_direct_path()?.initial.as_ref() else {
             return None;
         };
         socket.direct_ip_family()
+    }
+
+    pub(crate) fn fixed_direct_udp(&self) -> bool {
+        self.fixed_direct_path().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn direct_udp_target(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<ResolvedLocation> {
+        let Some(path) = self.fixed_direct_path() else {
+            return Ok(target);
+        };
+        path.datagram_target(resolver, target, None).await
     }
 
     pub(crate) fn may_connect_directly(&self) -> bool {

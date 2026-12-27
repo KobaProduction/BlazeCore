@@ -1,4 +1,5 @@
 use super::{BTreeMap, BTreeSet, Config, Lowerer, Map, Value, child, decode, optional_field};
+use blazecore_domain::routing::DomainStrategy;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -8,6 +9,7 @@ struct Policy {
     #[serde(default)]
     rules: Vec<Value>,
     default: Action,
+    domain_strategy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +43,9 @@ enum Action {
 
 type Policies = BTreeMap<String, PolicyEntry>;
 
+#[cfg(test)]
+mod tests;
+
 impl Lowerer<'_> {
     pub(super) fn lower_routing(
         &mut self,
@@ -73,6 +78,7 @@ impl Lowerer<'_> {
                     path,
                     rules,
                     default: None,
+                    strategy: DomainStrategy::AsIs,
                 };
                 definitions.insert(name, entry);
             }
@@ -116,13 +122,23 @@ fn read_policies(routing: BTreeMap<String, Value>) -> Result<Policies, String> {
                 path,
                 rules: policy.rules,
                 default: Some(policy.default),
+                strategy: domain_strategy(policy.domain_strategy.as_deref()),
             },
         );
     }
     Ok(definitions)
 }
 
+fn domain_strategy(value: Option<&str>) -> DomainStrategy {
+    match value.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "ipifnonmatch" => DomainStrategy::IpIfNonMatch,
+        "ipondemand" => DomainStrategy::IpOnDemand,
+        _ => DomainStrategy::AsIs,
+    }
+}
+
 struct PolicyEntry {
+    strategy: DomainStrategy,
     path: String,
     rules: Vec<Value>,
     default: Option<Action>,
@@ -141,9 +157,10 @@ impl PolicyCompiler<'_> {
     fn compile_group(&mut self, name: &str, entry: &PolicyEntry) -> Result<Config, String> {
         let mut rules = Vec::new();
         self.expand(name, &entry.path, &mut rules)?;
-        if rules.is_empty() {
-            return Err(format!("invalid_routing_policy at {}", entry.path));
-        }
+        let last = rules
+            .last_mut()
+            .ok_or_else(|| format!("invalid_routing_policy at {}", entry.path))?;
+        last.criteria.policy_default = entry.default.as_ref().map(|_| entry.strategy);
         Ok(Config::RuleConfigGroup(
             crate::config::types::groups::RuleConfigGroup {
                 rule_group: name.to_owned(),

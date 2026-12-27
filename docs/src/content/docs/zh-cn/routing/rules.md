@@ -1105,7 +1105,7 @@ Multiple masks
 
 叶子：`masks`（地址简写）、`domain`（精确）、`domain_suffix`（顶点和后代）、`subdomains`（仅限后代）、`domain_pattern`（`*` 匹配一个标签）、`domain_keyword`、`domain_regex`、`ip_cidr`、`destination_port`、 `destination_port_range`（包括`"8000:9000"`）、`network`、`protocol` 和 `any_destination: true`。本机域文字和关键字不区分大小写。正则表达式是非锚定的并且区分大小写，除非它们启用大小写折叠；不支持反向引用、环视和非 ASCII 模式。键入的端口为 1-65535。空集不匹配任何内容；空的 `all`/`any` 节点及空的 `masks` 列表将被拒绝。
 
-政策仍采用先匹配的顺序。在一个策略内，已知的 OR 匹配或 AND 未命中可以避免 DNS，无论谓词顺序如何。较早的未解决的策略不能被较晚的域规则绕过。 IP 谓词使用选定的本地 DNS 答案，将其固定以进行直接拨号；查找失败会中止路由。在此固定之后，直接多地址回退将被禁用。主机名转发代理协议仍可能在出口处独立解析。
+政策仍采用先匹配的顺序。在一个策略内，已知的 OR 匹配或 AND 未命中可以避免 DNS，无论谓词顺序如何。策略的 [domain_strategy](/zh-cn/dns/configuration/#dns-by-route) 控制查询时机。IP 条件可匹配返回的任一地址，路由不会为连接固定单个地址。
 
 规则上的 `no_resolve: true` 禁止启动 DNS，但消耗已提供/解析的地址。如果没有地址，IP 谓词仍然未知，包括在 `not` 下；即使其操作是 `block`，不可判定的策略也会失败。没有主机名的域谓词是 false，包括没有嗅探提示的文字 IP 连接。不执行反向DNS。
 

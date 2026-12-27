@@ -189,6 +189,10 @@ impl HostsResolver {
 }
 
 impl Resolver for HostsResolver {
+    fn network_epoch(&self) -> u64 {
+        self.inner.network_epoch()
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         if let Some(addresses) = location
             .address()

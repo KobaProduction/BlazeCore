@@ -359,9 +359,9 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
     async fn resolve_forward_reply(
         &mut self,
         route: &mut Self::Route,
-        target: &NetLocation,
+        target: &mut ResolvedEndpoint<NetLocation>,
     ) -> io::Result<SocketAddr> {
-        resolve_single_address(&route.routing_resolver, target).await
+        resolve_single_address(&route.routing_resolver, target.endpoint()).await
     }
 
     fn open_local_dns(&mut self, service: Arc<DnsContext>) -> Self::Connected {
@@ -377,6 +377,7 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
             chain,
             mut info,
             routing_resolver,
+            ..
         } = route;
         drop(routing_resolver);
         info.source = self.source;

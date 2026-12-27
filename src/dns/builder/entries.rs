@@ -102,23 +102,31 @@ fn system(
     forbidden: &Arc<[IpNetwork]>,
     runtime: &Arc<RuntimeDns>,
 ) -> Arc<dyn Resolver> {
-    let native: Arc<dyn Resolver> = if cache == 0 {
+    let revision = runtime.resources.network_revision();
+    let runtime = runtime.clone();
+    let forbidden = forbidden.clone();
+    crate::dns::revision::native(revision, move || {
+        let native = native_lookup(&runtime, cache);
+        wrap_resolver(
+            SystemResolver::new(
+                native,
+                forbidden.clone(),
+                options.request_timeout.unwrap_or(Duration::from_secs(5)),
+                &runtime,
+            ),
+            timeout_secs,
+        )
+    })
+}
+fn native_lookup(runtime: &Arc<RuntimeDns>, cache: u32) -> Arc<dyn Resolver> {
+    if cache == 0 {
         runtime.clone()
     } else {
         Arc::new(CachingNativeResolver::with_lookup(
             runtime.clone(),
             cache.into(),
         ))
-    };
-    wrap_resolver(
-        SystemResolver::new(
-            native,
-            forbidden.clone(),
-            options.request_timeout.unwrap_or(Duration::from_secs(5)),
-            runtime,
-        ),
-        timeout_secs,
-    )
+    }
 }
 /// Attempt to build a single pooled hickory resolver from all entries.
 /// Returns None if entries contain system resolvers, or if entries have
@@ -163,91 +171,91 @@ fn compatible(first: &ParsedDnsServerEntry, entry: &ParsedDnsServerEntry) -> boo
         && entry.attempts == first.attempts
         && entry.ip_strategy == first.ip_strategy
 }
-/// Build a resolver from expanded DNS specs, wrapping hickory-backed groups
-/// in RefreshingResolver for stale connection mitigation.
-pub(super) async fn build_resolver_from_specs(
-    specs: &[ExpandedDnsSpec],
+/// Parse URLs and build chains now. A hostname bootstrap belongs to the selected
+/// candidate's lookup, so an unavailable reserve cannot block startup or reload.
+pub(super) async fn build_candidate(
+    spec: &ExpandedDnsSpec,
     registry: &DnsRegistry,
     group_name: &str,
     bootstraps: &mut Bootstraps,
 ) -> std::io::Result<Arc<dyn Resolver>> {
-    if specs.is_empty() {
-        return Err(std::io::Error::other("no DNS servers configured"));
+    let upstream = prepare(spec, registry, bootstraps)?;
+    match upstream {
+        Upstream::System(entry) => build_one(
+            entry,
+            registry.limits,
+            &registry.forbidden,
+            &registry.runtime,
+        ),
+        Upstream::Network(plan) => refreshing(plan, group_name).await,
     }
-    let (entries, plans) = collect(specs, registry, bootstraps).await?;
-    if !plans.is_empty()
-        && entries
-            .iter()
-            .all(|e| !matches!(e.server, ParsedDnsServer::System))
-    {
-        return refreshing(plans, group_name).await;
-    }
-    build_resolver_with_limits(
-        entries,
-        registry.limits,
-        registry.forbidden.clone(),
-        &registry.runtime,
-    )
 }
-type Entries = (Vec<ParsedDnsServerEntry>, Vec<HickoryResolverPlan>);
-async fn collect(
-    specs: &[ExpandedDnsSpec],
-    registry: &DnsRegistry,
-    bootstraps: &mut Bootstraps,
-) -> std::io::Result<Entries> {
-    let mut entries: Vec<ParsedDnsServerEntry> = Vec::with_capacity(specs.len());
-    let mut plans: Vec<HickoryResolverPlan> = Vec::new();
-    for spec in specs {
-        let (entry, plan) = build_entry_and_plan(spec, registry, bootstraps).await?;
-        if let Some(p) = plan {
-            plans.push(p);
-        }
-        entries.push(entry);
-    }
-    Ok((entries, plans))
-}
-async fn refreshing(
-    plans: Vec<HickoryResolverPlan>,
-    group_name: &str,
-) -> std::io::Result<Arc<dyn Resolver>> {
-    let description = group_name.to_string();
-    let factory: ResolverFactory = Arc::new(move || {
-        let plans = plans.clone();
-        Box::pin(async move { build_hickory_resolver_group(&plans).await })
-    });
 
+enum Upstream {
+    System(ParsedDnsServerEntry),
+    Network(HickoryResolverPlan),
+}
+
+fn prepare(
+    spec: &ExpandedDnsSpec,
+    registry: &DnsRegistry,
+    bootstraps: &mut Bootstraps,
+) -> std::io::Result<Upstream> {
+    let url = ParsedDnsUrl::parse_with_server_name(&spec.url, spec.server_name.as_deref())
+        .map_err(std::io::Error::other)?;
+    let bootstrap = bootstrap(spec, registry, bootstraps)?;
+    let resolver = registry.roles.bind(bootstrap.clone(), bootstrap);
+    let group = chain(spec, registry, &resolver)?;
+    if matches!(url, ParsedDnsUrl::System) {
+        let entry = entry(spec, ParsedDnsServer::System, group, resolver);
+        return Ok(Upstream::System(entry));
+    }
+    plan(spec, registry, &url, &group, &resolver).map(Upstream::Network)
+}
+
+#[cfg(test)]
+pub(super) fn build_plan(
+    spec: &ExpandedDnsSpec,
+    registry: &DnsRegistry,
+    bootstraps: &mut Bootstraps,
+) -> std::io::Result<HickoryResolverPlan> {
+    match prepare(spec, registry, bootstraps)? {
+        Upstream::Network(plan) => Ok(plan),
+        Upstream::System(_) => Err(std::io::Error::other("expected a network DNS plan")),
+    }
+}
+
+async fn refreshing(
+    plan: HickoryResolverPlan,
+    group_name: &str,
+) -> std::io::Result<Arc<dyn Resolver>> {
+    let revision = plan.runtime.resources.network_revision().clone();
+    let at = revision.checkpoint();
+    let deferred = plan.parsed_url.has_hostname();
+    let make = refresh_factory(plan, group_name.to_owned());
+    let initial = if deferred {
+        None
+    } else {
+        Some(revision.while_current(at, make()).await??)
+    };
+    Ok(crate::dns::revision::track(&revision, at, initial, make))
+}
+
+fn refresh_factory(plan: HickoryResolverPlan, description: String) -> ResolverFactory {
+    let factory: ResolverFactory = Arc::new(move || {
+        let plan = plan.clone();
+        Box::pin(async move { build_hickory_resolver_group(&[plan]).await })
+    });
     let policy = RefreshPolicy {
         max_idle: Duration::from_secs(60),
         retry_once_after_refresh: true,
     };
-
-    let refreshing = RefreshingResolver::new(factory, policy, description).await?;
-    Ok(Arc::new(refreshing))
+    Arc::new(move || {
+        let next = RefreshingResolver::new(factory.clone(), policy, description.clone());
+        Box::pin(async move { Ok(Arc::new(next.await?) as Arc<dyn Resolver>) })
+    })
 }
-/// Build a ParsedDnsServerEntry and optionally a HickoryResolverPlan from an expanded spec.
-/// The plan is returned for non-system resolvers so they can be rebuilt on refresh.
-pub(super) async fn build_entry_and_plan(
-    spec: &ExpandedDnsSpec,
-    registry: &DnsRegistry,
-    bootstraps: &mut Bootstraps,
-) -> std::io::Result<(ParsedDnsServerEntry, Option<HickoryResolverPlan>)> {
-    // Parse URL
-    let parsed_url = ParsedDnsUrl::parse_with_server_name(&spec.url, spec.server_name.as_deref())
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let bootstrap_resolver = bootstrap(spec, registry, bootstraps)?;
-    let chain_group = chain(spec, registry, &bootstrap_resolver)?;
-    let plan = plan(
-        spec,
-        registry,
-        &parsed_url,
-        &chain_group,
-        &bootstrap_resolver,
-    )?;
-    let server = server(parsed_url, &bootstrap_resolver).await?;
-    let entry = entry(spec, server, chain_group, bootstrap_resolver);
-    Ok((entry, plan))
-}
 fn entry(
     spec: &ExpandedDnsSpec,
     server: ParsedDnsServer,
@@ -264,18 +272,6 @@ fn entry(
         attempts: spec.attempts,
         native_cache_secs: spec.native_cache_secs,
     }
-}
-async fn server(
-    parsed_url: ParsedDnsUrl,
-    bootstrap_resolver: &Arc<dyn Resolver>,
-) -> std::io::Result<ParsedDnsServer> {
-    let resolved_ip = match parsed_url.hostname() {
-        Some(name) => Some(plans::resolve(bootstrap_resolver, name).await?[0].ip()),
-        None => None,
-    };
-    parsed_url
-        .to_parsed_server(resolved_ip)
-        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 // Reuses bootstrap transports across DNS servers with the same policy.
 fn bootstrap(
@@ -351,12 +347,9 @@ fn plan(
     parsed_url: &ParsedDnsUrl,
     chain_group: &Arc<ClientChainGroup>,
     bootstrap_resolver: &Arc<dyn Resolver>,
-) -> std::io::Result<Option<HickoryResolverPlan>> {
-    if matches!(parsed_url, ParsedDnsUrl::System) {
-        return Ok(None);
-    }
+) -> std::io::Result<HickoryResolverPlan> {
     let options = tuning(spec, registry);
-    Ok(Some(HickoryResolverPlan {
+    Ok(HickoryResolverPlan {
         runtime: registry.runtime.clone(),
         parsed_url: parsed_url.clone(),
         chain_group: chain_group.clone(),
@@ -365,7 +358,7 @@ fn plan(
         bootstrap_key: spec.bootstrap_url.clone(),
         options,
         description: spec.url.clone(),
-    }))
+    })
 }
 fn key(spec: &ExpandedDnsSpec) -> std::io::Result<String> {
     serde_json::to_string(&(

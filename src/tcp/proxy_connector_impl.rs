@@ -64,6 +64,7 @@ pub(crate) fn create_proxy_connector_for_workers(
 /// create socket connections. Socket creation is handled by SocketConnector.
 #[derive(Debug)]
 pub struct ProxyConnectorImpl {
+    target_strategy: crate::config::client::TargetStrategy,
     location: NetLocation,
     client_handler: Box<dyn TcpClientHandler>,
     xhttp: Option<Arc<crate::xhttp::client::Client>>,
@@ -137,6 +138,7 @@ impl ProxyConnectorImpl {
         };
         Ok(Self {
             location,
+            target_strategy: config.target_strategy,
             client_handler,
             xhttp,
             requires_udp_carrier,
@@ -146,6 +148,17 @@ impl ProxyConnectorImpl {
 
 #[async_trait]
 impl ProxyConnector for ProxyConnectorImpl {
+    fn greeting(&self) -> Option<&dyn super::proxy_connector::Greeting> {
+        if self.xhttp.is_some() {
+            return None;
+        }
+        self.client_handler.greeting()
+    }
+
+    fn target_strategy(&self) -> crate::config::client::TargetStrategy {
+        self.target_strategy
+    }
+
     async fn prepare_target(
         &self,
         target: ResolvedLocation,

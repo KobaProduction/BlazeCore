@@ -149,7 +149,7 @@ fn inherit(
         }
     }
     if enabled {
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             parent.dns_interception.as_ref().unwrap(),
             child.dns_interception.as_ref().unwrap()
         ));

@@ -15,6 +15,7 @@ fn group(name: &str, servers: &[&str]) -> Config {
 
 fn group_specs(name: &str, dns_servers: NoneOrSome<DnsServerSpec>) -> Config {
     Config::DnsConfigGroup(DnsConfigGroup {
+        policy: Default::default(),
         dns_group: name.into(),
         dns_servers,
         hosts: Default::default(),
@@ -70,6 +71,9 @@ async fn test_dns_group_composition_unknown_ref() {
 }
 fn bootstrap_spec() -> DnsServerSpec {
     DnsServerSpec::WithOptions {
+        domains: Vec::new(),
+        skip_fallback: false,
+        final_query: false,
         url: "tls://8.8.4.4".into(),
         client_chain: NoneOrSome::None,
         bootstrap_url: Some("bootstrap-dns".into()),
@@ -118,6 +122,7 @@ async fn test_empty_dns_lists_use_default_resolver() {
 
 fn dns_settings(servers: &[&str]) -> DnsConfig {
     DnsConfig {
+        policy: Default::default(),
         hosts: Default::default(),
         fake_ip: None,
         servers: specs(servers),

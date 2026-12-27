@@ -112,6 +112,7 @@ async fn forward_identity<C: Context>(
         mut route,
         mut target,
     } = selected;
+    let format = format.for_route(context.pin_reply_address(&route));
     let reply_identity = match format.identity(wire) {
         ReplyIdentity::Ready(wire) => wire,
         ReplyIdentity::NeedsAddress(_) => {
@@ -134,10 +135,10 @@ async fn reply_address<C: Context>(
     if let Some(address) = target.resolved_addr() {
         return Ok(address);
     }
-    let address = context
-        .resolve_forward_reply(route, target.endpoint())
-        .await?;
-    target.set_resolved(address);
+    let address = context.resolve_forward_reply(route, target).await?;
+    if context.pin_reply_address(route) {
+        target.set_resolved(address);
+    }
     Ok(address)
 }
 

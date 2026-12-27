@@ -104,13 +104,26 @@ pub(crate) async fn build_dns_registry_for_workers(
         ..DnsRegistry::with_runtime(runtime)
     };
 
-    let mut bootstraps = FxHashMap::default();
-    for group in groups {
-        registry.add_group(group, previous, &mut bootstraps).await?;
-    }
+    registry.register_groups(groups, previous).await?;
     Ok(registry)
 }
 impl DnsRegistry {
+    async fn register_groups(
+        &mut self,
+        mut groups: Vec<ExpandedDnsGroup>,
+        previous: Option<&Self>,
+    ) -> std::io::Result<()> {
+        groups.sort_by_key(|g| {
+            !g.policy
+                .roles
+                .contains(&crate::config::dns::DnsRole::ProxyBootstrap)
+        });
+        let mut bootstraps = FxHashMap::default();
+        for group in groups {
+            self.add_group(group, previous, &mut bootstraps).await?;
+        }
+        Ok(())
+    }
     async fn add_group(
         &mut self,
         mut group: ExpandedDnsGroup,
@@ -126,14 +139,27 @@ impl DnsRegistry {
         let resolver = match group.fake_ip {
             Some(options) => {
                 let pool = self.allocate(&group.name, old, options.clone()).await?;
-                let context =
-                    Arc::new(DnsContext::with_pool(options, real.clone(), pool)?.with_hosts(hosts));
-                Arc::new(FakeDnsResolver::new(real, context)) as Arc<dyn Resolver>
+                fake_resolver(options, real, pool, hosts)?
             }
             None => disabled(old, real, &group.name),
         };
-        self.register(group.name, resolver);
+        self.register_policy(group.name, group.policy, resolver);
         Ok(())
+    }
+
+    fn register_policy(
+        &mut self,
+        name: String,
+        policy: crate::config::dns::GroupPolicy,
+        resolver: Arc<dyn Resolver>,
+    ) {
+        if policy.probe_default {
+            self.probe_group = Some(name.clone());
+        }
+        for role in policy.roles {
+            self.roles.set(role, resolver.clone());
+        }
+        self.register(name, resolver);
     }
     fn validate_group(&mut self, group: &mut ExpandedDnsGroup) -> std::io::Result<()> {
         self.validate_hosts(group)?;
@@ -170,7 +196,44 @@ impl DnsRegistry {
         if group.use_default_resolver {
             return Ok(self.get_or_create_default());
         }
-        entries::build_resolver_from_specs(&group.specs, self, &group.name, bootstraps).await
+        self.build_candidates(group, bootstraps).await
+    }
+
+    // WireGuard carriers are constructed before the main registry. Only the validated
+    // literal, direct bootstrap group is safe to prepare at this stage.
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+    pub(super) async fn carrier_bootstrap(
+        &self,
+        groups: &[ExpandedDnsGroup],
+    ) -> std::io::Result<Option<Arc<dyn Resolver>>> {
+        let role = crate::config::dns::DnsRole::ProxyBootstrap;
+        let Some(group) = groups
+            .iter()
+            .find(|group| group.policy.roles.contains(&role))
+        else {
+            return Ok(None);
+        };
+        self.validate_hosts(group)?;
+        check_group_endpoints(&group.specs, &self.forbidden)?;
+        let resolver = self
+            .build_candidates(group, &mut Bootstraps::default())
+            .await?;
+        let local = HostsResolver::wrap(Arc::new(group.hosts.clone()), resolver);
+        Ok(Some(real_only(local, self.forbidden.clone())))
+    }
+
+    async fn build_candidates(
+        &self,
+        group: &ExpandedDnsGroup,
+        bootstraps: &mut Bootstraps,
+    ) -> std::io::Result<Arc<dyn Resolver>> {
+        use crate::dns::policy::{Candidate, Pool};
+        let mut candidates = Vec::with_capacity(group.specs.len());
+        for spec in &group.specs {
+            let resolver = entries::build_candidate(spec, self, &group.name, bootstraps).await?;
+            candidates.push(Candidate::new(resolver, &spec.policy, spec.ip_strategy)?);
+        }
+        Pool::build(candidates, group.policy.clone())
     }
     async fn allocate(
         &mut self,
@@ -202,6 +265,16 @@ fn disabled(old: Option<&PoolState>, real: Arc<dyn Resolver>, name: &str) -> Arc
     }
     real
 }
+fn fake_resolver(
+    options: FakeIpOptions,
+    real: Arc<dyn Resolver>,
+    pool: Arc<FakeIpPool>,
+    hosts: Arc<crate::dns::StaticHosts>,
+) -> std::io::Result<Arc<dyn Resolver>> {
+    let context = DnsContext::with_pool(options, real.clone(), pool)?.with_hosts(hosts);
+    Ok(Arc::new(FakeDnsResolver::new(real, Arc::new(context))))
+}
+
 fn reuse(old: &PoolState, options: &FakeIpOptions, name: &str) -> std::io::Result<Arc<FakeIpPool>> {
     if !old.compatible(options)? {
         return Err(std::io::Error::new(

@@ -194,6 +194,8 @@ pub struct HttpTcpClientHandler {
     resolver: Option<Arc<dyn Resolver>>,
     version: HttpVersion,
     session: parking_lot::Mutex<Option<H2ClientSession>>,
+    network: Option<Arc<dyn Resolver>>,
+    session_epoch: crate::atomic::AtomicU64,
     reuse_enabled: AtomicBool,
 }
 
@@ -211,6 +213,25 @@ impl std::fmt::Debug for HttpTcpClientHandler {
 }
 
 impl HttpTcpClientHandler {
+    pub(crate) fn with_network(mut self, network: Arc<dyn Resolver>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    fn epoch(&self) -> u64 {
+        self.network
+            .as_ref()
+            .map_or(0, |network| network.network_epoch())
+    }
+
+    fn current_session(&self) -> Option<H2ClientSession> {
+        let mut slot = self.session.lock();
+        if self.session_epoch.load(Ordering::Relaxed) != self.epoch() {
+            *slot = None;
+        }
+        slot.clone()
+    }
+
     pub fn new(
         auth_credentials: Option<(String, String)>,
         resolver: Option<Arc<dyn Resolver>>,
@@ -224,11 +245,16 @@ impl HttpTcpClientHandler {
             resolver,
             version,
             session: parking_lot::Mutex::new(None),
+            network: None,
+            session_epoch: crate::atomic::AtomicU64::default(),
             reuse_enabled: AtomicBool::new(false),
         }
     }
 }
 mod client;
+
+#[cfg(test)]
+mod network_tests;
 
 #[async_trait]
 impl TcpClientHandler for HttpTcpClientHandler {
@@ -269,7 +295,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
             return Ok(None);
         }
         self.reuse_enabled.store(true, Ordering::Relaxed);
-        let session = self.session.lock().clone();
+        let session = self.current_session();
         let Some(session) = session else {
             return Ok(None);
         };

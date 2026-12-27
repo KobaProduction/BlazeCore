@@ -353,7 +353,6 @@ fn create_vision_vless_config(
         fallback,
         fixed_udp: FixedUdpIngress::new(selector.clone()),
         session_udp: SessionUdpIngress::new(selector.clone()),
-        legacy_xudp_resolver: crate::xudp::legacy_resolver(udp_enabled, selector, factory),
     })
 }
 type VisionUsers = (

@@ -3,7 +3,6 @@ pub(super) struct VisionSetup<'a> {
     pub(super) udp_enabled: bool,
     pub(super) routes: VlessRoutes,
     pub(super) fallback: Option<VlessFallback<'a>>,
-    pub(super) legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
     pub(super) policy: VisionWriteErrorPolicy,
 }
 impl VisionSetup<'_> {
@@ -53,7 +52,6 @@ impl VisionSetup<'_> {
         let Self {
             udp_enabled,
             routes,
-            legacy_xudp_resolver,
             policy,
             ..
         } = self;
@@ -64,7 +62,6 @@ impl VisionSetup<'_> {
             proxy_selector: routes.selector,
             fixed_udp: routes.fixed_udp,
             session_udp: routes.session_udp,
-            legacy_xudp_resolver,
             flow,
             policy,
             native_encryption,
@@ -77,7 +74,6 @@ struct VisionCommand {
     proxy_selector: Arc<ClientProxySelector>,
     fixed_udp: FixedUdpIngress,
     session_udp: SessionUdpIngress,
-    legacy_xudp_resolver: Option<Arc<dyn Resolver>>,
     flow: String,
     policy: VisionWriteErrorPolicy,
     native_encryption: bool,
@@ -214,8 +210,7 @@ impl VisionCommand {
                 .with_write_error_policy(self.policy);
 
         // Wrap VISION stream in XUDP stream
-        let xudp_stream = XudpMessageStream::new(Box::new(vision_stream))
-            .with_legacy_resolution(self.legacy_xudp_resolver.clone());
+        let xudp_stream = XudpMessageStream::new(Box::new(vision_stream));
 
         Ok(TcpServerSetupResult::SessionBasedUdp {
             stream: Box::new(xudp_stream),
@@ -235,8 +230,7 @@ impl VisionCommand {
         write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
 
         // Wrap TLS stream in XUDP stream
-        let mut xudp_stream = XudpMessageStream::new(Box::new(tls_stream))
-            .with_legacy_resolution(self.legacy_xudp_resolver.clone());
+        let mut xudp_stream = XudpMessageStream::new(Box::new(tls_stream));
 
         // Feed any unparsed data to XUDP stream
         if !unparsed_data.is_empty() {

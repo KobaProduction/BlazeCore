@@ -57,6 +57,7 @@ impl MockProxyConnector {
 mod pools;
 mod reuse;
 mod rotation;
+mod udp_reply;
 #[async_trait]
 impl ProxyConnector for MockProxyConnector {
     fn proxy_location(&self) -> &NetLocation {

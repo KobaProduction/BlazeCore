@@ -1,5 +1,6 @@
 use super::*;
 use std::io;
+mod roles;
 
 type RawGroups = HashMap<String, DnsConfigGroup>;
 type Composed = HashMap<String, ComposedDnsGroup>;
@@ -43,7 +44,9 @@ fn materialize(
     for name in order {
         let group = &groups[&name];
         let specs = expand_dns_specs(&group.specs, bindings, &names, &mut budget)?;
+        roles::validate(&group.policy, &specs)?;
         result.push(ExpandedDnsGroup {
+            policy: probe_policy(group, default.as_ref(), &name),
             hosts: group.hosts.clone(),
             fake_ip: policies.remove(&name).flatten(),
             use_default_resolver: inherited.contains(&name),
@@ -53,6 +56,16 @@ fn materialize(
     }
     Ok(result)
 }
+fn probe_policy(
+    group: &ComposedDnsGroup,
+    default: Option<&DnsConfig>,
+    name: &str,
+) -> crate::config::dns::GroupPolicy {
+    let mut policy = group.policy.clone();
+    policy.probe_default = default.and_then(DnsConfig::resolved_group) == Some(name);
+    policy
+}
+
 fn fake_policies(groups: &RawGroups) -> io::Result<Policies> {
     let mut result = HashMap::new();
     let mut files = HashSet::new();
@@ -124,6 +137,7 @@ pub(super) fn topological_sort(
 
 pub(super) struct ComposedDnsGroup {
     pub(super) specs: Vec<DnsServerSpec>,
+    policy: crate::config::dns::GroupPolicy,
     pub(super) hosts: crate::dns::StaticHosts,
     upstream_cost: DnsExpansionCost,
     host_cost: DnsExpansionCost,
@@ -250,6 +264,7 @@ fn compose_dns_group(
         bytes: group.dns_group.len(),
     }))?;
     let mut result = ComposedDnsGroup {
+        policy: group.policy,
         hosts: group.hosts,
         host_cost,
         specs: Vec::new(),

@@ -56,8 +56,10 @@ out. See [native DNS](/dns/native/) for system resolver caching.
 An inline default creates one shared resolver group. If it enables fake IPs,
 all inheriting inbounds share one mapping pool and state file, owned by the shared resolver independently of listener identities.
 
-Independent DNS bootstrap, NTP, rule downloads, ACME, WireGuard peer preparation,
-and controller probes do not inherit this setting. See
+Background proxy probes use `dns.proxy`, then `dns.default` if no proxy group
+is set. An inbound's own DNS setting does not affect probes. Independent DNS
+bootstrap, NTP, rule downloads, ACME and WireGuard peer preparation do not
+inherit this setting. See
 [DNS configuration](/dns/configuration/) for upstream options and bootstrap requirements.
 
 ## NTP

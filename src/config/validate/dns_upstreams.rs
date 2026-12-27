@@ -27,6 +27,7 @@ fn expand(
     check_wireguard(&parsed, spec, &client_chains)?;
     check_bootstrap(spec.bootstrap_url(), names)?;
     Ok(ExpandedDnsSpec {
+        policy: spec.policy(),
         url: spec.url().to_string(),
         server_name: spec.server_name().map(String::from),
         client_chains,

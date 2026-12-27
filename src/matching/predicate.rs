@@ -208,7 +208,7 @@ impl TrafficProjection {
 
 struct Destination<'a> {
     name: Option<&'a str>,
-    ip: Option<IpAddr>,
+    ips: &'a [IpAddr],
     port: u16,
     traffic: Option<Traffic>,
 }
@@ -244,12 +244,10 @@ impl Destination<'_> {
 
     fn leaf(&self, kind: &Kind) -> Outcome {
         match kind {
-            Kind::Ips(ranges, no_resolve) => self.ip.map_or(
-                Outcome::Unknown {
-                    may_resolve: !no_resolve,
-                },
-                |ip| outcome(ranges.contains(ip)),
-            ),
+            Kind::Ips(_, no_resolve) if self.ips.is_empty() => Outcome::Unknown {
+                may_resolve: !no_resolve,
+            },
+            Kind::Ips(ranges, _) => outcome(self.ips.iter().any(|ip| ranges.contains(*ip))),
             Kind::Ports(ports) => outcome(contains_sorted(ports, self.port)),
             Kind::Constant(value) => outcome(*value),
             Kind::Networks(_) | Kind::Protocols(_) => self.traffic.map_or(Outcome::Miss, |t| {
@@ -259,6 +257,8 @@ impl Destination<'_> {
         }
     }
 }
+
+mod dns;
 
 fn matches_name(kind: &Kind, name: &str) -> bool {
     match kind {
@@ -363,9 +363,19 @@ impl Predicate {
         port: u16,
         traffic: Option<Traffic>,
     ) -> Outcome {
+        self.evaluate_addresses(name, ip.as_slice(), port, traffic)
+    }
+
+    pub fn evaluate_addresses(
+        &self,
+        name: Option<&str>,
+        ips: &[IpAddr],
+        port: u16,
+        traffic: Option<Traffic>,
+    ) -> Outcome {
         Destination {
             name,
-            ip,
+            ips,
             port,
             traffic,
         }

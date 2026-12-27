@@ -92,6 +92,7 @@ impl Protocol {
 }
 
 pub(crate) struct Client {
+    target_strategy: crate::config::client::TargetStrategy,
     location: NetLocation,
     protocol: Protocol,
     sessions: session::Pool,
@@ -120,6 +121,7 @@ impl Client {
         };
         Ok(Self {
             location: config.address,
+            target_strategy: config.target_strategy,
             protocol,
             sessions: session::Pool::default(),
         })
@@ -144,6 +146,10 @@ fn validate_udp_peer(generation: &session::Generation) -> io::Result<()> {
 
 #[async_trait]
 impl ProxyConnector for Client {
+    fn target_strategy(&self) -> crate::config::client::TargetStrategy {
+        self.target_strategy
+    }
+
     fn proxy_location(&self) -> &NetLocation {
         &self.location
     }

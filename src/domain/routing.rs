@@ -1,4 +1,13 @@
 //! Three-valued predicate truth and ordered rule evaluation policy.
+/// Routing DNS is independent of the outbound's target resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DomainStrategy {
+    #[default]
+    AsIs,
+    IpIfNonMatch,
+    IpOnDemand,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Match,

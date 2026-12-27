@@ -182,7 +182,7 @@ fn ordered_selector(context: &Arc<DnsContext>, ip_first: bool) -> ClientProxySel
     if !ip_first {
         rules.swap(0, 1);
     }
-    ClientProxySelector::new(rules)
+    on_demand(ClientProxySelector::new(rules))
         .with_sniff(true)
         .with_fake_dns_context(Some(context.clone()))
         .unwrap()
@@ -203,6 +203,6 @@ async fn ordered(ip_first: bool, resolved: &str) {
     } else {
         let location = remote(routed.decision);
         assert_eq!(location.location().to_string(), "restored.example:443");
-        assert_eq!(location.resolved_addr(), ip_first.then_some(address));
+        assert_eq!(location.resolved_addr(), None);
     }
 }

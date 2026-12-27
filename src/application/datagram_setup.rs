@@ -108,10 +108,15 @@ pub trait Context: Send + Sized {
         &mut self,
         wire: &Self::Endpoint,
     ) -> impl Future<Output = Result<SocketAddr, Self::Error>> + Send;
+    /// Some protocols require an IP in replies even when the outbound
+    /// keeps the original hostname for remote resolution.
+    fn pin_reply_address(&self, _route: &Self::Route) -> bool {
+        true
+    }
     fn resolve_forward_reply(
         &mut self,
         route: &mut Self::Route,
-        target: &Self::Endpoint,
+        target: &mut ResolvedEndpoint<Self::Endpoint>,
     ) -> impl Future<Output = Result<SocketAddr, Self::Error>> + Send;
     fn open_local_dns(&mut self, service: Self::LocalDns) -> Self::Connected;
     fn acquire(

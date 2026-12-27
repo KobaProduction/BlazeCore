@@ -34,6 +34,8 @@ enum Event {
 }
 struct FakeContext {
     rules: Vec<Rule>,
+    strategy: DomainStrategy,
+    fallback: Option<usize>,
     resolved: bool,
     fail: bool,
     events: Vec<Event>,
@@ -42,6 +44,8 @@ impl FakeContext {
     fn new(rules: Vec<Rule>) -> Self {
         Self {
             rules,
+            strategy: DomainStrategy::IpOnDemand,
+            fallback: None,
             resolved: false,
             fail: false,
             events: Vec::new(),
@@ -50,6 +54,12 @@ impl FakeContext {
 }
 impl RouteContext for FakeContext {
     type Error = &'static str;
+    fn strategy(&self) -> DomainStrategy {
+        self.strategy
+    }
+    fn fallback(&self) -> Option<usize> {
+        self.fallback
+    }
     fn rule_count(&self) -> usize {
         self.rules.len()
     }

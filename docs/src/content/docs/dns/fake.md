@@ -17,7 +17,7 @@ Fake DNS is opt-in on a server (including WireGuard) or TUN configuration:
 It intercepts logical TCP and UDP destinations on port 53 after inbound
 authentication/admission, before destination rules. It does not open a DNS
 listener or intercept encrypted DNS. Intercepted DNS is answered locally or
-forwarded through `dns.servers`, never to the application's requested resolver.
+handled by the [route's DNS policy](/dns/configuration/#dns-by-route).
 An explicit rule override to port 53 is ordinary forwarding, not interception.
 
 A/AAAA synthesis creates scoped mappings. Later connections to those addresses
@@ -47,7 +47,6 @@ hostname restoration; hostname-based routing requires a hostname from sniffing.
     "max_entries": 65536,
     "bypass_domains": [],
     "missing_family": "forward",
-    "https_records": "forward",
     "state_file": null
   }
 }
@@ -70,11 +69,12 @@ hostname restoration; hostname-based routing requires a hostname from sniffing.
   subdomains. Excluded names and IP-shaped questions are forwarded.
 - `missing_family: forward` forwards queries for a disabled family;
   `nodata` returns an empty successful answer instead.
-- `https_records: forward` preserves HTTPS/SVCB answers; `suppress` returns
-  empty successful answers for both types. Forwarded address hints and ECH can
-  bypass hostname-based routing; suppression trades away those capabilities.
-- Other record types use real upstream exchange. Valid negative/error answers
-  are retained. Multi-question queries receive FORMERR; TSIG/SIG(0), zone
+- Omitted `https_records` behaves like `suppress` for routed interception
+  and `forward` outside that context. `suppress` returns empty NOERROR for
+  HTTPS/SVCB. Explicit `forward` sends these questions through the selected
+  DNS role unless the domain is blocked. Address hints in the response can
+  let clients connect without using a synthetic address.
+- Multi-question queries receive FORMERR. TSIG/SIG(0), zone
   transfers, and non-query operations are refused. Synthesized answers are
   unsigned and do not claim DNSSEC authentication.
 

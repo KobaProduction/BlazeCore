@@ -13,12 +13,7 @@ impl SocketConnectorImpl {
 
         let remote_addr = self
             .egress
-            .resolve_direct_udp_peer(
-                resolver,
-                target.location(),
-                target.resolved_addr(),
-                self.direct_ip_family,
-            )
+            .resolve_direct_udp_target(resolver, target, self.direct_ip_family)
             .await?;
         self.direct_udp_options.check_peer(remote_addr)?;
         Ok(remote_addr)

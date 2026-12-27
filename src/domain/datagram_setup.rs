@@ -35,6 +35,7 @@ pub enum EarlyAction {
 pub enum ReplyFormat {
     Wire,
     Ip,
+    DirectIp,
 }
 
 pub enum ReplyIdentity<L> {
@@ -43,8 +44,15 @@ pub enum ReplyIdentity<L> {
 }
 
 impl ReplyFormat {
+    pub fn for_route(self, direct: bool) -> Self {
+        match self {
+            Self::DirectIp if direct => Self::Ip,
+            _ => self,
+        }
+    }
+
     pub fn identity<L: RouteEndpoint>(self, wire: L) -> ReplyIdentity<L> {
-        if self == Self::Wire {
+        if self != Self::Ip {
             return ReplyIdentity::Ready(wire);
         }
         let endpoint = wire.as_endpoint();

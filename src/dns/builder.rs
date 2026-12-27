@@ -31,7 +31,7 @@ mod plans;
 mod registry;
 use bootstrap::build_native_bootstrap;
 #[cfg(test)]
-use entries::{build_entry_and_plan, build_resolver};
+use entries::{build_plan, build_resolver};
 #[cfg(test)]
 use plans::build_hickory_resolver_group;
 #[cfg(all(
@@ -78,16 +78,19 @@ pub(crate) async fn check_interception(
     }
     Ok(())
 }
-fn uses_system(dns: Option<&ResolvedDnsConfig>, groups: &[ExpandedDnsGroup]) -> bool {
-    match dns.and_then(ResolvedDnsConfig::resolved_group) {
-        None => true,
-        Some(name) => groups
+pub(super) fn uses_system(dns: Option<&ResolvedDnsConfig>, groups: &[ExpandedDnsGroup]) -> bool {
+    use crate::config::dns::DnsRole::{Direct, Proxy, Routing};
+    let common = dns
+        .and_then(ResolvedDnsConfig::resolved_group)
+        .and_then(|name| groups.iter().find(|group| group.name == name));
+    [Direct, Proxy, Routing].iter().any(|role| {
+        let selected = groups
             .iter()
-            .find(|group| group.name == name)
-            .is_some_and(|group| {
-                group.use_default_resolver || group.specs.iter().any(|spec| spec.url == "system")
-            }),
-    }
+            .find(|group| group.policy.roles.contains(role));
+        selected.or(common).is_none_or(|group| {
+            group.use_default_resolver || group.specs.iter().any(|spec| spec.url == "system")
+        })
+    })
 }
 #[derive(Clone)]
 struct PoolState {
@@ -120,6 +123,9 @@ pub struct DnsRegistry {
     workers: WorkerCount,
     limits: GlobalLimits,
     groups: FxHashMap<String, Arc<dyn Resolver>>,
+    roles: super::routes::Roles,
+    probe_group: Option<String>,
+    bindings: FxHashMap<Option<String>, Arc<dyn Resolver>>,
     system_groups: std::collections::HashMap<String, bool>,
     /// Default resolver, created lazily only if needed.
     default_resolver: Option<Arc<dyn Resolver>>,
@@ -166,6 +172,9 @@ impl DnsRegistry {
             runtime,
             workers: WorkerCount::STANDALONE,
             groups: FxHashMap::default(),
+            roles: Default::default(),
+            probe_group: None,
+            bindings: Default::default(),
             system_groups: Default::default(),
             default_resolver: None,
             forbidden: Arc::from([]),
@@ -176,6 +185,7 @@ impl DnsRegistry {
 
     /// Register a DNS group.
     pub fn register(&mut self, name: String, resolver: Arc<dyn Resolver>) {
+        self.bindings.clear();
         self.groups.insert(name, resolver);
     }
 
@@ -214,36 +224,49 @@ impl DnsRegistry {
     /// Gets or creates the guarded underlying system resolver with cached native lookups.
     /// Used when the effective DNS binding has no group after inheritance.
     pub fn get_or_create_default(&mut self) -> Arc<dyn Resolver> {
-        let runtime = &self.runtime;
+        let runtime = self.runtime.clone();
         let forbidden = self.forbidden.clone();
         self.default_resolver
             .get_or_insert_with(|| {
-                real_only(
-                    Arc::new(SystemResolver::new(
-                        Arc::new(CachingNativeResolver::with_lookup(
-                            runtime.clone(),
-                            CachingNativeResolver::DEFAULT_RESULT_TIMEOUT_SECS,
-                        )),
-                        forbidden.clone(),
-                        Duration::from_secs(5),
-                        runtime,
-                    )),
-                    forbidden,
-                )
+                let revision = runtime.resources.network_revision().clone();
+                super::revision::native(&revision, move || default_native(&runtime, &forbidden))
             })
             .clone()
     }
 
     /// Gets the resolver for a compiled listener binding, or the underlying system resolver.
     pub fn get_for_server(&mut self, dns: Option<&ResolvedDnsConfig>) -> Arc<dyn Resolver> {
-        match dns.and_then(|c| c.resolved_group()) {
+        let name = dns
+            .and_then(ResolvedDnsConfig::resolved_group)
+            .map(str::to_owned);
+        self.binding(name)
+    }
+
+    /// Background probes have no listener and must inherit the configured DNS default.
+    pub(crate) fn get_for_probes(&mut self) -> Arc<dyn Resolver> {
+        self.binding(self.probe_group.clone())
+    }
+
+    fn binding(&mut self, name: Option<String>) -> Arc<dyn Resolver> {
+        if let Some(binding) = self.bindings.get(&name) {
+            return binding.clone();
+        }
+        let resolver = self.bind_for_server(name.as_deref());
+        self.bindings.insert(name, resolver.clone());
+        resolver
+    }
+
+    fn bind_for_server(&mut self, name: Option<&str>) -> Arc<dyn Resolver> {
+        let resolver = match name {
             Some(group_name) => self
                 .groups
                 .get(group_name)
                 .cloned()
                 .expect("dns group should exist (validated)"),
             None => self.get_or_create_default(),
-        }
+        };
+        let native = real_only(self.runtime.clone(), self.forbidden.clone());
+        self.roles.bind(resolver, native)
     }
 
     fn pool_handles(&self) -> Vec<Arc<FakeIpPool>> {
@@ -298,6 +321,13 @@ impl DnsRegistry {
     }
 }
 
+fn default_native(runtime: &Arc<RuntimeDns>, forbidden: &Arc<[IpNetwork]>) -> Arc<dyn Resolver> {
+    let cache = CachingNativeResolver::DEFAULT_RESULT_TIMEOUT_SECS;
+    let native = Arc::new(CachingNativeResolver::with_lookup(runtime.clone(), cache));
+    let native = SystemResolver::new(native, forbidden.clone(), Duration::from_secs(5), runtime);
+    real_only(Arc::new(native), forbidden.clone())
+}
+
 fn checkpoint_pools(pools: Vec<Arc<FakeIpPool>>) -> std::io::Result<()> {
     let mut error = None;
     for pool in pools {
@@ -324,7 +354,7 @@ impl Drop for DnsSnapshotTask {
 /// Groups must be in topological order (bootstrap dependencies first).
 /// This function:
 /// - Builds client chain groups from expanded client chains
-/// - Resolves hostnames in DNS URLs using bootstrap resolvers
+/// - Defers upstream hostname lookup until the selected candidate is used
 /// - Creates HickoryResolver instances
 #[allow(dead_code)] // Public library entry point; the binary prepares with explicit limits.
 pub async fn build_dns_registry(

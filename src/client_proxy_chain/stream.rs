@@ -35,7 +35,7 @@ impl ClientChainGroup {
             let request = Request {
                 path: &path,
                 target: remote_location,
-                resolver,
+                resolver: &path.destination_dns(resolver),
                 info,
             };
             return self.connect_auto(auto, request, prefix).await;

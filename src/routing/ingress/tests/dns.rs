@@ -48,8 +48,47 @@ async fn check_replies(stream: &mut Box<dyn AsyncMessageStream>) {
         if kind == RecordType::A {
             assert_eq!(response.answers.len(), 1);
         } else {
-            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
         }
+    }
+}
+
+#[derive(Debug)]
+struct NoUpstream;
+impl Resolver for NoUpstream {
+    fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+        panic!("blocked domain leaked to DNS resolution")
+    }
+    fn exchange(&self, _: Vec<u8>) -> DnsExchangeFuture {
+        panic!("blocked query forwarded upstream")
+    }
+}
+
+#[tokio::test]
+async fn intercepted_block_never_forwards_a_dns_query() {
+    let rule = ConnectRule::new(
+        vec![NetLocationMask::from("test.example").unwrap()],
+        ConnectAction::Block,
+    );
+    let selector =
+        ClientProxySelector::new(vec![rule]).with_dns_interception(Arc::new(NoUpstream), true);
+    let wire = NetLocation::from_str("192.0.2.1:53", None).unwrap();
+    let IngressTarget::LocalDns { context, .. } = selector.prepare(wire.into()).unwrap() else {
+        panic!("expected local interception")
+    };
+    for tcp in [false, true] {
+        assert_blocked(&context, tcp).await;
+    }
+}
+
+async fn assert_blocked(context: &DnsContext, tcp: bool) {
+    use RecordType::{A, AAAA, HTTPS, SVCB, TXT};
+    for kind in [A, AAAA, HTTPS, SVCB, TXT] {
+        let reply = context.exchange(query(kind), tcp).await.unwrap().unwrap();
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+        assert!(reply.answers.is_empty());
     }
 }
 

@@ -8,7 +8,9 @@ use blazecore_application::datagram_setup::{
     self, BufferedTarget, Context, Forward, PeekRead, Preparation, Prepared, SelectionResult,
 };
 use blazecore_domain::datagram_association::{BlockCache, ReplyRoute};
-use blazecore_domain::datagram_setup::{EarlyAction, PeekLimit, ReplyFormat};
+#[cfg(test)]
+use blazecore_domain::datagram_setup::ReplyFormat;
+use blazecore_domain::datagram_setup::{EarlyAction, PeekLimit};
 use blazecore_domain::endpoint::ResolvedEndpoint;
 
 use crate::address::NetLocation;
@@ -122,7 +124,7 @@ impl<'a> DatagramCapability<'a> {
         let completed = datagram_setup::setup_buffered(
             &mut context,
             target.buffered,
-            reply_format(require_ip_reply),
+            self.selector.udp_reply_format(require_ip_reply),
         )
         .await
         .map_err(fixed::into_io_error)?;
@@ -153,6 +155,7 @@ fn needs_datagram_classification(
     selector.has_protocol_rules() || auto_authority.is_some()
 }
 
+#[cfg(test)]
 fn reply_format(require_ip_reply: bool) -> ReplyFormat {
     if require_ip_reply {
         ReplyFormat::Ip
@@ -248,22 +251,32 @@ impl<'a> Context for AddressedContext<'a> {
         resolve_single_address(self.resolver, wire).await
     }
 
+    fn pin_reply_address(&self, route: &Self::Route) -> bool {
+        route
+            .selection
+            .as_deref()
+            .map_or_else(|| route.chain.fixed_direct_udp(), |path| path.direct())
+    }
+
     async fn resolve_forward_reply(
         &mut self,
         route: &mut Self::Route,
-        target: &NetLocation,
+        target: &mut ResolvedEndpoint<NetLocation>,
     ) -> io::Result<SocketAddr> {
-        if route.chain.is_direct_only() {
-            return self
-                .selector
-                .resolve_direct_udp_peer(
-                    &route.routing_resolver,
-                    target,
-                    route.chain.direct_ip_family(),
-                )
-                .await;
-        }
-        resolve_single_address(&route.routing_resolver, target).await
+        let selection = route.chain.select_udp(&route.info)?;
+        let (resolver, peer) = selection
+            .reply_target(&route.routing_resolver, target.clone().into(), &route.info)
+            .await?;
+        let address = if selection.direct() {
+            self.selector
+                .resolve_direct_udp_peer(&resolver, &peer, selection.family())
+                .await?
+        } else {
+            resolve_single_address(&resolver, peer.location()).await?
+        };
+        *target = peer.into();
+        route.selection = Some(Box::new(selection));
+        Ok(address)
     }
 
     fn open_local_dns(&mut self, service: Arc<DnsContext>) -> Self::Connected {
@@ -279,11 +292,12 @@ impl<'a> Context for AddressedContext<'a> {
             chain,
             mut info,
             routing_resolver,
+            selection,
         } = route;
         drop(routing_resolver);
         info.source = self.source;
         chain
-            .connect_udp_with_info(self.resolver, target.into(), info)
+            .connect_selected_udp(self.resolver, target.into(), info, selection)
             .await
     }
 }
@@ -325,6 +339,7 @@ pub(crate) use support::{connect_udp, route_udp};
 
 struct ForwardRoute<'a> {
     chain: &'a ClientChainGroup,
+    selection: Option<Box<crate::client_proxy_chain::UdpSelection<'a>>>,
     info: crate::control::flows::FlowInfo,
     routing_resolver: Arc<dyn Resolver>,
 }
@@ -363,6 +378,8 @@ fn flow_info(
         Default::default()
     };
     info.sniff_protocol = target.traffic.protocol;
+    info.original
+        .get_or_insert_with(|| target.wire_destination().clone());
     info.notes = selector.start_notes();
     info
 }
@@ -386,6 +403,7 @@ fn forward_route<'a>(
         target: remote_location.into(),
         route: ForwardRoute {
             chain: chain_group,
+            selection: None,
             info,
             routing_resolver,
         },

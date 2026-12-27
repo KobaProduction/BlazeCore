@@ -35,6 +35,14 @@ use crate::resolver::Resolver;
     reason = "async-trait adds must_use to boxed futures"
 )]
 pub trait SocketConnector: Send + Sync + Debug {
+    fn target_strategy(&self) -> crate::config::client::TargetStrategy {
+        Default::default()
+    }
+
+    fn network_revision(&self) -> Option<&crate::resources::NetworkRevision> {
+        None
+    }
+
     /// Propagate new forwarding demand into a shared carrier without redialing it.
     fn record_demand(&self) {}
 
@@ -52,6 +60,17 @@ pub trait SocketConnector: Send + Sync + Debug {
             std::io::ErrorKind::Unsupported,
             "not a QUIC socket connector",
         ))
+    }
+
+    async fn connect_greeted(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        greeting: &dyn super::proxy_connector::Greeting,
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        let mut stream = self.connect(resolver, address).await?;
+        greeting.exchange(&mut stream).await?;
+        Ok(stream)
     }
 
     /// Create a TCP/QUIC connection to the given address.

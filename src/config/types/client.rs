@@ -20,7 +20,10 @@ use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 mod codec;
 mod names;
 mod resolved;
+mod target_strategy;
 mod transport_policy;
+
+pub use target_strategy::TargetStrategy;
 
 use codec::*;
 pub use resolved::ResolvedClientProxyConfig;
@@ -75,6 +78,8 @@ pub struct ClientRecord<P> {
         skip_serializing_if = "NetLocation::is_unspecified"
     )]
     pub address: NetLocation,
+    #[serde(default, skip_serializing_if = "TargetStrategy::is_default")]
+    pub target_strategy: TargetStrategy,
     pub protocol: P,
     #[serde(default, skip_serializing_if = "Transport::is_default")]
     pub transport: Transport,
@@ -91,6 +96,7 @@ impl Default for ClientConfig {
         Self {
             name: None,
             control: None,
+            target_strategy: Default::default(),
             bind_interface: NoneOrOne::None,
             address: unspecified_address(),
             protocol: ClientProxyConfig::Direct,

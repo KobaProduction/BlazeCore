@@ -37,10 +37,10 @@ async fn native_cache_refresh_changes_new_flow_routing_without_retargeting_pinne
     let resolver: Arc<dyn Resolver> = Arc::new(
         crate::resolver::CachingNativeResolver::with_lookup(lookup.clone(), 60),
     );
-    let selector = filter_loopback();
+    let selector = on_demand(filter_loopback());
     let hostname = NetLocation::from_str("changing.test:443", None).unwrap();
     let mut remote_location = first_route(&selector, &resolver, &hostname).await;
-    assert_eq!(remote_location.resolved_addr(), Some(first));
+    pin_first(&mut remote_location, &resolver, first).await;
     *lookup.0.lock() = "127.0.0.1:443".parse().unwrap();
     tokio::time::advance(std::time::Duration::from_secs(59)).await;
     allowed(&selector, &resolver, hostname.clone()).await;
@@ -52,6 +52,11 @@ async fn native_cache_refresh_changes_new_flow_routing_without_retargeting_pinne
     assert_eq!(pinned, first);
     assert_eq!(selector.cache_size(), 0);
 }
+async fn pin_first(remote: &mut ResolvedLocation, resolver: &Arc<dyn Resolver>, first: SocketAddr) {
+    assert_eq!(remote.resolved_addr(), None);
+    assert_eq!(resolve_location(remote, resolver).await.unwrap(), first);
+}
+
 fn filter_loopback() -> ClientProxySelector {
     selector_with_cache(vec![
         block_rule(vec!["127.0.0.0/8"]),

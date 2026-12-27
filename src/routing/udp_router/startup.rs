@@ -271,8 +271,7 @@ impl UdpRouter<'_> {
     ) -> SessionCreateFuture {
         let selector = Arc::clone(&self.policy.selector);
         let resolver = Arc::clone(&self.policy.resolver);
-        let require_ip_reply =
-            !selector.fake_dns_enabled() || !self.server.supports_hostname_source();
+        let require_ip_reply = !self.server.supports_hostname_source();
 
         let source = self.server.peer_addr();
         with_timeout(async move {

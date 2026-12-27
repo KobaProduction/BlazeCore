@@ -71,8 +71,14 @@ impl RuntimeDns {
 }
 
 impl Resolver for RuntimeDns {
+    fn network_epoch(&self) -> u64 {
+        self.resources.network_revision().checkpoint().epoch()
+    }
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-        self.resolve_with_native_lookup(location, NativeResolver::resolve_via_system)
+        let revision = self.resources.network_revision().clone();
+        let at = revision.checkpoint();
+        let lookup = self.resolve_with_native_lookup(location, NativeResolver::resolve_via_system);
+        Box::pin(async move { revision.while_current(at, lookup).await? })
     }
 }
 

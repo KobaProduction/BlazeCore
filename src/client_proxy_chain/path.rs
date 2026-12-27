@@ -46,7 +46,10 @@ impl SelectedPath {
     ) -> std::io::Result<T> {
         self.touch_automatic(false);
         self.initial.socket().record_demand();
-        let result = connect.await;
+        let result = match self.initial.socket().network_revision() {
+            Some(network) => network.while_current(network.checkpoint(), connect).await?,
+            None => connect.await,
+        };
         if let Err(error) = &result
             && crate::control::url_test::remote_failure(error)
         {
@@ -89,6 +92,8 @@ impl SelectedPath {
         target: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
+        let target = target::constrain_route(target, resolver, self.is_direct_only()).await?;
+        let resolver = &self.destination_dns(resolver);
         if self.needs_carrier_dialer() {
             return self.selected_route(resolver).connect(target).await;
         }
@@ -133,9 +138,9 @@ impl SelectedPath {
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
         let proxy = &self.subsequent[index];
-        let next = proxy
-            .prepare_target(self.target(index + 1, target), resolver)
-            .await?;
+        let next = self.target(index + 1, target);
+        let dns = self.hop_dns(index + 1, resolver);
+        let next = target::stream_target(proxy.as_ref(), next, &dns).await?;
         debug!(
             "Subsequent hop {}/{}: {} -> {}",
             index + 1,
@@ -171,13 +176,25 @@ impl SelectedPath {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
         strategy: Option<UdpProfiles>,
+        original: Option<&NetLocation>,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        let target = target::constrain_route(target, resolver, self.is_direct_only()).await?;
+        let resolver = &self.destination_dns(resolver);
+        let target = self.datagram_target(resolver, target, original).await?;
         if let Some(strategy) = strategy {
             return self.connect_profiled_udp(resolver, target, strategy).await;
         }
         if self.needs_carrier_dialer() {
             return self.connect_carrier_udp(resolver, target).await;
         }
+        self.connect_chained_udp(resolver, target).await
+    }
+
+    async fn connect_chained_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let Some((final_proxy, intermediate)) = self.subsequent.split_last() else {
             return self.connect_single_udp(resolver, target).await;
         };
@@ -218,7 +235,8 @@ impl SelectedPath {
         for (index, pair) in self.subsequent.windows(2).enumerate() {
             let proxy = &pair[0];
             let next = pair[1].proxy_location().into();
-            let next = proxy.prepare_target(next, resolver).await?;
+            let dns = target::bootstrap(resolver);
+            let next = target::stream_target(proxy.as_ref(), next, &dns).await?;
             debug!(
                 "Chain UDP intermediate hop {}/{}: {} -> {} (TCP)",
                 index + 1,
@@ -237,15 +255,8 @@ impl SelectedPath {
     ) -> std::io::Result<TcpClientSetupResult> {
         match self.initial.as_ref() {
             InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
-                debug!(
-                    "Initial hop: {:?} -> {}",
-                    self.initial,
-                    first_target.location()
-                );
-                Ok(TcpClientSetupResult {
-                    client_stream: socket.connect(resolver, &first_target).await?,
-                    early_data: None,
-                })
+                self.initial_socket(socket.as_ref(), first_target, resolver)
+                    .await
             }
             InitialHopEntry::Proxy { socket, proxy } => {
                 self.initial_proxy(socket, proxy.as_ref(), first_target, resolver)
@@ -253,6 +264,26 @@ impl SelectedPath {
             }
         }
     }
+    async fn initial_socket(
+        &self,
+        socket: &dyn SocketConnector,
+        first_target: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        debug!(
+            "Initial hop: {:?} -> {}",
+            self.initial,
+            first_target.location()
+        );
+        let dns = self.hop_dns(0, resolver);
+        let target =
+            target::direct_tcp(target::socket_strategy(socket), first_target, &dns).await?;
+        Ok(TcpClientSetupResult {
+            client_stream: socket.connect(&dns, &target).await?,
+            early_data: None,
+        })
+    }
+
     async fn initial_proxy(
         &self,
         socket: &Arc<dyn SocketConnector>,
@@ -260,7 +291,8 @@ impl SelectedPath {
         first_target: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        let first_target = proxy.prepare_target(first_target, resolver).await?;
+        let dns = self.hop_dns(0, resolver);
+        let first_target = target::stream_target(proxy, first_target, &dns).await?;
         if self.subsequent.is_empty()
             && let Some(result) = proxy.try_reuse_tcp_stream(&first_target).await?
         {
@@ -271,8 +303,7 @@ impl SelectedPath {
             proxy.proxy_location(),
             first_target.location()
         );
-        let stream = dial_proxy(socket, proxy, resolver).await?;
-        proxy.setup_tcp_stream(stream, &first_target).await
+        setup_proxy(socket, proxy, resolver, &first_target).await
     }
     async fn connect_carrier_udp(
         &self,
@@ -298,11 +329,10 @@ impl SelectedPath {
                 debug!("Chain UDP: {:?}", self.initial);
                 socket.connect_udp_bidirectional(resolver, target).await
             }
+            InitialHopEntry::Proxy { proxy, .. } if proxy.greeting().is_some() => {
+                self.connect_carrier_udp(resolver, target).await
+            }
             InitialHopEntry::Proxy { socket, proxy } => {
-                debug!(
-                    "Chain UDP: Proxy {} (UDP, no subsequent)",
-                    proxy.proxy_location()
-                );
                 let stream = dial_proxy(socket, proxy.as_ref(), resolver).await?;
                 proxy.setup_udp_bidirectional(stream, target).await
             }
@@ -320,12 +350,29 @@ impl SelectedPath {
     }
 }
 
+pub(super) async fn setup_proxy(
+    socket: &Arc<dyn SocketConnector>,
+    proxy: &dyn ProxyConnector,
+    resolver: &Arc<dyn Resolver>,
+    target: &ResolvedLocation,
+) -> std::io::Result<TcpClientSetupResult> {
+    let Some(greeting) = proxy.greeting() else {
+        return proxy
+            .setup_tcp_stream(dial_proxy(socket, proxy, resolver).await?, target)
+            .await;
+    };
+    let address = proxy.proxy_location().into();
+    let dns = target::bootstrap(resolver);
+    let stream = socket.connect_greeted(&dns, &address, greeting).await?;
+    greeting.finish(stream, target).await
+}
+
 async fn dial_proxy(
     socket: &Arc<dyn SocketConnector>,
     proxy: &dyn ProxyConnector,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<Box<dyn AsyncStream>> {
     socket
-        .connect(resolver, &proxy.proxy_location().into())
+        .connect(&target::bootstrap(resolver), &proxy.proxy_location().into())
         .await
 }

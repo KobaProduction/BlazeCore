@@ -154,6 +154,7 @@ fn wrap_sudoku(inner: Handler) -> Handler {
 async fn every_wrapper_forwards_pool_hits_without_opening_the_transport() {
     for (_, client_handler) in wrapper_handlers(false) {
         let connector = ProxyConnectorImpl {
+            target_strategy: Default::default(),
             location: NetLocation::from_str("localhost:443", None).unwrap(),
             client_handler,
             xhttp: None,

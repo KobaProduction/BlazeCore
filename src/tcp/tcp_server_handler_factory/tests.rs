@@ -41,6 +41,11 @@ fn rule_for(mask: &str) -> NoneOrSome<ResolvedRuleConfig> {
     NoneOrSome::One(rule)
 }
 fn assert_policy(child: &Arc<ClientProxySelector>, context: &Arc<DnsContext>, should_sniff: bool) {
+    assert_shared_pool(child, context);
+    assert_child_sniff(child, should_sniff);
+}
+
+fn assert_shared_pool(child: &ClientProxySelector, context: &DnsContext) {
     let IngressTarget::LocalDns {
         context: inherited, ..
     } = child
@@ -49,7 +54,14 @@ fn assert_policy(child: &Arc<ClientProxySelector>, context: &Arc<DnsContext>, sh
     else {
         panic!("DNS was not intercepted");
     };
-    assert!(Arc::ptr_eq(&inherited, context));
+    let fake = context.allocate("shared.example", false).unwrap();
+    assert_eq!(
+        inherited.restore(fake).unwrap().as_deref(),
+        Some("shared.example")
+    );
+}
+
+fn assert_child_sniff(child: &ClientProxySelector, should_sniff: bool) {
     let IngressTarget::Forward(target) = child
         .prepare(
             NetLocation::from_str("203.0.113.7:443", None)

@@ -322,7 +322,7 @@ fn test_ip_strategy_serde_invalid() {
 
 #[test]
 fn test_ip_strategy_default() {
-    assert_eq!(IpStrategy::default(), IpStrategy::Ipv4ThenIpv6);
+    assert_eq!(IpStrategy::default(), IpStrategy::Ipv4AndIpv6);
 }
 
 #[test]

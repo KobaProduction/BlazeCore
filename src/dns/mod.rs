@@ -22,7 +22,15 @@ mod hickory_resolver;
 mod hosts;
 mod message;
 mod parsed;
+mod policy;
+#[cfg(test)]
+mod policy_tests;
 mod proxy_runtime;
+mod revision;
+mod routes;
+pub(crate) use policy::validate_domains;
+pub use routes::DnsRoute;
+pub(crate) use routes::resolver_for;
 mod runtime;
 mod stream;
 mod system;

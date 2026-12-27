@@ -144,6 +144,24 @@ pub fn resolver(
 }
 
 impl Resolver for NotedResolver {
+    fn route_resolver(&self, route: crate::dns::DnsRoute) -> Option<Arc<dyn Resolver>> {
+        let inner = self.inner.route_resolver(route)?;
+        Some(resolver(&inner, self.notes.upgrade().as_ref(), self.phase))
+    }
+
+    fn proxy_bootstrap(&self) -> Option<Arc<dyn Resolver>> {
+        let inner = self.inner.proxy_bootstrap()?;
+        Some(resolver(&inner, self.notes.upgrade().as_ref(), self.phase))
+    }
+
+    fn network_epoch(&self) -> u64 {
+        self.inner.network_epoch()
+    }
+
+    fn resolve_family(&self, location: &NetLocation, ipv6: bool) -> ResolveFuture {
+        self.inner.resolve_family(location, ipv6)
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         let Some(notes) = self.notes.upgrade() else {
             return self.inner.resolve_location(location);

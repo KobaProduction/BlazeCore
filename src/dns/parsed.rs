@@ -18,10 +18,10 @@ pub enum IpStrategy {
     Ipv4Only,
     /// Only query AAAA records (IPv6).
     Ipv6Only,
-    /// Query A and AAAA in parallel.
-    Ipv4AndIpv6,
-    /// Query A first, fall back to AAAA (default).
+    /// Query A and AAAA in parallel by default.
     #[default]
+    Ipv4AndIpv6,
+    /// Query A first, fall back to AAAA.
     Ipv4ThenIpv6,
     /// Query AAAA first, fall back to A.
     Ipv6ThenIpv4,

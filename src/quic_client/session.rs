@@ -4,7 +4,10 @@ use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Protocol, hysteria2, tuic, udp};
-use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
+use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey, RouteNetwork};
+
+mod retirement;
+use retirement::Drains;
 
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -26,13 +29,37 @@ impl std::error::Error for Failure {
 type Outcome = Option<Result<Arc<Generation>, Failure>>;
 
 struct Slot {
+    network: Option<RouteNetwork>,
     result: watch::Receiver<Outcome>,
     task: AbortOnDropHandle<()>,
 }
 
+impl Slot {
+    fn reusable(&self, udp: bool) -> bool {
+        if self
+            .network
+            .as_ref()
+            .is_some_and(|network| !network.is_current())
+        {
+            return false;
+        }
+        match &*self.result.borrow() {
+            Some(Ok(generation)) => {
+                generation.connection().close_reason().is_none()
+                    && (!udp || !generation.registry.lock().exhausted())
+            }
+            Some(Err(_)) => false,
+            None => !self.task.is_finished(),
+        }
+    }
+}
+
+type Slots = parking_lot::Mutex<HashMap<RouteKey, Slot>>;
+
 #[derive(Default)]
 pub(super) struct Pool {
-    slots: Arc<parking_lot::Mutex<HashMap<RouteKey, Slot>>>,
+    drains: Drains,
+    slots: Arc<Slots>,
 }
 
 impl Pool {
@@ -44,14 +71,7 @@ impl Pool {
     ) -> io::Result<Arc<Generation>> {
         let mut receiver = {
             let mut slots = self.slots.lock();
-            slots.retain(|_, slot| match &*slot.result.borrow() {
-                Some(Ok(generation)) => {
-                    generation.connection().close_reason().is_none()
-                        && (!udp || !generation.registry.lock().exhausted())
-                }
-                Some(Err(_)) => false,
-                None => !slot.task.is_finished(),
-            });
+            slots.retain(|_, slot| slot.reusable(udp));
             let slot = slots
                 .entry(dialer.route_key().clone())
                 .or_insert_with(|| self.spawn_slot(dialer, protocol.clone()));
@@ -71,44 +91,58 @@ impl Pool {
         let (sender, result) = watch::channel(None);
         let slots = Arc::downgrade(&self.slots);
         let key = dialer.route_key().clone();
+        let network = dialer.network();
+        let lease = network.clone();
+        let drains = self.drains.clone();
         let task = tokio::spawn(async move {
-            let result = tokio::time::timeout(SETUP_TIMEOUT, Generation::open(dialer, protocol))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "QUIC client setup timed out",
-                    ))
-                })
-                .map(Arc::new)
-                .map_err(|error| Failure(Arc::new(error)));
-            let watcher = result
-                .as_ref()
-                .ok()
-                .map(|generation| (generation.connection().clone(), Arc::downgrade(generation)));
-            let _ = sender.send(Some(result));
-            drop(sender);
-
-            let Some((connection, generation)) = watcher else {
+            let open = retirement::initialize(dialer, protocol, drains, lease.as_ref());
+            let Some((connection, generation)) = publish(open, sender).await else {
                 return;
             };
-            connection.closed().await;
-            let Some(slots) = slots.upgrade() else {
-                return;
-            };
-            let mut slots = slots.lock();
-            let is_current = slots.get(&key).is_some_and(|slot| {
-                matches!(&*slot.result.borrow(), Some(Ok(current))
-                    if Arc::downgrade(current).ptr_eq(&generation))
-            });
-            if is_current {
-                slots.remove(&key);
-            }
+            retirement::watch_connection(connection, lease).await;
+            evict(slots, key, generation);
         });
         Slot {
+            network,
             result,
             task: AbortOnDropHandle::new(task),
         }
+    }
+}
+
+async fn publish(
+    open: impl std::future::Future<Output = io::Result<Generation>>,
+    sender: watch::Sender<Outcome>,
+) -> Option<(quinn::Connection, std::sync::Weak<Generation>)> {
+    let result = tokio::time::timeout(SETUP_TIMEOUT, open)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "QUIC client setup timed out",
+            ))
+        })
+        .map(Arc::new)
+        .map_err(|error| Failure(Arc::new(error)));
+    let watcher = result
+        .as_ref()
+        .ok()
+        .map(|generation| (generation.connection().clone(), Arc::downgrade(generation)));
+    let _ = sender.send(Some(result));
+    watcher
+}
+
+fn evict(slots: std::sync::Weak<Slots>, key: RouteKey, generation: std::sync::Weak<Generation>) {
+    let Some(slots) = slots.upgrade() else {
+        return;
+    };
+    let mut slots = slots.lock();
+    let is_current = slots.get(&key).is_some_and(|slot| {
+        matches!(&*slot.result.borrow(), Some(Ok(current))
+            if Arc::downgrade(current).ptr_eq(&generation))
+    });
+    if is_current {
+        slots.remove(&key);
     }
 }
 
@@ -122,16 +156,25 @@ pub(super) struct Generation {
     tasks: Vec<AbortOnDropHandle<()>>,
     initialized: bool,
     // Retains pointer-based route identities for the entire pooled lifetime.
-    _dialer: Arc<dyn CarrierDialer>,
+    dialer: Arc<dyn CarrierDialer>,
+    drains: Drains,
+}
+
+fn maximum_association_id(protocol: &Protocol) -> u64 {
+    match protocol {
+        Protocol::Hysteria2(_) => u32::MAX as u64,
+        Protocol::Tuic(_) => u16::MAX as u64,
+    }
 }
 
 impl Generation {
-    async fn open(dialer: Arc<dyn CarrierDialer>, protocol: Protocol) -> io::Result<Self> {
-        let carrier = dialer.open_quic().await?;
-        let maximum = match &protocol {
-            Protocol::Hysteria2(_) => u32::MAX as u64,
-            Protocol::Tuic(_) => u16::MAX as u64,
-        };
+    async fn open(
+        dialer: Arc<dyn CarrierDialer>,
+        protocol: Protocol,
+        drains: Drains,
+    ) -> io::Result<Self> {
+        let carrier = drains.connect(&dialer).await?;
+        let maximum = maximum_association_id(&protocol);
         let mut generation = Self {
             carrier,
             protocol,
@@ -141,51 +184,75 @@ impl Generation {
             commands: None,
             tasks: Vec::new(),
             initialized: false,
-            _dialer: dialer,
+            dialer,
+            drains,
         };
-        match &generation.protocol {
+        generation.authenticate().await?;
+        generation.receive();
+        Ok(generation)
+    }
+
+    async fn authenticate(&mut self) -> io::Result<()> {
+        match &self.protocol {
             Protocol::Hysteria2(config) => {
-                let (enabled, task) =
-                    hysteria2::authenticate(generation.connection(), config).await?;
-                generation.udp_enabled = config.udp_enabled && enabled;
-                generation.tasks.push(task);
+                let (enabled, task) = hysteria2::authenticate(self.connection(), config).await?;
+                self.udp_enabled = config.udp_enabled && enabled;
+                self.tasks.push(task);
             }
             Protocol::Tuic(config) => {
-                let commands = tuic::CommandWriter::new(generation.connection().clone());
+                let commands = tuic::CommandWriter::new(self.connection().clone());
                 tuic::authenticate(&commands, config).await?;
-                if generation.connection().max_datagram_size().is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "TUIC requires QUIC datagrams for heartbeat",
-                    ));
-                }
-                generation.udp_enabled = config.udp_enabled;
-                generation
-                    .tasks
-                    .push(AbortOnDropHandle::new(tokio::spawn(tuic::heartbeat(
-                        generation.connection().clone(),
-                        config.heartbeat_interval_secs,
-                    ))));
-                let (sender, receiver) = tokio::sync::mpsc::channel(64);
-                generation.dissociate = Some(sender);
-                generation
-                    .tasks
-                    .push(AbortOnDropHandle::new(tokio::spawn(tuic::dissociate_loop(
-                        commands.clone(),
-                        receiver,
-                    ))));
-                generation.commands = Some(commands);
+                self.udp_enabled = config.udp_enabled;
+                self.start_tuic(commands, config.heartbeat_interval_secs)?;
             }
         }
-        generation
-            .tasks
-            .push(AbortOnDropHandle::new(tokio::spawn(udp::receive(
-                generation.connection().clone(),
-                generation.registry.clone(),
-                matches!(generation.protocol, Protocol::Tuic(_)),
-            ))));
-        generation.initialized = true;
-        Ok(generation)
+        Ok(())
+    }
+
+    fn start_tuic(&mut self, commands: tuic::CommandWriter, heartbeat: u64) -> io::Result<()> {
+        if self.connection().max_datagram_size().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TUIC requires QUIC datagrams for heartbeat",
+            ));
+        }
+        let heartbeat = tuic::heartbeat(self.connection().clone(), heartbeat);
+        self.tasks
+            .push(AbortOnDropHandle::new(tokio::spawn(heartbeat)));
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        self.dissociate = Some(sender);
+        let dissociate = tuic::dissociate_loop(commands.clone(), receiver);
+        self.tasks
+            .push(AbortOnDropHandle::new(tokio::spawn(dissociate)));
+        self.commands = Some(commands);
+        Ok(())
+    }
+
+    fn receive(&mut self) {
+        let receive = udp::receive(
+            self.connection().clone(),
+            self.registry.clone(),
+            matches!(self.protocol, Protocol::Tuic(_)),
+        );
+        self.tasks
+            .push(AbortOnDropHandle::new(tokio::spawn(receive)));
+        self.initialized = true;
+    }
+
+    fn drain(&mut self, runtime: tokio::runtime::Handle) {
+        let connection = self.connection().clone();
+        let endpoint = self.carrier._endpoint.clone();
+        let tasks = std::mem::take(&mut self.tasks);
+        let retiring = self.drains.track(self.dialer.network());
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+            connection.close(0u32.into(), b"client retired");
+            drop((tasks, connection));
+            if let Some(guard) = retiring {
+                let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+                drop(guard);
+            }
+        });
     }
 
     pub fn connection(&self) -> &quinn::Connection {
@@ -203,14 +270,7 @@ impl Drop for Generation {
             // Retiring a route must not discard FIN/data already accepted by
             // Quinn. One bounded drain task per generation retains its endpoint
             // and protocol drivers, rather than spawning a task per stream.
-            let connection = self.connection().clone();
-            let endpoint = self.carrier._endpoint.clone();
-            let tasks = std::mem::take(&mut self.tasks);
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-                connection.close(0u32.into(), b"client retired");
-                drop((tasks, endpoint));
-            });
+            self.drain(runtime);
             return;
         }
         self.carrier

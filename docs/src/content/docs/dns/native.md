@@ -6,8 +6,8 @@ description: blazecore native dns freshness configuration.
 Without `dns.default`, omitting a listener's `dns` uses native
 OS/NSS resolution. An explicit `dns` object with empty `servers` always selects
 this underlying system resolver, even when a global default is set. It provides
-hostname resolution with a **60-second application memoization window**. The
-same default resolver serves controller probes. The window starts when a
+hostname resolution with a **60-second application memoization window**. Controller
+probes use this resolver when both `dns.proxy` and `dns.default` are absent. The window starts when a
 successful lookup finishes; an entry expires at the window boundary. All returned
 usable addresses and their original order are retained.
 Errors and empty results are not cached, and expired answers are not served on

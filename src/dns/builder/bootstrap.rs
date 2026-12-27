@@ -133,23 +133,50 @@ fn policy(config: &crate::config::Config) -> Option<&crate::dns::fake_ip::FakeIp
     }
 }
 #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
-pub(crate) fn wireguard_endpoint_resolver(
+pub(crate) async fn wireguard_endpoint_resolver(
     config: &crate::config::ValidatedConfigs,
     ranges: &[IpNetwork],
     factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
-    let Some(address) = config.wireguard_bootstrap_dns else {
-        return Ok(real_only(
-            crate::dns::scoped_native_resolver(factory),
-            ranges.to_vec().into(),
-        ));
+    let mut forbidden = ranges.to_vec();
+    forbidden.extend(
+        crate::config::tun_endpoint_ips(&config.configs)
+            .map(|ip| IpNetwork::from(ip.to_canonical())),
+    );
+    let registry = DnsRegistry {
+        limits: config.global_limits,
+        workers: factory.workers(),
+        forbidden: forbidden.into(),
+        ..DnsRegistry::with_runtime(RuntimeDns::new(factory))
     };
-    let runtime = RuntimeDns::new(factory);
-    let ip = validate_address(address, ranges, config)?;
+    let native = real_only(registry.runtime.clone(), registry.forbidden.clone());
+    let peer = peer_bootstrap(config, &registry, &native)?;
+    let proxy = registry
+        .carrier_bootstrap(&config.dns_groups)
+        .await?
+        .unwrap_or(native);
+    Ok(registry.roles.bind(peer, proxy))
+}
+
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
+fn peer_bootstrap(
+    config: &crate::config::ValidatedConfigs,
+    registry: &DnsRegistry,
+    native: &Arc<dyn Resolver>,
+) -> std::io::Result<Arc<dyn Resolver>> {
+    let Some(address) = config.wireguard_bootstrap_dns else {
+        return Ok(native.clone());
+    };
+    let ip = validate_address(address, &registry.forbidden, config)?;
     let server = ParsedDnsServer::Udp {
         addr: std::net::SocketAddr::new(ip, address.port()),
     };
-    wireguard(server, ranges, config.global_limits, runtime)
+    wireguard(
+        server,
+        &registry.forbidden,
+        registry.limits,
+        registry.runtime.clone(),
+    )
 }
 #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 fn wireguard(

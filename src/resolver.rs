@@ -68,6 +68,27 @@ pub trait Resolver: Send + Sync + Debug {
         None
     }
 
+    fn route_resolver(&self, _route: crate::dns::DnsRoute) -> Option<Arc<dyn Resolver>> {
+        None
+    }
+
+    fn proxy_bootstrap(&self) -> Option<Arc<dyn Resolver>> {
+        None
+    }
+
+    fn network_epoch(&self) -> u64 {
+        0
+    }
+
+    fn resolve_family(&self, location: &NetLocation, ipv6: bool) -> ResolveFuture {
+        let future = self.resolve_location(location);
+        Box::pin(async move {
+            let mut addrs = future.await?;
+            addrs.retain(|address| address.is_ipv6() == ipv6);
+            Ok(addrs)
+        })
+    }
+
     fn exchange(&self, _request: Vec<u8>) -> DnsExchangeFuture {
         Box::pin(async {
             Err(std::io::Error::new(
@@ -310,9 +331,7 @@ pub async fn resolve_addresses(
     Ok(addrs)
 }
 
-/// Resolve a ResolvedLocation lazily. If already resolved, returns the cached
-/// address. Otherwise resolves, caches the result in the location, and returns it.
-/// This is the key function for the lazy resolution pattern.
+/// Reuse a pin or an approved address before starting a fresh lookup.
 pub async fn resolve_location(
     location: &mut ResolvedLocation,
     resolver: &Arc<dyn Resolver>,
@@ -320,7 +339,11 @@ pub async fn resolve_location(
     if let Some(addr) = location.resolved_addr() {
         return Ok(addr);
     }
-    let addr = resolve_single_address(resolver, location.location()).await?;
+    let addr = match location.route_candidates() {
+        Some([first, ..]) => *first,
+        Some([]) => return Err(std::io::ErrorKind::PermissionDenied.into()),
+        None => resolve_single_address(resolver, location.location()).await?,
+    };
     location.set_resolved(addr);
     Ok(addr)
 }
@@ -373,6 +396,7 @@ mod native_tests;
 /// Wraps any Resolver and provides poll_resolve_location for manual polling.
 pub struct ResolverCache {
     resolver: Arc<dyn Resolver>,
+    epoch: u64,
     /// Completed resolution results with timestamps
     cache: LruCache<NetLocation, (Instant, SocketAddr)>,
     /// The latest poll-based lookup. A changed target cancels the abandoned lookup.
@@ -389,6 +413,7 @@ impl ResolverCache {
 
     pub fn new_with_timeout(resolver: Arc<dyn Resolver>, result_timeout_secs: u64) -> Self {
         Self {
+            epoch: resolver.network_epoch(),
             resolver,
             cache: bounded_lru(RESOLVER_CACHE_CAPACITY),
             pending: None,
@@ -411,6 +436,12 @@ impl ResolverCache {
         self.complete(target, addrs)
     }
     fn cached(&mut self, target: &NetLocation) -> Option<SocketAddr> {
+        let epoch = self.resolver.network_epoch();
+        if self.epoch != epoch {
+            self.cache.clear();
+            self.pending = None;
+            self.epoch = epoch;
+        }
         if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
             return Some(socket_addr);
         }

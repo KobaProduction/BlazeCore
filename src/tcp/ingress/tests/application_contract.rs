@@ -33,6 +33,8 @@ fn failed_group() -> ClientChainGroup {
     )])
 }
 fn sniff_selector(context: Arc<crate::dns::DnsContext>) -> Arc<ClientProxySelector> {
+    let mut fallback = ConnectRule::new(vec![NetLocationMask::ANY], ConnectAction::Block);
+    fallback.policy_default = Some(blazecore_domain::routing::DomainStrategy::IpOnDemand);
     Arc::new(
         ClientProxySelector::new(vec![
             ConnectRule::new(
@@ -43,6 +45,7 @@ fn sniff_selector(context: Arc<crate::dns::DnsContext>) -> Arc<ClientProxySelect
                 vec![NetLocationMask::from("192.0.2.1").unwrap()],
                 ConnectAction::new_allow(None, failed_group()),
             ),
+            fallback,
         ])
         .with_sniff(true)
         .with_fake_dns_context(Some(context))
