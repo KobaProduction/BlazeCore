@@ -11,6 +11,12 @@ mod detour;
 mod flow;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod io;
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux")),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
+pub(crate) mod live;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 pub(crate) mod packet_provider;
 #[cfg(all(test, feature = "wireguard", feature = "amneziawg"))]

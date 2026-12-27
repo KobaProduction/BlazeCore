@@ -245,7 +245,12 @@ async fn reload_valid(fixture: &Fixture, runtime: &serde_json::Value, reload: &s
         admin_at(&fixture.socket, "GET", "/v1/runtime", Value::Null, &[AUTH]).await,
         (
             200,
-            json!({"epoch": applied["epoch"], "generation": applied["generation"], "ready": true})
+            json!({
+                "epoch": applied["epoch"],
+                "generation": applied["generation"],
+                "ready": true,
+                "anti_dpi_failures": 0
+            })
         )
     );
 }

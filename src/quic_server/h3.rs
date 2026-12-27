@@ -27,10 +27,7 @@ impl QuicServices<'_> {
             self.selector,
             self.resolver,
             None,
-            crate::tcp::tcp_server_handler_factory::HandlerServices::for_workers(
-                self.factory,
-                self.security,
-            ),
+            HandlerServices::for_listener(self.factory, self.security, self.configured_name),
         )
         .map(Arc::new)
     }

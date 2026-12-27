@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, atomic::Ordering},
@@ -27,7 +27,17 @@ use crate::atomic::AtomicU64;
 
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
+pub(super) enum Update {
+    Endpoints(Vec<PeerEndpointUpdate>),
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+    Peers(
+        super::backend::Delta,
+        tokio::sync::oneshot::Sender<Result<(), super::live::Error>>,
+    ),
+}
+
 struct Session {
+    index: u32,
     public_key: [u8; 32],
     allowed_ips: Vec<IpNetwork>,
     endpoint: Option<SocketAddr>,
@@ -80,10 +90,6 @@ impl Device {
         secret: [u8; 32],
         peers: Vec<PeerSettings>,
     ) -> io::Result<Self> {
-        // The provider reserves the low eight bits for per-peer session indices.
-        if peers.len() >= 1 << 24 {
-            return Err(io::Error::other("too many AmneziaWG peers"));
-        }
         let secret = StaticSecret::from(secret);
         let public = PublicKey::from(&secret);
         let limiter = Arc::new(RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT));
@@ -94,36 +100,70 @@ impl Device {
             limiter,
             by_key: HashMap::with_capacity(peers.len()),
             by_index: HashMap::with_capacity(peers.len()),
-            sessions: Vec::with_capacity(peers.len()),
+            sessions: Vec::new(),
         };
-        for peer in peers {
-            device.add_peer(peer)?;
-        }
+        device.sessions = device.prepare_sessions(peers)?;
+        device.reindex();
         Ok(device)
     }
-    fn session_index(&mut self, position: usize) -> u32 {
+
+    fn prepare_sessions(&self, peers: Vec<PeerSettings>) -> io::Result<Vec<Session>> {
+        // The provider reserves the low eight bits for per-peer session indices.
+        if self.by_index.len() + peers.len() >= 1 << 24 {
+            return Err(io::Error::other("too many AmneziaWG peers"));
+        }
+        let mut allocated = HashSet::new();
+        let mut sessions = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let index = self.session_index(&mut allocated);
+            let tunnel = self.tunnel(&peer, index)?;
+            sessions.push(Session {
+                index,
+                public_key: peer.public_key.0,
+                allowed_ips: peer.allowed_ips,
+                endpoint: peer.endpoint,
+                tunnel,
+            });
+        }
+        Ok(sessions)
+    }
+
+    fn session_index(&self, allocated: &mut HashSet<u32>) -> u32 {
         loop {
             let index = rand::random::<u32>() >> 8;
-            if let Entry::Vacant(entry) = self.by_index.entry(index) {
-                entry.insert(position);
+            if !self.by_index.contains_key(&index) && allocated.insert(index) {
                 return index;
             }
         }
     }
-    fn add_peer(&mut self, peer: PeerSettings) -> io::Result<()> {
-        let key = peer.public_key.0;
-        let position = self.sessions.len();
-        let index = self.session_index(position);
-        let tunnel = self.tunnel(&peer, index)?;
-        self.by_key.insert(key, position);
-        self.sessions.push(Session {
-            public_key: key,
-            allowed_ips: peer.allowed_ips,
-            endpoint: peer.endpoint,
-            tunnel,
-        });
+
+    fn reindex(&mut self) {
+        self.by_key.clear();
+        self.by_index.clear();
+        for (position, session) in self.sessions.iter().enumerate() {
+            self.by_key.insert(session.public_key, position);
+            self.by_index.insert(session.index, position);
+        }
+    }
+
+    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+    fn change_peers(&mut self, delta: super::backend::Delta) -> Result<(), super::live::Error> {
+        use super::live::Error;
+        let staged = self
+            .prepare_sessions(delta.add)
+            .map_err(|_| Error::Invalid)?;
+        if !(delta.valid)() {
+            return Err(Error::Stale);
+        }
+        // No await or fallible work between removing old sessions and publishing
+        // both indexes. Kept sessions retain their indices and roaming state.
+        self.sessions
+            .retain(|session| !delta.remove.contains(&session.public_key));
+        self.sessions.extend(staged);
+        self.reindex();
         Ok(())
     }
+
     fn tunnel(&self, peer: &PeerSettings, index: u32) -> io::Result<Tunn> {
         Tunn::new_with_amnezia3(
             self.secret.clone(),
@@ -142,7 +182,7 @@ impl Device {
         name: &str,
         udp: Factory,
         ip: super::backend::IpPair,
-        mut updates: tokio::sync::mpsc::Receiver<Vec<PeerEndpointUpdate>>,
+        mut updates: tokio::sync::mpsc::Receiver<Update>,
     ) -> io::Result<()> {
         let (sender, mut receiver) = udp.into_pair();
         let mut source = ip.source;
@@ -154,12 +194,18 @@ impl Device {
         let mut report = periodic(Duration::from_secs(60));
         loop {
             tokio::select! {
-            received = receiver.recv_datagram(&mut input) => self.handle_datagram(received?, &mut input, &mut output, &outputs).await?,
+                received = receiver.recv_datagram(&mut input) => {
+                    self.handle_datagram(received?, &mut input, &mut output, &outputs).await?;
+                }
                 packet = source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
-                        Some(updates) = updates.recv() => self.update_endpoints(updates),
-                        _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,
-                        _ = report.tick() => self.report(name),
-                    }
+                Some(_update) = updates.recv() => match _update {
+                    Update::Endpoints(items) => self.update_endpoints(items),
+                    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+                    Update::Peers(delta, reply) => { let _ = reply.send(self.change_peers(delta)); }
+                },
+                _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,
+                _ = report.tick() => self.report(name),
+            }
         }
     }
     async fn send_packet(

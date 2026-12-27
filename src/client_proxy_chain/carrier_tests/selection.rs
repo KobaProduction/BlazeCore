@@ -37,6 +37,13 @@ fn dashboard(
 ) -> Generation {
     crate::control::runtime::Generation {
         id: 1,
+        managed_inbounds: None,
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        wireguard_servers: Default::default(),
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog),
         catalog,
         rules: Vec::new(),

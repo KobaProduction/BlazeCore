@@ -25,6 +25,12 @@ pub(crate) use backend::backend_unavailable;
 use backend::resolve_backend_for;
 pub(crate) use backend::{backend_rejection_reason, resolve_backend};
 use validation::DeviceValidation;
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "flow-stack", not(target_os = "linux")),
+    any(feature = "wireguard", feature = "amneziawg")
+))]
+pub(crate) use validation::validate_peer_key;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct WireguardKey(pub [u8; 32]);

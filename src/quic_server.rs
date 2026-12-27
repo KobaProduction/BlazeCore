@@ -91,12 +91,14 @@ pub(crate) async fn start_quic_servers_for_workers(
     factory: &ClientTransportFactory<'_>,
     security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let configured_name = config.name.clone();
     let (protocol, bindings, selector) = prepare(config, resolver.clone(), factory, security)?;
     QuicServices {
         selector: &Arc::new(selector),
         resolver: &resolver,
         factory,
         security,
+        configured_name: configured_name.as_deref(),
     }
     .start(protocol, bindings)
     .await
@@ -229,6 +231,7 @@ struct QuicServices<'a> {
     resolver: &'a Arc<dyn Resolver>,
     factory: &'a ClientTransportFactory<'a>,
     security: &'a crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    configured_name: Option<&'a str>,
 }
 impl QuicServices<'_> {
     async fn start(self, protocol: Protocol, bindings: Bindings) -> io::Result<Handles> {

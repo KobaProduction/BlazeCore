@@ -3,7 +3,7 @@ title: "本地管理 API"
 description: 管理入站访问权限和运行中的 BlazeCore 配置。
 ---
 
-独立进程可以在专用 Unix 套接字上启用此版本化 API。BlazeCore 负责访问控制、撤销和流量统计。
+独立进程可以在专用 Unix 套接字或本地 Windows 命名管道上启用此版本化 API。BlazeCore 负责访问控制、撤销和流量统计。
 调用方确定哪些主体有权访问，并提供对应的授权。更换协议凭据时，主体标识和累计流量保持不变。
 
 ```json
@@ -47,9 +47,14 @@ description: 管理入站访问权限和运行中的 BlazeCore 配置。
 }
 ```
 
-套接字目录必须仅允许所有者访问，套接字权限为 `0600`。每个请求都使用
+Unix 套接字目录必须仅允许所有者访问，套接字权限为 `0600`。
+Windows 的控制器路径使用 `\\.\pipe\blazecore-<id>`，每个会话都应生成新的 32 位十六进制 ID。
+请在 JSON 中转义反斜杠。启用 `management_api`，不配置 CORS 来源，并生成至少 32 字节的随机密钥。
+命名管道仅接受本机客户端；通过管道发送 HTTP 请求，路径和身份验证方式与 Unix 相同。
+
+每个请求都使用
 `Authorization: Bearer <secret>`。管理接口只对启用了 `management_api: true` 且未配置 CORS 来源的
-Unix 监听器开放。套接字设置和请求限制见 [Clash 控制器](/zh-cn/routing/clash-controller/)。
+监听器开放。套接字设置和请求限制见 [Clash 控制器](/zh-cn/routing/clash-controller/)。
 同一实例的受管 VLESS、VMess、Trojan、AnyTLS、NaiveProxy、Hysteria2 和 TUIC 入站共用一份授权目录。VLESS 和 VMess 入站应选择
 `managed_users: true` 或 `user_id`，Trojan 和 Hysteria2 入站应选择 `managed_users: true` 或 `password`。
 AnyTLS 和 NaiveProxy 入站应选择 `managed_users: true` 或 `users`。受管 VLESS 和 AnyTLS 禁用协议身份验证失败后的回退。
@@ -57,7 +62,67 @@ TUIC 入站应选择 `managed_users: true` 或一组静态的 `uuid` 和 `passwo
 
 OCI 镜像使用 UID 和 GID `65532` 运行。若将套接字放在卷中，请在容器内将套接字目录的所有权授予该 UID，并将权限设为 `0700`。共享套接字的控制器需要对应的用户身份，并且必须提供 bearer 令牌。使用 rootless Docker 时，请在容器内检查所有权，因为宿主机会将这些 ID 映射为其他值。
 
-访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 验证配置中的对等端公钥，并限制允许的 IP 范围。在服务端配置中添加、移除或轮换公钥，通过 `/v1/runtime/reload` 应用配置。激活时会重建隧道端点，现有对等端需要重连。主体快照统计受管代理会话。WireGuard 诊断单独报告对等端握手时间及隧道计数。
+访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 使用独立的动态对等端目录。下文的主体流量统计仅涵盖受管代理会话。
+
+## WayLane Node 的 WireGuard 和 AmneziaWG 对等端
+
+使用上述经过身份验证的本地监听器。直接监听 UDP 的用户态 WireGuard 入站在默认的 `traffic: "tcp_udp"` 模式下可以用 `peers: []` 启动。AmneziaWG 配置使用相同的 API。共用服务器密钥时，请为每个服务器提供不同的 `wireguard_name`。原始 IP 路由表、原生接口、客户端和代理承载的隧道仍通过运行时配置管理。
+
+1. 通过 `GET /v1/runtime/capabilities` 检查 `wireguard_peers: 1`。若不存在，请保持待同步状态并检查服务器配置及就绪状态。
+2. 调用 `GET /v1/wireguard-peers`。按 WayLane 的 `inbound` 精确匹配唯一的 `tag`，然后将返回的 `server_id` 原样作为一个 URL 路径段使用。列表包括 `protocol`（`wireguard` 或 `amneziawg`）以及各服务器的 `revision`（离线时为 null）。缺少标签或匹配不唯一时需要管理员明确指定映射。
+3. 调用 `GET /v1/wireguard-peers/{server_id}`，计算与期望状态的差异。保留同一快照中的进程 `epoch`、运行时 `generation`、服务器 ID 和目录 `revision`。
+4. 对每台服务器分别调用 `POST /v1/wireguard-peers/{server_id}`。以下示例在轮换密钥时将 IP 转给新密钥。仅添加或更新时省略 `revoke`，仅撤销时省略 `upsert`。
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 12,
+  "upsert": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
+  }],
+  "revoke": ["3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="]
+}
+```
+
+POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 13,
+  "peers": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
+    "has_pre_shared_key": false,
+    "persistent_keepalive": 0,
+    "endpoint": null
+  }]
+}
+```
+
+每次更新必须按公钥提交完整的对等端配置。密钥为 32 字节，采用带填充的标准 base64 编码。可选字段包括 `pre_shared_key`（省略将清除预共享密钥）、`endpoint`（字面 IP 和端口，漫游时省略）及 `persistent_keepalive`（秒，默认为零）。快照仅显示配置的端点，不返回预共享密钥。请安全保存预共享密钥，并在更新时重新提交。一个公钥在两个数组中合计只能出现一次。使用规范的 IPv4 或 IPv6 网络前缀。最终范围不得重叠，也不得包含服务器的本地地址。不同服务器可复用密钥和网段。每批共 1–8192 项，每个提交的对等端最多 256 个前缀，每台服务器最多 65536 个前缀。请求上限为 4 MiB。
+
+每个成功批次仅将指定服务器的版本加一，即使提交的内容与当前相同。未变更的对等端保留现有会话。已修改的对等端可能需要重新握手。提供程序在确认前移除已撤销会话的索引和路由。已交付的字节无法收回。接口不会重启，运行时配置代次也不会改变。每次 POST 的原子性仅覆盖一台服务器。
+
+| HTTP | Node 应采取的操作 |
+| --- | --- |
+| 400 | 检查请求、密钥、重复操作、端点和前缀。 |
+| 401 / 403 | 检查令牌和本地监听器，省略 Origin。 |
+| 404 / 405 | 重新发现服务器，核对 API 版本和方法。 |
+| 409 | 读取新快照，检查进程、代次、ID、版本、未知撤销和 IP 冲突。重算差异后再试。 |
+| 413 | 减小请求，保持同一次地址转移的原子性。 |
+| 503 | 等待就绪或释放写入容量，重新读取状态。 |
+
+### Node 状态同步
+
+使用 Node 驱动程序的私有 Unix 套接字 HTTP 客户端，分别为列表（`epoch`、`generation`、`servers`）和快照定义严格的响应类型。代次和版本按无符号 64 位 JSON 数字解析。WayLane 的 `profile_revision`、`sync_id` 和租约 `expires_at` 由 Node 管理。对等端版本与配置版本独立。按入站分组，保留基础文档中管理员的密钥，仅提交 Node 管理的变更。Node 继续检查地址池和租约，到期时明确撤销。所有目标服务器均确认后才能标记同步完成。Node 的地址池验证器应允许 BlazeCore 的空初始列表。
+
+目录仅在内存中生效。仅更新路由且监听器被复用时保留动态配置。新监听器或进程从配置中的对等端启动。订阅者初始列表应为空，在重启、替换或响应丢失后重新核对。运行时文档中只保留管理员的基础配置。POST 超时后变更仍可能已提交，重试前先读取服务器状态，检查是否已撤销目标密钥。仅修改对等端时无需发送完整运行时文档。
 
 <a id="inbound-grants-and-traffic-totals"></a>
 ## 入站授权和累计流量
@@ -141,13 +206,11 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 或使用 `-` 追加数组项。移除操作删除现有字段或数组项。
 单次请求最多包含 256 项变更，大小上限为 64 KiB。
 
-API 可修改展开后的第 1 版 JSON 配置中的以下路径。
-
-- 现有入站和出站的 WireGuard 或 AmneziaWG 协议字段，包括对端和 `amnezia`。
-  协议 `type` 保持固定。也可修改入站的 `listen` 和出站的 `server`。
-  `chains` 和 `groups` 中内联的 WireGuard 跳点可修改协议字段及 `address`。
-- `/settings/anti_dpi_profiles` 下的命名配置、Direct 出站对这些配置的绑定，
-  以及路由规则和规则集中的 `anti_dpi` 或 `anti_dpi_auto`。
+可编辑的路径包括路由、DNS、组、链、探测、规则集、命名入站和出站、嵌套协议目标的
+`override_rules`、WireGuard 协议字段，以及 Direct Anti-DPI 绑定和命名 Anti-DPI 配置。
+例如，可将 WebSocket 目标的 `/inbounds/entry/protocol/targets/0/override_rules` 设为已有策略的名称。
+如果改用另一个显式策略，监听器保持不变；添加或删除覆盖项会在继承与显式选择器之间切换绑定，
+独立进程会重新激活监听器，而嵌入式宿主需要重启。管理监听器、原生 WireGuard 设置和 TUN 参数的变更也需要重启。
 
 此请求将现有规则切换到另一个已定义的配置：
 
@@ -170,11 +233,41 @@ API 可修改展开后的第 1 版 JSON 配置中的以下路径。
 HTTP 422。响应不包含配置值。若响应超时，请先调用 `GET /v1/runtime`
 确认当前配置代，再提交变更。
 
-成功变更保存在进程内存中，后续变更在当前配置代上继续应用。成功的显式
-`POST /v1/runtime/reload`、配置文件变更或进程重启会恢复基于文件的设置。
-如果配置内容未变，仅依赖项重载会保留运行中的变更。编辑展开的预设实例只影响
-该实例。将变更保存到源 JSON 可使其永久生效。
+通过同一个私有管理端点执行以下操作。
 
-激活期间进程继续运行。被替换的 WireGuard 和 AmneziaWG 隧道会重新连接，
-保留的 TCP 连接按[重载流程](/zh-cn/operations/reload/)逐步结束。由运维人员
-配置的内核配置文件仍须遵循各平台的重启要求。
+| 请求 | 请求体（除进程代和配置代外） | 结果 |
+| --- | --- | --- |
+| `GET /v1/runtime/config` | 无请求体 | 返回配置分区名称、未保存状态，以及能否回滚 |
+| `PUT /v1/runtime/config` | 包含第 1 版 JSON 文档的 `config` | 替换生效的文档，保留未指定的管理设置 |
+| `POST /v1/runtime/config/validate` 或 `/preview` | `config` 或 `changes` | 编译候选配置并报告发生变更的分区，不执行激活 |
+| `POST /v1/runtime/config/rollback` | 无额外字段 | 应用上一次成功的配置 |
+| `POST /v1/runtime/config/revert` | 无额外字段 | 恢复最近一次接受的文件配置 |
+| `POST /v1/runtime/config/save` | 无额外字段 | 将生效的配置写入原文件 |
+
+保存要求源文件是单个可写的普通文件，且与上一次接受的源文件匹配。
+无法在原始预设文档中准确表示的变更会被拒绝。保存前变更只存在于内存中；显式重载文件或重启进程会丢弃未保存的变更。
+
+### 切换已配置的出口
+
+运行中的 TUN 使用手动选择器时，通过 `PUT /proxies/{group}` 发送 `{"name":"west"}`，
+可切换到该组的已有成员。嵌入式会话使用当前会话句柄调用 `blazecore_select_outbound` 或 Android
+的 `selectOutbound`。选择操作不会替换 TUN 工作线程，也不会改变当前配置代。
+如果配置了选择器缓存，显式选择可独立于配置保存而持久化。
+
+启用管理监听器的进程和嵌入式会话会取消经过原成员的已跟踪 TCP 和 UDP 流，包括嵌套选择器。
+选择失败或未改变结果时，现有流保持打开。只有 Clash 监听器的会话会保留已建立的流。
+配置编辑成功后，管理进程也会取消较早经过已替换或删除的命名出站、组及链的已跟踪流。
+路由变更会用原始目的地址与记录的嗅探输入对已跟踪流进行二次评估。被阻止或改分配至其他出口的流将关闭。
+嵌套协议目标使用各自的入站和规则作用域；无法确定处理结果的流保留当前连接。
+评估限时两秒。请先检查 `selective_flow_close`，不要假定所有流均受此机制覆盖。
+
+当支持 `preserves_tun` 时，兼容的策略变更会发布新路由表，不替换流式 TUN，也不会重新绑定未变更的监听器。
+更改接口或使用不兼容的协议栈会返回 HTTP 422，并附带 `restart_required` 和字段路径。
+未变更的独立 WireGuard 客户端会保留工作线程；有变更的客户端在提交前完成准备。
+进程会保留未变更的 WireGuard 绑定。若更改已绑定的设备，对应工作线程及会话会被替换；绑定失败则恢复之前的配置。
+嵌入式宿主不接受绑定变更。此更新不支持数据包路由器。
+
+嵌入式宿主通过会话句柄和 JSON 请求调用 `blazecore_runtime_config`。先发送 `{"op":"status"}`，
+再用返回的 `generation` 提交 `patch` 和 `changes`，或提交 `replace` 和 `config`。
+`validate`、`preview`、`rollback` 和 `revert` 使用同一会话。用 `blazecore_free_runtime_json` 释放返回的字符串。
+持久化由宿主负责。Android 将此操作公开为 `runtimeConfig`。

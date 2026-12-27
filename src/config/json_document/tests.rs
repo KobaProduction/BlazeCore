@@ -1,4 +1,5 @@
-use serde_json::json;
+use super::{Batch, ValidatedInboundTag};
+use serde_json::{Value, json};
 
 fn socks_preset() -> serde_json::Value {
     json!({
@@ -44,6 +45,74 @@ fn canonical_document_lowers_expanded_outbound_and_explicit_default() {
     assert!(actual.iter().any(|entry| {
         entry["client_group"] == "proxy" && entry.to_string().contains(r#""username":"fixture""#)
     }));
+}
+
+fn managed_document(tag: &str, protocol: Value) -> Value {
+    let admin_path = if cfg!(windows) {
+        r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdef"
+    } else {
+        "/tmp/test-admin.sock"
+    };
+    json!({
+        "version": 1,
+        "inbounds": {
+            (tag): {"listen":"127.0.0.1:8080","routing":"main","protocol":protocol},
+            "static-proxy": {"listen":"127.0.0.1:8081","routing":"main","protocol":{"type":"mixed"}},
+        },
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}},
+        "management":{"listeners":{"admin":{"path":admin_path,"secret":"x".repeat(32),"management_api":true}}},
+    })
+}
+
+fn compile_managed_inbound(
+    mode: Option<&str>,
+    tag: &str,
+    protocol: Value,
+) -> Result<Option<Vec<ValidatedInboundTag>>, String> {
+    let mut document = managed_document(tag, protocol);
+    if let Some(mode) = mode {
+        document["managed_access"] = json!(mode);
+    }
+    let mut batch = Batch::default();
+    batch.add(&document.to_string(), None)?;
+    let source = batch.resolve()?;
+    let configs = source.compile()?;
+    source.managed_access_tags(&configs)
+}
+
+#[test]
+fn managed_inbound_tagging_requires_explicit_native_mode_and_exact_valid_name() {
+    let protocol = json!({"type":"vless","managed_users":true});
+    assert!(
+        compile_managed_inbound(None, "name", protocol.clone())
+            .unwrap()
+            .is_none()
+    );
+    let tags = compile_managed_inbound(Some("tagged"), "Exact.tag-A", protocol.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tags.iter()
+            .map(ValidatedInboundTag::as_str)
+            .collect::<Vec<_>>(),
+        ["Exact.tag-A"]
+    );
+    assert!(compile_managed_inbound(Some("typo"), "name", protocol.clone()).is_err());
+    assert!(compile_managed_inbound(Some("tagged"), "invalid/name", protocol).is_err());
+}
+
+#[test]
+fn tagged_mode_rejects_managed_non_vless_instead_of_falling_back() {
+    let trojan = json!({"type":"trojan","managed_users":true});
+    assert!(
+        compile_managed_inbound(None, "legacy", trojan.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        compile_managed_inbound(Some("tagged"), "legacy", trojan).unwrap_err(),
+        "unsupported_tagged_managed_protocol at /inbounds"
+    );
 }
 
 const CERTIFICATES: &str = r#"{

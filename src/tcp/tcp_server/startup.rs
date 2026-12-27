@@ -57,7 +57,7 @@ impl Startup {
             protocol: config.protocol,
             selector,
             resolver,
-            services: HandlerServices::for_workers(factory, security),
+            services: HandlerServices::for_listener(factory, security, config.name.as_deref()),
             tcp_config: config.tcp_settings.unwrap_or_default(),
             resources: factory.resources().clone(),
             admission: sockets.admission.clone(),

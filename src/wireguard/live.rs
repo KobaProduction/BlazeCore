@@ -1,0 +1,294 @@
+//! Control for a direct flow server. The connector survives route-only reloads.
+//! Validation builds an immutable candidate off the packet path. Only the
+//! endpoint task may install it, including if the HTTP caller disconnects.
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+use ipnetwork::IpNetwork;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use super::{
+    PeerSettings,
+    backend::{Backend, Delta},
+    peer::PreparedPeer,
+};
+use crate::config::wireguard::{
+    WireguardDeviceConfig, WireguardKey, WireguardPeer, validate_peer_key,
+};
+
+pub(crate) type Directory = BTreeMap<String, Arc<Server>>;
+type Key = [u8; 32];
+
+pub(crate) struct Server {
+    pub tag: Option<String>,
+    pub protocol: &'static str,
+    private: WireguardKey,
+    local: Vec<IpAddr>,
+    listen: SocketAddr,
+    state: RwLock<Arc<Snapshot>>,
+    commands: Mutex<Option<mpsc::Sender<Command>>>,
+}
+
+pub(crate) struct Snapshot {
+    pub revision: u64,
+    entries: BTreeMap<Key, Arc<Entry>>,
+}
+
+struct Entry {
+    peer: WireguardPeer,
+    prepared: PreparedPeer,
+}
+
+impl Snapshot {
+    pub fn peers(&self) -> impl Iterator<Item = &WireguardPeer> {
+        self.entries.values().map(|item| &item.peer)
+    }
+
+    pub(super) fn prepared(&self) -> Vec<PreparedPeer> {
+        self.entries
+            .values()
+            .map(|item| item.prepared.clone())
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Error {
+    Invalid,
+    Conflict,
+    Stale,
+    Offline,
+}
+
+pub(super) struct Command {
+    next: Arc<Snapshot>,
+    delta: Delta,
+    reply: oneshot::Sender<Result<Arc<Snapshot>, Error>>,
+}
+
+impl Server {
+    pub(super) fn new(
+        config: &WireguardDeviceConfig,
+        peers: &[PreparedPeer],
+        local: &[IpAddr],
+    ) -> Option<Arc<Self>> {
+        let inbound = config.inbound.as_ref()?;
+        let listen = config.listen?;
+        let entries = config
+            .peers
+            .iter()
+            .zip(peers)
+            .map(|(peer, prepared)| {
+                (
+                    peer.public_key.0,
+                    Arc::new(Entry {
+                        peer: peer.clone(),
+                        prepared: prepared.clone(),
+                    }),
+                )
+            })
+            .collect();
+        Some(Arc::new(Self {
+            tag: inbound.name.clone(),
+            protocol: if config.amnezia.is_some() {
+                "amneziawg"
+            } else {
+                "wireguard"
+            },
+            private: config.private_key.clone(),
+            local: local.to_vec(),
+            listen,
+            state: RwLock::new(Arc::new(Snapshot {
+                revision: 0,
+                entries,
+            })),
+            commands: Mutex::new(None),
+        }))
+    }
+
+    pub(super) fn bind(&self) -> mpsc::Receiver<Command> {
+        let (tx, rx) = mpsc::channel(2);
+        *self.commands.lock() = Some(tx);
+        rx
+    }
+
+    pub(super) fn current(&self) -> Arc<Snapshot> {
+        self.state.read().clone()
+    }
+
+    fn sender(&self) -> Result<mpsc::Sender<Command>, Error> {
+        self.commands
+            .lock()
+            .as_ref()
+            .filter(|tx| !tx.is_closed())
+            .cloned()
+            .ok_or(Error::Offline)
+    }
+
+    pub fn snapshot(&self) -> Result<Arc<Snapshot>, Error> {
+        self.sender()?;
+        Ok(self.current())
+    }
+
+    pub async fn apply(
+        self: Arc<Self>,
+        revision: u64,
+        upsert: Vec<WireguardPeer>,
+        revoke: Vec<WireguardKey>,
+        valid: Box<dyn FnOnce() -> bool + Send>,
+    ) -> Result<Arc<Snapshot>, Error> {
+        let sender = self.sender()?;
+        let (reply, result) = oneshot::channel();
+        let command = tokio::task::spawn_blocking(move || {
+            self.prepare(revision, upsert, revoke, valid, reply)
+        })
+        .await
+        .map_err(|_| Error::Offline)??;
+        sender.send(command).await.map_err(|_| Error::Offline)?;
+        result.await.map_err(|_| Error::Offline)?
+    }
+
+    fn prepare(
+        &self,
+        revision: u64,
+        upsert: Vec<WireguardPeer>,
+        revoke: Vec<WireguardKey>,
+        valid: Box<dyn FnOnce() -> bool + Send>,
+        reply: oneshot::Sender<Result<Arc<Snapshot>, Error>>,
+    ) -> Result<Command, Error> {
+        let base = self.current();
+        if base.revision != revision {
+            return Err(Error::Stale);
+        }
+        let count = upsert.len() + revoke.len();
+        let touched: HashSet<_> = upsert
+            .iter()
+            .map(|peer| peer.public_key.0)
+            .chain(revoke.iter().map(|key| key.0))
+            .collect();
+        if count == 0 || count > 8192 || touched.len() != count {
+            return Err(Error::Invalid);
+        }
+        let mut entries = base.entries.clone();
+        let mut remove = HashSet::new();
+        for key in revoke {
+            entries.remove(&key.0).ok_or(Error::Conflict)?;
+            remove.insert(key.0);
+        }
+        let mut add = Vec::new();
+        for peer in upsert {
+            let key = peer.public_key.0;
+            if entries.get(&key).is_some_and(|old| old.peer == peer) {
+                continue;
+            }
+            let prepared = self.prepare_peer(&peer)?;
+            add.push(
+                prepared
+                    .for_socket(Some(self.listen))
+                    .map_err(|_| Error::Invalid)?,
+            );
+            if entries
+                .insert(key, Arc::new(Entry { peer, prepared }))
+                .is_some()
+            {
+                remove.insert(key);
+            }
+        }
+        check_ranges(&entries, &self.local)?;
+        let revision = revision.checked_add(1).ok_or(Error::Conflict)?;
+        let next = Arc::new(Snapshot { revision, entries });
+        Ok(Command {
+            next,
+            delta: Delta { remove, add, valid },
+            reply,
+        })
+    }
+
+    fn prepare_peer(&self, peer: &WireguardPeer) -> Result<PreparedPeer, Error> {
+        let secret = StaticSecret::from(self.private.0);
+        validate_peer_key(&secret, &PublicKey::from(&secret), &peer.public_key)
+            .map_err(|_| Error::Invalid)?;
+        if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > 256 {
+            return Err(Error::Invalid);
+        }
+        let allowed_ips = peer
+            .allowed_ips
+            .iter()
+            .map(|prefix| {
+                let net: IpNetwork = prefix.parse().map_err(|_| Error::Invalid)?;
+                if net.ip() != net.network() || net.ip().to_canonical() != net.ip() {
+                    return Err(Error::Invalid);
+                }
+                Ok(net)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let endpoint = peer
+            .endpoint
+            .as_deref()
+            .map(str::parse::<SocketAddr>)
+            .transpose()
+            .map_err(|_| Error::Invalid)?;
+        if endpoint
+            .is_some_and(|addr| addr.port() == 0 || !crate::address::is_unicast_ip(addr.ip()))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(PreparedPeer {
+            config: PeerSettings {
+                public_key: peer.public_key.clone(),
+                preshared_key: peer.pre_shared_key.clone(),
+                allowed_ips,
+                endpoint: None,
+                keepalive: (peer.persistent_keepalive != 0).then_some(peer.persistent_keepalive),
+            },
+            endpoints: endpoint.into_iter().collect(),
+        })
+    }
+
+    // One consumer per socket. Do the CAS again after queueing, immediately
+    // before the provider's exclusive section. Publish only after its ACK.
+    pub(super) async fn execute(&self, device: &mut Backend, command: Command) {
+        let Command { next, delta, reply } = command;
+        let result = if self.current().revision.checked_add(1) != Some(next.revision) {
+            Err(Error::Stale)
+        } else {
+            device.change_peers(delta).await.map(|()| {
+                *self.state.write() = next.clone();
+                next
+            })
+        };
+        let _ = reply.send(result);
+    }
+}
+
+fn check_ranges(entries: &BTreeMap<Key, Arc<Entry>>, local: &[IpAddr]) -> Result<(), Error> {
+    let mut ranges = Vec::new();
+    for entry in entries.values() {
+        for net in &entry.prepared.config.allowed_ips {
+            if local.iter().any(|ip| net.contains(*ip)) {
+                return Err(Error::Conflict);
+            }
+            ranges.push((net.network(), net.broadcast()));
+        }
+    }
+    if ranges.len() > 65536 {
+        return Err(Error::Invalid);
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) async fn receive(receiver: &mut Option<mpsc::Receiver<Command>>) -> Option<Command> {
+    match receiver {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}

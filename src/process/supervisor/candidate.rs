@@ -154,11 +154,9 @@ async fn prepare_reload(
             edit_watcher = watches.watch_edit(paths, root);
         }
     };
-    let configs = candidate.configs;
     let prior = services.previous_servers.map(|previous| &previous.dns);
-    let mut next =
-        prepare_tracking(paths, configs, prior, &mut discovered, control, services).await?;
-    next.config_source = candidate.source;
+    let next =
+        prepare_tracking(paths, candidate, prior, &mut discovered, control, services).await?;
     Ok((next, edit_watcher?))
 }
 #[cfg(all(

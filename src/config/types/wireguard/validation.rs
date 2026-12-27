@@ -20,6 +20,13 @@ pub(super) struct DeviceValidation<'a> {
 }
 impl DeviceValidation<'_> {
     pub(super) fn validate_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
+        if self.peers.is_empty()
+            && (self.listen.is_none() || self.role != Role::Server || traffic != Traffic::TcpUdp)
+        {
+            return Err(invalid(
+                "WireGuard requires peers except on direct flow servers",
+            ));
+        }
         if traffic == Traffic::RawIp
             && crate::config::raw_tun::has_flow_limits(
                 self.resource_limits,
@@ -42,8 +49,8 @@ impl DeviceValidation<'_> {
     }
 
     pub(super) fn validate_settings(&self) -> io::Result<()> {
-        if self.peers.is_empty() || self.addresses.is_empty() {
-            return Err(invalid("WireGuard requires local addresses and peers"));
+        if self.addresses.is_empty() {
+            return Err(invalid("WireGuard requires local addresses"));
         }
         if !(1280..=1420).contains(&self.mtu) {
             return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
@@ -97,7 +104,12 @@ impl DeviceValidation<'_> {
         let mut keys = HashSet::new();
         let mut ranges: Vec<(usize, IpNetwork)> = Vec::new();
         for (index, peer) in self.peers.iter().enumerate() {
-            validate_peer_key(peer, &secret, &own_key, &mut keys)?;
+            validate_peer_key(&secret, &own_key, &peer.public_key)?;
+            if !keys.insert(peer.public_key.0) {
+                return Err(invalid(
+                    "WireGuard peer key is duplicated or equals the local public key",
+                ));
+            }
             if peer.allowed_ips.is_empty() {
                 return Err(invalid("WireGuard peer requires allowed_ips"));
             }
@@ -132,19 +144,18 @@ fn validate_addresses(addresses: &[String]) -> io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn validate_peer_key(
-    peer: &WireguardPeer,
+pub(crate) fn validate_peer_key(
     secret: &StaticSecret,
     own_key: &PublicKey,
-    keys: &mut HashSet<[u8; 32]>,
+    key: &WireguardKey,
 ) -> io::Result<()> {
     if !secret
-        .diffie_hellman(&PublicKey::from(peer.public_key.0))
+        .diffie_hellman(&PublicKey::from(key.0))
         .was_contributory()
     {
         return Err(invalid("WireGuard peer key is non-contributory"));
     }
-    if peer.public_key.0 == *own_key.as_bytes() || !keys.insert(peer.public_key.0) {
+    if key.0 == *own_key.as_bytes() {
         return Err(invalid(
             "WireGuard peer key is duplicated or equals the local public key",
         ));

@@ -82,6 +82,7 @@ impl ServerSecurity {
 pub(crate) struct HandlerServices {
     security: ServerSecurity,
     resources: Arc<crate::resources::ResourceScope>,
+    managed_vless: Result<Option<Arc<crate::inbound_access::InboundAccess>>, Arc<std::io::Error>>,
     workers: WorkerCount,
     egress: EgressSockets,
     unix_udp_control: bool,
@@ -109,11 +110,33 @@ impl HandlerServices {
         Self {
             security: security.clone(),
             resources: factory.resources().clone(),
+            managed_vless: Ok(None),
             workers: factory.workers(),
             egress: factory.egress().clone(),
             unix_udp_control: false,
             xhttp: Default::default(),
             vless: Default::default(),
+        }
+    }
+
+    pub(crate) fn for_listener(
+        factory: &ClientTransportFactory<'_>,
+        security: &ServerSecurity,
+        configured_name: Option<&str>,
+    ) -> Self {
+        let mut services = Self::for_workers(factory, security);
+        // Only managed VLESS consumes this binding; static authentication stays independent.
+        services.managed_vless = factory
+            .managed_access_for(configured_name)
+            .map_err(Arc::new);
+        services
+    }
+
+    fn managed_vless(&self) -> std::io::Result<Arc<crate::inbound_access::InboundAccess>> {
+        match &self.managed_vless {
+            Ok(Some(access)) => Ok(Arc::clone(access)),
+            Ok(None) => Ok(Arc::clone(self.resources.inbound_access())),
+            Err(error) => Err(std::io::Error::new(error.kind(), Arc::clone(error))),
         }
     }
 
@@ -142,6 +165,7 @@ impl HandlerServices {
 
     fn nested_xhttp(&self) -> Self {
         let mut nested = Self::for_workers(&self.transport(), &self.security);
+        nested.managed_vless = self.managed_vless.clone();
         nested.unix_udp_control = self.unix_udp_control;
         nested
     }

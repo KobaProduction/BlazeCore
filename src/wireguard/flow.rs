@@ -30,6 +30,7 @@ use crate::{
     thread_util::WorkerCount,
 };
 
+use super::live::{self, Server};
 use super::peer::{OuterRoute, PreparedPeer, build_outer_chain};
 use super::{Prepared, Running, backend, canonical_socket_addr, io, report_backend_fallback};
 
@@ -46,6 +47,7 @@ mod runtime;
 mod tests;
 
 pub(super) struct Connector {
+    server: Option<Arc<Server>>,
     name: String,
     active: Mutex<Option<ActiveEndpoint>>,
     addresses: Vec<IpAddr>,
@@ -177,6 +179,7 @@ pub(super) fn test_active_connector(
     carrier: Arc<crate::client_proxy_chain::ClientProxyChain>,
 ) -> Arc<dyn SocketConnector> {
     Arc::new(Connector {
+        server: None,
         name: "demand".into(),
         active: Mutex::new(Some(ActiveEndpoint {
             handle,
@@ -202,6 +205,16 @@ pub(super) struct PreparedEndpoint {
 }
 
 impl Prepared {
+    pub(crate) fn server_directory(&self) -> live::Directory {
+        self.endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                let server = endpoint.connector.server.as_ref()?;
+                Some((endpoint.config.id.clone(), server.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) async fn probe_echo(
         &self,
         address: IpAddr,

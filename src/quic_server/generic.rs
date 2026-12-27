@@ -23,7 +23,8 @@ impl QuicServices<'_> {
         // Construct every handler before spawning listeners so errors cannot detach tasks.
         // Share protocol state across ports and retain a handler per local IP.
         let mut handlers = HashMap::new();
-        let mut services = HandlerServices::for_workers(self.factory, self.security);
+        let mut services =
+            HandlerServices::for_listener(self.factory, self.security, self.configured_name);
         for address in addresses {
             let ip = address.ip();
             if let std::collections::hash_map::Entry::Vacant(entry) = handlers.entry(ip) {

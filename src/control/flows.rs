@@ -299,6 +299,7 @@ struct RegistryState {
 #[derive(Debug, Default)]
 pub struct FlowRegistry {
     pub(crate) close_on_selection: bool,
+    track_live_policy: bool,
     state: Mutex<RegistryState>,
     notes_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -318,6 +319,14 @@ impl FlowRegistry {
     pub(crate) fn managed(connection_notes: bool) -> Self {
         Self {
             close_on_selection: true,
+            ..Self::live_configuration(connection_notes)
+        }
+    }
+
+    // Configuration can retire invalid paths without making manual selection disruptive.
+    pub(crate) fn live_configuration(connection_notes: bool) -> Self {
+        Self {
+            track_live_policy: true,
             ..Self::new(connection_notes)
         }
     }

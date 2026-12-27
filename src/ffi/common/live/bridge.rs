@@ -114,13 +114,15 @@ fn active(handle: c_long) -> Result<Active, &'static str> {
         selection: active.selection.clone(),
     })
 }
-/// Apply one UTF-8 JSON command to a live embedded session. Call off the
-/// runtime thread. The response is owned by the caller, including rejection.
+/// Apply one UTF-8 JSON command to a live embedded session off the runtime
+/// thread. Zero returns an owned JSON report (including a rejected command);
+/// check its status. Nonzero returns no report. After an unknown status,
+/// query the current status before retrying.
 ///
 /// # Safety
-/// request must be readable for len bytes. output must be writable and
-/// aligned, and must not alias request. Free the result exactly once with
-/// blazecore_free_runtime_json.
+/// request must be readable for len bytes (at most 4 MiB). output must be
+/// writable and aligned, and must not alias request. Free the report exactly
+/// once with blazecore_free_runtime_json.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn blazecore_runtime_config(
     handle: c_long,

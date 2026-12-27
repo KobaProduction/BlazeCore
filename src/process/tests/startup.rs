@@ -39,7 +39,7 @@ fn write_certificate(
 async fn candidate(paths: &[String], previous: &PreparedServers) -> PreparedServers {
     prepare_tracking(
         paths,
-        config::load_config_files(paths).await.unwrap(),
+        config::load_config_candidate(paths, true).await.unwrap(),
         Some(&previous.dns),
         &mut |_, _, _| {},
         &mut None,

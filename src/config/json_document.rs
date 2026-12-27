@@ -9,10 +9,13 @@ use presets::child;
 
 mod dns;
 mod inbound;
+mod managed;
 mod outbound;
 mod paths;
 mod routing;
 
+use managed::ManagedAccessMode;
+pub(crate) use managed::ValidatedInboundTag;
 use paths::anchor_literal_paths;
 
 const NAMED_SECTIONS: &[&str] = &[
@@ -108,7 +111,12 @@ impl Source {
     pub(super) fn compile(&self) -> Result<Vec<Config>, String> {
         let document = Document::deserialize(&self.document)
             .map_err(|_| "invalid_config_field at #".to_owned())?;
-        Lowerer::new(&self.origins).lower(document)
+        let mode = document.managed_access;
+        let configs = Lowerer::new(&self.origins).lower(document)?;
+        if mode == ManagedAccessMode::Tagged {
+            Self::checked_managed_access_tags(&configs)?;
+        }
+        Ok(configs)
     }
 
     pub(super) fn edit(&mut self, edits: Vec<super::runtime_edit::Edit>) -> std::io::Result<()> {
@@ -179,6 +187,8 @@ fn is_preset_expression(fields: &Map<String, Value>) -> bool {
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u64,
+    #[serde(default)]
+    managed_access: ManagedAccessMode,
     #[serde(default)]
     inbounds: BTreeMap<String, Value>,
     #[serde(default)]

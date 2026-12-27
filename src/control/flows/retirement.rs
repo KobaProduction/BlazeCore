@@ -7,7 +7,7 @@ impl FlowRegistry {
         generation: u64,
         changed: &std::collections::BTreeSet<&str>,
     ) {
-        if changed.is_empty() || !self.close_on_selection {
+        if changed.is_empty() || !self.track_live_policy {
             return;
         }
         let tokens: Vec<_> = self

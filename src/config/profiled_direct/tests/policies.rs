@@ -156,9 +156,12 @@ fn profiled_direct_rejects_bad_transport_profile_maps() {
     let mut configs = transport_config();
     configs[2]["rules"][0]["anti_dpi"] = configs[1]["anti_dpi"].clone();
     rejects(
-        configs,
+        configs.clone(),
         r#"profiled Direct outbound "protected" cannot be combined with rule-level anti_dpi"#,
     );
+
+    configs[2]["rules"][0]["client_chain"] = json!("direct");
+    validate(configs).unwrap();
 }
 
 fn invalid_maps() -> [(Value, &'static str); 7] {

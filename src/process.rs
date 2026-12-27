@@ -392,7 +392,7 @@ pub(crate) async fn run_with_inherited_tun(
     inherited_tun_fds: InheritedTunFds,
 ) -> io::Result<()> {
     if policy.dry_run {
-        let configs = config::load_config_files(&paths).await?;
+        let configs = config::load_config_candidate(&paths, true).await?.configs;
         let validated =
             validate_configs(&paths, configs, &mut |_, _, _| {}, workers, &browser).await?;
         validated.log_data_plane_plan();

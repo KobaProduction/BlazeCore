@@ -31,7 +31,7 @@ impl FlowContext {
     ) -> FlowEntry {
         let policy = self
             .registry
-            .close_on_selection
+            .track_live_policy
             .then(|| info.route_input.take().zip(info.policy_target.take()))
             .flatten();
         let metadata = self.metadata(network, target, &mut info);

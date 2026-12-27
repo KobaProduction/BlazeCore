@@ -27,6 +27,9 @@ can request a reload against the current process epoch and configuration generat
 It remains available with `--no-reload`. When applying a file through the API,
 stage the complete candidate at the configured path before sending the request.
 The runtime reports the published generation together with its readiness.
+Explicit file reload discards unsaved runtime edits. Automatic reload preserves
+those edits when only dependencies change. If the underlying JSON changes too,
+automatic reload rejects the conflict and keeps the active configuration.
 
 On Linux, if directory permissions prevent watching a readable configuration's parent, startup falls back to direct file watches and logs a warning. In-place edits remain detectable, but atomic replacements may be missed; use SIGHUP or grant directory read permission when replacing files.
 

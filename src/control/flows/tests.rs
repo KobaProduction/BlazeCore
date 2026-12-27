@@ -270,7 +270,17 @@ fn check_closed(registry: &FlowRegistry) {
 }
 #[test]
 fn retired_outbound_cancellation_preserves_other_paths_and_new_connections() {
-    let registry = Arc::new(FlowRegistry::managed(false));
+    check_retired_outbounds(Arc::new(FlowRegistry::managed(false)));
+}
+
+#[test]
+fn embedded_configuration_retires_old_paths_without_closing_on_selection() {
+    let registry = Arc::new(FlowRegistry::live_configuration(false));
+    assert!(!registry.close_on_selection);
+    check_retired_outbounds(registry);
+}
+
+fn check_retired_outbounds(registry: Arc<FlowRegistry>) {
     let flow = |generation, name: &str| {
         let context = context(&registry, generation, "entry", "root", "Socks5");
         let target = addr("test.example:443");

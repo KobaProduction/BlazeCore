@@ -111,6 +111,13 @@ fn generation(id: u64, resources: &Arc<crate::resources::ResourceScope>) -> Arc<
     let selection = selection();
     Arc::new(Generation {
         id,
+        managed_inbounds: None,
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        wireguard_servers: Default::default(),
         catalog: Catalog {
             nodes: Default::default(),
             selection,

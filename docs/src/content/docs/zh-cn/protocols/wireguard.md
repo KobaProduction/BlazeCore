@@ -280,7 +280,7 @@ WireGuard 默认为 32 MiB TCP 内存预算、256 个 TCP 连接、1,024 个 UDP
 
 省略的客户端`allowed_ips`默认为`["0.0.0.0/0", "::/0"]`；明确的空列表拒绝。 `addresses` 仍然是必需的。没有本地隧道地址的地址族的路由无法关闭。这些设置不会安装主机路由。对于多个上游，配置单独的客户端或组池。
 
-服务器有一个非空的 `protocol.peers` 列表。每个对等点都需要 `public_key` 和显式非空 `allowed_ips`。可选字段为 `pre_shared_key`、`endpoint: "host:port"` 和 `persistent_keepalive`（以秒为单位）（零将禁用它）。对于向直接侦听服务器发起的对等点，省略 `endpoint`：
+直接监听的用户态 TCP/UDP 服务器可以使用 `protocol.peers: []` 启动，并通过[本地管理 API 动态更改对等端](/zh-cn/operations/management-api/#waylane-node-的-wireguard-和-amneziawg-对等端)。其他服务器要求 `protocol.peers` 列表非空。每个对等点都需要 `public_key` 和显式非空 `allowed_ips`。可选字段为 `pre_shared_key`、`endpoint: "host:port"` 和 `persistent_keepalive`（以秒为单位）（零将禁用它）。对于向直接侦听服务器发起的对等点，省略 `endpoint`：
 
 ```json
 {

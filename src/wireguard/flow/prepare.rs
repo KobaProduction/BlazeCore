@@ -20,12 +20,13 @@ impl Pending {
         backend: WireguardBackendPlan,
         resolver: &Arc<dyn Resolver>,
         previous: Option<&Prepared>,
+        managed: bool,
     ) -> stdio::Result<Self> {
         let mut peers = Vec::new();
         for peer_config in &config.peers {
             peers.push(PreparedPeer::resolve(config, peer_config, resolver).await?);
         }
-        let connector = make_connector(config, &peers, previous)?;
+        let connector = make_connector(config, &peers, previous, managed)?;
         Ok(Self {
             peers,
             connector,
@@ -79,6 +80,7 @@ fn make_connector(
     config: &WireguardDeviceConfig,
     peers: &[PreparedPeer],
     previous: Option<&Prepared>,
+    managed: bool,
 ) -> stdio::Result<Arc<Connector>> {
     let addresses = local_addresses(config)?;
     if let Some(connector) = previous.and_then(|previous| previous.reusable_connector(config)) {
@@ -89,6 +91,11 @@ fn make_connector(
         .flat_map(|peer| peer.config.allowed_ips.iter().copied())
         .collect();
     Ok(Arc::new(Connector {
+        server: if managed {
+            Server::new(config, peers, &addresses)
+        } else {
+            None
+        },
         name: config.id.clone(),
         active: Mutex::new(None),
         addresses,
@@ -100,6 +107,7 @@ async fn resolve_endpoints(
     validated: &ValidatedConfigs,
     resolver: &Arc<dyn Resolver>,
     previous: Option<&Prepared>,
+    managed: bool,
 ) -> stdio::Result<(Vec<Pending>, Connectors)> {
     let plans = flow_endpoints(validated)
         .map(WireguardDeviceConfig::prepare_backend)
@@ -108,7 +116,7 @@ async fn resolve_endpoints(
     let mut connectors = HashMap::new();
     for (index, (config, backend)) in flow_endpoints(validated).zip(plans).enumerate() {
         report_backend_fallback(index, config, backend);
-        let endpoint = Pending::resolve(config, backend, resolver, previous).await?;
+        let endpoint = Pending::resolve(config, backend, resolver, previous, managed).await?;
         connectors.insert(config.id.clone(), endpoint.connector.clone());
         pending.push(endpoint);
     }
@@ -119,6 +127,7 @@ fn probe_connector(connectors: &Connectors, id: &str) -> Arc<Connector> {
     // Probe pools include unselected leaves. Defer errors for those leaves until dial.
     connectors.get(id).cloned().unwrap_or_else(|| {
         Arc::new(Connector {
+            server: None,
             name: id.to_owned(),
             active: Mutex::new(None),
             addresses: Vec::new(),
@@ -167,7 +176,14 @@ impl Prepared {
         transport: &ClientTransportFactory<'_>,
         previous: Option<&Self>,
     ) -> stdio::Result<Self> {
-        let (pending, connectors) = resolve_endpoints(validated, &resolver, previous).await?;
+        let managed = !transport.egress().requires_protection()
+            && validated
+                .control
+                .listeners
+                .iter()
+                .any(|listener| listener.management_api);
+        let (pending, connectors) =
+            resolve_endpoints(validated, &resolver, previous, managed).await?;
         bind_clients(validated, &connectors)?;
         // Endpoint chains share the prepared handles used by ordinary listeners and DNS.
         let mut endpoints = Vec::with_capacity(pending.len());

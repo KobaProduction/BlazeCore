@@ -218,7 +218,8 @@ fn active_selection(handle: c_long) -> Result<Arc<SessionSelection>, SelectorSta
 /// Return supported embedded capabilities without starting a session.
 ///
 /// Bit 0 enables selector control, bit 1 enables underlay notifications,
-/// and bit 2 enables the authenticated ICMP probe on embedded WireGuard TUN.
+/// bit 2 enables the authenticated ICMP probe on embedded WireGuard TUN,
+/// and bit 4 enables runtime configuration commands.
 #[unsafe(no_mangle)]
 pub extern "C" fn blazecore_get_capabilities() -> u64 {
     let icmp_probe = cfg!(all(

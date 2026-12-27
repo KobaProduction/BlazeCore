@@ -16,10 +16,20 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io, sync::Arc};
+use std::{
+    future::poll_fn,
+    io,
+    ops::ControlFlow,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::Poll,
+};
 use tokio::sync::mpsc;
 
 mod bridge;
+#[cfg(test)]
+mod tests;
+
 #[cfg(target_os = "android")]
 pub(crate) use bridge::execute;
 #[cfg(any(
@@ -129,7 +139,7 @@ impl Session {
         attached: bool,
         config: &mut ValidatedConfigs,
     ) -> io::Result<Self> {
-        let flows = Arc::new(FlowRegistry::managed(false));
+        let flows = Arc::new(FlowRegistry::live_configuration(false));
         crate::control::rules::attach(config, 1, Some(flows.clone()))?;
         Ok(Self {
             generation: 1,
@@ -158,16 +168,17 @@ impl Session {
         let mut receiver = Self::register_updates(active.selection)?;
         tokio::pin!(tunnel);
         loop {
-            let request = tokio::select! {
-                biased;
-                result = &mut tunnel => return result,
-                request = receiver.recv() => request.ok_or_else(|| io::Error::other("runtime channel closed"))?,
+            let request = match tunnel_first(tunnel.as_mut(), receiver.recv()).await {
+                ControlFlow::Break(stopped) => return stopped,
+                ControlFlow::Continue(request) => {
+                    request.ok_or_else(|| io::Error::other("runtime channel closed"))?
+                }
             };
-            let result = tokio::select! {
-                            biased;
-                            result = &mut tunnel => return result,
-            reply=self.handle(request.command,&mut active)=>reply,
-                        };
+            let work = self.handle(request.command, &mut active);
+            let result = match tunnel_first(tunnel.as_mut(), work).await {
+                ControlFlow::Break(stopped) => return stopped,
+                ControlFlow::Continue(reply) => reply,
+            };
             Request::respond(request.reply, result, self.generation);
         }
     }
@@ -398,4 +409,17 @@ fn inbound_conflicts(before: &Value, after: &Value, fields: &mut Vec<String>) {
             ));
         }
     }
+}
+
+// Keep polling the same TUN future, with shutdown taking priority on every wake.
+async fn tunnel_first<T>(
+    mut tunnel: Pin<&mut impl Future<Output = io::Result<()>>>,
+    work: impl Future<Output = T>,
+) -> ControlFlow<io::Result<()>, T> {
+    let mut work = pin!(work);
+    poll_fn(|cx| match tunnel.as_mut().poll(cx) {
+        Poll::Ready(stopped) => Poll::Ready(ControlFlow::Break(stopped)),
+        Poll::Pending => work.as_mut().poll(cx).map(ControlFlow::Continue),
+    })
+    .await
 }

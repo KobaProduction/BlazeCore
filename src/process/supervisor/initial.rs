@@ -1,14 +1,6 @@
 //! Prepare, activate and report the first generation.
 use super::*;
 use crate::process::{ActivationEffects, PreparationServices};
-fn tracked(
-    mut prepared: PreparedServers,
-    source: Option<std::sync::Arc<config::ConfigSource>>,
-) -> PreparedServers {
-    prepared.file_source = source.clone();
-    prepared.config_source = source;
-    prepared
-}
 impl blazecore_application::runtime::StartupMonitor for ShutdownSignals {
     async fn shutdown_requested(&mut self) -> bool {
         use futures::FutureExt;
@@ -28,16 +20,10 @@ async fn prepare_initial_candidate(
     let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
         watches.discovered(paths, recovery, root)
     };
-    let prepared = prepare_tracking(
-        paths,
-        candidate.configs,
-        None,
-        &mut discovered,
-        control,
-        services,
-    )
-    .await?;
-    Ok(tracked(prepared, candidate.source))
+    let mut prepared =
+        prepare_tracking(paths, candidate, None, &mut discovered, control, services).await?;
+    prepared.file_source = prepared.config_source.clone();
+    Ok(prepared)
 }
 
 impl desktop_initial::Effects for Supervisor<'_> {

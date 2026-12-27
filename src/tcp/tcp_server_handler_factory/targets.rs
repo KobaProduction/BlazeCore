@@ -74,8 +74,7 @@ impl Routing<'_> {
             return Ok(naive(protocol, scope.services));
         }
         if vision {
-            let config =
-                create_vision_vless_config(&protocol, self.selector, &scope.services.transport())?;
+            let config = create_vision_vless_config(&protocol, self.selector, scope.services)?;
             return Ok(InnerProtocol::VisionVless(config));
         }
         self.build(protocol, scope).map(InnerProtocol::Normal)
@@ -343,10 +342,10 @@ fn naive_users(
 fn create_vision_vless_config(
     protocol: &ResolvedServerProxyConfig,
     selector: &Arc<ClientProxySelector>,
-    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+    services: &HandlerServices,
 ) -> std::io::Result<VisionVlessConfig> {
     crate::config::validate_resolved_server_vision(true, protocol)?;
-    let (users, udp_enabled, fallback) = vision_users(protocol, factory)?;
+    let (users, udp_enabled, fallback) = vision_users(protocol, services)?;
     Ok(VisionVlessConfig {
         users,
         udp_enabled,
@@ -363,7 +362,7 @@ type VisionUsers = (
 
 fn vision_users(
     protocol: &Protocol,
-    factory: &ClientTransportFactory<'_>,
+    services: &HandlerServices,
 ) -> io::Result<VisionUsers> {
     let Protocol::Vless {
         user_id,
@@ -378,7 +377,7 @@ fn vision_users(
     let users = crate::vless::vless_server_handler::VlessUsers::for_runtime(
         user_id.as_deref(),
         *managed_users,
-        factory.resources(),
+        || services.managed_vless(),
     )?;
     Ok((users, *udp_enabled, fallback.clone()))
 }

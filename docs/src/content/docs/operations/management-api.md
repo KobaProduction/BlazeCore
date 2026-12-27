@@ -3,7 +3,7 @@ title: "Local Management API"
 description: Administer managed inbound access and the running BlazeCore configuration.
 ---
 
-The standalone process exposes this versioned API on a private Unix socket when enabled.
+The standalone process exposes this versioned API on a private Unix socket or local Windows named pipe when enabled.
 BlazeCore owns the access, revocation, and accounting rules. The caller decides which
 subjects are entitled to access and supplies the corresponding grants. A subject keeps
 its identity and traffic totals when its protocol credential changes.
@@ -49,7 +49,14 @@ its identity and traffic totals when its protocol credential changes.
 }
 ```
 
-The socket requires an owner-only directory and has mode `0600`. Every request uses
+On Unix the socket requires an owner-only directory and has mode `0600`.
+On Windows set the controller path to `\\.\pipe\blazecore-<id>` with a fresh
+32-digit hexadecimal ID for each session. Escape backslashes in JSON.
+Enable `management_api`, omit CORS origins and generate a random secret of at
+least 32 bytes. The pipe accepts local clients only. Use HTTP over the pipe with
+the same request paths and authentication as on Unix.
+
+Every request uses
 `Authorization: Bearer <secret>`. The management routes require a listener with
 `management_api: true` and no CORS origins. See the [Clash controller](/routing/clash-controller/)
 for socket setup and request limits. Managed VLESS, VMess, Trojan, AnyTLS, NaiveProxy,
@@ -68,13 +75,115 @@ inside the container because the host maps these IDs to different values.
 
 Admission belongs to the inner proxy protocol. TLS, REALITY, and XHTTP carry its
 authenticated session. XHTTP over QUIC uses the same grants as XHTTP over TCP.
-[WireGuard and AmneziaWG](/protocols/wireguard/) authenticate configured peer
-public keys and enforce allowed IP ranges. Add, remove, or rotate peer keys
-through [runtime configuration edits](#edit-the-running-configuration) or
-apply updated source files through `/v1/runtime/reload`.
-Activation recreates the tunnel endpoints, so existing peers reconnect.
-The subject snapshots apply to managed proxy sessions. WireGuard diagnostics
-report peer handshake age and tunnel counters separately.
+[WireGuard and AmneziaWG](/protocols/wireguard/) use a separate live peer
+directory. The subject counters below cover managed proxy sessions only.
+
+## WireGuard and AmneziaWG peers for WayLane Node
+
+Use the authenticated local listener described above. A direct userspace
+WireGuard inbound with `traffic: "tcp_udp"` (the default) and a UDP listen
+socket can start with `peers: []`. The same contract applies with an AmneziaWG
+profile. Give every server a distinct `wireguard_name` when sharing a server
+key. Raw IP routing tables, native interfaces, clients and proxy-carried
+tunnels are outside this API. Their topology still belongs to the runtime
+configuration.
+
+1. Check `GET /v1/runtime/capabilities` for `wireguard_peers: 1`. When absent,
+   keep the peer sync pending and check server configuration and readiness.
+2. Call `GET /v1/wireguard-peers`. Match the WayLane `inbound` to an exact,
+   unique `tag`. Use the returned opaque `server_id` as one URL path segment.
+   The list includes `protocol` (`wireguard` or `amneziawg`) and a per-server
+   `revision` (null if offline). A missing or ambiguous tag requires explicit
+   operator mapping.
+3. Read `GET /v1/wireguard-peers/{server_id}` and calculate a diff against
+   the desired state. Keep the process `epoch`, runtime `generation`, server
+   ID and directory `revision` from that snapshot together.
+4. Send one `POST /v1/wireguard-peers/{server_id}` per server. The following
+   illustrative request rotates a key while transferring its IPs. For a new
+   peer or an update omit `revoke`. For revocation alone omit `upsert`.
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 12,
+  "upsert": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
+  }],
+  "revoke": ["3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="]
+}
+```
+
+A successful POST returns HTTP 200 with the same shape as the scoped GET.
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "server_id": "server:name:ZWRnZQ",
+  "revision": 13,
+  "peers": [{
+    "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+    "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
+    "has_pre_shared_key": false,
+    "persistent_keepalive": 0,
+    "endpoint": null
+  }]
+}
+```
+
+Each upsert supplies the complete peer configuration for its public key.
+Keys use standard padded base64 for 32 bytes. Optional fields are
+`pre_shared_key` (omission clears the PSK), `endpoint` (literal socket
+address, omitted for roaming) and `persistent_keepalive` (seconds, default
+zero). Snapshots show configured endpoints only and never return PSKs. Keep
+PSKs in a secret store and resupply them on updates. Each key may occur once
+across both arrays. Provide canonical IPv4 or IPv6 networks. The final set
+must be disjoint and exclude local addresses. Different servers may use
+identical keys and networks. Each batch accepts 1–8192 combined entries,
+up to 256 prefixes per submitted peer and 65536 total prefixes per server.
+The request limit is 4 MiB.
+
+An accepted batch increments just this server's revision once, even for an
+identical upsert. Identical and untouched peers retain their live sessions.
+Changes to a peer can require that peer to handshake again. The provider
+removes revoked session indices and routes before acknowledging the change.
+Previously delivered bytes cannot be recalled. No interface restart or
+runtime generation change is involved. Atomicity covers one server per POST.
+
+| HTTP | Action for Node |
+| --- | --- |
+| 400 | Correct the request, invalid key, duplicate operation, endpoint or prefix. |
+| 401 / 403 | Check the bearer secret and local listener. Omit Origin. |
+| 404 / 405 | Rediscover servers and check the API version and method. |
+| 409 | Fetch a fresh snapshot. Check epoch, generation, ID, revision, unknown revocations and IP conflicts. Recompute the diff before retrying. |
+| 413 | Reduce the request size without splitting an atomic transfer. |
+| 503 | Wait for readiness or write capacity, then read the current state. |
+
+### Node reconciliation
+
+Use the Node driver's private Unix-socket HTTP client and define separate
+strict response types for the list (`epoch`, `generation`, `servers`) and
+snapshot. Decode generation and revision as unsigned 64-bit JSON numbers.
+Keep WayLane's `profile_revision`, `sync_id` and lease `expires_at` in Node.
+The peer revision is independent of the profile revision. Group by inbound,
+preserve operator keys from the confirmed base document and send only
+Node-owned changes. Continue checking subscriber address pools and lease
+expiry in Node. Expiry requires an explicit revoke. Record sync completion
+only after all targeted servers have acknowledged their diffs. An empty
+base peer list is valid in BlazeCore and should be accepted by the Node
+pool validator.
+
+The directory is volatile. An unchanged retained listener keeps its overlay
+on route-only reload. A new listener or process starts from the configured
+peers. Start with an empty subscriber overlay and reconcile after restart,
+replacement or a lost response. Persist only the operator base configuration
+in the runtime document. A timed-out POST may have committed. Read back the
+server state before retrying, including when a previous revoke already
+removed the key. Never send a complete runtime document to apply a peer-only
+change.
 
 ## Inbound grants and traffic totals
 
@@ -193,14 +302,16 @@ uses `set` with a `value`, or `remove`. Paths use JSON Pointer escaping
 replaces an existing array entry, or appends with `-`. A remove deletes an
 existing field or array entry. A request can contain up to 256 changes in 64 KiB.
 
-The API accepts these paths in the expanded JSON v1 configuration.
-
-- WireGuard and AmneziaWG protocol fields on existing inbounds and outbounds,
-  including peers and `amnezia`. The protocol `type` stays fixed. An inbound's
-  `listen` and an outbound's `server` are also editable. Inline WireGuard hops
-  under `chains` and `groups` expose their protocol fields and `address`.
-- Named profiles under `/settings/anti_dpi_profiles`, their bindings on Direct
-  outbounds, and `anti_dpi` or `anti_dpi_auto` on routing rules and rule sets.
+Editable paths include routing, DNS, groups, chains, probes, rule sets,
+named inbound and outbound entries, nested protocol target `override_rules`,
+WireGuard protocol fields, Direct Anti-DPI bindings and named Anti-DPI profiles.
+For example, set `/inbounds/entry/protocol/targets/0/override_rules` on a
+WebSocket target to an existing policy name. Replacing an explicit override
+with another explicit policy keeps the listener. Adding or removing an override
+changes the binding between inherited and explicit selectors; the standalone
+process reactivates the listeners and embedded hosts require a restart.
+Changes to the management
+listener, native WireGuard settings and TUN parameters require a restart.
 
 This request switches an existing routing rule to another configured profile:
 
@@ -224,15 +335,58 @@ candidate. A successful response contains the same `epoch` and the new
 activations return HTTP 422. Responses contain no configuration values. If the
 response times out, query `GET /v1/runtime` before submitting another edit.
 
-The process keeps successful edits in memory and leaves the source files in
-place. Later edits build on the current generation. A successful explicit
-`POST /v1/runtime/reload`, a changed file configuration, or a process restart
-restores file-based settings. A dependency-only reload with unchanged
-configuration keeps the running edits. Editing one expanded instance of a
-preset changes that instance. To make changes permanent, save them in the
-source JSON.
+Use the same private management endpoint for these operations.
 
-The process remains running during activation. Replaced WireGuard and
-AmneziaWG tunnels reconnect, and retained TCP flows drain according to the
-[reload lifecycle](/operations/reload/). Operator-provisioned kernel profiles
-continue to follow the platform-specific restart requirements.
+| Request | Body in addition to epoch and generation | Result |
+| --- | --- | --- |
+| `GET /v1/runtime/config` | No body | Section names, dirty flag and rollback availability |
+| `PUT /v1/runtime/config` | `config` containing a JSON v1 document | Replaces the active document, preserving omitted management settings |
+| `POST /v1/runtime/config/validate` or `/preview` | Either `config` or `changes` | Compiles a candidate and reports changed sections without activation |
+| `POST /v1/runtime/config/rollback` | None | Applies the previous successful configuration |
+| `POST /v1/runtime/config/revert` | None | Restores the last accepted file configuration |
+| `POST /v1/runtime/config/save` | None | Writes the active configuration to its source |
+
+Save requires one writable regular file matching the accepted source.
+It rejects changes that cannot be represented faithfully in the original
+preset document. Edits remain in memory until save. An explicit file reload
+or process restart discards unsaved edits.
+
+### Switching between configured exits
+
+For a running TUN with a manual selector, use `PUT /proxies/{group}`
+with `{"name":"west"}` to choose an existing member. Embedded sessions
+use `blazecore_select_outbound` or Android `selectOutbound` with the
+active session handle. The selection keeps the TUN worker and current
+configuration generation. A configured selector cache still persists
+explicit choices independently of configuration saves.
+
+Processes with a management listener and embedded sessions cancel tracked
+TCP and UDP streams that used the displaced member, including nested
+selectors. A failed or unchanged selection leaves them open. A session
+with only Clash listeners retains established streams. For an accepted
+configuration edit, the management process also cancels tracked older
+flows through replaced or removed named outbounds, groups and chains.
+Changes to routing trigger a second evaluation of tracked flows
+using their original destination and recorded sniffing inputs. Blocked
+flows and those assigned a different output close. Nested protocol targets
+use their own inbound and rule scope. Decisions that cannot be resolved
+keep their current connection. Evaluation
+has a two-second budget. Check `selective_flow_close` before assuming
+coverage of every flow.
+
+With `preserves_tun`, compatible policy changes publish a new route table
+without replacing the flow TUN or rebinding unchanged listeners. Changing
+the interface or using an incompatible stack returns HTTP 422 with
+`restart_required` and field paths. Independent unchanged WireGuard
+clients retain their workers. Changed clients are prepared before commit.
+The process retains unchanged WireGuard bindings. Changing a bound
+device replaces that worker, including its sessions. A failed bind
+restores the previous configuration. Embedded hosts reject changed
+bindings. Packet routers are unsupported for this update.
+
+Embedded hosts use `blazecore_runtime_config` with the session handle and
+a JSON request. Start with `{"op":"status"}`, then send the returned
+`generation` with `patch` and `changes` or `replace` and `config`.
+`validate`, `preview`, `rollback` and `revert` share the session.
+Free returned strings with `blazecore_free_runtime_json`. The host owns
+persistence. Android exposes this operation as `runtimeConfig`.

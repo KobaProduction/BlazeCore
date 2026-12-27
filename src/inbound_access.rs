@@ -7,9 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
-use blazecore_domain::inbound_access::{
-    Change, Credential, Directory, Grant, MAX_SUBJECTS, Subject,
-};
+use blazecore_domain::inbound_access::{Change, Credential, Directory, Grant, Subject};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
@@ -20,8 +18,11 @@ use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::vmess::inbound_key::InboundKey;
 
 mod credentials;
+mod scoped;
 mod tuic;
 pub(crate) use credentials::{CredentialInput, GrantChange, GrantInput, PrepareError};
+use scoped::AccessLimits;
+pub(crate) use scoped::ScopedInboundAccess;
 pub(crate) use tuic::TuicCredential;
 
 const SESSION_LIMIT: usize = 64;
@@ -41,9 +42,10 @@ pub(crate) struct PreparedChange {
 }
 
 pub(crate) struct InboundAccess {
-    epoch: String,
+    epoch: Arc<str>,
     state: Mutex<State>,
-    vmess_probes: Semaphore,
+    limits: Arc<AccessLimits>,
+    vmess_probes: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -52,11 +54,14 @@ struct State {
     accounts: BTreeMap<Subject, Account>,
     vmess_keys: Arc<VmessKeys>,
     tuic_keys: tuic::TuicKeys,
+    account_slots: Option<OwnedSemaphorePermit>,
+    retired: bool,
 }
 
 struct Account {
     accounting: Arc<Accounting>,
     permits: Arc<Semaphore>,
+    subject_permits: Arc<Semaphore>,
     lease: Option<Lease>,
 }
 
@@ -109,6 +114,7 @@ pub struct AccessSession {
     deadline: watch::Receiver<Instant>,
     revoked: CancellationToken,
     _permit: OwnedSemaphorePermit,
+    _subject_permit: OwnedSemaphorePermit,
 }
 
 tokio::task_local! {
@@ -198,9 +204,10 @@ pub(crate) struct SubjectSnapshot {
 impl Default for InboundAccess {
     fn default() -> Self {
         Self {
-            epoch: crate::uuid_util::generate_uuid(),
+            epoch: crate::uuid_util::generate_uuid().into(),
             state: Mutex::new(State::default()),
-            vmess_probes: Semaphore::new(16),
+            limits: Arc::new(AccessLimits::default()),
+            vmess_probes: Arc::new(Semaphore::new(16)),
         }
     }
 }
@@ -230,6 +237,7 @@ impl InboundAccess {
             deadline: lease.deadline.subscribe(),
             revoked: lease.revoked.clone(),
             _permit: account.permits.clone().try_acquire_owned().ok()?,
+            _subject_permit: account.subject_permits.clone().try_acquire_owned().ok()?,
         })
     }
 
@@ -240,12 +248,15 @@ impl InboundAccess {
         fingerprint: [u8; 32],
         change: PreparedChange,
     ) -> Result<Receipt<'_>, ApplyError> {
-        if epoch != self.epoch {
+        if epoch != self.epoch.as_ref() {
             return Err(ApplyError::WrongEpoch);
         }
         let mut state = self.state.lock();
+        if state.retired {
+            return Err(ApplyError::WrongEpoch);
+        }
         let clock = Clock::read().ok_or(ApplyError::Clock)?;
-        let applied = state.apply(revision, fingerprint, change, clock)?;
+        let applied = state.apply(revision, fingerprint, change, clock, &self.limits)?;
         Ok(Receipt {
             epoch: &self.epoch,
             revision: applied.revision,
@@ -254,19 +265,22 @@ impl InboundAccess {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot<'_> {
+        self.snapshot_matching(false)
+    }
+
+    pub(crate) fn active_snapshot(&self) -> Snapshot<'_> {
+        self.snapshot_matching(true)
+    }
+
+    fn snapshot_matching(&self, active_only: bool) -> Snapshot<'_> {
         let state = self.state.lock();
+        let now = active_only.then(Instant::now);
         let subjects = state
             .accounts
             .iter()
-            .map(|(subject, account)| SubjectSnapshot {
-                subject: account.accounting.subject(),
-                expires_at: state
-                    .directory
-                    .grant(*subject)
-                    .map(|grant| grant.expires_at),
-                active_sessions: SESSION_LIMIT - account.permits.available_permits(),
-                upload: account.accounting.upload.load(Ordering::Relaxed),
-                download: account.accounting.download.load(Ordering::Relaxed),
+            .filter(|(_, account)| now.is_none_or(|now| account.active_at(now)))
+            .map(|(subject, account)| {
+                account.snapshot(state.directory.grant(*subject).map(|grant| grant.expires_at))
             })
             .collect();
         Snapshot {
@@ -284,6 +298,7 @@ impl State {
         fingerprint: [u8; 32],
         prepared: PreparedChange,
         clock: Clock,
+        limits: &AccessLimits,
     ) -> Result<blazecore_domain::inbound_access::Applied, ApplyError> {
         let PreparedChange { change, keys } = prepared;
         if revision != self.directory.revision() {
@@ -293,7 +308,7 @@ impl State {
                 .map_err(ApplyError::Change);
         }
         let subjects = granted_subjects(&change);
-        self.check_capacity(&subjects)?;
+        let slots = limits.reserve_accounts(self.check_capacity(&subjects)?)?;
         let vmess = self.updated_vmess_keys(&change, keys.vmess)?;
         let tuic = self.updated_tuic_keys(&change, keys.tuic)?;
         let applied = self
@@ -303,20 +318,8 @@ impl State {
         self.vmess_keys = vmess;
         self.tuic_keys = tuic;
         self.revoke(&applied.invalidated);
-        self.refresh_accounts(subjects, clock);
+        self.refresh_accounts(subjects, clock, limits, slots);
         Ok(applied)
-    }
-    fn check_capacity(&self, subjects: &BTreeSet<Subject>) -> Result<(), ApplyError> {
-        let added = subjects
-            .iter()
-            .filter(|subject| !self.accounts.contains_key(subject))
-            .count();
-        if self.accounts.len() + added > MAX_SUBJECTS {
-            return Err(ApplyError::Change(
-                blazecore_domain::inbound_access::Error::Capacity,
-            ));
-        }
-        Ok(())
     }
     fn revoke(&mut self, invalidated: &[Subject]) {
         for subject in invalidated {
@@ -329,13 +332,20 @@ impl State {
             }
         }
     }
-    fn refresh_accounts(&mut self, subjects: BTreeSet<Subject>, clock: Clock) {
+    fn refresh_accounts(
+        &mut self,
+        subjects: BTreeSet<Subject>,
+        clock: Clock,
+        limits: &AccessLimits,
+        slots: OwnedSemaphorePermit,
+    ) {
+        self.retain_slots(slots);
         for subject in subjects {
             let grant = self.directory.grant(subject).expect("applied grant");
             let account = self
                 .accounts
                 .entry(subject)
-                .or_insert_with(|| Account::new(subject));
+                .or_insert_with(|| Account::new(subject, limits));
             account.refresh_lease(grant.expires_at, clock);
         }
     }
@@ -382,7 +392,7 @@ fn granted_subjects(change: &Change) -> BTreeSet<Subject> {
 }
 
 impl Account {
-    fn new(subject: Subject) -> Self {
+    fn new(subject: Subject, limits: &AccessLimits) -> Self {
         Self {
             accounting: Arc::new(Accounting {
                 subject,
@@ -390,6 +400,7 @@ impl Account {
                 download: AtomicU64::new(0),
             }),
             permits: Arc::new(Semaphore::new(SESSION_LIMIT)),
+            subject_permits: limits.subject_sessions(subject),
             lease: None,
         }
     }

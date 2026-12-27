@@ -1,6 +1,21 @@
 //! Apply, restore or terminate a staged replacement.
 use super::*;
 use blazecore_domain::runtime::Replacement;
+fn retire_inbounds(old: &PreparedServers, new: &PreparedServers) {
+    // Established flows may outlive their listener. Revoke removed scopes before client cleanup.
+    let previous = old
+        .generation
+        .as_ref()
+        .and_then(|generation| generation.managed_inbounds.as_deref());
+    let current = new
+        .generation
+        .as_ref()
+        .and_then(|generation| generation.managed_inbounds.as_deref());
+    if let Some((previous, current)) = previous.zip(current) {
+        previous.retire_replaced_by(current);
+    }
+}
+
 impl Supervisor<'_> {
     pub(super) async fn activate_reload(
         &mut self,
@@ -11,12 +26,15 @@ impl Supervisor<'_> {
     ) -> io::Result<ReloadActivation> {
         let epoch = reload.trigger.recovery_epoch();
         let replacement = self.replace(running, prepared, candidate, epoch).await;
+        let applied = matches!(&replacement, Replacement::Applied);
+        if applied {
+            retire_inbounds(prepared, candidate);
+        }
         #[cfg(all(
             any(unix, windows),
             any(feature = "flow-stack", not(target_os = "linux"))
         ))]
         {
-            let applied = matches!(&replacement, Replacement::Applied);
             self.retire(running, prepared, candidate, reload.policy, applied)
                 .await;
         }

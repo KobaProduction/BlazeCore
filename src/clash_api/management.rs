@@ -19,6 +19,13 @@ pub(super) struct Management {
 
 pub(super) enum Endpoint {
     InboundAccess,
+    ScopedInboundAccess(String),
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    Wireguard(Option<String>),
     Runtime,
     Reload,
     EditConfig,
@@ -37,7 +44,19 @@ pub(super) enum Action {
 
 impl Endpoint {
     pub(super) fn inbound_write(&self, method: &Method, config: &ClashApiConfig) -> bool {
-        (matches!(self, Self::InboundAccess | Self::ConfigAction(_)) && method == Method::POST
+        let mutating = match self {
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(Some(_)) => true,
+            _ => matches!(
+                self,
+                Self::InboundAccess | Self::ScopedInboundAccess(_) | Self::ConfigAction(_)
+            ),
+        };
+        (mutating && method == Method::POST
             || matches!(self, Self::EditConfig) && method == Method::PUT)
             && config.management_api
             && matches!(config.bind, BindLocation::Path(_))
@@ -50,6 +69,15 @@ impl Endpoint {
         }
         match path {
             [name] if name == "inbound-access" => Some(Self::InboundAccess),
+            [name, tag] if name == "inbound-access" => Some(Self::ScopedInboundAccess(tag.clone())),
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            [name, tail @ ..] if name == "wireguard-peers" && tail.len() <= 1 => {
+                Some(Self::Wireguard(tail.first().cloned()))
+            }
             [name, rest @ ..] if name == "runtime" => Self::runtime_path(rest),
             _ => None,
         }
@@ -131,9 +159,27 @@ impl Endpoint {
         }
         match self {
             Self::Runtime => Self::readiness(method, state, management, generation, ready),
-            Self::Capabilities => Self::capabilities(method),
+            Self::Capabilities => Self::capabilities(method, state),
             _ if !ready => error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
             Self::InboundAccess => super::inbound_access::route(method, &management.access, body),
+            Self::ScopedInboundAccess(tag) => {
+                super::inbound_access::scoped_route(method, &tag, &state.runtime, body)
+            }
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux")),
+                any(feature = "wireguard", feature = "amneziawg")
+            ))]
+            Self::Wireguard(id) => {
+                super::wireguard::route(
+                    method,
+                    id.as_deref(),
+                    &state.runtime,
+                    management.access.epoch(),
+                    body,
+                )
+                .await
+            }
             Self::Reload => management.reload(body).await,
             Self::Probe => Self::probe(state, body).await,
             Self::EditConfig => management.edit(method, body, generation).await,
@@ -162,20 +208,39 @@ impl Endpoint {
             &value!({"epoch":management.access.epoch(), "generation":generation, "ready":ready, "anti_dpi_failures":state.runtime.flows.anti_dpi_failures()}),
         )
     }
-    fn capabilities(method: &Method) -> Response<Body> {
+    fn capabilities(method: &Method, state: &ApiState) -> Response<Body> {
         if method != Method::GET {
             return error(StatusCode::METHOD_NOT_ALLOWED, "use GET");
         }
-        json(
-            StatusCode::OK,
-            &value!({
-                "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
-                "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
-                "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
-                "tun_stacks":["flow"],"selective_flow_close":false
-            }),
-        )
+        json(StatusCode::OK, &runtime_capabilities(&state.runtime))
     }
+}
+
+fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
+    let mut capabilities = value!({
+        "replace":true,"patch":true,"preview":true,"validate":true,"rollback":true,"revert":true,
+        "save":"single_plain_file","max_config_request_bytes":4194304,"max_patch_bytes":65536,
+        "preserves_tun":cfg!(any(feature = "flow-stack", not(target_os = "linux"))),
+        "tun_stacks":["flow"],"selective_flow_close":false
+    });
+    if runtime
+        .with_ready_generation(None, |active| active.has_scoped_inbound_access())
+        .unwrap_or(false)
+    {
+        capabilities["scoped_inbound_access"] = value!(1);
+    }
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    if runtime
+        .with_ready_generation(None, |active| !active.wireguard_servers.is_empty())
+        .unwrap_or(false)
+    {
+        capabilities["wireguard_peers"] = value!(1);
+    }
+    capabilities
 }
 
 impl Action {

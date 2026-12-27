@@ -168,7 +168,7 @@ struct RequestReset(CancellationToken);
 use sessions::DownloadGuard;
 
 impl XhttpServer {
-    pub fn new(
+    pub(crate) fn new(
         config: ResolvedXhttpServerConfig,
         selector: &Arc<ClientProxySelector>,
         resolver: &Arc<dyn Resolver>,

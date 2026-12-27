@@ -175,6 +175,12 @@ impl RunningServers {
             prepared.security.clock(),
             &prepared.egress,
         );
+        let factory = factory.with_managed_inbounds(
+            prepared
+                .generation
+                .as_ref()
+                .and_then(|generation| generation.managed_inbounds.as_deref()),
+        );
         let startup = crate::tcp::tcp_server::start_servers_with_listeners(
             config,
             resolver,

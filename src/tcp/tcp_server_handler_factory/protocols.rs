@@ -313,7 +313,9 @@ fn vless_settings(
     else {
         unreachable!()
     };
-    let users = VlessUsers::for_runtime(user_id.as_deref(), managed_users, &services.resources)?;
+    let users = VlessUsers::for_runtime(user_id.as_deref(), managed_users, || {
+        services.managed_vless()
+    })?;
     Ok((users, udp_enabled, fallback))
 }
 fn vmess_settings(

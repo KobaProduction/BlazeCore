@@ -12,6 +12,7 @@ struct EndpointTask {
     stack: PacketStack,
     connector: Arc<Connector>,
     device: backend::Backend,
+    commands: Option<tokio::sync::mpsc::Receiver<live::Command>>,
     refresh: Option<PeerRefresh>,
     released: oneshot::Receiver<()>,
 }
@@ -57,9 +58,14 @@ impl PreparedEndpoint {
         let config = &self.config;
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
+        let restored = self
+            .connector
+            .server
+            .as_ref()
+            .map(|server| server.current().prepared());
         let outer = OuterRoute {
             config,
-            peers: &self.peers,
+            peers: restored.as_deref().unwrap_or(&self.peers),
         }
         .open(
             outer_chain.clone(),
@@ -86,6 +92,7 @@ impl PreparedEndpoint {
             stack,
             connector: self.connector.clone(),
             device,
+            commands: self.connector.server.as_ref().map(|server| server.bind()),
             refresh: outer.refresh,
             released: outer.released,
         })
@@ -122,17 +129,22 @@ impl EndpointTask {
         report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-            _ = shutdown.cancelled()=>return false,
-            _ = self.device.wait()=>return true,
-            _ = &mut self.stack.done=>return true,
-            _ = tasks.join_next(),if !tasks.is_empty()=>return true,
-            updates=next_updates(&mut self.refresh)=>{
-            if let Err(error)=self.device.update_endpoints(updates).await{
-            log::error!("WireGuard endpoint {} could not update peer addresses: {error}",self.name);
-            return true;
-            }
-            }
-            _ = report.tick()=> self.report(count.as_deref()).await,
+                _ = shutdown.cancelled() => return false,
+                _ = self.device.wait() => return true,
+                Some(command) = live::receive(&mut self.commands) => {
+                    if let Some(server) = &self.connector.server {
+                        server.execute(&mut self.device, command).await;
+                    }
+                }
+                _ = &mut self.stack.done => return true,
+                _ = tasks.join_next(), if !tasks.is_empty() => return true,
+                updates = next_updates(&mut self.refresh) => {
+                    if let Err(error) = self.device.update_endpoints(updates).await {
+                        log::error!("WireGuard endpoint {} could not update peer addresses: {error}", self.name);
+                        return true;
+                    }
+                }
+                _ = report.tick() => self.report(count.as_deref()).await,
             }
         }
     }
