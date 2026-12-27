@@ -10,8 +10,18 @@ fn request(command: u8) -> Request {
 
 fn encode_snapshot(update: bool, port: u16) -> Request {
     let mut message = request(GET_DEVICE);
+    write_header(&mut message, port);
+    message
+        .nested(DEVICE_PEERS, |request| {
+            request.nested(0, |request| write_peer(request, update))
+        })
+        .unwrap();
+    message
+}
+
+fn write_header(message: &mut Request, port: u16) {
     // The kernel repeats the device header if its first peer is continued.
-    select_interface(&mut message, INDEX).unwrap();
+    select_interface(message, INDEX).unwrap();
     message.attribute(DEVICE_PRIVATE_KEY, &[3; 32]).unwrap();
     message.attribute(DEVICE_PUBLIC_KEY, &[5; 32]).unwrap();
     message
@@ -21,52 +31,48 @@ fn encode_snapshot(update: bool, port: u16) -> Request {
         .attribute(DEVICE_FWMARK, &9u32.to_ne_bytes())
         .unwrap();
     message.attribute(DEVICE_IFNAME, b"core-wg\0").unwrap();
-    message
-        .nested(DEVICE_PEERS, |request| {
-            request.nested(0, |request| {
-                request.attribute(PEER_PUBLIC_KEY, &[6; 32])?;
-                if !update {
-                    request.attribute(PEER_PRESHARED_KEY, &[7; 32])?;
-                    request.attribute(PEER_KEEPALIVE, &25u16.to_ne_bytes())?;
-                    put_endpoint(request, "[fe80::a%2]:51821".parse().unwrap())?;
-                    request.attribute(PEER_HANDSHAKE, &[0; 16])?;
-                    request.attribute(PEER_RX_BYTES, &81u64.to_ne_bytes())?;
-                    request.attribute(PEER_TX_BYTES, &25u64.to_ne_bytes())?;
-                }
-                let prefix: IpNetwork = if update {
-                    "2001:db8::/32"
-                } else {
-                    "192.0.2.0/24"
-                }
-                .parse()
-                .unwrap();
-                request.nested(PEER_PREFIXES, |request| {
-                    request.nested(0, |request| put_prefix(request, prefix))
-                })
-            })
-        })
-        .unwrap();
-    message
 }
-
+fn write_peer(request: &mut Request, update: bool) -> io::Result<()> {
+    request.attribute(PEER_PUBLIC_KEY, &[6; 32])?;
+    if !update {
+        request.attribute(PEER_PRESHARED_KEY, &[7; 32])?;
+        request.attribute(PEER_KEEPALIVE, &25u16.to_ne_bytes())?;
+        put_endpoint(request, "[fe80::a%2]:51821".parse().unwrap())?;
+        request.attribute(PEER_HANDSHAKE, &[0; 16])?;
+        request.attribute(PEER_RX_BYTES, &81u64.to_ne_bytes())?;
+        request.attribute(PEER_TX_BYTES, &25u64.to_ne_bytes())?;
+    }
+    let prefix: IpNetwork = if update {
+        "2001:db8::/32"
+    } else {
+        "192.0.2.0/24"
+    }
+    .parse()
+    .unwrap();
+    request.nested(PEER_PREFIXES, |request| {
+        request.nested(0, |request| put_prefix(request, prefix))
+    })
+}
+fn message(request: &mut Request) -> Message<'_> {
+    Messages::new(request.finish())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+}
 #[test]
 fn netlink_wireguard_readback_combines_same_peer_prefix_continuation() {
     let mut device = DeviceDump::new(
         INDEX,
         DeviceExpectation {
             psk: Some(&[7; 32]),
-            peers: &[],
+
             ..Default::default()
         },
     );
     for update in [false, true] {
         let mut encoded = encode_snapshot(update, 51820);
-        let reply = Messages::new(encoded.finish())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        device.receive(FAMILY, reply).unwrap();
+        device.receive(FAMILY, message(&mut encoded)).unwrap();
     }
     let mut result = device.finish().unwrap();
     assert_eq!(result.index, INDEX);
@@ -106,29 +112,20 @@ fn netlink_wireguard_readback_rejects_changed_or_duplicate_device_fields() {
             ..Default::default()
         },
     );
-    let first = Messages::new(first.finish())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let first = message(&mut first);
     device.receive(FAMILY, first).unwrap();
     assert!(!&device.peers[0].preshared_key_matches);
-    let changed = Messages::new(changed.finish())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let changed = message(&mut changed);
     assert!(device.receive(FAMILY, changed).is_err());
 
+    reject_duplicate_field();
+}
+fn reject_duplicate_field() {
     let mut repeated = encode_snapshot(false, 51820);
     repeated
         .attribute(DEVICE_LISTEN_PORT, &51820u16.to_ne_bytes())
         .unwrap();
-    let repeated = Messages::new(repeated.finish())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let repeated = message(&mut repeated);
     let mut device = DeviceDump::new(INDEX, DeviceExpectation::default());
     assert!(device.receive(FAMILY, repeated).is_err());
 }
@@ -137,7 +134,7 @@ fn netlink_wireguard_readback_rejects_changed_or_duplicate_device_fields() {
 fn netlink_wireguard_set_encodes_scoped_peer_and_clears_entire_profile() {
     let prefix = ["192.0.2.33/24".parse().unwrap()];
     let expected = "198.51.100.3:51820".parse().unwrap();
-    let changes = DeviceChanges::Configure {
+    let changes = DeviceChanges::Configure(DeviceConfig {
         private_key: &[1; 32],
         listen_port: 51821,
         fwmark: 9,
@@ -148,62 +145,56 @@ fn netlink_wireguard_set_encodes_scoped_peer_and_clears_entire_profile() {
             keepalive: 15,
             allowed_ips: &prefix,
         }],
-    };
+    });
     for (changes, clear) in [(changes, false), (DeviceChanges::Clear, true)] {
         let mut command = request(SET_DEVICE);
         set_interface(&mut command, INDEX, Protocol::Wireguard, changes).unwrap();
-        let command = Messages::new(command.finish())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let attributes: Vec<_> = command
-            .generic(SET_DEVICE, VERSION)
-            .unwrap()
-            .collect::<io::Result<_>>()
-            .unwrap();
-        let get = |kind| {
-            attributes
-                .iter()
-                .find(|attribute| attribute.kind == kind)
-                .unwrap()
-        };
-        assert_eq!(
-            get(DEVICE_IFINDEX).scalar::<4>().unwrap(),
-            INDEX.get().to_ne_bytes()
-        );
-        assert_eq!(
-            get(DEVICE_FLAGS).scalar::<4>().unwrap(),
-            REPLACE_PEERS.to_ne_bytes()
-        );
-        assert_eq!(get(DEVICE_PRIVATE_KEY).data, &[u8::from(!clear); 32]);
-        if clear {
-            assert!(
-                !attributes
-                    .iter()
-                    .any(|attribute| attribute.kind == DEVICE_PEERS)
-            );
-            assert_eq!(get(DEVICE_LISTEN_PORT).scalar::<2>().unwrap(), [0; 2]);
-            assert_eq!(get(DEVICE_FWMARK).scalar::<4>().unwrap(), [0; 4]);
-        } else {
-            let mut peers = get(DEVICE_PEERS).nested().unwrap();
-            let peer = peers.next().unwrap().unwrap();
-            let peer =
-                PeerReadback::parse(peer.nested().unwrap(), Some(&[3; 32]), Protocol::Wireguard)
-                    .unwrap()
-                    .finish()
-                    .unwrap();
-            assert_eq!(peer.public_key, [2; 32]);
-            assert!(peer.has_preshared_key);
-            assert_eq!(peer.endpoint, Some(expected));
-            assert_eq!(peer.keepalive, 15);
-            assert_eq!(
-                peer.allowed_ips,
-                ["192.0.2.0/24".parse::<IpNetwork>().unwrap()]
-            );
-            assert!(peers.next().is_none());
-        }
+        check_profile(&change_attributes(&mut command), expected, clear);
     }
+}
+fn check_profile(attributes: &[Attribute<'_>], expected: SocketAddr, clear: bool) {
+    let get = |kind| attributes.iter().find(|field| field.kind == kind).unwrap();
+    assert_eq!(
+        get(DEVICE_IFINDEX).scalar::<4>().unwrap(),
+        INDEX.get().to_ne_bytes()
+    );
+    assert_eq!(
+        get(DEVICE_FLAGS).scalar::<4>().unwrap(),
+        REPLACE_PEERS.to_ne_bytes()
+    );
+    assert_eq!(get(DEVICE_PRIVATE_KEY).data, &[u8::from(!clear); 32]);
+    if clear {
+        check_clear(attributes);
+    } else {
+        check_configured_peer(get(DEVICE_PEERS), expected);
+    }
+}
+fn check_clear(attributes: &[Attribute<'_>]) {
+    let get = |kind| attributes.iter().find(|field| field.kind == kind).unwrap();
+    assert!(
+        !attributes
+            .iter()
+            .any(|attribute| attribute.kind == DEVICE_PEERS)
+    );
+    assert_eq!(get(DEVICE_LISTEN_PORT).scalar::<2>().unwrap(), [0; 2]);
+    assert_eq!(get(DEVICE_FWMARK).scalar::<4>().unwrap(), [0; 4]);
+}
+fn check_configured_peer(field: &Attribute<'_>, expected: SocketAddr) {
+    let mut peers = field.nested().unwrap();
+    let peer = peers.next().unwrap().unwrap();
+    let peer = PeerReadback::parse(peer.nested().unwrap(), Some(&[3; 32]), Protocol::Wireguard)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(peer.public_key, [2; 32]);
+    assert!(peer.has_preshared_key);
+    assert_eq!(peer.endpoint, Some(expected));
+    assert_eq!(peer.keepalive, 15);
+    assert_eq!(
+        peer.allowed_ips,
+        ["192.0.2.0/24".parse::<IpNetwork>().unwrap()]
+    );
+    assert!(peers.next().is_none());
 }
 
 fn change_attributes(command: &mut Request) -> Vec<Attribute<'_>> {
@@ -232,13 +223,7 @@ fn identity_setup_leaves_socket_and_device_flags_unmodified() {
         Protocol::Wireguard,
         DeviceChanges::ConfigureIdentity {
             private_key: &[1; 32],
-            peers: &[PeerConfig {
-                public_key: &[2; 32],
-                preshared_key: None,
-                endpoint: Some("192.0.2.2:51821".parse().unwrap()),
-                keepalive: 0,
-                allowed_ips: &prefix,
-            }],
+            peers: &[identity_peer(&prefix)],
         },
     )
     .unwrap();
@@ -248,6 +233,16 @@ fn identity_setup_leaves_socket_and_device_flags_unmodified() {
         [DEVICE_IFINDEX, DEVICE_PRIVATE_KEY, DEVICE_PEERS]
     );
     assert_eq!(attributes[1].data, &[1; 32]);
+}
+
+fn identity_peer(prefix: &[IpNetwork]) -> PeerConfig<'_> {
+    PeerConfig {
+        public_key: &[2; 32],
+        preshared_key: None,
+        endpoint: Some("192.0.2.2:51821".parse().unwrap()),
+        keepalive: 0,
+        allowed_ips: prefix,
+    }
 }
 
 #[test]
@@ -269,7 +264,11 @@ fn identity_cleanup_clears_only_the_private_key_and_named_peer() {
         [DEVICE_IFINDEX, DEVICE_PRIVATE_KEY, DEVICE_PEERS]
     );
     assert_eq!(attributes[1].data, &[0; 32]);
-    let mut peers = attributes[2].nested().unwrap();
+    check_removal(&attributes[2]);
+}
+
+fn check_removal(field: &Attribute<'_>) {
+    let mut peers = field.nested().unwrap();
     let peer = peers.next().unwrap().unwrap();
     assert!(peers.next().is_none());
     let fields = peer

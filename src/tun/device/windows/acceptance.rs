@@ -84,35 +84,53 @@ async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Res
         .context("bind UDP target socket on loopback")?;
     let config = test_config(&name);
 
-    let device = DeviceConfig::new(&config)?;
+    let (stack, luid) = open_adapter(&config).await?;
+    let clients = relay_clients(&config, &resources)?;
+    let (stop, relay) = start_relay(stack, StackConfig::from(&config), clients).await?;
+    let exchange = check_roundtrips(listener, udp_echo, VIRTUAL_TARGET).await;
+    let _ = stop.send(());
+    timeout(TEST_TIMEOUT, relay).await???;
+    wait_for_removal(luid).await?;
+    exchange
+}
+
+async fn open_adapter(config: &ResolvedTunConfig) -> anyhow::Result<(TcpStackDirect, NET_LUID_LH)> {
+    let device = DeviceConfig::new(config)?;
     let device =
         tokio::task::spawn_blocking(move || WindowsPacketIo::open_for_test(device)).await??;
     let luid = device.0.get_adapter().get_luid();
     assert!(interface_exists(luid)?);
-    let stack_config = StackConfig::from(&config);
-    let stack = TcpStackDirect::with_device(device, stack_config.clone(), None)?;
+    let stack_config = StackConfig::from(config);
+    let stack = TcpStackDirect::with_device(device, stack_config, None)?;
+    Ok((stack, luid))
+}
+fn relay_clients(
+    config: &ResolvedTunConfig,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> anyhow::Result<crate::tun::runtime::RelayClients> {
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let selector = proxy_selector(&config, resolver.clone(), &resources)?;
+    let selector = proxy_selector(config, resolver.clone(), resources)?;
+    Ok(crate::tun::runtime::RelayClients::new(
+        selector, resolver, resources,
+    ))
+}
+type RelayTask = AbortOnDropHandle<io::Result<()>>;
+async fn start_relay(
+    stack: TcpStackDirect,
+    stack_config: StackConfig,
+    clients: crate::tun::runtime::RelayClients,
+) -> anyhow::Result<(oneshot::Sender<()>, RelayTask)> {
     let (stop, shutdown) = oneshot::channel();
     let (ready, started) = oneshot::channel();
     let relay = AbortOnDropHandle::new(tokio::spawn(async move {
-        relay_tun(
-            stack,
-            stack_config,
-            selector,
-            resolver,
-            shutdown,
-            &mut Some(ready),
-            &resources,
-        )
-        .await
+        relay_tun(stack, stack_config, clients, shutdown, &mut Some(ready)).await
     }));
     timeout(TEST_TIMEOUT, started)
         .await
         .context("wait for Wintun relay readiness")???;
-    let exchange = check_roundtrips(listener, udp_echo, VIRTUAL_TARGET).await;
-    let _ = stop.send(());
-    timeout(TEST_TIMEOUT, relay).await???;
+    Ok((stop, relay))
+}
+async fn wait_for_removal(luid: NET_LUID_LH) -> anyhow::Result<()> {
     timeout(TEST_TIMEOUT, async {
         while interface_exists(luid)? {
             sleep(Duration::from_millis(50)).await;
@@ -120,7 +138,6 @@ async fn windows_tun_relays_tcp_and_udp_and_removes_its_adapter() -> anyhow::Res
         Ok::<_, io::Error>(())
     })
     .await??;
-    exchange?;
     Ok(())
 }
 
@@ -187,36 +204,38 @@ async fn tcp_roundtrip(
             .context("get TCP target address")?
             .port(),
     );
-    let client = async {
-        let socket = TcpSocket::new_v4().context("create TCP source socket")?;
-        socket
-            .bind(HOST.parse().unwrap())
-            .context("bind TCP source socket to TUN address")?;
-        let mut stream = source
-            .run("connect via TUN", socket.connect(target.into()))
-            .await?;
-        let mut received = [0; 3];
-        source.run("send request", stream.write_all(b"tcp")).await?;
-        source
-            .run("receive reply", stream.read_exact(&mut received))
-            .await?;
-        assert_eq!(&received, b"tcp");
-        source.step("complete");
-        Ok(())
-    };
-    let target = async {
-        let (mut stream, _) = upstream.run("accept connection", listener.accept()).await?;
-        let mut received = [0; 3];
-        upstream
-            .run("receive request", stream.read_exact(&mut received))
-            .await?;
-        upstream
-            .run("send reply", stream.write_all(&received))
-            .await?;
-        upstream.step("complete");
-        Ok(())
-    };
+    let client = tcp_client(target, source);
+    let target = tcp_echo(listener, upstream);
     tokio::try_join!(client, target).map(|_| ())
+}
+async fn tcp_client(target: (Ipv4Addr, u16), source: &TestPhase) -> anyhow::Result<()> {
+    let socket = TcpSocket::new_v4().context("create TCP source socket")?;
+    socket
+        .bind(HOST.parse().unwrap())
+        .context("bind TCP source socket to TUN address")?;
+    let mut stream = source
+        .run("connect via TUN", socket.connect(target.into()))
+        .await?;
+    let mut received = [0; 3];
+    source.run("send request", stream.write_all(b"tcp")).await?;
+    source
+        .run("receive reply", stream.read_exact(&mut received))
+        .await?;
+    assert_eq!(&received, b"tcp");
+    source.step("complete");
+    Ok(())
+}
+async fn tcp_echo(listener: TcpListener, upstream: &TestPhase) -> anyhow::Result<()> {
+    let (mut stream, _) = upstream.run("accept connection", listener.accept()).await?;
+    let mut received = [0; 3];
+    upstream
+        .run("receive request", stream.read_exact(&mut received))
+        .await?;
+    upstream
+        .run("send reply", stream.write_all(&received))
+        .await?;
+    upstream.step("complete");
+    Ok(())
 }
 
 async fn udp_roundtrip(
@@ -229,32 +248,34 @@ async fn udp_roundtrip(
         target,
         echo.local_addr().context("get UDP target address")?.port(),
     );
-    let client = async {
-        let socket = source
-            .run("bind socket to TUN address", UdpSocket::bind(HOST))
-            .await?;
-        source
-            .run("connect via TUN", socket.connect(target))
-            .await?;
-        let mut received = [0; 3];
-        source.run("send request", socket.send(b"udp")).await?;
-        let size = source
-            .run("receive reply", socket.recv(&mut received))
-            .await?;
-        assert_eq!(&received[..size], b"udp");
-        source.step("complete");
-        Ok(())
-    };
-    let target = async {
-        let mut received = [0; 3];
-        let (size, sender) = upstream
-            .run("receive request", echo.recv_from(&mut received))
-            .await?;
-        upstream
-            .run("send reply", echo.send_to(&received[..size], sender))
-            .await?;
-        upstream.step("complete");
-        Ok(())
-    };
+    let client = udp_client(target, source);
+    let target = udp_echo(echo, upstream);
     tokio::try_join!(client, target).map(|_| ())
+}
+async fn udp_client(target: (Ipv4Addr, u16), source: &TestPhase) -> anyhow::Result<()> {
+    let socket = source
+        .run("bind socket to TUN address", UdpSocket::bind(HOST))
+        .await?;
+    source
+        .run("connect via TUN", socket.connect(target))
+        .await?;
+    let mut received = [0; 3];
+    source.run("send request", socket.send(b"udp")).await?;
+    let size = source
+        .run("receive reply", socket.recv(&mut received))
+        .await?;
+    assert_eq!(&received[..size], b"udp");
+    source.step("complete");
+    Ok(())
+}
+async fn udp_echo(echo: UdpSocket, upstream: &TestPhase) -> anyhow::Result<()> {
+    let mut received = [0; 3];
+    let (size, sender) = upstream
+        .run("receive request", echo.recv_from(&mut received))
+        .await?;
+    upstream
+        .run("send reply", echo.send_to(&received[..size], sender))
+        .await?;
+    upstream.step("complete");
+    Ok(())
 }

@@ -75,36 +75,42 @@ impl Snapshot {
         digest.update(&self.listen_port.to_be_bytes());
         digest.update(&(self.peers.len() as u32).to_be_bytes());
         for peer in &self.peers {
-            digest.update(&peer.public_key);
-            digest.update(&peer.keepalive.to_be_bytes());
-            digest.update(&peer.endpoint.port().to_be_bytes());
-            match peer.endpoint {
-                SocketAddr::V4(endpoint) => {
-                    digest.update(&[4]);
-                    digest.update(&endpoint.ip().octets());
-                }
-                SocketAddr::V6(endpoint) => {
-                    digest.update(&[6]);
-                    digest.update(&endpoint.ip().octets());
-                    digest.update(&endpoint.scope_id().to_be_bytes());
-                    digest.update(&endpoint.flowinfo().to_be_bytes());
-                }
-            }
-            digest.update(&(peer.allowed_ips.len() as u32).to_be_bytes());
-            for prefix in &peer.allowed_ips {
-                match prefix.network() {
-                    IpAddr::V4(address) => {
-                        digest.update(&[4, prefix.prefix()]);
-                        digest.update(&address.octets());
-                    }
-                    IpAddr::V6(address) => {
-                        digest.update(&[6, prefix.prefix()]);
-                        digest.update(&address.octets());
-                    }
-                }
-            }
+            digest_peer(&mut digest, peer);
         }
         digest.finish().as_ref().try_into().unwrap()
+    }
+}
+fn digest_peer(digest: &mut Context, peer: &PeerSnapshot) {
+    digest.update(&peer.public_key);
+    digest.update(&peer.keepalive.to_be_bytes());
+    digest.update(&peer.endpoint.port().to_be_bytes());
+    match peer.endpoint {
+        SocketAddr::V4(endpoint) => {
+            digest.update(&[4]);
+            digest.update(&endpoint.ip().octets());
+        }
+        SocketAddr::V6(endpoint) => {
+            digest.update(&[6]);
+            digest.update(&endpoint.ip().octets());
+            digest.update(&endpoint.scope_id().to_be_bytes());
+            digest.update(&endpoint.flowinfo().to_be_bytes());
+        }
+    }
+    digest.update(&(peer.allowed_ips.len() as u32).to_be_bytes());
+    for prefix in &peer.allowed_ips {
+        digest_prefix(digest, prefix);
+    }
+}
+fn digest_prefix(digest: &mut Context, prefix: &IpNetwork) {
+    match prefix.network() {
+        IpAddr::V4(address) => {
+            digest.update(&[4, prefix.prefix()]);
+            digest.update(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            digest.update(&[6, prefix.prefix()]);
+            digest.update(&address.octets());
+        }
     }
 }
 
@@ -118,6 +124,15 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Snapshot> {
     {
         return Err(malformed());
     }
+    let peers = decode_peers(rest, count)?;
+    Ok(Snapshot {
+        public_key: get(interface, offset_of!(RawInterface, public_key)),
+        listen_port: u16_at(interface, offset_of!(RawInterface, listen_port)),
+        peers,
+    })
+}
+
+fn decode_peers(rest: &[u8], count: usize) -> io::Result<Vec<PeerSnapshot>> {
     let mut peers = Vec::new();
     let mut remaining = rest;
     for _ in 0..count {
@@ -132,16 +147,30 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Snapshot> {
     if peers.windows(2).any(|p| p[0].public_key == p[1].public_key) {
         return Err(malformed());
     }
-    Ok(Snapshot {
-        public_key: get(interface, offset_of!(RawInterface, public_key)),
-        listen_port: u16_at(interface, offset_of!(RawInterface, listen_port)),
-        peers,
-    })
+    Ok(peers)
 }
-fn decode_peer(bytes: &[u8]) -> io::Result<(PeerSnapshot, &[u8])> {
+type Decoded<'a, T> = io::Result<(T, &'a [u8])>;
+
+fn decode_peer(bytes: &[u8]) -> Decoded<'_, PeerSnapshot> {
     let (peer, rest) = bytes
         .split_at_checked(size_of::<RawPeer>())
         .ok_or_else(malformed)?;
+    validate_peer(peer)?;
+    let count = u32_at(peer, offset_of!(RawPeer, prefix_count)) as usize;
+    let (allowed_ips, rest) = decode_prefixes(rest, count)?;
+    Ok((
+        PeerSnapshot {
+            public_key: get(peer, offset_of!(RawPeer, public_key)),
+            endpoint: read_endpoint(
+                &peer[offset_of!(RawPeer, endpoint)..][..size_of::<SOCKADDR_INET>()],
+            )?,
+            keepalive: u16_at(peer, offset_of!(RawPeer, keepalive)),
+            allowed_ips,
+        },
+        rest,
+    ))
+}
+fn validate_peer(peer: &[u8]) -> io::Result<()> {
     let flags = u32_at(peer, offset_of!(RawPeer, flags));
     if flags & PEER_PRESHARED_KEY != 0 {
         return Err(io::Error::new(
@@ -152,7 +181,9 @@ fn decode_peer(bytes: &[u8]) -> io::Result<(PeerSnapshot, &[u8])> {
     if flags != PEER_EXPECTED_FLAGS || u32_at(peer, offset_of!(RawPeer, version)) != 1 {
         return Err(malformed());
     }
-    let count = u32_at(peer, offset_of!(RawPeer, prefix_count)) as usize;
+    Ok(())
+}
+fn decode_prefixes(rest: &[u8], count: usize) -> Decoded<'_, Vec<IpNetwork>> {
     if !(1..=MAX_PREFIXES).contains(&count) {
         return Err(malformed());
     }
@@ -168,17 +199,7 @@ fn decode_peer(bytes: &[u8]) -> io::Result<(PeerSnapshot, &[u8])> {
         .map(read_prefix)
         .collect::<io::Result<Vec<_>>>()?;
     allowed_ips.sort_unstable();
-    Ok((
-        PeerSnapshot {
-            public_key: get(peer, offset_of!(RawPeer, public_key)),
-            endpoint: read_endpoint(
-                &peer[offset_of!(RawPeer, endpoint)..][..size_of::<SOCKADDR_INET>()],
-            )?,
-            keepalive: u16_at(peer, offset_of!(RawPeer, keepalive)),
-            allowed_ips,
-        },
-        rest,
-    ))
+    Ok((allowed_ips, rest))
 }
 
 fn read_prefix(prefix: &[u8; size_of::<RawPrefix>()]) -> io::Result<IpNetwork> {

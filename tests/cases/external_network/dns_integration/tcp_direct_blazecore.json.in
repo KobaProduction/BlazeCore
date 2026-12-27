@@ -1,0 +1,19 @@
+[
+  {{
+    "dns_group": "tcp-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "tcp-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

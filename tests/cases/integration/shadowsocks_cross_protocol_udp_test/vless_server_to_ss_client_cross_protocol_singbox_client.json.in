@@ -1,0 +1,18 @@
+{{
+  "log": {{ "level": "debug" }},
+  "inbounds": [{{
+    "type": "socks",
+    "tag": "socks-in",
+    "listen": "{}",
+    "listen_port": {}
+  }}],
+  "outbounds": [{{
+    "type": "vless",
+    "tag": "vless-out",
+    "server": "{}",
+    "server_port": {},
+    "uuid": "{}",
+    "packet_encoding": "xudp"
+  }}],
+  "route": {{ "final": "vless-out" }}
+}}

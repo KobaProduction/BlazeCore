@@ -32,21 +32,7 @@ fn endpoint(server: Option<quinn::ServerConfig>) -> quinn::Endpoint {
 }
 
 fn client(ca: &str) -> quinn::Endpoint {
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
-        .unwrap();
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider
-        .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::X25519);
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols.push(b"h3".to_vec());
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let crypto = client_crypto(ca);
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     client.version(VERSION);
     let mut transport = quinn::TransportConfig::default();
@@ -74,6 +60,10 @@ async fn request(client: &quinn::Endpoint, bridge: SocketAddr, authority: Socket
         .unwrap();
     let mut stream = sender.send_request(request).await.unwrap();
     stream.finish().await.unwrap();
+    assert_response(stream).await;
+}
+
+async fn assert_response(mut stream: ResponseStream) {
     let reply = stream.recv_response().await.unwrap();
     assert_eq!(reply.status(), http::StatusCode::OK);
     let mut body = Vec::new();
@@ -108,12 +98,14 @@ async fn serve_retry(
     .await
 }
 
-fn after_id(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+type PacketParts<'a> = (&'a [u8], &'a [u8]);
+
+fn after_id(bytes: &[u8]) -> Option<PacketParts<'_>> {
     let (&length, bytes) = bytes.split_first()?;
     bytes.split_at_checked(usize::from(length))
 }
 
-fn long_header(packet: &[u8], kind: u8) -> Option<(&[u8], &[u8])> {
+fn long_header(packet: &[u8], kind: u8) -> Option<PacketParts<'_>> {
     let (header, bytes) = packet.split_at_checked(5)?;
     if header[0] & 0xf0 != kind || header[1..] != VERSION.to_be_bytes() {
         return None;
@@ -123,7 +115,7 @@ fn long_header(packet: &[u8], kind: u8) -> Option<(&[u8], &[u8])> {
     Some((destination_id, body))
 }
 
-fn initial(packet: &[u8]) -> Option<(&[u8], &[u8])> {
+fn initial(packet: &[u8]) -> Option<PacketParts<'_>> {
     let (id, body) = long_header(packet, 0xd0)?;
     let width = 1 << (body.first()? >> 6);
     let (field, body) = body.split_at_checked(width)?;
@@ -139,6 +131,11 @@ fn retry_token<'a>(packet: &'a [u8], original_id: &[u8]) -> Option<&'a [u8]> {
     let (body, tag) = packet.split_at_checked(packet.len().checked_sub(16)?)?;
     let (_, token) = long_header(body, 0xc0)?;
     assert!(!token.is_empty());
+    verify_retry_binding(body, tag, original_id);
+    Some(token)
+}
+
+fn verify_retry_binding(body: &[u8], tag: &[u8], original_id: &[u8]) {
     // RFC 9369 section 3.3.3 binds the Retry to the original destination CID.
     let key = 0x8fb4_b01b_56ac_48e2_60fb_cbce_ad7c_cc92_u128.to_be_bytes();
     let nonce = [
@@ -156,7 +153,6 @@ fn retry_token<'a>(packet: &'a [u8], original_id: &[u8]) -> Option<&'a [u8]> {
         )
         .is_ok()
     );
-    Some(token)
 }
 
 #[derive(Default)]
@@ -219,35 +215,7 @@ async fn relay(
             Err(error) => panic!("local QUIC v2 relay receive: {error}"),
         };
         let packet = &buffer[..length];
-        if packet[0] & 0x80 != 0 {
-            assert_eq!(
-                packet[1..5],
-                VERSION.to_be_bytes(),
-                "unexpected long-header version"
-            );
-        }
-        if sender == origin {
-            let (peer, flight) = flows.last_mut().unwrap();
-            flight.server_packet(packet);
-            gateway.send_to(packet, *peer).await.unwrap();
-            continue;
-        }
-        if let Some((id, [])) = initial(packet)
-            && flows
-                .iter()
-                .all(|(_, flight)| flight.original_id.as_slice() != id)
-        {
-            assert!(
-                flows.len() < 2,
-                "expected one internal probe and one caller flow"
-            );
-            flows.push((sender, Flight::default()));
-        }
-        let require_repeat = flows.len() == 2;
-        let (peer, flight) = flows.last_mut().unwrap();
-        if sender == *peer && flight.client_packet(packet, require_repeat) {
-            gateway.send_to(packet, origin).await.unwrap();
-        }
+        relay_packet(gateway, &mut flows, packet, sender, origin).await;
     }
 }
 
@@ -276,50 +244,61 @@ async fn real_quic_v2_retry_advances_the_explicit_http3_route_and_rejects_v1() {
     let client = client(&ca);
     let gateway = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let authority = gateway.local_addr().unwrap();
+    let (proxy, _core, _directory) = start_v2(authority, &ca).await;
+    reject_v1(&gateway, proxy, authority).await;
+    let flows = probe_v2(gateway, origin, client, authority, proxy).await;
+    assert_flights(&flows);
+}
+
+async fn start_v2(authority: SocketAddr, ca: &str) -> (SocketAddr, Process, tempfile::TempDir) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
-    let mut config = config(proxy, &authority.to_string(), &ca);
+    let mut config = config(proxy, &authority.to_string(), ca);
     config[2]["rules"][0]["anti_dpi_auto"]["quic_version"] = json!("v2");
     replace_config(&path, &config);
     drop(reservation);
     let mut core = Process::start(&path, &["--no-reload"]);
     core.wait_for("Servers ready").await;
-    reject_v1(&gateway, proxy, authority).await;
+    (proxy, core, directory)
+}
 
-    let socks = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
-        .await
-        .unwrap();
-    let bridge = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+async fn probe_v2(
+    gateway: UdpSocket,
+    origin: quinn::Endpoint,
+    client: quinn::Endpoint,
+    authority: SocketAddr,
+    proxy: SocketAddr,
+) -> Vec<(SocketAddr, Flight)> {
+    let (socks, bridge) = connect_bridge(proxy).await;
     let done = CancellationToken::new();
     let response_read = Notify::new();
+    let client_addr = client.local_addr().unwrap();
     let ((), (), (), flows) = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            async {
-                request(&client, bridge.local_addr().unwrap(), authority).await;
-                response_read.notify_one();
-                done.cancel();
-            },
-            async {
-                let _probe = serve_retry(&origin, authority, "/probe", b"verified v2").await;
-                let _app = serve_retry(&origin, authority, "/app", APPLICATION_BODY).await;
-                response_read.notified().await;
-            },
-            bridge_socks(
-                &bridge,
-                client.local_addr().unwrap(),
-                &socks,
-                authority,
-                &done
-            ),
+            request_flow(&client, &bridge, authority, &response_read, &done),
+            serve_flow(&origin, authority, &response_read),
+            bridge_socks(&bridge, client_addr, &socks, authority, &done),
             relay(&gateway, origin.local_addr().unwrap(), &done),
         )
     })
     .await
     .expect("QUIC v2 HTTP/3 exchange through authenticated Retry stalled");
+    flows
+}
+
+async fn connect_bridge(proxy: SocketAddr) -> (Socks5UdpAssociation, UdpSocket) {
+    let socks = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
+        .await
+        .unwrap();
+    let bridge = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    (socks, bridge)
+}
+
+fn assert_flights(flows: &[(SocketAddr, Flight)]) {
     assert_eq!(flows.len(), 2);
-    for (_, flight) in &flows {
+    for (_, flight) in flows {
         assert!(!flight.token.is_empty() && !flight.retry_initial.is_empty());
         assert!(
             flight.protected,
@@ -330,4 +309,88 @@ async fn real_quic_v2_retry_advances_the_explicit_http3_route_and_rejects_v1() {
         flows[1].1.exact_repeat,
         "the caller recovered only from the exact selected-profile copy"
     );
+}
+
+fn client_crypto(ca: &str) -> quinn::crypto::rustls::QuicClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
+        .unwrap();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols.push(b"h3".to_vec());
+    quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()
+}
+
+type ResponseStream = h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
+
+fn record_initial(flows: &mut Vec<(SocketAddr, Flight)>, packet: &[u8], sender: SocketAddr) {
+    if let Some((id, [])) = initial(packet)
+        && flows
+            .iter()
+            .all(|(_, flight)| flight.original_id.as_slice() != id)
+    {
+        assert!(
+            flows.len() < 2,
+            "expected one internal probe and one caller flow"
+        );
+        flows.push((sender, Flight::default()));
+    }
+}
+
+async fn relay_packet(
+    gateway: &UdpSocket,
+    flows: &mut Vec<(SocketAddr, Flight)>,
+    packet: &[u8],
+    sender: SocketAddr,
+    origin: SocketAddr,
+) {
+    check_long_header(packet);
+    if sender == origin {
+        let (peer, flight) = flows.last_mut().unwrap();
+        flight.server_packet(packet);
+        gateway.send_to(packet, *peer).await.unwrap();
+        return;
+    }
+    record_initial(flows, packet, sender);
+    let require_repeat = flows.len() == 2;
+    let (peer, flight) = flows.last_mut().unwrap();
+    if sender == *peer && flight.client_packet(packet, require_repeat) {
+        gateway.send_to(packet, origin).await.unwrap();
+    }
+}
+
+async fn serve_flow(origin: &quinn::Endpoint, authority: SocketAddr, response_read: &Notify) {
+    let _probe = serve_retry(origin, authority, "/probe", b"verified v2").await;
+    let _app = serve_retry(origin, authority, "/app", APPLICATION_BODY).await;
+    response_read.notified().await;
+}
+
+async fn request_flow(
+    client: &quinn::Endpoint,
+    bridge: &UdpSocket,
+    authority: SocketAddr,
+    response_read: &Notify,
+    done: &CancellationToken,
+) {
+    request(client, bridge.local_addr().unwrap(), authority).await;
+    response_read.notify_one();
+    done.cancel();
+}
+
+fn check_long_header(packet: &[u8]) {
+    if packet[0] & 0x80 != 0 {
+        assert_eq!(
+            packet[1..5],
+            VERSION.to_be_bytes(),
+            "unexpected long-header version"
+        );
+    }
 }

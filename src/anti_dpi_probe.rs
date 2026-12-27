@@ -256,20 +256,7 @@ pub(crate) fn http_body_sampling(
     range: Option<HttpByteRange>,
 ) -> io::Result<BodySampling<'_>> {
     if let Some(range) = range {
-        if !get_body {
-            return Err(invalid("an HTTP byte range requires GET"));
-        }
-        if expected_body_prefix
-            .is_some_and(|prefix| !(1..=range.byte_count()).contains(&prefix.len()))
-        {
-            return Err(invalid(
-                "expected HTTP body prefix must fit within the requested range",
-            ));
-        }
-        return Ok(BodySampling::Range {
-            range,
-            prefix: expected_body_prefix,
-        });
+        return range_sampling(get_body, expected_body_prefix, range);
     }
     match (get_body, expected_body_prefix) {
         (false, None) => Ok(BodySampling::Head),
@@ -280,6 +267,26 @@ pub(crate) fn http_body_sampling(
         }
         (true, Some(_)) => Err(invalid("expected HTTP body prefix must be 1 to 4096 bytes")),
     }
+}
+
+fn range_sampling(
+    get_body: bool,
+    expected_body_prefix: Option<&[u8]>,
+    range: HttpByteRange,
+) -> io::Result<BodySampling<'_>> {
+    if !get_body {
+        return Err(invalid("an HTTP byte range requires GET"));
+    }
+    if expected_body_prefix.is_some_and(|prefix| !(1..=range.byte_count()).contains(&prefix.len()))
+    {
+        return Err(invalid(
+            "expected HTTP body prefix must fit within the requested range",
+        ));
+    }
+    Ok(BodySampling::Range {
+        range,
+        prefix: expected_body_prefix,
+    })
 }
 
 pub(crate) struct ValidatedProbe {
@@ -339,150 +346,11 @@ impl ValidatedHttpRequest {
     }
 }
 
-/// Compare two local SOCKS5 routes for one target, baseline first.
-///
-/// Run inside a Tokio runtime with I/O and time enabled. Each attempt has five
-/// seconds and reports its own outcome, even if the other attempt fails.
-/// Invalid input or trust configuration is returned before connecting.
-/// Drop the future to cancel the active attempt and skip any remaining one.
-pub async fn compare(request: ProbeRequest<'_>) -> io::Result<Report> {
-    compare_with_options(request, HttpProbeOptions::default()).await
-}
-
-/// Compare two local SOCKS5 routes with an independent timeout per attempt.
-///
-/// The timeout must be between 1 millisecond and 30 seconds, inclusive. The
-/// baseline runs first. Dropping the future cancels the comparison.
-pub async fn compare_with_timeout(
-    request: ProbeRequest<'_>,
-    timeout: Duration,
-) -> io::Result<Report> {
-    compare_with_options(
-        request,
-        HttpProbeOptions {
-            timeout,
-            ..HttpProbeOptions::default()
-        },
-    )
-    .await
-}
-
-/// Compare two local SOCKS5 routes with an optional exact GET body prefix.
-///
-/// The baseline runs first. Invalid options are rejected before connecting.
-pub async fn compare_with_options(
-    request: ProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-) -> io::Result<Report> {
-    compare_http(request, options, None).await
-}
-
-/// Compare two local SOCKS5 routes using an exact inclusive HTTP GET byte range.
-pub async fn compare_with_range(
-    request: ProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-    range: HttpByteRange,
-) -> io::Result<Report> {
-    compare_http(request, options, Some(range)).await
-}
-
-async fn compare_http(
-    request: ProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-    range: Option<HttpByteRange>,
-) -> io::Result<Report> {
-    let timeout = AttemptTimeout::new(options.timeout)?;
-    let sampling = http_body_sampling(request.get_body, options.expected_body_prefix, range)?;
-    request
-        .validate()?
-        .compare(request.ca_pem, timeout, sampling)
-        .await
-}
-
-/// Probe one local SOCKS5 route with a five-second timeout.
-///
-/// Run inside a Tokio runtime with I/O and time enabled. Dropping the future
-/// cancels the attempt.
-pub async fn probe(request: SingleProbeRequest<'_>) -> io::Result<SingleProbeReport> {
-    probe_with_options(request, HttpProbeOptions::default()).await
-}
-
-/// Probe one local SOCKS5 route with a timeout from 1 millisecond to 30 seconds.
-pub async fn probe_with_timeout(
-    request: SingleProbeRequest<'_>,
-    timeout: Duration,
-) -> io::Result<SingleProbeReport> {
-    probe_with_options(
-        request,
-        HttpProbeOptions {
-            timeout,
-            ..HttpProbeOptions::default()
-        },
-    )
-    .await
-}
-
-/// Probe one local SOCKS5 route with an optional exact GET body prefix.
-pub async fn probe_with_options(
-    request: SingleProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-) -> io::Result<SingleProbeReport> {
-    probe_http(request, options, None).await
-}
-
-/// Probe one local SOCKS5 route using an exact inclusive HTTP GET byte range.
-pub async fn probe_with_range(
-    request: SingleProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-    range: HttpByteRange,
-) -> io::Result<SingleProbeReport> {
-    probe_http(request, options, Some(range)).await
-}
-
-async fn probe_http(
-    request: SingleProbeRequest<'_>,
-    options: HttpProbeOptions<'_>,
-    range: Option<HttpByteRange>,
-) -> io::Result<SingleProbeReport> {
-    let timeout = AttemptTimeout::new(options.timeout)?;
-    let sampling = http_body_sampling(request.get_body, options.expected_body_prefix, range)?;
-    request
-        .validate()?
-        .probe(request.ca_pem, timeout, sampling)
-        .await
-}
-
-impl ValidatedProbe {
-    pub(crate) async fn compare(
-        self,
-        ca_pem: Option<&[u8]>,
-        timeout: AttemptTimeout,
-        sampling: BodySampling<'_>,
-    ) -> io::Result<Report> {
-        let config = probe_tls_config(ca_pem)?;
-        Ok(Report {
-            transport: self.http.transport,
-            baseline: attempt(&self.http, self.baseline, &config, timeout, sampling).await,
-            strategy: attempt(&self.http, self.strategy, &config, timeout, sampling).await,
-        })
-    }
-}
-
-impl ValidatedSingleProbe {
-    pub(crate) async fn probe(
-        self,
-        ca_pem: Option<&[u8]>,
-        timeout: AttemptTimeout,
-        sampling: BodySampling<'_>,
-    ) -> io::Result<SingleProbeReport> {
-        let config = probe_tls_config(ca_pem)?;
-        Ok(SingleProbeReport {
-            transport: self.http.transport,
-            sample: attempt(&self.http, self.socks, &config, timeout, sampling).await,
-        })
-    }
-}
-
+mod http;
+pub use http::{
+    compare, compare_with_options, compare_with_range, compare_with_timeout, probe,
+    probe_with_options, probe_with_range, probe_with_timeout,
+};
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -553,93 +421,6 @@ pub(crate) fn probe_tls_config(ca_pem: Option<&[u8]>) -> io::Result<rustls::Clie
     Ok(config)
 }
 
-async fn attempt(
-    request: &ValidatedHttpRequest,
-    address: SocketAddr,
-    tls: &rustls::ClientConfig,
-    timeout: AttemptTimeout,
-    sampling: BodySampling<'_>,
-) -> Sample {
-    let start = Instant::now();
-    let mut progress = ProbeProgress {
-        phase: Phase::SocksConnect,
-        status: None,
-        traffic: TrafficCounter::new(),
-    };
-    let attempt = async {
-        let ValidatedHttpRequest {
-            url,
-            target,
-            transport,
-        } = request;
-        match transport {
-            Transport::Https | Transport::Http2 => {
-                let version = if *transport == Transport::Http2 {
-                    HttpVersion::Http2
-                } else {
-                    HttpVersion::Http1
-                };
-                https_sample(address, target, url, version, tls, sampling, &mut progress).await
-            }
-            Transport::Http3 => {
-                http3::sample(address, target, url, tls, sampling, &mut progress).await
-            }
-        }
-    };
-    let outcome = run_attempt(attempt, timeout).await;
-    let socks_traffic = progress.traffic.seal();
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    match outcome {
-        Ok(sample) => Sample {
-            status: Some(sample.status),
-            elapsed_ms,
-            error: None,
-            failed_phase: None,
-            failure_reason: None,
-            body_bytes: sample.body_bytes,
-            socks_traffic,
-        },
-        Err(failure) => Sample {
-            status: progress.status,
-            elapsed_ms,
-            error: Some(failure.error.to_string()),
-            failed_phase: Some(progress.phase),
-            failure_reason: Some(failure.reason),
-            body_bytes: None,
-            socks_traffic,
-        },
-    }
-}
-
-async fn https_sample(
-    address: SocketAddr,
-    target: &NetLocation,
-    url: &Url,
-    version: HttpVersion,
-    tls: &rustls::ClientConfig,
-    sampling: BodySampling<'_>,
-    progress: &mut ProbeProgress,
-) -> io::Result<HttpSample> {
-    let setup = open_socks_tcp(address, target, &progress.traffic, || {
-        progress.phase = Phase::SocksHandshake;
-    })
-    .await?;
-    request_http_sample(
-        setup,
-        url,
-        version,
-        sampling,
-        || tls.clone(),
-        |event| match event {
-            HttpSampleEvent::TlsHandshake => progress.phase = Phase::TlsHandshake,
-            HttpSampleEvent::Request => progress.phase = Phase::HttpHeaders,
-            HttpSampleEvent::Response(status) => progress.status = Some(status),
-            HttpSampleEvent::Body => progress.phase = Phase::HttpBody,
-        },
-    )
-    .await
-}
-
 async fn open_socks_tcp(
     address: SocketAddr,
     target: &NetLocation,
@@ -654,43 +435,4 @@ async fn open_socks_tcp(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn manual_probe_failure_reasons_distinguish_deadline_and_io_errors() {
-        let timeout = AttemptTimeout::new(Duration::from_millis(1)).unwrap();
-        let elapsed = run_attempt(std::future::pending::<io::Result<()>>(), timeout)
-            .await
-            .unwrap_err();
-        assert_eq!(elapsed.reason, FailureReason::Deadline);
-        assert_eq!(elapsed.error.kind(), io::ErrorKind::TimedOut);
-
-        for (kind, expected) in [
-            (io::ErrorKind::TimedOut, FailureReason::Failed),
-            (io::ErrorKind::InvalidInput, FailureReason::Failed),
-            (
-                io::ErrorKind::ConnectionRefused,
-                FailureReason::ConnectionRefused,
-            ),
-            (
-                io::ErrorKind::UnexpectedEof,
-                FailureReason::ConnectionClosed,
-            ),
-            (
-                io::ErrorKind::ConnectionAborted,
-                FailureReason::ConnectionClosed,
-            ),
-            (
-                io::ErrorKind::ConnectionReset,
-                FailureReason::ConnectionClosed,
-            ),
-            (io::ErrorKind::BrokenPipe, FailureReason::ConnectionClosed),
-        ] {
-            let result = std::future::ready(Err::<(), _>(kind.into()));
-            let failed = run_attempt(result, timeout).await.unwrap_err();
-            assert_eq!(failed.reason, expected, "{kind:?}");
-            assert_eq!(failed.error.kind(), kind);
-        }
-    }
-}
+mod tests;

@@ -53,10 +53,7 @@ struct Forward<'a, 'b> {
 }
 impl Forward<'_, '_> {
     async fn failed_data(&mut self, routed: &mut RoutedTcp) {
-        let flow = routed
-            .setup
-            .as_ref()
-            .and_then(|setup| setup.client_stream.flow().cloned());
+        let flow = flow(routed);
         drop(routed.setup.take());
         let stream = self.stream.as_mut().unwrap();
         stream.close_read();
@@ -65,6 +62,37 @@ impl Forward<'_, '_> {
         }
         self.cleaned = true;
     }
+    async fn send_initial(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
+        let flow = flow(routed);
+        if let Some(data) = routed.setup.as_mut().unwrap().early_data.take() {
+            send(flow.as_deref(), self.stream.as_mut().unwrap(), &data).await?;
+        }
+        if !routed.prefix.is_empty() {
+            let stream = &mut routed.setup.as_mut().unwrap().client_stream;
+            send(flow.as_deref(), stream, &routed.prefix).await?;
+        }
+        Ok(())
+    }
+}
+fn flow(routed: &RoutedTcp) -> Option<std::sync::Arc<crate::control::flows::FlowEntry>> {
+    routed
+        .setup
+        .as_ref()
+        .and_then(|setup| setup.client_stream.flow().cloned())
+}
+async fn send(
+    flow: Option<&crate::control::flows::FlowEntry>,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    data: &[u8],
+) -> io::Result<()> {
+    crate::control::tracked_stream::during_flow(
+        flow,
+        setup_timeout(async {
+            stream.write_all(data).await?;
+            stream.flush().await
+        }),
+    )
+    .await
 }
 impl PhaseBoundary for Forward<'_, '_> {
     fn begin_phase(&mut self, _: SetupPhase) {
@@ -125,10 +153,7 @@ impl<'a> Context for Forward<'a, '_> {
         Ok(result)
     }
     async fn final_ack(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
-        let flow = routed
-            .setup
-            .as_ref()
-            .and_then(|setup| setup.client_stream.flow().cloned());
+        let flow = flow(routed);
         let synack = self
             .session
             .send_synack(self.stream.as_ref().unwrap().id(), None);
@@ -148,40 +173,9 @@ impl<'a> Context for Forward<'a, '_> {
         Ok(())
     }
     async fn initial_data(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
-        let flow = routed
-            .setup
-            .as_ref()
-            .and_then(|setup| setup.client_stream.flow().cloned());
-        let early_data = routed.setup.as_mut().unwrap().early_data.take();
-        if let Some(data) = early_data {
-            let result = crate::control::tracked_stream::during_flow(
-                flow.as_deref(),
-                setup_timeout(async {
-                    let stream = self.stream.as_mut().unwrap();
-                    stream.write_all(&data).await?;
-                    stream.flush().await
-                }),
-            )
-            .await;
-            if let Err(error) = result {
-                self.failed_data(routed).await;
-                return Err(error);
-            }
-        }
-        if !routed.prefix.is_empty() {
-            let result = crate::control::tracked_stream::during_flow(
-                flow.as_deref(),
-                setup_timeout(async {
-                    let stream = &mut routed.setup.as_mut().unwrap().client_stream;
-                    stream.write_all(&routed.prefix).await?;
-                    stream.flush().await
-                }),
-            )
-            .await;
-            if let Err(error) = result {
-                self.failed_data(routed).await;
-                return Err(error);
-            }
+        if let Err(error) = self.send_initial(routed).await {
+            self.failed_data(routed).await;
+            return Err(error);
         }
         drop(std::mem::take(&mut routed.prefix));
         Ok(())

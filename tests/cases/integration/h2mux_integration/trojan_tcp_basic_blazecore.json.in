@@ -1,0 +1,18 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "trojan",
+            "password": "{}"
+          }}
+        }}
+      }}
+    }}
+  }}
+]

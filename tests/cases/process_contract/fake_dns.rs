@@ -28,105 +28,158 @@ async fn query(port: u16, name: &str) -> Ipv4Addr {
 
 #[tokio::test]
 async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        let state = directory.path().join("fake.json");
-        let port = available_address().port();
-        let mut config = json!([
-            {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
-             "fake_ip":{"state_file":state,"max_entries":16,"ipv4_range":"198.18.0.0/24"}},
-            {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
-             "dns":{"servers":"shared"}}
-        ]);
-        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
-        let checked = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-            .args(["check", "-t", "1"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(checked.status.success(), "{:?}", checked);
-        assert!(!state.exists(), "check must not acquire persistent state");
-
-        let mut process = Process::start(&path, &["--no-reload"]);
-        process.wait_for("Servers ready").await;
-        let stable = query(port, "stable.example.").await;
-        let mut failed = config.clone();
-        failed.as_array_mut().unwrap().extend([
-            json!({"dns_group":"candidate", "dns_servers":"system", "fake_ip":{
-                "state_file":directory.path().join("candidate.json"),
-                "ipv4_range":"198.19.0.0/24", "ipv6_range":"2001:2:1::/64", "max_entries":16
-            }}),
-            json!({"path":directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}),
-        ]);
-        std::fs::write(&path, blazecore_test_support::config::to_string(&failed).unwrap()).unwrap();
-        process.signal(libc::SIGHUP);
-        process.wait_for("Reload rejected; previous servers restored").await;
-        assert_eq!(query(port, "stable.example.").await, stable);
-        query(port, "after-rejection.example.").await;
-        failed.as_array_mut().unwrap().pop();
-        config = failed;
-        config[0]["fake_ip"]["https_records"] = "suppress".into();
-        std::fs::write(&path, blazecore_test_support::config::to_string(&config).unwrap()).unwrap();
-        process.signal(libc::SIGHUP);
-        process.wait_for("Servers ready").await;
-        assert_eq!(query(port, "stable.example.").await, stable);
-        process.signal(libc::SIGTERM);
-        assert!(process.exit().await.success());
-        assert_eq!(
-            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        let mut process = Process::start(&path, &["--no-reload"]);
-        process.wait_for("Servers ready").await;
-        assert_eq!(query(port, "stable.example.").await, stable);
-        let uncheckpointed = query(port, "crash.example.").await;
-        process.signal(libc::SIGKILL);
-        assert!(!process.exit().await.success());
-
-        let mut process = Process::start(&path, &["--no-reload"]);
-        process.wait_for("Servers ready").await;
-        assert_eq!(query(port, "stable.example.").await, stable);
-        assert_ne!(query(port, "crash.example.").await, uncheckpointed);
-        process.signal(libc::SIGTERM);
-        assert!(process.exit().await.success());
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), exercise_reload())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        let state = directory.path().join("fake.json");
-        let port = available_address().port();
-        let config = json!([
-            {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
-             "fake_ip":{"state_file":state,"max_entries":16}},
-            {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
-             "dns":{"servers":"shared"}}
-        ]);
-        std::fs::write(
-            &path,
-            blazecore_test_support::config::to_string(&config).unwrap(),
-        )
+    tokio::time::timeout(Duration::from_secs(30), checkpoint_failure())
+        .await
         .unwrap();
-        let mut process = Process::start(&path, &["--no-reload"]);
-        process.wait_for("Servers ready").await;
-        let stable = query(port, "stable.example.").await;
-        std::fs::remove_file(&state).unwrap();
-        std::fs::create_dir(&state).unwrap();
-        process.signal(libc::SIGHUP);
-        process.wait_for("Servers ready").await;
-        assert_eq!(query(port, "stable.example.").await, stable);
-        std::fs::remove_dir(&state).unwrap();
-        process.signal(libc::SIGTERM);
-        assert!(process.exit().await.success());
-        assert!(state.is_file());
-    })
-    .await
+}
+
+async fn exercise_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let state = directory.path().join("fake.json");
+    let port = available_address().port();
+    let config = initial_config(&path, &state, port);
+
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    let stable = query(port, "stable.example.").await;
+    let failed = write_failed_candidate(&path, &directory, config);
+    check_rejection(&mut process, port, stable).await;
+    reload_and_stop(&path, failed, process, port, stable).await;
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    simulate_crash(&path, port, stable).await;
+}
+
+async fn check_rejection(process: &mut Process, port: u16, stable: Ipv4Addr) {
+    process.signal(libc::SIGHUP);
+    process
+        .wait_for("Reload rejected; previous servers restored")
+        .await;
+    assert_eq!(query(port, "stable.example.").await, stable);
+    query(port, "after-rejection.example.").await;
+}
+
+fn initial_config(path: &std::path::Path, state: &std::path::Path, port: u16) -> serde_json::Value {
+    let config = json!([
+        {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
+         "fake_ip":{"state_file":state,"max_entries":16,"ipv4_range":"198.18.0.0/24"}},
+        {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
+         "dns":{"servers":"shared"}}
+    ]);
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .args(["check", "-t", "1"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{:?}", checked);
+    assert!(!state.exists(), "check must not acquire persistent state");
+    config
+}
+
+fn write_failed_candidate(
+    path: &std::path::Path,
+    directory: &tempfile::TempDir,
+    config: serde_json::Value,
+) -> serde_json::Value {
+    let mut failed = config;
+    failed.as_array_mut().unwrap().extend([
+        json!({"dns_group":"candidate", "dns_servers":"system", "fake_ip":{
+            "state_file":directory.path().join("candidate.json"),
+            "ipv4_range":"198.19.0.0/24", "ipv6_range":"2001:2:1::/64", "max_entries":16
+        }}),
+        json!({"path":directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}}),
+    ]);
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&failed).unwrap(),
+    )
+    .unwrap();
+    failed
+}
+
+async fn reload_and_stop(
+    path: &std::path::Path,
+    mut failed: serde_json::Value,
+    mut process: Process,
+    port: u16,
+    stable: Ipv4Addr,
+) {
+    failed.as_array_mut().unwrap().pop();
+    let mut config = failed;
+    config[0]["fake_ip"]["https_records"] = "suppress".into();
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    process.signal(libc::SIGHUP);
+    process.wait_for("Servers ready").await;
+    assert_eq!(query(port, "stable.example.").await, stable);
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
+}
+
+async fn simulate_crash(path: &std::path::Path, port: u16, stable: Ipv4Addr) {
+    let mut process = Process::start(path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    assert_eq!(query(port, "stable.example.").await, stable);
+    let uncheckpointed = query(port, "crash.example.").await;
+    process.signal(libc::SIGKILL);
+    assert!(!process.exit().await.success());
+
+    let mut process = Process::start(path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    assert_eq!(query(port, "stable.example.").await, stable);
+    assert_ne!(query(port, "crash.example.").await, uncheckpointed);
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
+}
+
+async fn checkpoint_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let state = directory.path().join("fake.json");
+    let port = available_address().port();
+    write_checkpoint_config(&path, &state, port);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    let stable = query(port, "stable.example.").await;
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    process.signal(libc::SIGHUP);
+    process.wait_for("Servers ready").await;
+    assert_eq!(query(port, "stable.example.").await, stable);
+    std::fs::remove_dir(&state).unwrap();
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
+    assert!(state.is_file());
+}
+
+fn write_checkpoint_config(path: &std::path::Path, state: &std::path::Path, port: u16) {
+    let config = json!([
+        {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
+         "fake_ip":{"state_file":state,"max_entries":16}},
+        {"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks","udp_enabled":true},
+         "dns":{"servers":"shared"}}
+    ]);
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
     .unwrap();
 }

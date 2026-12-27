@@ -57,19 +57,15 @@ fn prepare_reconcile_preflight_without_writes_and_see_latest_selection() {
     let mut state = SelectionState::new(ExplicitSelections::new());
     let mut persistence = Persistence::default();
     let definitions = definitions();
-    assert_eq!(
-        state.prepare(&definitions, &persistence).unwrap()["route"],
-        "east"
-    );
+    let prepared = state.prepare(&definitions, &persistence).unwrap();
+    assert_eq!(prepared["route"], "east");
     assert!(state.explicit().is_empty());
     assert!(persistence.saved.is_empty());
     state
         .select(&definitions, "route", "west", &mut persistence)
         .unwrap();
-    assert_eq!(
-        state.reconcile(&definitions, &persistence).unwrap()["route"],
-        "west"
-    );
+    let reconciled = state.reconcile(&definitions, &persistence).unwrap();
+    assert_eq!(reconciled["route"], "west");
     persistence.fail = true;
     assert_eq!(
         state.prepare(&definitions, &persistence),

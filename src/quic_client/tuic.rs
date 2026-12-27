@@ -31,18 +31,19 @@ impl CommandWriter {
         }
     }
 
+    async fn open(&self) -> io::Result<(tokio::sync::OwnedSemaphorePermit, quinn::SendStream)> {
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        let stream = self.connection.open_uni().await?;
+        Ok::<_, io::Error>((permit, stream))
+    }
     pub async fn send(&self, bytes: Bytes) -> io::Result<()> {
-        let (permit, mut stream) = tokio::time::timeout(Duration::from_secs(5), async {
-            let permit = self
-                .slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(io::Error::other)?;
-            let stream = self.connection.open_uni().await?;
-            Ok::<_, io::Error>((permit, stream))
-        })
-        .await??;
+        let (permit, mut stream) =
+            tokio::time::timeout(Duration::from_secs(5), self.open()).await??;
         // Dropping a partial command sends FIN, which peers treat as a fatal
         // protocol error. Once admitted, finish independently of caller cancellation.
         // The permit bounds detached writers; connection closure releases them.
@@ -150,20 +151,7 @@ pub(super) async fn connect(
 
 fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> {
     match location.address() {
-        Address::Hostname(name) => {
-            let length: u8 = name.len().try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TUIC hostname exceeds 255 bytes",
-                )
-            })?;
-            if length == 0 {
-                return Err(invalid("empty TUIC hostname"));
-            }
-            out.put_u8(0);
-            out.put_u8(length);
-            out.extend_from_slice(name.as_bytes());
-        }
+        Address::Hostname(name) => encode_host(out, name)?,
         Address::Ipv4(ip) => {
             out.put_u8(1);
             out.extend_from_slice(&ip.octets());
@@ -177,6 +165,21 @@ fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> 
     Ok(())
 }
 
+fn encode_host(out: &mut BytesMut, name: &str) -> io::Result<()> {
+    let length: u8 = name.len().try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUIC hostname exceeds 255 bytes",
+        )
+    })?;
+    if length == 0 {
+        return Err(invalid("empty TUIC hostname"));
+    }
+    out.put_u8(0);
+    out.put_u8(length);
+    out.extend_from_slice(name.as_bytes());
+    Ok(())
+}
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -194,14 +197,7 @@ fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
     let kind = take(input, 1)?[0];
     let address = match kind {
         0xff => return Ok(None),
-        0 => {
-            let length = take(input, 1)?[0] as usize;
-            if length == 0 {
-                return Err(invalid("empty TUIC hostname"));
-            }
-            let name = std::str::from_utf8(take(input, length)?).map_err(io::Error::other)?;
-            crate::address::parse_address(name)?
-        }
+        0 => decode_host(input)?,
         1 => Address::Ipv4(std::net::Ipv4Addr::from(
             <[u8; 4]>::try_from(take(input, 4)?).unwrap(),
         )),
@@ -214,25 +210,46 @@ fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
     Ok(Some(NetLocation::new(address, port)))
 }
 
-pub(super) fn decode(mut input: &[u8]) -> io::Result<Fragment<'_>> {
-    if take(&mut input, 2)? != [5, 2] {
+fn decode_host(input: &mut &[u8]) -> io::Result<Address> {
+    let length = take(input, 1)?[0] as usize;
+    if length == 0 {
+        return Err(invalid("empty TUIC hostname"));
+    }
+    let name = std::str::from_utf8(take(input, length)?).map_err(io::Error::other)?;
+    crate::address::parse_address(name)
+}
+fn packet_prefix(mut input: &[u8]) -> io::Result<&[u8]> {
+    if take(&mut input, 2)? != [5, crate::tuic_packet::COMMAND_TYPE_PACKET] {
         return Err(invalid("invalid TUIC packet command"));
     }
     if input.len() < 8 {
         return Err(invalid("short TUIC packet"));
     }
+    Ok(input)
+}
+fn validate_payload(
+    actual: usize,
+    size: usize,
+    index: u8,
+    location: Option<&NetLocation>,
+) -> io::Result<()> {
+    if actual != size {
+        return Err(invalid("TUIC payload size mismatch"));
+    }
+    if index == 0 && location.is_none() {
+        return Err(invalid("TUIC first fragment has no address"));
+    }
+    Ok(())
+}
+pub(super) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
+    let mut input = packet_prefix(input)?;
     let session = input.get_u16() as u32;
     let packet = input.get_u16();
     let count = input.get_u8();
     let index = input.get_u8();
     let size = input.get_u16() as usize;
     let location = decode_address(&mut input)?;
-    if input.len() != size {
-        return Err(invalid("TUIC payload size mismatch"));
-    }
-    if index == 0 && location.is_none() {
-        return Err(invalid("TUIC first fragment has no address"));
-    }
+    validate_payload(input.len(), size, index, location.as_ref())?;
     Ok(Fragment {
         session,
         packet,
@@ -252,37 +269,34 @@ pub(super) fn encode(
 ) -> io::Result<Vec<Bytes>> {
     let mut address = BytesMut::new();
     encode_address(&mut address, target)?;
+    let (chunk, count) = fragment_layout(mtu, address.len(), payload.len())?;
+    let header = crate::tuic_packet::Header {
+        assoc_id: session as u16,
+        packet_id: packet,
+        address: address.freeze(),
+    };
+    let mut packets = Vec::with_capacity(count);
+    for index in 0..count {
+        let part = &payload[index * chunk..payload.len().min((index + 1) * chunk)];
+        packets.push(header.encode(index as u8, count as u8, part));
+    }
+    Ok(packets)
+}
+fn fragment_layout(mtu: usize, address_len: usize, size: usize) -> io::Result<(usize, usize)> {
     let chunk = mtu
-        .checked_sub(10 + address.len())
+        .checked_sub(10 + address_len)
         .filter(|n| *n > 0)
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "TUIC datagram MTU too small")
         })?;
-    let count = payload.len().div_ceil(chunk).max(1);
-    if count > 255 || payload.len() > 65535 {
+    let count = size.div_ceil(chunk).max(1);
+    if count > 255 || size > 65535 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUIC packet too large",
         ));
     }
-    let mut packets = Vec::with_capacity(count);
-    for index in 0..count {
-        let part = &payload[index * chunk..payload.len().min((index + 1) * chunk)];
-        let mut data = BytesMut::from(&[5, 2][..]);
-        data.put_u16(session as u16);
-        data.put_u16(packet);
-        data.put_u8(count as u8);
-        data.put_u8(index as u8);
-        data.put_u16(part.len() as u16);
-        if index == 0 {
-            data.extend_from_slice(&address);
-        } else {
-            data.put_u8(0xff);
-        }
-        data.extend_from_slice(part);
-        packets.push(data.freeze());
-    }
-    Ok(packets)
+    Ok((chunk, count))
 }
 
 #[cfg(test)]
@@ -333,6 +347,24 @@ mod tests {
         .unwrap();
     }
 
+    fn reassemble(packets: &[Bytes]) -> (NetLocation, Bytes) {
+        let mut fragments = UdpFragments::new();
+        let mut result = None;
+        for packet in packets.iter().rev() {
+            let fragment = decode(packet).unwrap();
+            result = fragments
+                .push(
+                    (fragment.session, fragment.packet),
+                    fragment.count,
+                    fragment.index,
+                    fragment.location,
+                    fragment.payload,
+                )
+                .unwrap()
+                .or(result);
+        }
+        result.unwrap()
+    }
     #[test]
     fn packets_reassemble_out_of_order_with_empty_and_full_payloads() {
         for target in ["127.0.0.1:53", "[::1]:53", "example.com:53"] {
@@ -340,22 +372,7 @@ mod tests {
             for length in [0, 1, 1200, 4096, 65535] {
                 let payload = vec![42; length];
                 let packets = encode(65535, 42, &target, &payload, 1200).unwrap();
-                let mut fragments = UdpFragments::new();
-                let mut result = None;
-                for packet in packets.iter().rev() {
-                    let fragment = decode(packet).unwrap();
-                    result = fragments
-                        .push(
-                            (fragment.session, fragment.packet),
-                            fragment.count,
-                            fragment.index,
-                            fragment.location,
-                            fragment.payload,
-                        )
-                        .unwrap()
-                        .or(result);
-                }
-                let (address, data) = result.unwrap();
+                let (address, data) = reassemble(&packets);
                 assert_eq!(address, target);
                 assert_eq!(data.as_ref(), payload);
             }

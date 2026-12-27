@@ -1,13 +1,17 @@
 use std::io;
 
+use super::target_visit::VisitTargets;
 use super::{Config, ConfigSelection, RuleConfig, ServerProxyConfig};
 use crate::option_util::NoneOrSome;
 use crate::rules::Compiler;
 
+type RuleVisitor<'a> = dyn FnMut(&mut RuleConfig) -> io::Result<()> + 'a;
+type GroupVisitor<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
+
 fn rules(
     rules: &mut NoneOrSome<ConfigSelection<RuleConfig>>,
-    visitor: &mut dyn FnMut(&mut RuleConfig) -> io::Result<()>,
-    group: &mut dyn FnMut(&str) -> io::Result<()>,
+    visitor: &mut RuleVisitor<'_>,
+    group: &mut GroupVisitor<'_>,
 ) -> io::Result<()> {
     for rule in rules.iter_mut() {
         match rule {
@@ -18,59 +22,70 @@ fn rules(
     Ok(())
 }
 
-fn protocol(
-    protocol: &mut ServerProxyConfig,
-    visitor: &mut dyn FnMut(&mut RuleConfig) -> io::Result<()>,
-    group: &mut dyn FnMut(&str) -> io::Result<()>,
-) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (_, target) in super::client_visit::sorted_targets(tls_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-            if let Some(target) = default_tls_target {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-            for (_, target) in super::client_visit::sorted_targets(shadowtls_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-            for (_, target) in super::client_visit::sorted_targets(reality_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(config) => {
-            self::protocol(&mut config.protocol, visitor, group)?
-        }
-        ServerProxyConfig::Xhttp(config) => self::protocol(&mut config.protocol, visitor, group)?,
-        _ => {}
-    }
-    Ok(())
+struct Rules<'a, 'b, 'c> {
+    visitor: &'a mut RuleVisitor<'b>,
+    group: &'a mut GroupVisitor<'c>,
 }
 
-pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
-    let profiles = configs
+impl VisitTargets for Rules<'_, '_, '_> {
+    type Protocol = ServerProxyConfig;
+    type Rule = ConfigSelection<RuleConfig>;
+    type Hop = super::ClientChainHop;
+    type Handshake = super::ShadowTlsServerHandshakeConfig;
+
+    fn target(
+        &mut self,
+        overrides: &mut NoneOrSome<Self::Rule>,
+        protocol: &mut ServerProxyConfig,
+    ) -> io::Result<()> {
+        rules(overrides, self.visitor, self.group)?;
+        self.protocol(protocol)
+    }
+
+    fn destination(&mut self, _: &mut NoneOrSome<Self::Hop>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn handshake(&mut self, _: &mut Self::Handshake) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Rules<'_, '_, '_> {
+    fn protocol(&mut self, protocol: &mut ServerProxyConfig) -> io::Result<()> {
+        match protocol {
+            ServerProxyConfig::Tls {
+                tls_targets,
+                default_tls_target,
+                shadowtls_targets,
+                reality_targets,
+                ..
+            } => self.tls(
+                tls_targets,
+                default_tls_target.as_deref_mut(),
+                shadowtls_targets,
+                reality_targets,
+            ),
+            ServerProxyConfig::Websocket { targets } => self.websocket(targets),
+            ServerProxyConfig::SudokuMask(config) => self.protocol(&mut config.protocol),
+            ServerProxyConfig::Xhttp(config) => self.protocol(&mut config.protocol),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn profiles(configs: &[Config]) -> std::collections::BTreeMap<String, super::AntiDpiProfileConfig> {
+    configs
         .iter()
         .find_map(|config| match config {
             Config::GlobalSettings(settings) => Some(settings.anti_dpi_profiles.clone()),
             _ => None,
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
+    let profiles = profiles(configs);
     visit(
         configs,
         &mut |rule| {
@@ -89,14 +104,14 @@ pub(crate) fn compile(configs: &mut [Config], compiler: &mut Compiler) -> io::Re
 
 pub(crate) fn visit(
     configs: &mut [Config],
-    visitor: &mut dyn FnMut(&mut RuleConfig) -> io::Result<()>,
-    group: &mut dyn FnMut(&str) -> io::Result<()>,
+    visitor: &mut RuleVisitor<'_>,
+    group: &mut GroupVisitor<'_>,
 ) -> io::Result<()> {
     for config in configs {
         match config {
             Config::Server(server) => {
                 rules(&mut server.rules, visitor, group)?;
-                protocol(&mut server.protocol, visitor, group)?;
+                Rules { visitor, group }.protocol(&mut server.protocol)?;
             }
             Config::TunServer(tun) => {
                 rules(&mut tun.rules, visitor, group)?;
@@ -117,6 +132,28 @@ pub(crate) fn visit(
 mod tests {
     use std::sync::Arc;
 
+    fn assert_defaults(rules: serde_json::Value) {
+        let configs = serde_json::from_value(serde_json::json!([{
+            "address":"127.0.0.1:1080","protocol":{"type":"socks"},"rules":rules
+        }]))
+        .unwrap();
+        let validated = crate::config::create_server_configs(configs).unwrap();
+        let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
+            panic!("expected server")
+        };
+        let rule = server.rules.iter().next().unwrap();
+        let predicate = rule
+            .criteria
+            .compiled
+            .as_ref()
+            .unwrap_or_else(|| panic!("uncompiled validation-generated rule: {rules}"));
+        assert_eq!(
+            predicate.evaluate(Some("example.com"), None, 443),
+            crate::rules::Outcome::Match,
+            "rules: {rules}"
+        );
+    }
+
     #[test]
     fn generated_defaults_are_compiled_during_validation() {
         for rules in [
@@ -124,64 +161,32 @@ mod tests {
             serde_json::json!("block-all"),
             serde_json::json!("allow-all-direct"),
         ] {
-            let configs = serde_json::from_value(serde_json::json!([{
-                "address":"127.0.0.1:1080","protocol":{"type":"socks"},"rules":rules
-            }]))
-            .unwrap();
-            let validated = crate::config::create_server_configs(configs).unwrap();
-            let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
-                panic!("expected server")
-            };
-            let rule = server.rules.iter().next().unwrap();
-            let predicate = rule
-                .criteria
-                .compiled
-                .as_ref()
-                .unwrap_or_else(|| panic!("uncompiled validation-generated rule: {rules}"));
-            assert_eq!(
-                predicate.evaluate(Some("example.com"), None, 443),
-                crate::rules::Outcome::Match,
-                "rules: {rules}"
-            );
+            assert_defaults(rules);
         }
+    }
+
+    fn shared_listeners() -> Vec<super::Config> {
+        let listener = |port: u16| {
+            serde_json::json!({
+                "address":format!("127.0.0.1:{port}"),
+                "protocol":{"type":"socks"},
+                "rules":"shared"
+            })
+        };
+        serde_json::from_value(serde_json::json!([
+            {
+                "rule_group":"shared",
+                "rules":[{"masks":{"domain_suffix":["example.com"]},"action":"block"}]
+            },
+            listener(1080),
+            listener(1081)
+        ]))
+        .unwrap()
     }
 
     #[test]
     fn group_predicates_are_shared_before_listener_expansion() {
-        let configs = serde_json::from_str(
-            r#"
-[
-  {
-    "rule_group": "shared",
-    "rules": [
-      {
-        "masks": {
-          "domain_suffix": [
-            "example.com"
-          ]
-        },
-        "action": "block"
-      }
-    ]
-  },
-  {
-    "address": "127.0.0.1:1080",
-    "protocol": {
-      "type": "socks"
-    },
-    "rules": "shared"
-  },
-  {
-    "address": "127.0.0.1:1081",
-    "protocol": {
-      "type": "socks"
-    },
-    "rules": "shared"
-  }
-]
-"#,
-        )
-        .unwrap();
+        let configs = shared_listeners();
         let validated = crate::config::create_server_configs(configs).unwrap();
         let predicates: Vec<_> = validated
             .configs

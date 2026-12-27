@@ -17,6 +17,9 @@ use tokio::time::sleep;
 
 struct StressFixture {
     client: VlessUdpClient<TcpStream>,
+    _servers: Servers,
+}
+struct Servers {
     _echo_server: TestServer,
     _blazecore_guard: ProcessGuard,
     _blazecore_config: NamedTempFile,
@@ -29,69 +32,8 @@ struct StressFixture {
 impl StressFixture {
     async fn start(echo_suffix: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let mut ports = PortHelper::new();
-        let (blazecore_ip, blazecore_port) = ports.get_listener_port();
-        let (singbox_ip, singbox_port) = ports.get_listener_port();
-        let (echo_ip, echo_port) = ports.get_port();
-        let echo_address: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
-        let echo_server =
-            start_udp_echo_server_with_suffix(&echo_ip, echo_port, echo_suffix).await?;
-        let (certificate, key) = generate_test_cert_files()?;
-
-        let blazecore_config = format!(
-            r#"[
-  {{
-    "address": "{blazecore_ip}:{blazecore_port}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{TEST_UUID}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-            serde_json::json!(AsRef::<Path>::as_ref(&certificate)),
-            serde_json::json!(AsRef::<Path>::as_ref(&key)),
-        );
-        let singbox_config = format!(
-            r#"{{
-  "log": {{"level": "warn"}},
-  "inbounds": [{{
-    "type": "vless",
-    "tag": "vless-in",
-    "listen": "{singbox_ip}",
-    "listen_port": {singbox_port},
-    "users": [{{"uuid": "{TEST_UUID}"}}]
-  }}],
-  "outbounds": [{{
-    "type": "vless",
-    "tag": "vless-out",
-    "server": "{blazecore_ip}",
-    "server_port": {blazecore_port},
-    "uuid": "{TEST_UUID}",
-    "flow": "xtls-rprx-vision",
-    "tls": {{
-      "enabled": true,
-      "server_name": "test.local",
-      "insecure": true
-    }},
-    "packet_encoding": "xudp"
-  }}],
-  "route": {{"final": "vless-out"}}
-}}"#,
-        );
-
-        let (blazecore_guard, blazecore_config) = start_blazecore_server(&blazecore_config)?;
-        let (singbox_guard, singbox_config) = start_singbox_server(&singbox_config)?;
-        ports.wait_for_all_ports().await?;
+        let (servers, echo_address, singbox_ip, singbox_port) =
+            Self::start_servers(&mut ports, echo_suffix).await?;
 
         let stream = TcpStream::connect((singbox_ip.as_str(), singbox_port)).await?;
         let client = VlessUdpClient::connect(
@@ -103,14 +45,27 @@ impl StressFixture {
 
         Ok(Self {
             client,
-            _echo_server: echo_server,
-            _blazecore_guard: blazecore_guard,
-            _blazecore_config: blazecore_config,
-            _singbox_guard: singbox_guard,
-            _singbox_config: singbox_config,
-            _certificate: certificate,
-            _key: key,
+            _servers: servers,
         })
+    }
+
+    async fn start_servers(
+        ports: &mut PortHelper,
+        echo_suffix: &[u8],
+    ) -> blazecore_test_support::TestResult<(Servers, SocketAddr, String, u16)> {
+        let (blazecore_ip, blazecore_port) = ports.get_listener_port();
+        let (singbox_ip, singbox_port) = ports.get_listener_port();
+        let (echo_ip, echo_port) = ports.get_port();
+        let echo_address: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
+        let echo_server =
+            start_udp_echo_server_with_suffix(&echo_ip, echo_port, echo_suffix).await?;
+        let servers = launch(
+            (&blazecore_ip, blazecore_port),
+            (&singbox_ip, singbox_port),
+            echo_server,
+        )?;
+        ports.wait_for_all_ports().await?;
+        Ok((servers, echo_address, singbox_ip, singbox_port))
     }
 }
 
@@ -142,19 +97,7 @@ async fn test_high_volume_burst_1000_packets() -> Result<(), Box<dyn std::error:
     // The final hop uses kernel UDP, whose receive queue can drop a single 1,000-packet burst.
     for first in (1..=TOTAL_PACKETS).step_by(BURST_SIZE as usize) {
         let last = (first + BURST_SIZE - 1).min(TOTAL_PACKETS);
-        for index in first..=last {
-            let request = format!("Burst-{index:04}");
-            fixture.client.send_packet(request.as_bytes()).await?;
-            expected.insert(format!("{request} [ECHO]").into_bytes());
-        }
-        for _ in first..=last {
-            let response = fixture.client.recv_packet(Duration::from_secs(10)).await?;
-            assert!(
-                expected.remove(&response),
-                "duplicate or unexpected response"
-            );
-        }
-        assert!(expected.is_empty(), "missing {} responses", expected.len());
+        exchange_burst(&mut fixture, &mut expected, first, last).await?;
     }
     Ok(())
 }
@@ -176,4 +119,80 @@ async fn test_content_integrity_varying_sizes() -> Result<(), Box<dyn std::error
         Ok(())
     })
     .await?
+}
+
+async fn exchange_burst(
+    fixture: &mut StressFixture,
+    expected: &mut HashSet<Vec<u8>>,
+    first: u32,
+    last: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for index in first..=last {
+        let request = format!("Burst-{index:04}");
+        fixture.client.send_packet(request.as_bytes()).await?;
+        expected.insert(format!("{request} [ECHO]").into_bytes());
+    }
+    for _ in first..=last {
+        let response = fixture.client.recv_packet(Duration::from_secs(10)).await?;
+        assert!(
+            expected.remove(&response),
+            "duplicate or unexpected response"
+        );
+    }
+    assert!(expected.is_empty(), "missing {} responses", expected.len());
+    Ok(())
+}
+
+fn launch(
+    (blazecore_ip, blazecore_port): (&str, u16),
+    (singbox_ip, singbox_port): (&str, u16),
+    echo_server: TestServer,
+) -> Result<Servers, Box<dyn std::error::Error>> {
+    let (certificate, key) = generate_test_cert_files()?;
+    let blazecore_config = blazecore_config(blazecore_ip, blazecore_port, &certificate, &key);
+    let singbox_config = singbox_config(blazecore_ip, blazecore_port, singbox_ip, singbox_port);
+
+    let (blazecore_guard, blazecore_config) = start_blazecore_server(&blazecore_config)?;
+    let (singbox_guard, singbox_config) = start_singbox_server(&singbox_config)?;
+    Ok(Servers {
+        _echo_server: echo_server,
+        _blazecore_guard: blazecore_guard,
+        _blazecore_config: blazecore_config,
+        _singbox_guard: singbox_guard,
+        _singbox_config: singbox_config,
+        _certificate: certificate,
+        _key: key,
+    })
+}
+
+fn blazecore_config(
+    blazecore_ip: &str,
+    blazecore_port: u16,
+    certificate: &TempPath,
+    key: &TempPath,
+) -> String {
+    format!(
+        include_str!("vless_xudp_long_lived/start_blazecore.json.in"),
+        serde_json::json!(AsRef::<Path>::as_ref(certificate)),
+        serde_json::json!(AsRef::<Path>::as_ref(key)),
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        TEST_UUID = TEST_UUID,
+    )
+}
+
+fn singbox_config(
+    blazecore_ip: &str,
+    blazecore_port: u16,
+    singbox_ip: &str,
+    singbox_port: u16,
+) -> String {
+    format!(
+        include_str!("vless_xudp_long_lived/start_singbox.json.in"),
+        singbox_ip = singbox_ip,
+        singbox_port = singbox_port,
+        TEST_UUID = TEST_UUID,
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+    )
 }

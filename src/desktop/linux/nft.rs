@@ -43,21 +43,22 @@ fn prefixes(networks: &[IpNetwork], ipv6: bool) -> Vec<Value> {
             unique.push(network);
         }
     }
-    unique
-        .into_iter()
-        .map(|network| {
-            json!({"prefix": {
-                "addr": network.network().to_string(),
-                "len": network.prefix()
-            }})
-        })
-        .collect()
+    unique.into_iter().map(prefix).collect()
+}
+fn prefix(network: IpNetwork) -> Value {
+    json!({"prefix": {
+        "addr": network.network().to_string(),
+        "len": network.prefix()
+    }})
 }
 
+pub(super) struct Table<'a> {
+    pub name: &'a str,
+    pub owner: &'a str,
+}
 pub(super) fn install(
     spec: &Spec,
-    table: &str,
-    owner: &str,
+    Table { name: table, owner }: Table<'_>,
     on_link: &[IpNetwork],
     redirect: [Option<u16>; 2],
     active: bool,
@@ -71,23 +72,22 @@ pub(super) fn install(
             "expr": expressions, "comment": format!("{owner}:{label}")
         }}}));
     };
-    add_egress_rules(spec, &mut rule);
-    add_output_rules(spec, &mut rule);
-    add_selection_rules(spec, &mut rule);
-    add_capture_rules(spec, &mut rule);
-    add_redirect_rules(spec, redirect, &mut rule);
+    rules::add_rules(spec, redirect, &mut rule);
     if !active {
-        for chain in ["output", "redirect", "prerouting", "egress"] {
-            commands.push(json!({"flush": {"chain": {
-                "family": "inet", "table": table, "name": chain
-            }}}));
-        }
-        commands.push(json!({"add": {"rule": {
-            "family": "inet", "table": table, "chain": "egress",
-            "expr": drop_tun_egress(spec), "comment": format!("{owner}:uncaptured-egress")
-        }}}));
+        quiesce(&mut commands, spec, table, owner);
     }
     json!({"nftables": commands})
+}
+fn quiesce(commands: &mut Vec<Value>, spec: &Spec, table: &str, owner: &str) {
+    for chain in ["output", "redirect", "prerouting", "egress"] {
+        commands.push(json!({"flush": {"chain": {
+            "family": "inet", "table": table, "name": chain
+        }}}));
+    }
+    commands.push(json!({"add": {"rule": {
+        "family": "inet", "table": table, "chain": "egress",
+        "expr": drop_tun_egress(spec), "comment": format!("{owner}:uncaptured-egress")
+    }}}));
 }
 
 fn add_chains(commands: &mut Vec<Value>, table: &str) {
@@ -131,315 +131,7 @@ fn add_prefix_sets(commands: &mut Vec<Value>, table: &str, spec: &Spec, on_link:
     }
 }
 
-fn add_egress_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
-    let mask = spec.linux.mark_mask;
-    let capture = spec.linux.capture_mark;
-    // POSTROUTING sees the final device after mark/NAT rerouting. Missing conntrack
-    // metadata must fall through to the drop, not authorize fallback traffic.
-    rule(
-        "egress",
-        "authorized-egress",
-        vec![
-            matches(meta("oifname"), "==", json!(spec.name)),
-            matches(meta("mark"), "==", json!(capture)),
-            matches(masked(ct("mark"), mask), "==", json!(capture)),
-            matches(ct("direction"), "==", json!("original")),
-            json!({"return": null}),
-        ],
-    );
-    rule("egress", "uncaptured-egress", drop_tun_egress(spec));
-    // Mark-aware reverse-path filters must find the private route for replies injected by the TUN.
-    rule(
-        "prerouting",
-        "captured-reply",
-        vec![
-            matches(meta("iifname"), "==", json!(spec.name)),
-            matches(masked(ct("mark"), mask), "==", json!(capture)),
-            mark(meta("mark"), mask, capture),
-        ],
-    );
-}
-
-fn add_output_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
-    let mask = spec.linux.mark_mask;
-    let bypass = spec.linux.bypass_mark;
-    rule(
-        "output",
-        "recursive-egress",
-        vec![
-            matches(masked(meta("mark"), mask), "==", json!(bypass)),
-            matches(meta("oifname"), "==", json!(spec.name)),
-            json!({"counter": null}),
-            json!({"drop": null}),
-        ],
-    );
-    rule(
-        "output",
-        "bypass",
-        vec![
-            matches(masked(meta("mark"), mask), "==", json!(bypass)),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "output",
-        "foreign-mark",
-        vec![
-            matches(masked(meta("mark"), !mask), "!=", json!(0)),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "output",
-        "reply",
-        vec![
-            matches(ct("direction"), "==", json!("reply")),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "output",
-        "untracked",
-        vec![
-            matches(ct("state"), "==", json!("untracked")),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "output",
-        "local",
-        vec![
-            matches(
-                json!({"fib": {"result": "type", "flags": ["daddr"]}}),
-                "==",
-                json!("local"),
-            ),
-            json!({"return": null}),
-        ],
-    );
-    if spec.auto_dns {
-        // Published resolver endpoints remain reachable with split routes and exclusions.
-        for address in spec.dns_addresses().expect("validated automatic DNS peers") {
-            let family = if address.is_ipv6() { "ip6" } else { "ip" };
-            for protocol in ["tcp", "udp"] {
-                rule(
-                    "output",
-                    "virtual-dns",
-                    vec![
-                        matches(payload(family, "daddr"), "==", json!(address)),
-                        matches(payload(protocol, "dport"), "==", json!(53)),
-                        json!({"goto": {"target": "capture"}}),
-                    ],
-                );
-            }
-        }
-    }
-    for (family, reserved) in [
-        (
-            "ip",
-            vec!["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3"],
-        ),
-        ("ip6", vec!["::/127", "fe80::/10", "ff00::/8"]),
-    ] {
-        let networks: Vec<IpNetwork> = reserved.iter().map(|s| s.parse().unwrap()).collect();
-        rule(
-            "output",
-            "reserved",
-            vec![
-                matches(
-                    payload(family, "daddr"),
-                    "==",
-                    json!({"set": prefixes(&networks, family == "ip6")}),
-                ),
-                json!({"return": null}),
-            ],
-        );
-    }
-    for (family, set) in [("ip", "@include4"), ("ip6", "@include6")] {
-        rule(
-            "output",
-            "selected-address",
-            vec![
-                matches(payload(family, "daddr"), "==", json!(set)),
-                json!({"goto": {"target": "select"}}),
-            ],
-        );
-    }
-}
-
-fn add_selection_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
-    let mask = spec.linux.mark_mask;
-    let capture = spec.linux.capture_mark;
-    rule(
-        "select",
-        "retained-flow",
-        vec![
-            matches(masked(ct("mark"), mask), "==", json!(capture)),
-            mark(meta("mark"), mask, capture),
-            json!({"counter": null}),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "select",
-        "confirmed-native-flow",
-        vec![
-            matches(ct("status"), "in", json!("confirmed")),
-            json!({"return": null}),
-        ],
-    );
-    rule(
-        "select",
-        "existing-native-flow",
-        vec![
-            matches(
-                ct("state"),
-                "==",
-                json!({"set": ["established", "related"]}),
-            ),
-            json!({"return": null}),
-        ],
-    );
-    for (family, set) in [("ip", "@exclude4"), ("ip6", "@exclude6")] {
-        rule(
-            "select",
-            "excluded-address",
-            vec![
-                matches(payload(family, "daddr"), "==", json!(set)),
-                json!({"return": null}),
-            ],
-        );
-    }
-    if spec.dns_hijack {
-        for protocol in ["tcp", "udp"] {
-            rule(
-                "select",
-                "dns",
-                vec![
-                    matches(payload(protocol, "dport"), "==", json!(53)),
-                    json!({"goto": {"target": "capture"}}),
-                ],
-            );
-        }
-    }
-    for (family, set) in [("ip", "@onlink4"), ("ip6", "@onlink6")] {
-        rule(
-            "select",
-            "onlink",
-            vec![
-                matches(payload(family, "daddr"), "==", json!(set)),
-                json!({"return": null}),
-            ],
-        );
-    }
-}
-
-fn add_capture_rules(spec: &Spec, mut rule: impl FnMut(&str, &str, Vec<Value>)) {
-    let mask = spec.linux.mark_mask;
-    let capture = spec.linux.capture_mark;
-    rule(
-        "capture",
-        "untrackable",
-        vec![
-            matches(ct("state"), "==", json!("invalid")),
-            json!({"drop": null}),
-        ],
-    );
-    rule(
-        "capture",
-        "not-tcp-establishment",
-        vec![
-            matches(masked(ct("mark"), mask), "!=", json!(capture)),
-            matches(
-                json!({"&": [payload("tcp", "flags"), ["syn", "ack"]]}),
-                "!=",
-                json!("syn"),
-            ),
-            json!({"return": null}),
-        ],
-    );
-    let mut protocols = vec!["tcp", "udp"];
-    if spec.icmp {
-        protocols.extend(["icmp", "ipv6-icmp"]);
-    }
-    rule(
-        "select",
-        "capture-protocols",
-        vec![
-            matches(meta("l4proto"), "==", json!({"set": protocols})),
-            json!({"goto": {"target": "capture"}}),
-        ],
-    );
-    rule(
-        "capture",
-        "mark",
-        vec![
-            mark(ct("mark"), mask, capture),
-            mark(meta("mark"), mask, capture),
-            json!({"counter": null}),
-        ],
-    );
-}
-
-fn add_redirect_rules(
-    spec: &Spec,
-    redirect: [Option<u16>; 2],
-    mut rule: impl FnMut(&str, &str, Vec<Value>),
-) {
-    let mask = spec.linux.mark_mask;
-    let capture = spec.linux.capture_mark;
-    for (protocol, port) in ["ip", "ip6"].into_iter().zip(redirect) {
-        let Some(port) = port else {
-            continue;
-        };
-        let gateway = spec
-            .redirect_gateway(protocol == "ip6")
-            .expect("validated redirect gateway");
-        // Route nexthop, unlike OUTPUT interface metadata, reflects bound-device rerouting.
-        rule(
-            "redirect",
-            "tcp",
-            vec![
-                matches(meta("l4proto"), "==", json!("tcp")),
-                matches(masked(meta("mark"), mask), "==", json!(capture)),
-                matches(payload(protocol, "daddr"), "!=", json!(gateway)),
-                matches(
-                    json!({"rt": {"key": "nexthop", "family": protocol}}),
-                    "==",
-                    json!(gateway),
-                ),
-                json!({"counter": null}),
-                json!({"redirect": {"port": port}}),
-            ],
-        );
-        let destination = matches(payload("tcp", "dport"), "==", json!(port));
-        for (label, condition) in [
-            (
-                "not-dnat",
-                matches(masked(ct("status"), 32), "==", json!(0)),
-            ),
-            (
-                "not-captured",
-                matches(masked(ct("mark"), mask), "!=", json!(capture)),
-            ),
-        ] {
-            rule(
-                "guard",
-                label,
-                vec![
-                    matches(
-                        payload(protocol, "daddr"),
-                        "==",
-                        json!(if protocol == "ip" { "127.0.0.1" } else { "::1" }),
-                    ),
-                    destination.clone(),
-                    condition,
-                    json!({"drop": null}),
-                ],
-            );
-        }
-    }
-}
+mod rules;
 
 fn drop_tun_egress(spec: &Spec) -> Vec<Value> {
     vec![

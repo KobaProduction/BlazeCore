@@ -1,0 +1,13 @@
+{{
+  "log": {{ "level": "info" }},
+  "inbounds": [{{
+    "type": "shadowsocks",
+    "tag": "ss-in",
+    "listen": "{}",
+    "listen_port": {},
+    "method": "2022-blake3-aes-256-gcm",
+    "password": "{}"
+  }}],
+  "outbounds": [{{ "type": "direct", "tag": "direct" }}],
+  "route": {{ "final": "direct" }}
+}}

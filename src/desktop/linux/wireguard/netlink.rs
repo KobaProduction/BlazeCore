@@ -13,7 +13,7 @@ mod codec;
 mod wg;
 
 use codec::{CONTROL, GET_FAMILY, MAX_DATAGRAM, Message, Messages, Request, invalid, unique};
-pub(super) use wg::{DeviceChanges, DeviceSnapshot, PeerConfig, PeerSnapshot};
+pub(super) use wg::{DeviceChanges, DeviceConfig, DeviceSnapshot, PeerConfig, PeerSnapshot};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
@@ -141,27 +141,39 @@ impl GenericNetlink {
             if total_bytes > MAX_REPLY_BYTES {
                 return Err(invalid("netlink dump exceeds its size limit"));
             }
-            let mut messages = Messages::new(datagram)?;
-            while let Some(message) = messages.next() {
-                let message = message?;
-                self.check_reply(&message, sequence)?;
-                match i32::from(message.kind) {
-                    libc::NLMSG_ERROR => {
-                        message.ack(&request)?;
-                        return Err(invalid(
-                            "netlink dump returned an ACK instead of completion",
-                        ));
-                    }
-                    libc::NLMSG_DONE => {
-                        message.done()?;
-                        return last_message(messages);
-                    }
-                    _ if message.flags & libc::NLM_F_MULTI as u16 != 0 => on_data(message)?,
-                    _ => return Err(invalid("unexpected reply to a netlink dump")),
-                }
+            if self.read_dump(datagram, sequence, &request, &mut on_data)? {
+                return Ok(());
             }
         }
         Err(invalid("netlink dump exceeds its reply limit"))
+    }
+    fn read_dump(
+        &self,
+        datagram: &[u8],
+        sequence: u32,
+        request: &Request,
+        on_data: &mut impl FnMut(Message<'_>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let mut messages = Messages::new(datagram)?;
+        while let Some(message) = messages.next() {
+            let message = message?;
+            self.check_reply(&message, sequence)?;
+            match i32::from(message.kind) {
+                libc::NLMSG_ERROR => {
+                    message.ack(request)?;
+                    return Err(invalid(
+                        "netlink dump returned an ACK instead of completion",
+                    ));
+                }
+                libc::NLMSG_DONE => {
+                    message.done()?;
+                    return last_message(messages).map(|()| true);
+                }
+                _ if message.flags & libc::NLM_F_MULTI as u16 != 0 => on_data(message)?,
+                _ => return Err(invalid("unexpected reply to a netlink dump")),
+            }
+        }
+        Ok(false)
     }
 
     async fn set(&self, mut request: Request, sequence: u32) -> io::Result<()> {

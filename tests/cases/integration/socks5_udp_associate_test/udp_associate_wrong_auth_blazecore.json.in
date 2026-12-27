@@ -1,0 +1,11 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "username": "correctuser",
+      "password": "correctpass",
+      "udp_enabled": true
+    }}
+  }}
+]

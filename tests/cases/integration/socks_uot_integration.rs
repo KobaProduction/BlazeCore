@@ -29,69 +29,8 @@ use tokio::time::sleep;
 /// Architecture: singbox(socks client + socks outbound w/ uot_v1) -> blazecore(socks server) -> udp echo
 #[tokio::test]
 async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] SOCKS UoT V1: blazecore SOCKS={}, sing-box SOCKS={}, UDP echo={}",
-        blazecore_port, singbox_socks_port, udp_echo_port
-    );
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Start blazecore SOCKS server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config: SOCKS inbound -> SOCKS outbound with UoT V1
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-in",
-      "listen": "{}",
-      "listen_port": {}
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-out",
-      "server": "{}",
-      "server_port": {},
-      "udp_over_tcp": {{
-        "enabled": true,
-        "version": 1
-      }}
-    }}
-  ],
-  "route": {{
-    "final": "socks-out"
-  }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_socks_uot_v1_basic().await?;
     sleep(Duration::from_millis(300)).await;
 
     // Use SOCKS5 UDP ASSOCIATE
@@ -113,43 +52,8 @@ async fn test_socks_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
 /// Test SOCKS UoT V1 with multiple packets
 #[tokio::test]
 async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] SOCKS UoT V1 multiple packets");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "info" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "socks", "tag": "socks-out", "server": "{}", "server_port": {},
-    "udp_over_tcp": {{ "enabled": true, "version": 1 }}
-  }}],
-  "route": {{ "final": "socks-out" }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_socks_uot_v1_multiple_packets().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
@@ -173,60 +77,14 @@ async fn test_socks_uot_v1_multiple_packets() -> Result<(), Box<dyn std::error::
 /// Test SOCKS UoT V1 multi-destination
 #[tokio::test]
 async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
-    let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
-
-    eprintln!("[TEST] SOCKS UoT V1 multi-destination");
-
-    let _echo_server1 = start_udp_echo_server(&udp_echo_ip1, udp_echo_port1).await?;
-    let _echo_server2 = start_udp_echo_server(&udp_echo_ip2, udp_echo_port2).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "info" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "socks", "tag": "socks-out", "server": "{}", "server_port": {},
-    "udp_over_tcp": {{ "enabled": true, "version": 1 }}
-  }}],
-  "route": {{ "final": "socks-out" }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (ip, port), first, second) = start_socks_uot_v1_multi_destination().await?;
     sleep(Duration::from_millis(200)).await;
-
-    let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
-
-    // Send to first destination
-    let target1: SocketAddr = format!("{udp_echo_ip1}:{udp_echo_port1}").parse()?;
-    let response = association.send_to(target1, b"To Server 1").await?;
-    assert!(std::str::from_utf8(&response)?.contains("To Server 1"));
-    eprintln!("[TEST] Server 1 OK");
-
-    // Send to second destination
-    let target2: SocketAddr = format!("{udp_echo_ip2}:{udp_echo_port2}").parse()?;
-    let response = association.send_to(target2, b"To Server 2").await?;
-    assert!(std::str::from_utf8(&response)?.contains("To Server 2"));
-    eprintln!("[TEST] Server 2 OK");
+    let association = Socks5UdpAssociation::connect(&ip, port).await?;
+    for ((host, port), msg) in [(first, "To Server 1"), (second, "To Server 2")] {
+        let target: SocketAddr = format!("{host}:{port}").parse()?;
+        let response = association.send_to(target, msg.as_bytes()).await?;
+        assert!(std::str::from_utf8(&response)?.contains(msg));
+    }
 
     eprintln!("[TEST] ✓ SOCKS UoT V1 multi-destination test passed!");
     Ok(())
@@ -237,66 +95,8 @@ async fn test_socks_uot_v1_multi_destination() -> Result<(), Box<dyn std::error:
 /// Test SOCKS UoT V2 - basic functionality
 #[tokio::test]
 async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] SOCKS UoT V2: blazecore SOCKS={}, sing-box SOCKS={}, UDP echo={}",
-        blazecore_port, singbox_socks_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config: SOCKS inbound -> SOCKS outbound with UoT V2
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-in",
-      "listen": "{}",
-      "listen_port": {}
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-out",
-      "server": "{}",
-      "server_port": {},
-      "udp_over_tcp": {{
-        "enabled": true,
-        "version": 2
-      }}
-    }}
-  ],
-  "route": {{
-    "final": "socks-out"
-  }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_socks_uot_v2_basic().await?;
     sleep(Duration::from_millis(300)).await;
 
     let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
@@ -316,43 +116,8 @@ async fn test_socks_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
 /// Test SOCKS UoT V2 with multiple packets
 #[tokio::test]
 async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] SOCKS UoT V2 multiple packets");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "info" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "socks", "tag": "socks-out", "server": "{}", "server_port": {},
-    "udp_over_tcp": {{ "enabled": true, "version": 2 }}
-  }}],
-  "route": {{ "final": "socks-out" }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_socks_uot_v2_multiple_packets().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
@@ -377,48 +142,19 @@ async fn test_socks_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::
 /// Test SOCKS UoT with various packet sizes
 #[tokio::test]
 async fn test_socks_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] SOCKS UoT various sizes");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "info" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "socks", "tag": "socks-out", "server": "{}", "server_port": {},
-    "udp_over_tcp": {{ "enabled": true, "version": 1 }}
-  }}],
-  "route": {{ "final": "socks-out" }}
-}}"#,
-        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
-    );
-    let (_singbox_guard, _singbox_cfg) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_socks_uot_v1_multiple_packets().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
     let target: SocketAddr = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
+    check_packet_sizes(association, target).await
+}
 
+async fn check_packet_sizes(
+    association: blazecore_test_support::socks5::Socks5UdpAssociation,
+    target: std::net::SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Test various sizes
     let sizes = [1, 10, 100, 500, 1000, 2000, 4000, 8000];
 
@@ -442,14 +178,7 @@ async fn test_socks_uot_config_parses() -> Result<(), Box<dyn std::error::Error>
     let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
 
     let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-]"#,
+        include_str!("socks_uot_integration/socks_uot_config_parses_blazecore.json.in"),
         blazecore_ip, blazecore_port
     );
 
@@ -460,4 +189,155 @@ async fn test_socks_uot_config_parses() -> Result<(), Box<dyn std::error::Error>
     eprintln!("[TEST] ✓ SOCKS server started successfully with UoT support");
 
     Ok(())
+}
+
+type RelayAddress = (String, u16);
+struct Servers {
+    _proxies: Vec<(
+        blazecore_test_support::process::ProcessGuard,
+        tempfile::NamedTempFile,
+    )>,
+    _echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+}
+
+async fn start_socks_uot_v1_basic() -> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let blazecore_config = socks_uot_blazecore_settings(&core_addr);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = socks_uot_v1_basic_singbox_settings(&peer_socks, &core_addr);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_socks_uot_v1_multiple_packets()
+-> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let blazecore_config = socks_uot_blazecore_settings(&core_addr);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = socks_uot_singbox_settings(&peer_socks, &core_addr);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_socks_uot_v1_multi_destination()
+-> common::TestResult<(Servers, RelayAddress, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target1 = port_helper.get_port();
+    let udp_target2 = port_helper.get_port();
+    let echo_server1 = start_udp_echo_server(&udp_target1.0, udp_target1.1).await?;
+    let echo_server2 = start_udp_echo_server(&udp_target2.0, udp_target2.1).await?;
+    let blazecore_config = socks_uot_blazecore_settings(&core_addr);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = socks_uot_singbox_settings(&peer_socks, &core_addr);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _echoes: vec![echo_server2, echo_server1],
+    };
+    Ok((servers, peer_socks, udp_target1, udp_target2))
+}
+
+async fn start_socks_uot_v2_basic() -> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let blazecore_config = socks_uot_blazecore_settings(&core_addr);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = socks_uot_v2_basic_singbox_settings(&peer_socks, &core_addr);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_socks_uot_v2_multiple_packets()
+-> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let blazecore_config = socks_uot_blazecore_settings(&core_addr);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = socks_uot_v2_singbox_settings(&peer_socks, &core_addr);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+fn socks_uot_blazecore_settings((blazecore_ip, blazecore_port): &RelayAddress) -> String {
+    format!(
+        include_str!("socks_uot_integration/socks_uot_config_parses_blazecore.json.in"),
+        blazecore_ip, blazecore_port
+    )
+}
+
+fn socks_uot_v1_basic_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+) -> String {
+    format!(
+        include_str!("socks_uot_integration/socks_uot_v1_basic_singbox.json.in"),
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
+    )
+}
+
+fn socks_uot_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+) -> String {
+    format!(
+        include_str!("socks_uot_integration/socks_uot_singbox.json.in"),
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
+    )
+}
+
+fn socks_uot_v2_basic_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+) -> String {
+    format!(
+        include_str!("socks_uot_integration/socks_uot_v2_basic_singbox.json.in"),
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
+    )
+}
+
+fn socks_uot_v2_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+) -> String {
+    format!(
+        include_str!("socks_uot_integration/socks_uot_v2_singbox.json.in"),
+        singbox_socks_ip, singbox_socks_port, blazecore_ip, blazecore_port
+    )
 }

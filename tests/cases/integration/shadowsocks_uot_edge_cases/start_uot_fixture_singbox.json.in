@@ -1,0 +1,19 @@
+{{
+  "log": {{ "level": "info" }},
+  "inbounds": [{{
+    "type": "socks",
+    "tag": "socks-in",
+    "listen": "{singbox_ip}",
+    "listen_port": {singbox_port}
+  }}],
+  "outbounds": [{{
+    "type": "shadowsocks",
+    "tag": "ss-out",
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
+    "method": "{method}",
+    "password": "{TEST_PASSWORD}",
+    "udp_over_tcp": {{ "enabled": true, "version": {version} }}
+  }}],
+  {route}
+}}

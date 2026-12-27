@@ -42,70 +42,15 @@ impl AnyTlsUotFixture {
 
 async fn start_fixture(udp_enabled: Option<bool>) -> TestResult<AnyTlsUotFixture> {
     let mut ports = common::port_helper::PortHelper::new();
-    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
-    let (singbox_ip, singbox_port) = ports.get_listener_port();
+    let core_addr = ports.get_listener_port();
+    let peer_addr = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let destination = echo.local_addr();
     let (cert_path, key_path) = generate_test_cert_files()?;
-    let mut protocol = serde_json::json!({
-        "type":"anytls",
-        "users":[{"name":"testuser","password":PASSWORD}]
-    });
-    if let Some(enabled) = udp_enabled {
-        protocol["udp_enabled"] = enabled.into();
-    }
-    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
-        "address": format!("{blazecore_ip}:{blazecore_port}"),
-        "protocol": {
-            "type":"tls",
-            "tls_targets":{
-                "test.local":{
-                    "cert":AsRef::<Path>::as_ref(&cert_path),
-                    "key":AsRef::<Path>::as_ref(&key_path),
-                    "protocol":protocol
-                }
-            }
-        }
-    }]))?;
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{
-    "type": "socks",
-    "tag": "socks-in",
-    "listen": "{singbox_ip}",
-    "listen_port": {singbox_port}
-  }}],
-  "outbounds": [{{
-    "type": "anytls",
-    "tag": "anytls-out",
-    "server": "{blazecore_ip}",
-    "server_port": {blazecore_port},
-    "password": "{PASSWORD}",
-    "tls": {{
-      "enabled": true,
-      "insecure": true,
-      "server_name": "test.local"
-    }}
-  }}],
-  "route": {{ "final": "anytls-out" }}
-}}"#
-    );
-
-    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
-    let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
+    let core = start_core(&core_addr, udp_enabled, &cert_path, &key_path)?;
+    let peer = start_peer(&peer_addr, &core_addr)?;
     ports.wait_for_all_ports().await?;
-    let association = Socks5UdpAssociation::connect(&singbox_ip, singbox_port).await?;
-
-    Ok(AnyTlsUotFixture {
-        association,
-        destination,
-        _echo: echo,
-        _blazecore: blazecore,
-        _blazecore_config: blazecore_config,
-        _singbox: singbox,
-        _singbox_config: singbox_config,
-    })
+    let association = Socks5UdpAssociation::connect(&peer_addr.0, peer_addr.1).await?;
+    Ok(running(core, peer, echo, association))
 }
 
 #[tokio::test]
@@ -197,4 +142,73 @@ async fn test_anytls_uot_can_be_disabled() -> TestResult {
         "UDP reached an AnyTLS listener with UDP disabled"
     );
     Ok(())
+}
+
+type Address = (String, u16);
+type Service = (ProcessGuard, NamedTempFile);
+fn start_core(
+    (blazecore_ip, blazecore_port): &Address,
+    udp_enabled: Option<bool>,
+    cert_path: &tempfile::TempPath,
+    key_path: &tempfile::TempPath,
+) -> TestResult<Service> {
+    let protocol = anytls_protocol(udp_enabled);
+    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
+        "address": format!("{blazecore_ip}:{blazecore_port}"),
+        "protocol": {
+            "type":"tls",
+            "tls_targets":{
+                "test.local":{
+                    "cert":AsRef::<Path>::as_ref(cert_path),
+                    "key":AsRef::<Path>::as_ref(key_path),
+                    "protocol":protocol
+                }
+            }
+        }
+    }]))?;
+    Ok(start_blazecore_server(&blazecore_config)?)
+}
+
+fn anytls_protocol(udp_enabled: Option<bool>) -> serde_json::Value {
+    let mut protocol = serde_json::json!({
+        "type":"anytls",
+        "users":[{"name":"testuser","password":PASSWORD}]
+    });
+    if let Some(enabled) = udp_enabled {
+        protocol["udp_enabled"] = enabled.into();
+    }
+    protocol
+}
+
+fn start_peer(
+    (singbox_ip, singbox_port): &Address,
+    (blazecore_ip, blazecore_port): &Address,
+) -> TestResult<Service> {
+    let singbox_config = format!(
+        include_str!("anytls_uot_integration/start_fixture_singbox.json.in"),
+        singbox_ip = singbox_ip,
+        singbox_port = singbox_port,
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        PASSWORD = PASSWORD
+    );
+    Ok(start_singbox_server(&singbox_config)?)
+}
+
+fn running(
+    core: Service,
+    peer: Service,
+    echo: TestServer,
+    association: Socks5UdpAssociation,
+) -> AnyTlsUotFixture {
+    let destination = echo.local_addr();
+    AnyTlsUotFixture {
+        association,
+        destination,
+        _echo: echo,
+        _blazecore: core.0,
+        _blazecore_config: core.1,
+        _singbox: peer.0,
+        _singbox_config: peer.1,
+    }
 }

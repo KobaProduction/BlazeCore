@@ -32,23 +32,17 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(target_os = "linux")]
-        [mode, outer, binary, config] if mode == "attach" => attach::run(
-            outer,
-            std::path::Path::new(binary),
-            std::path::Path::new(config),
-        ),
+        [mode, outer, binary, config] if mode == "attach" => {
+            attach::run(outer, binary.as_ref(), config.as_ref())
+        }
         [mode, source, peer, warmup, samples]
             if matches!(mode.as_str(), "measure-tcp" | "measure-udp") =>
         {
-            let source = parse(source)?;
-            let peer: SocketAddr = parse(peer)?;
-            check_family(source, peer.ip())?;
+            let (source, peer) = endpoints(source, peer)?;
             measure::run(mode, source, peer, parse(warmup)?, parse(samples)?).await
         }
         [mode, source, peer, warmup] if matches!(mode.as_str(), "sustain-tcp" | "sustain-udp") => {
-            let source = parse(source)?;
-            let peer: SocketAddr = parse(peer)?;
-            check_family(source, peer.ip())?;
+            let (source, peer) = endpoints(source, peer)?;
             measure::sustain(mode, source, peer, parse(warmup)?).await
         }
         [mode, address, peer] => run_probe(mode, address, peer).await,
@@ -68,7 +62,10 @@ async fn run_probe(mode: &str, address: &str, peer: &str) -> io::Result<()> {
         };
         return serve(address, client, timeout).await;
     }
+    client(mode, address, peer).await
+}
 
+async fn client(mode: &str, address: IpAddr, peer: &str) -> io::Result<()> {
     let peer: SocketAddr = parse(peer)?;
     check_family(address, peer.ip())?;
     let bytes = match mode {
@@ -125,16 +122,7 @@ async fn serve(bind: IpAddr, client: IpAddr, timeout: Duration) -> io::Result<()
 }
 
 async fn probe_tcp(source: IpAddr, peer: SocketAddr) -> io::Result<usize> {
-    let socket = if source.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    socket.bind(SocketAddr::new(source, 0))?;
-    let mut stream = socket.connect(peer).await?;
-    if stream.local_addr()?.ip() != source || stream.peer_addr()? != peer {
-        return Err(io::Error::other("unexpected TCP probe endpoints"));
-    }
+    let mut stream = connect_tcp(source, peer).await?;
 
     let payload: Vec<_> = (0..ECHO_TCP_BYTES).map(|i| (i ^ (i >> 8)) as u8).collect();
     let (read, mut write) = stream.split();
@@ -142,18 +130,34 @@ async fn probe_tcp(source: IpAddr, peer: SocketAddr) -> io::Result<usize> {
         write.write_all(&payload).await?;
         write.shutdown().await
     };
-    let receive = async {
-        let mut reply = Vec::with_capacity(payload.len() + 1);
-        read.take((payload.len() + 1) as u64)
-            .read_to_end(&mut reply)
-            .await?;
-        if reply != payload {
-            return Err(io::Error::other("TCP echo payload differs"));
-        }
-        Ok(())
-    };
+    let receive = receive_echo(read, &payload);
     tokio::try_join!(send, receive)?;
     Ok(payload.len())
+}
+
+async fn receive_echo(read: tokio::net::tcp::ReadHalf<'_>, payload: &[u8]) -> io::Result<()> {
+    let mut reply = Vec::with_capacity(payload.len() + 1);
+    read.take((payload.len() + 1) as u64)
+        .read_to_end(&mut reply)
+        .await?;
+    if reply != payload {
+        return Err(io::Error::other("TCP echo payload differs"));
+    }
+    Ok(())
+}
+
+async fn connect_tcp(source: IpAddr, peer: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    let socket = if source.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.bind(SocketAddr::new(source, 0))?;
+    let stream = socket.connect(peer).await?;
+    if stream.local_addr()?.ip() != source || stream.peer_addr()? != peer {
+        return Err(io::Error::other("unexpected TCP probe endpoints"));
+    }
+    Ok(stream)
 }
 
 async fn probe_udp(source: IpAddr, peer: SocketAddr) -> io::Result<usize> {
@@ -175,4 +179,11 @@ async fn probe_udp(source: IpAddr, peer: SocketAddr) -> io::Result<usize> {
         bytes += length;
     }
     Ok(bytes)
+}
+
+fn endpoints(source: &str, peer: &str) -> io::Result<(IpAddr, SocketAddr)> {
+    let source = parse(source)?;
+    let peer: SocketAddr = parse(peer)?;
+    check_family(source, peer.ip())?;
+    Ok((source, peer))
 }

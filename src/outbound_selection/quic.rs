@@ -36,15 +36,37 @@ pub(super) async fn request(
     dial: impl Future<Output = io::Result<Box<dyn AsyncMessageStream>>>,
 ) -> io::Result<()> {
     let evidence = Arc::new(AtomicBool::new(false));
+    let stream = limited(dial.await?, strategy, evidence.clone());
+    run_sample(plan, peer, stream).await?;
+    if !evidence.load(Ordering::Relaxed) {
+        return Err(super::incompatible(
+            "profile did not act on the QUIC probe Initial flight",
+        ));
+    }
+    Ok(())
+}
+
+fn limited(
+    inner: Box<dyn AsyncMessageStream>,
+    strategy: UdpProfiles,
+    evidence: Arc<AtomicBool>,
+) -> Box<dyn AsyncMessageStream> {
     let budget = BudgetDatagrams {
-        inner: dial.await?,
+        inner,
         receive: RECEIVE_BUDGET,
         send: SEND_BUDGET,
         receives: MAX_DATAGRAMS,
         sends: MAX_DATAGRAMS,
-        evidence: evidence.clone(),
+        evidence,
     };
-    let stream = crate::anti_dpi::wrap_udp(Box::new(budget), Some(strategy), None);
+    crate::anti_dpi::wrap_udp(Box::new(budget), Some(strategy), None)
+}
+
+async fn run_sample(
+    plan: &ProbePlan,
+    peer: SocketAddr,
+    stream: Box<dyn AsyncMessageStream>,
+) -> io::Result<()> {
     let (to_peer, outgoing) = mpsc::channel(QUEUE_SIZE);
     let (incoming, from_peer) = mpsc::channel(QUEUE_SIZE);
     let socket = Arc::new(PeerSocket {
@@ -52,29 +74,28 @@ pub(super) async fn request(
         to_peer,
         from_peer: Mutex::new(from_peer),
     });
-    let sample = crate::anti_dpi_probe::sample_quic_socket(
-        socket,
-        peer,
+    let sample = sample(plan, peer, socket);
+    tokio::select! {
+        biased;
+        result = sample => result,
+        result = exchange(stream, outgoing, incoming) => result,
+    }
+}
+
+async fn sample(plan: &ProbePlan, peer: SocketAddr, socket: Arc<PeerSocket>) -> io::Result<()> {
+    let response = crate::anti_dpi_probe::sample_quic_socket(
+        (socket, peer),
         &plan.url,
         &plan.tls,
         plan.quic_version,
         BodySampling::FirstChunk,
         |_| {},
-    );
-    let response = tokio::select! {
-        biased;
-        _result = sample => _result?,
-        _result = exchange(stream, outgoing, incoming) => return _result,
-    };
+    )
+    .await?;
     if !(200..300).contains(&response.status) || !response.body_bytes.is_some_and(|count| count > 0)
     {
         return Err(super::incompatible(
             "HTTP/3 probe requires a 2xx response with a body",
-        ));
-    }
-    if !evidence.load(Ordering::Relaxed) {
-        return Err(super::incompatible(
-            "profile did not act on the QUIC probe Initial flight",
         ));
     }
     Ok(())
@@ -203,11 +224,7 @@ fn poll_outgoing(
     cx: &mut Context<'_>,
 ) -> io::Result<()> {
     if !*flush || stream.waiting_for_next_datagram() {
-        if pending.is_none()
-            && let Poll::Ready(packet) = outgoing.poll_recv(cx)
-        {
-            *pending = Some(packet.ok_or(io::ErrorKind::BrokenPipe)?);
-        }
+        receive_outgoing(outgoing, pending, cx)?;
         if let Some(packet) = pending
             && let Poll::Ready(result) = Pin::new(&mut *stream).poll_write_message(cx, packet)
         {
@@ -221,6 +238,18 @@ fn poll_outgoing(
         result?;
         *flush = false;
         cx.waker().wake_by_ref();
+    }
+    Ok(())
+}
+fn receive_outgoing(
+    outgoing: &mut mpsc::Receiver<Vec<u8>>,
+    pending: &mut Option<Vec<u8>>,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    if pending.is_none()
+        && let Poll::Ready(packet) = outgoing.poll_recv(cx)
+    {
+        *pending = Some(packet.ok_or(io::ErrorKind::BrokenPipe)?);
     }
     Ok(())
 }

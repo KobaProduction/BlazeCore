@@ -47,6 +47,16 @@ pub(crate) fn tun_endpoint_ips(configs: &[ResolvedConfig]) -> impl Iterator<Item
         .flat_map(tun_ips)
 }
 
+fn reserved_gateway(base: IpAddr, ip: IpAddr) -> bool {
+    match (base, ip) {
+        (IpAddr::V4(base), IpAddr::V4(ip)) => u32::from(base).checked_add(1) == Some(u32::from(ip)),
+        (IpAddr::V6(base), IpAddr::V6(ip)) => {
+            u128::from(base).checked_add(1) == Some(u128::from(ip))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_tun_endpoints(
     endpoints: impl IntoIterator<Item = IpAddr>,
     pool_ranges: &[IpNetwork],
@@ -55,16 +65,7 @@ pub(crate) fn validate_tun_endpoints(
         let ip = ip.to_canonical();
         for range in pool_ranges.iter().filter(|range| range.contains(ip)) {
             // base+1 must be reserved in every overlapping pool, not just one.
-            let reserved = match (range.network(), ip) {
-                (IpAddr::V4(base), IpAddr::V4(ip)) => {
-                    u32::from(base).checked_add(1) == Some(u32::from(ip))
-                }
-                (IpAddr::V6(base), IpAddr::V6(ip)) => {
-                    u128::from(base).checked_add(1) == Some(u128::from(ip))
-                }
-                _ => false,
-            };
-            if !reserved {
+            if !reserved_gateway(range.network(), ip) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -136,32 +137,35 @@ fn protocol(ranges: &[IpNetwork], config: &ResolvedServerProxyConfig) -> io::Res
             shadowtls_targets,
             reality_targets,
             ..
-        } => {
-            for target in tls_targets
-                .values()
-                .chain(default_tls_target.iter().map(|target| target.as_ref()))
-            {
-                rules(ranges, &target.override_rules)?;
-                protocol(ranges, &target.protocol)?;
-            }
-            for server in shadowtls_targets.values() {
-                if let ResolvedShadowTlsServerHandshakeConfig::Remote(handshake) = &server.handshake
-                {
-                    target(
-                        ranges,
-                        &handshake.address,
-                        "ShadowTLS handshake destination",
-                    )?;
-                }
-                rules(ranges, &server.override_rules)?;
-                protocol(ranges, &server.protocol)?;
-            }
-            for server in reality_targets.values() {
-                target(ranges, &server.dest, "Reality fallback destination")?;
-                rules(ranges, &server.override_rules)?;
-                protocol(ranges, &server.protocol)?;
-            }
+        } => validate_tls(
+            ranges,
+            tls_targets,
+            default_tls_target.as_deref(),
+            shadowtls_targets,
+            reality_targets,
+        ),
+        _ => validate_transport(ranges, config),
+    }
+}
+
+fn validate_websockets<'a>(
+    ranges: &[IpNetwork],
+    targets: impl Iterator<Item = &'a super::resolved::ResolvedWebsocketServerConfig>,
+) -> io::Result<()> {
+    for target in targets {
+        rules(ranges, &target.override_rules)?;
+        protocol(ranges, &target.protocol)?;
+    }
+    Ok(())
+}
+
+fn validate_transport(ranges: &[IpNetwork], config: &ResolvedServerProxyConfig) -> io::Result<()> {
+    match config {
+        ResolvedServerProxyConfig::Websocket { targets } => {
+            validate_websockets(ranges, targets.iter())?
         }
+        ResolvedServerProxyConfig::SudokuMask(config) => protocol(ranges, &config.protocol)?,
+        ResolvedServerProxyConfig::Xhttp(config) => protocol(ranges, &config.protocol)?,
         ResolvedServerProxyConfig::Vless { fallback, .. }
         | ResolvedServerProxyConfig::Anytls { fallback, .. } => {
             if let Some(address) = fallback {
@@ -173,23 +177,51 @@ fn protocol(ranges: &[IpNetwork], config: &ResolvedServerProxyConfig) -> io::Res
                 target(ranges, address, "port-forward destination")?;
             }
         }
-        ResolvedServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter() {
-                rules(ranges, &target.override_rules)?;
-                protocol(ranges, &target.protocol)?;
-            }
-        }
-        ResolvedServerProxyConfig::SudokuMask(config) => protocol(ranges, &config.protocol)?,
-        ResolvedServerProxyConfig::Xhttp(config) => protocol(ranges, &config.protocol)?,
         _ => {}
     }
     Ok(())
 }
 
-pub(super) fn validate(
-    config: &mut ValidatedConfigs,
-    selection: Option<&crate::control::selection::SelectionView>,
+type Targets<T> = std::collections::HashMap<String, T>;
+
+fn validate_tls(
+    ranges: &[IpNetwork],
+    tls_targets: &Targets<super::resolved::ResolvedTlsServerConfig>,
+    default: Option<&super::resolved::ResolvedTlsServerConfig>,
+    shadowtls_targets: &Targets<super::resolved::ResolvedShadowTlsServerConfig>,
+    reality_targets: &Targets<super::resolved::ResolvedRealityServerConfig>,
 ) -> io::Result<()> {
+    for server in tls_targets.values().chain(default) {
+        rules(ranges, &server.override_rules)?;
+        protocol(ranges, &server.protocol)?;
+    }
+    for server in shadowtls_targets.values() {
+        validate_shadow(ranges, server)?;
+    }
+    for server in reality_targets.values() {
+        target(ranges, &server.dest, "Reality fallback destination")?;
+        rules(ranges, &server.override_rules)?;
+        protocol(ranges, &server.protocol)?;
+    }
+    Ok(())
+}
+
+fn validate_shadow(
+    ranges: &[IpNetwork],
+    server: &super::resolved::ResolvedShadowTlsServerConfig,
+) -> io::Result<()> {
+    if let ResolvedShadowTlsServerHandshakeConfig::Remote(handshake) = &server.handshake {
+        target(
+            ranges,
+            &handshake.address,
+            "ShadowTLS handshake destination",
+        )?;
+    }
+    rules(ranges, &server.override_rules)?;
+    protocol(ranges, &server.protocol)
+}
+
+fn pool_ranges(config: &ValidatedConfigs) -> io::Result<Vec<IpNetwork>> {
     let pool_ranges: Result<Vec<IpNetwork>, _> = config
         .dns_groups
         .iter()
@@ -197,39 +229,51 @@ pub(super) fn validate(
         .flat_map(|options| options.ipv4_range.iter().chain(options.ipv6_range.iter()))
         .map(|range| range.parse())
         .collect();
-    let pool_ranges = pool_ranges.map_err(io::Error::other)?;
+    pool_ranges.map_err(io::Error::other)
+}
+
+pub(super) fn validate(
+    config: &mut ValidatedConfigs,
+    selection: Option<&crate::control::selection::SelectionView>,
+) -> io::Result<()> {
+    let pool_ranges = pool_ranges(config)?;
     config.protect_packet_tunnels_from_synthetic(&pool_ranges)?;
-    if let Some(ntp) = &config.ntp {
-        target(&pool_ranges, &ntp.server, "NTP server")?;
-        if protects_tun_endpoints(&config.configs) {
-            let endpoints: Vec<_> = tun_endpoint_ips(&config.configs)
-                .map(|ip| IpNetwork::from(ip.to_canonical()))
-                .collect();
-            target(&endpoints, &ntp.server, "NTP server")?;
-        }
-    }
+    let endpoints: Vec<_> = tun_endpoint_ips(&config.configs)
+        .map(|ip| IpNetwork::from(ip.to_canonical()))
+        .collect();
+    config.check_local_endpoints(&pool_ranges, &endpoints)?;
     if pool_ranges.is_empty() {
-        if protects_tun_endpoints(&config.configs) {
-            let endpoints: Vec<_> = tun_endpoint_ips(&config.configs)
-                .map(|ip| IpNetwork::from(ip.to_canonical()))
-                .collect();
-            for group in &config.dns_groups {
-                for ip in group.hosts.addresses() {
-                    reject(&endpoints, ip, "static hosts address")?;
-                }
-            }
-        }
         return Ok(());
     }
     validate_tun_endpoints(tun_endpoint_ips(&config.configs), &pool_ranges)?;
-
     let mut forbidden = pool_ranges;
-    forbidden
-        .extend(tun_endpoint_ips(&config.configs).map(|ip| IpNetwork::from(ip.to_canonical())));
+    forbidden.extend(endpoints);
     config.validate_network_endpoints_with_selection(&forbidden, selection)
 }
 
 impl ValidatedConfigs {
+    fn check_local_endpoints(
+        &self,
+        pools: &[IpNetwork],
+        endpoints: &[IpNetwork],
+    ) -> io::Result<()> {
+        let protect = protects_tun_endpoints(&self.configs);
+        if let Some(ntp) = &self.ntp {
+            target(pools, &ntp.server, "NTP server")?;
+            if protect {
+                target(endpoints, &ntp.server, "NTP server")?;
+            }
+        }
+        if pools.is_empty() && protect {
+            for group in &self.dns_groups {
+                for ip in group.hosts.addresses() {
+                    reject(endpoints, ip, "static hosts address")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn protect_packet_tunnels_from_synthetic(
         &mut self,
         _pools: &[IpNetwork],
@@ -237,49 +281,51 @@ impl ValidatedConfigs {
         if let Some(plan) = &mut self.packet_plan {
             plan.exclude_synthetic(_pools)?;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(native) = &self.linux_wireguard {
-            for interface in &native.interfaces {
-                protect_native_scope(
-                    _pools,
-                    interface
-                        .scope
-                        .addresses
-                        .iter()
-                        .chain(&interface.scope.routes)
-                        .chain(interface.peers.iter().flat_map(|peer| &peer.allowed_ips))
-                        .chain(
-                            interface
-                                .scope
-                                .underlay_routes
-                                .iter()
-                                .map(|route| &route.prefix),
-                        ),
-                )?;
-            }
-        }
-        #[cfg(windows)]
-        if let Some(native) = &self.windows_wireguard {
-            for interface in &native.interfaces {
-                protect_native_scope(
-                    _pools,
-                    interface
-                        .addresses
-                        .iter()
-                        .chain(&interface.routes)
-                        .chain(interface.peers.iter().flat_map(|peer| &peer.allowed_ips))
-                        .chain(std::iter::once(&interface.underlay_prefix)),
-                )?;
-            }
-            protect_native_scope(
-                _pools,
-                native
-                    .forwarding
-                    .iter()
-                    .flat_map(|rule| [&rule.source, &rule.destination]),
-            )?;
+        #[cfg(any(target_os = "linux", windows))]
+        self.protect_native_interfaces(_pools)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn protect_native_interfaces(&self, pools: &[IpNetwork]) -> io::Result<()> {
+        let Some(native) = &self.linux_wireguard else {
+            return Ok(());
+        };
+        for interface in &native.interfaces {
+            let scope = &interface.scope;
+            let peers = interface.peers.iter().flat_map(|peer| &peer.allowed_ips);
+            let underlay = scope.underlay_routes.iter().map(|route| &route.prefix);
+            let prefixes = scope
+                .addresses
+                .iter()
+                .chain(&scope.routes)
+                .chain(peers)
+                .chain(underlay);
+            protect_native_scope(pools, prefixes)?;
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn protect_native_interfaces(&self, pools: &[IpNetwork]) -> io::Result<()> {
+        let Some(native) = &self.windows_wireguard else {
+            return Ok(());
+        };
+        for interface in &native.interfaces {
+            let peers = interface.peers.iter().flat_map(|peer| &peer.allowed_ips);
+            let prefixes = interface
+                .addresses
+                .iter()
+                .chain(&interface.routes)
+                .chain(peers)
+                .chain(std::iter::once(&interface.underlay_prefix));
+            protect_native_scope(pools, prefixes)?;
+        }
+        let forwarding = native
+            .forwarding
+            .iter()
+            .flat_map(|rule| [&rule.source, &rule.destination]);
+        protect_native_scope(pools, forwarding)
     }
 
     pub(crate) fn validate_network_endpoints(&mut self, ranges: &[IpNetwork]) -> io::Result<()> {
@@ -302,15 +348,7 @@ impl ValidatedConfigs {
         if let Some(selection) = selection {
             validate_probe_endpoints(ranges, selection)?;
         }
-        for config in &self.configs {
-            match config {
-                ResolvedConfig::Server(server) => {
-                    rules(ranges, &server.rules)?;
-                    protocol(ranges, &server.protocol)?;
-                }
-                ResolvedConfig::TunServer(tun) => validate_tun_routing(ranges, tun)?,
-            }
-        }
+        self.validate_listeners(ranges)?;
         self.validate_dns_endpoints(ranges)?;
         self.validate_wireguard_endpoints(ranges)?;
         self.visit_clients(&mut |client| {
@@ -321,6 +359,20 @@ impl ValidatedConfigs {
             Ok(())
         })
     }
+
+    fn validate_listeners(&self, ranges: &[IpNetwork]) -> io::Result<()> {
+        for config in &self.configs {
+            match config {
+                ResolvedConfig::Server(server) => {
+                    rules(ranges, &server.rules)?;
+                    protocol(ranges, &server.protocol)?;
+                }
+                ResolvedConfig::TunServer(tun) => validate_tun_routing(ranges, tun)?,
+            }
+        }
+        Ok(())
+    }
+
     fn validate_rule_source_endpoints(&self, ranges: &[IpNetwork]) -> io::Result<()> {
         for source in &self.remote_rules {
             let bootstrap = source
@@ -426,569 +478,4 @@ fn reject_literal_url(ranges: &[IpNetwork], value: &str, label: &str) -> io::Res
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::test_support::tun_config_for_platform;
-
-    fn validate_json(yaml: &str) -> io::Result<ValidatedConfigs> {
-        super::super::create_server_configs(serde_json::from_str(yaml).map_err(io::Error::other)?)
-    }
-
-    #[test]
-    fn rejects_xhttp_download_endpoints_inside_synthetic_ranges() {
-        let config = serde_json::json!([{
-            "address": "127.0.0.1:1090", "protocol": {"type":"socks"},
-            "rules": [{"masks": "0.0.0.0/0", "client_chain": {
-                "address": "192.0.2.1:80", "protocol": {
-                    "type": "xhttp", "download_settings": {"address": "198.18.0.5:80"},
-                    "protocol": {"type": "socks"}
-                }
-            }}]
-        }]);
-        let mut validated = validate_json(&config.to_string()).unwrap();
-        let range = "198.18.0.0/15".parse().unwrap();
-        let error = validated.validate_network_endpoints(&[range]).unwrap_err();
-        assert!(
-            error.to_string().contains("XHTTP download endpoint"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn ntp_rejects_active_retained_and_tun_only_synthetic_endpoints() {
-        for endpoint in [
-            "198.18.0.5:123",
-            "[::ffff:198.18.0.5]:123",
-            "[2001:2::5]:123",
-        ] {
-            let mut config = serde_json::json!([
-                {"global_settings": {"ntp": {"server": endpoint}}},
-                {"dns_group": "fake", "dns_servers": "system", "fake_ip": {"ipv6_range": "2001:2::/48"}}
-            ]);
-            let error = validate_json(&config.to_string()).err().unwrap();
-            assert!(error.to_string().contains("NTP server"), "{error}");
-            config[1]["fake_ip"] = false.into();
-            let mut validated = validate_json(&config.to_string()).unwrap();
-            let ranges = [
-                "198.18.0.0/15".parse().unwrap(),
-                "2001:2::/48".parse().unwrap(),
-            ];
-            assert!(
-                validated
-                    .validate_network_endpoints(&ranges)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("NTP server")
-            );
-        }
-        #[cfg(target_os = "linux")]
-        for endpoint in ["10.233.0.1:123", "[::ffff:10.233.0.1]:123", "[fd73::1]:123"] {
-            let config = serde_json::json!([
-                {"global_settings": {"ntp": {"server": endpoint}}},
-                {"device_name": "blazecore0", "auto_route": true, "auto_dns": false,
-                 "addresses": ["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns": ["192.0.2.53:53"]}
-            ]);
-            let error = validate_json(&config.to_string()).err().unwrap();
-            assert!(error.to_string().contains("NTP server"), "{error}");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn managed_bootstrap_rejects_active_and_retained_fake_ranges() {
-        use serde_json::json;
-
-        let ranges = [
-            "198.18.0.0/15".parse().unwrap(),
-            "2001:2::/48".parse().unwrap(),
-        ];
-        for endpoint in ["198.18.0.1:53", "198.18.0.5:53", "[2001:2::5]:53"] {
-            let mut configs = json!([
-                {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
-                {"device_name":"blazecore0", "auto_route":true, "auto_dns":false,
-                 "addresses":["10.233.0.1/30", "fd73::1/126"], "bootstrap_dns":[endpoint]}
-            ]);
-            let error = validate_json(&configs.to_string()).err().unwrap();
-            assert!(
-                error.to_string().contains("managed bootstrap endpoint"),
-                "{error}"
-            );
-            configs[0]["fake_ip"] = false.into();
-            let mut validated = validate_json(&configs.to_string()).unwrap();
-            let error = validated.validate_network_endpoints(&ranges).unwrap_err();
-            assert!(
-                error.to_string().contains("managed bootstrap endpoint"),
-                "{error}"
-            );
-            validated
-                .validate_network_endpoints(&["192.0.2.0/24".parse().unwrap()])
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn automatic_probe_literals_reject_active_and_retained_custom_fake_ranges() {
-        use serde_json::json;
-
-        for url in [
-            "http://100.64.0.2/",
-            "http://[::ffff:100.64.0.2]/",
-            "http://[fd00::2]/",
-        ] {
-            let mut configs = json!([
-                {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv4_range":"100.64.0.0/10", "ipv6_range":"fd00::/64"}},
-                {"client_group":"auto", "type":"url-test", "url":url, "client_chains":["direct"]}
-            ]);
-            let error = validate_json(&configs.to_string())
-                .err()
-                .expect("active probe range must be rejected");
-            assert!(error.to_string().contains("url-test URL"), "{error}");
-            configs[0]["fake_ip"] = false.into();
-            let mut validated = validate_json(&configs.to_string()).unwrap();
-            let error = validated
-                .validate_network_endpoints(&[
-                    "100.64.0.0/10".parse().unwrap(),
-                    "fd00::/64".parse().unwrap(),
-                ])
-                .unwrap_err();
-            assert!(error.to_string().contains("url-test URL"), "{error}");
-            validated
-                .validate_network_endpoints(&["192.0.2.0/24".parse().unwrap()])
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn tun_endpoint_iteration_preserves_order_duplicates_and_address_form() {
-        let configs = crate::config::test_support::from_json_str::<Vec<ResolvedConfig>>(
-            r#"
-[
-  {
-    "device_name": "first",
-    "address": "::ffff:198.18.0.1",
-    "destination": "198.18.0.2"
-  },
-  {
-    "address": "127.0.0.1:1080",
-    "protocol": {
-      "type": "socks"
-    }
-  },
-  {
-    "device_name": "second",
-    "destination": "198.18.0.2"
-  },
-  {
-    "device_name": "third",
-    "address": "2001:db8::1"
-  }
-]
-"#,
-        )
-        .unwrap();
-        let expected: Vec<IpAddr> = [
-            "::ffff:198.18.0.1",
-            "198.18.0.2",
-            "198.18.0.2",
-            "2001:db8::1",
-        ]
-        .into_iter()
-        .map(|ip| ip.parse().unwrap())
-        .collect();
-        assert_eq!(tun_endpoint_ips(&configs).collect::<Vec<_>>(), expected);
-    }
-
-    #[test]
-    fn tun_endpoints_reject_every_active_pool_regardless_of_selected_context() {
-        use serde_json::json;
-
-        for field in ["address", "destination"] {
-            for (ip, allowed) in [
-                ("198.18.0.5", false),
-                ("::ffff:198.18.0.5", false),
-                ("2001:2::5", false),
-                ("198.18.0.1", true),
-                ("::ffff:198.18.0.1", true),
-                ("2001:2::1", true),
-                ("10.99.0.1", true),
-            ] {
-                if cfg!(windows) && (field == "destination" || ip.starts_with("::ffff:")) {
-                    continue;
-                }
-                for dns in [None, Some("fake"), Some("other")] {
-                    let mut fields = json!({"device_name":"tun0", "device_fd":42});
-                    fields[field] = ip.into();
-                    let mut tun = tun_config_for_platform(fields);
-                    if let Some(dns) = dns {
-                        tun["dns"] = json!({"servers":dns});
-                    }
-                    let configs = json!([
-                        {"dns_group":"fake", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
-                            "ipv4_range":"198.18.0.0/29", "ipv6_range":"2001:2::/125", "max_entries":5
-                        }},
-                        {"dns_group":"other", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
-                            "ipv4_range":"198.19.0.0/29", "max_entries":5
-                        }},
-                        tun,
-                    ]);
-                    let result = validate_json(&configs.to_string());
-                    if allowed {
-                        result.unwrap();
-                    } else {
-                        let error = result.err().expect("allocatable TUN endpoint accepted");
-                        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-                        assert!(
-                            error.to_string().contains("TUN interface/gateway"),
-                            "{error}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tun_reserved_endpoint_must_be_reserved_in_every_overlapping_pool() {
-        for (wide, narrow, ip) in [
-            ("198.18.0.0/28", "198.18.0.8/29", "198.18.0.9"),
-            ("2001:2::/124", "2001:2::8/125", "2001:2::9"),
-        ] {
-            let field = if ip.contains(':') {
-                "ipv6_range"
-            } else {
-                "ipv4_range"
-            };
-            let configs = serde_json::json!([
-                {"dns_group":"wide", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{field:wide, "max_entries":5}},
-                {"dns_group":"narrow", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{field:narrow, "max_entries":5}},
-                tun_config_for_platform(serde_json::json!({
-                    "device_name":"tun0", "device_fd":42, "address":ip, "dns":{"servers":"narrow"}
-                })),
-            ]);
-            let error = validate_json(&configs.to_string()).err().unwrap();
-            assert!(
-                error.to_string().contains("TUN interface/gateway"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn inline_policy_is_opt_in_private_and_defaults_to_system() {
-        let configs = validate_json(
-            r#"
-[
-  {
-    "address": "127.0.0.1:1080",
-    "protocol": {
-      "type": "socks"
-    },
-    "dns": {
-      "fake_ip": true
-    }
-  },
-  {
-    "address": "127.0.0.1:1081",
-    "protocol": {
-      "type": "socks"
-    },
-    "dns": {
-      "fake_ip": true
-    }
-  }
-]
-"#,
-        )
-        .unwrap();
-        assert_eq!(configs.dns_groups.len(), 2);
-        assert_ne!(configs.dns_groups[0].name, configs.dns_groups[1].name);
-        assert!(
-            configs
-                .dns_groups
-                .iter()
-                .all(|group| group.fake_ip.is_some() && group.specs[0].url == "system")
-        );
-        let config =
-            validate_json(r#"[{"address":"127.0.0.1:1080","protocol":{"type":"socks"}}]"#).unwrap();
-        assert!(config.dns_groups.is_empty());
-    }
-
-    #[test]
-    fn private_identities_remain_group_references_with_url_like_paths_and_names() {
-        let mut names = std::collections::HashSet::new();
-        for fake_ip in [true, false] {
-            for path in [
-                "//tmp/blazecore.sock",
-                "/tmp/region://blazecore.sock",
-                "/tmp/%2F.sock",
-            ] {
-                let configs = validate_json(
-                    &serde_json::json!([{
-                        "path":path,"protocol":{"type":"http"},"dns":{"fake_ip":fake_ip}
-                    }])
-                    .to_string(),
-                )
-                .unwrap();
-                let ResolvedConfig::Server(server) = &configs.configs[0] else {
-                    panic!()
-                };
-                let group = server.dns.as_ref().unwrap().resolved_group().unwrap();
-                assert_eq!(group, configs.dns_groups[0].name);
-                if fake_ip {
-                    assert!(names.insert(group.to_owned()));
-                } else {
-                    assert!(names.contains(group));
-                }
-            }
-            let tun = tun_config_for_platform(serde_json::json!({
-                "device_name": "tun://edge", "device_fd": 42, "dns": {"fake_ip": fake_ip}
-            }));
-            let configs = validate_json(&serde_json::json!([tun]).to_string()).unwrap();
-            let ResolvedConfig::TunServer(tun) = &configs.configs[0] else {
-                panic!()
-            };
-            let group = tun.dns.as_ref().unwrap().resolved_group().unwrap();
-            assert_eq!(group, configs.dns_groups[0].name);
-            if fake_ip {
-                assert!(names.insert(group.to_owned()));
-            } else {
-                assert!(names.contains(group));
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_socket_identities_preserve_non_utf8_path_bytes() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let mut configs: Vec<crate::config::Config> = serde_json::from_str(
-            r#"
-[
-  {
-    "path": "/tmp/first.sock",
-    "protocol": {
-      "type": "http"
-    },
-    "dns": {
-      "fake_ip": true
-    }
-  },
-  {
-    "path": "/tmp/second.sock",
-    "protocol": {
-      "type": "http"
-    },
-    "dns": {
-      "fake_ip": true
-    }
-  }
-]
-"#,
-        )
-        .unwrap();
-        for (config, byte) in configs.iter_mut().zip([0xfe, 0xff]) {
-            let crate::config::Config::Server(server) = config else {
-                panic!()
-            };
-            let mut path = b"/tmp/blazecore-".to_vec();
-            path.push(byte);
-            server.bind_location =
-                super::super::BindLocation::Path(OsString::from_vec(path).into());
-        }
-        let configs = super::super::create_server_configs(configs).unwrap();
-        assert_eq!(configs.dns_groups.len(), 2);
-        assert_ne!(configs.dns_groups[0].name, configs.dns_groups[1].name);
-    }
-
-    #[test]
-    fn group_reference_shares_but_override_derives() {
-        let configs = validate_json(
-            r#"
-[
-  {
-    "dns_group": "shared",
-    "dns_servers": "system",
-    "fake_ip": true
-  },
-  {
-    "address": "127.0.0.1:1080",
-    "protocol": {
-      "type": "socks"
-    },
-    "dns": {
-      "servers": "shared"
-    }
-  },
-  {
-    "address": "127.0.0.1:1081",
-    "protocol": {
-      "type": "socks"
-    },
-    "dns": {
-      "servers": "shared",
-      "fake_ip": false
-    }
-  }
-]
-"#,
-        )
-        .unwrap();
-        assert_eq!(configs.dns_groups.len(), 2);
-        let ResolvedConfig::Server(first) = &configs.configs[0] else {
-            panic!()
-        };
-        let ResolvedConfig::Server(second) = &configs.configs[1] else {
-            panic!()
-        };
-        assert_eq!(first.dns.as_ref().unwrap().resolved_group(), Some("shared"));
-        assert_ne!(
-            second.dns.as_ref().unwrap().resolved_group(),
-            Some("shared")
-        );
-        assert!(
-            configs
-                .dns_groups
-                .iter()
-                .find(|group| group.name != "shared")
-                .unwrap()
-                .fake_ip
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn fake_literal_overrides_and_upstreams_are_rejected() {
-        for dns in [
-            r#"{"fake_ip":true,"servers":"udp://198.18.0.1"}"#,
-            r#"{"fake_ip":{"max_entries":0}}"#,
-        ] {
-            assert!(
-                validate_json(
-                    &serde_json::json!([{
-                        "address":"127.0.0.1:1080","protocol":{"type":"socks"},
-                        "dns":serde_json::from_str::<serde_json::Value>(dns).unwrap()
-                    }])
-                    .to_string()
-                )
-                .is_err()
-            );
-        }
-        for address in ["198.18.0.5:443", "[::ffff:198.18.0.5]:443"] {
-            let source = serde_json::json!([{
-                "address":"127.0.0.1:1080","protocol":{"type":"socks"},"dns":{"fake_ip":true},
-                "rules":[{"masks":"0.0.0.0/0","action":"allow","override_address":address}]
-            }]);
-            assert!(validate_json(&source.to_string()).is_err());
-        }
-    }
-
-    #[test]
-    fn policy_roundtrip_and_unknown_options() {
-        for text in [
-            "{}",
-            r#"{"fake_ip":false}"#,
-            r#"{"fake_ip":true}"#,
-            r#"{"fake_ip":{"ipv6_range":"2001:2::/48"}}"#,
-        ] {
-            let config: crate::config::DnsConfig = serde_json::from_str(text).unwrap();
-            let decoded: crate::config::DnsConfig =
-                serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-            assert_eq!(config.fake_ip, decoded.fake_ip);
-        }
-        assert!(
-            serde_json::from_str::<crate::config::DnsConfig>(r#"{"fake_ip":{"surprise":true}}"#)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn server_owned_destinations_reject_all_active_fake_ranges() {
-        use serde_json::json;
-        for address in [
-            "198.18.0.5:443",
-            "[::ffff:198.18.0.5]:443",
-            "[2001:2::5]:443",
-        ] {
-            let protocols = [
-                json!({"type":"forward", "targets":["192.0.2.1:443", address]}),
-                json!({"type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0", "fallback":address}),
-                json!({"type":"anytls", "users":[{"password":"test"}], "fallback":address}),
-                json!({"type":"tls", "reality_targets":{"cover.example":{
-                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest":address, "protocol":{"type":"socks"}
-                }}}),
-                json!({"type":"tls", "shadowtls_targets":{"cover.example":{
-                    "password":"test", "handshake":{"address":address}, "protocol":{"type":"socks"}
-                }}}),
-            ];
-            for protocol in protocols {
-                for nested in [false, true] {
-                    let protocol = if nested {
-                        json!({"type":"websocket", "targets":[{"protocol":protocol}]})
-                    } else {
-                        protocol.clone()
-                    };
-                    let mut config = json!([
-                        {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
-                        {"address":"0.0.0.0:1080", "protocol":protocol, "dns":{"servers":"fake"}},
-                    ]);
-                    let error = validate_json(&config.to_string()).err().unwrap();
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("overlaps an active fake IP range"),
-                        "{error}"
-                    );
-                    config[1]["dns"]["fake_ip"] = false.into();
-                    assert!(validate_json(&config.to_string()).is_err());
-                    config[1]["dns"] = json!({"servers":"system"});
-                    assert!(validate_json(&config.to_string()).is_err());
-                    config[1].as_object_mut().unwrap().remove("dns");
-                    assert!(validate_json(&config.to_string()).is_err());
-                    config[0]["fake_ip"] = false.into();
-                    validate_json(&config.to_string()).unwrap();
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rule_overrides_reject_all_active_and_retained_fake_ranges() {
-        use serde_json::json;
-
-        for address in [
-            "198.18.0.5:443",
-            "[::ffff:198.18.0.5]:443",
-            "[2001:2::5]:443",
-        ] {
-            let rules =
-                json!([{"masks":"0.0.0.0/0", "action":"allow", "override_address":address}]);
-            for inbound in [
-                json!({"address":"127.0.0.1:1080", "protocol":{"type":"socks"}, "rules":rules}),
-                tun_config_for_platform(
-                    json!({"device_name":"tun0", "device_fd":42, "rules":rules}),
-                ),
-                json!({"address":"127.0.0.1:1080", "protocol":{"type":"websocket", "targets":[{
-                    "protocol":{"type":"socks"}, "override_rules":rules
-                }]}}),
-            ] {
-                let mut configs = json!([
-                    {"dns_group":"fake", "dns_servers":"system", "fake_ip":{"ipv6_range":"2001:2::/48"}},
-                    inbound,
-                ]);
-                let error = validate_json(&configs.to_string()).err().unwrap();
-                assert!(error.to_string().contains("rule override"), "{error}");
-                configs[0]["fake_ip"] = false.into();
-                let mut validated = validate_json(&configs.to_string()).unwrap();
-                let error = validated
-                    .validate_network_endpoints(&[
-                        "198.18.0.0/15".parse().unwrap(),
-                        "2001:2::/48".parse().unwrap(),
-                    ])
-                    .unwrap_err();
-                assert!(error.to_string().contains("rule override"), "{error}");
-            }
-        }
-    }
-}
+mod tests;

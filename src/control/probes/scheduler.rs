@@ -51,6 +51,20 @@ pub(super) struct TokioRound<'a> {
     pub(super) automatic: Option<&'a AutomaticGroup>,
 }
 
+impl<'a> TokioRound<'a> {
+    async fn automatic_permit(&self) -> Admitted<SemaphorePermit<'a>> {
+        let runtime = self.runtime;
+        tokio::select! {
+            biased;
+            _ = runtime.shutdown.cancelled() => Admitted::Unavailable,
+            _ = self.epoch.cancelled() => Admitted::Unavailable,
+            _result = runtime.probes.acquire() => match _result {
+                Ok(permit) => Admitted::Acquired { permit, waited: false },
+                Err(_) => Admitted::Unavailable,
+            },
+        }
+    }
+}
 impl<'a> ProbeEffects for TokioRound<'a> {
     type Permit = SemaphorePermit<'a>;
     type Error = io::Error;
@@ -77,17 +91,7 @@ impl<'a> ProbeEffects for TokioRound<'a> {
                     },
                 }
             }
-            Admission::Automatic => {
-                tokio::select! {
-                    biased;
-                    _ = runtime.shutdown.cancelled() => Admitted::Unavailable,
-                    _ = self.epoch.cancelled() => Admitted::Unavailable,
-                    _result = runtime.probes.acquire() => match _result {
-                        Ok(permit) => Admitted::Acquired { permit, waited: false },
-                        Err(_) => Admitted::Unavailable,
-                    },
-                }
-            }
+            Admission::Automatic => self.automatic_permit().await,
         }
     }
 
@@ -98,16 +102,15 @@ impl<'a> ProbeEffects for TokioRound<'a> {
                 ProbeKind::Automatic(self.automatic.expect("automatic work has a group"))
             }
         };
-        probe_until(
-            self.runtime,
-            self.generation,
-            &self.members[member],
-            self.query,
-            timing.deadline.into(),
-            self.epoch,
+        let recorder = super::attempt::GenerationRecorder {
+            runtime: self.runtime,
+            generation: self.generation,
+            name: &self.members[member],
+            query: self.query,
+            epoch: self.epoch,
             kind,
-        )
-        .await
+        };
+        probe_until(recorder, timing.deadline.into()).await
     }
 
     fn round_is_current(&self) -> bool {

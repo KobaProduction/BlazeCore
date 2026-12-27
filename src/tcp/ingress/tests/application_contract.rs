@@ -24,20 +24,16 @@ fn request(target: NetLocation, timeout: Duration) -> super::super::raw::Request
         timeout,
     }
 }
-#[tokio::test(start_paused = true)]
-async fn raw_sniff_and_dns_share_one_route_deadline() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let resolver: Arc<dyn Resolver> = Arc::new(SlowResolver(calls.clone()));
-    let context =
-        Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
-    let synthetic = context.allocate("restored.example", false).unwrap();
-    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
+fn failed_group() -> ClientChainGroup {
+    ClientChainGroup::new(vec![ClientProxyChain::new(
         vec![InitialHopEntry::Direct(Arc::new(FailedConnector(
             io::ErrorKind::ConnectionRefused,
         )))],
         Vec::new(),
-    )]);
-    let selector = Arc::new(
+    )])
+}
+fn sniff_selector(context: Arc<crate::dns::DnsContext>) -> Arc<ClientProxySelector> {
+    Arc::new(
         ClientProxySelector::new(vec![
             ConnectRule::new(
                 vec![NetLocationMask::from("never.example").unwrap()],
@@ -45,33 +41,39 @@ async fn raw_sniff_and_dns_share_one_route_deadline() {
             ),
             ConnectRule::new(
                 vec![NetLocationMask::from("192.0.2.1").unwrap()],
-                ConnectAction::new_allow(None, group),
+                ConnectAction::new_allow(None, failed_group()),
             ),
         ])
         .with_sniff(true)
         .with_fake_dns_context(Some(context))
         .unwrap(),
-    );
-    let service = IngressCapability::from(selector).bind(resolver);
-    let (stream, mut peer) = tokio::io::duplex(256);
-    let writer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        peer.write_all(b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n")
-            .await
-            .unwrap();
-        let mut reply = Vec::new();
-        peer.read_to_end(&mut reply).await.unwrap();
-    });
-    let started = tokio::time::Instant::now();
-    let result = super::super::raw::setup(
-        &service,
-        Box::new(stream),
-        request(
-            NetLocation::from_ip_addr(synthetic, 443),
-            Duration::from_millis(60),
-        ),
     )
-    .await;
+}
+async fn delayed_request(mut peer: tokio::io::DuplexStream) {
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn raw_sniff_and_dns_share_one_route_deadline() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver: Arc<dyn Resolver> = Arc::new(SlowResolver(calls.clone()));
+    let context =
+        Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
+    let synthetic = context.allocate("restored.example", false).unwrap();
+    let selector = sniff_selector(context);
+    let service = IngressCapability::from(selector).bind(resolver);
+    let (stream, peer) = tokio::io::duplex(256);
+    let writer = tokio::spawn(delayed_request(peer));
+    let started = tokio::time::Instant::now();
+    let request = request(
+        NetLocation::from_ip_addr(synthetic, 443),
+        Duration::from_millis(60),
+    );
+    let result = super::super::raw::setup(&service, Box::new(stream), request).await;
     let error = result.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -79,8 +81,7 @@ async fn raw_sniff_and_dns_share_one_route_deadline() {
     writer.await.unwrap();
 }
 
-#[tokio::test]
-async fn raw_explicit_http_reject_precedes_egress_resolution_and_dial() {
+fn tls_only_group() -> ClientChainGroup {
     use blazecore_domain::anti_dpi::{
         ProfileStrategies, ProtocolBranch, Strategy, StreamStrategy, TlsRecordPlan,
         UnmatchedProtocol,
@@ -95,28 +96,28 @@ async fn raw_explicit_http_reject_precedes_egress_resolution_and_dial() {
         None,
         UnmatchedProtocol::Pass,
     );
-    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(FailedConnector(
-            io::ErrorKind::ConnectionRefused,
-        )))],
-        Vec::new(),
-    )])
-    .with_anti_dpi(Some(profiles.unwrap()));
+    failed_group().with_anti_dpi(Some(profiles.unwrap()))
+}
+fn reject_http() -> ClientProxySelector {
     let predicate = crate::rules::Compiler::default()
         .compile(crate::rules::Expression::Protocol(vec![
             crate::rules::Protocol::Tls,
             crate::rules::Protocol::Http,
         ]))
         .unwrap();
-    let selector = ClientProxySelector::new(vec![ConnectRule::compiled(
+    ClientProxySelector::new(vec![ConnectRule::compiled(
         predicate,
         false,
         ConnectAction::new_allow(
             Some(NetLocation::from_str("unresolved.test:443", None).unwrap()),
-            group,
+            tls_only_group(),
         ),
     )])
-    .with_sniff(false);
+    .with_sniff(false)
+}
+#[tokio::test]
+async fn raw_explicit_http_reject_precedes_egress_resolution_and_dial() {
+    let selector = reject_http();
     let calls = Arc::new(AtomicUsize::new(0));
     let service =
         IngressCapability::from(Arc::new(selector)).bind(Arc::new(SlowResolver(calls.clone())));
@@ -137,30 +138,32 @@ async fn raw_explicit_http_reject_precedes_egress_resolution_and_dial() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
+async fn stalled(
+    service: IngressService,
+    stream: tokio::io::DuplexStream,
+) -> io::Result<Option<super::super::native_quic::Established>> {
+    use super::super::native_quic::{self, Reply};
+    native_quic::setup(
+        service,
+        Box::new(stream),
+        &NetLocation::from_str("192.0.2.1:443", None).unwrap(),
+        Vec::new(),
+        Reply::Hysteria2(|success, _| {
+            assert!(success);
+            vec![1; 16]
+        }),
+    )
+    .await
+}
 #[tokio::test]
 async fn native_quic_releases_route_services_before_a_stalled_success_reply() {
-    use super::super::native_quic::{self, Reply};
-    use tokio::io::AsyncReadExt;
-
     let (selector, resolver, _) = notes_fixture("success");
     let selector = Arc::new(selector);
     let weak_selector = Arc::downgrade(&selector);
     let weak_resolver = Arc::downgrade(&resolver);
     let service = IngressCapability::from(selector).bind(resolver);
     let (stream, mut peer) = tokio::io::duplex(1);
-    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        native_quic::setup(
-            service,
-            Box::new(stream),
-            &NetLocation::from_str("192.0.2.1:443", None).unwrap(),
-            Vec::new(),
-            Reply::Hysteria2(|success, _| {
-                assert!(success);
-                vec![1; 16]
-            }),
-        )
-        .await
-    }));
+    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(stalled(service, stream)));
     let mut first = [0];
     tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut first))
         .await
@@ -172,16 +175,12 @@ async fn native_quic_releases_route_services_before_a_stalled_success_reply() {
     assert!(weak_resolver.upgrade().is_none());
 }
 
-#[tokio::test]
-async fn connected_stream_does_not_retain_scoped_selector_or_resolver() {
-    let (selector, resolver, registry) = notes_fixture("success");
-    let selector = Arc::new(selector);
-    let weak_selector = Arc::downgrade(&selector);
-    let weak_resolver = Arc::downgrade(&resolver);
-    let service = IngressCapability::from(selector).bind(resolver);
-    let (stream, _peer) = tokio::io::duplex(256);
-    let (server, routed) = super::super::raw::setup(
-        &service,
+async fn connected(
+    service: &IngressService,
+    stream: tokio::io::DuplexStream,
+) -> (Box<dyn AsyncStream>, RoutedTcp) {
+    super::super::raw::setup(
+        service,
         Box::new(stream),
         request(
             NetLocation::from_str("192.0.2.1:443", None).unwrap(),
@@ -190,7 +189,17 @@ async fn connected_stream_does_not_retain_scoped_selector_or_resolver() {
     )
     .await
     .unwrap()
-    .unwrap();
+    .unwrap()
+}
+#[tokio::test]
+async fn connected_stream_does_not_retain_scoped_selector_or_resolver() {
+    let (selector, resolver, registry) = notes_fixture("success");
+    let selector = Arc::new(selector);
+    let weak_selector = Arc::downgrade(&selector);
+    let weak_resolver = Arc::downgrade(&resolver);
+    let service = IngressCapability::from(selector).bind(resolver);
+    let (stream, _peer) = tokio::io::duplex(256);
+    let (server, routed) = connected(&service, stream).await;
     drop(service);
     assert!(weak_selector.upgrade().is_none());
     assert!(weak_resolver.upgrade().is_none());

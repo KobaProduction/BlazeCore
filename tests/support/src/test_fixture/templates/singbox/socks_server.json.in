@@ -1,0 +1,22 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "socks",
+      "tag": "socks-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "direct",
+      "tag": "direct"
+    }}
+  ],
+  "route": {{
+    "final": "direct"
+  }}
+}}

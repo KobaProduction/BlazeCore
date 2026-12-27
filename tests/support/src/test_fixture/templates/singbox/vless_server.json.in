@@ -1,0 +1,27 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "{}",
+      "listen_port": {},
+      "users": [
+        {{
+          "uuid": "{}"
+        }}
+      ]
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "direct",
+      "tag": "direct"
+    }}
+  ],
+  "route": {{
+    "final": "direct"
+  }}
+}}

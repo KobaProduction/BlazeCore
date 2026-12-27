@@ -23,45 +23,21 @@ async fn check_proxy_routing(
     // Only the downstream proxy knows the real target. A direct bypass cannot reply.
     let blackhole = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
     let requested_target = SocketAddr::from(([127, 0, 0, 1], blackhole.local_addr()?.port()));
-    let mut inbound_protocol = serde_json::json!({"type":protocol,"password":"routing-test"});
-    match protocol {
-        "hysteria2" => inbound_protocol["udp_enabled"] = true.into(),
-        "tuic" => inbound_protocol["uuid"] = UUID.into(),
-        _ => unreachable!(),
-    }
-    let config = serde_json::json!({
-        "version":1,
-        "inbounds":{
-            "downstream":{
-                "listen":format!("0.0.0.0:{downstream_port}"),"routing":"downstream",
-                "protocol":{"type":"vless","user_id":UUID}
-            },
-            "quic":{
-                "listen":format!("0.0.0.0:{quic_port}"),"routing":"quic",
-                "transport":"quic",
-                "quic_settings":{"cert":AsRef::<std::path::Path>::as_ref(&cert),"key":AsRef::<std::path::Path>::as_ref(&key),"num_endpoints":1,"alpn_protocols":["h3"]},
-                "protocol":inbound_protocol
-            }
-        },
-        "outbounds":{
-            "vless":{"server":format!("127.0.0.1:{downstream_port}"),
-                     "protocol":{"type":"vless","user_id":UUID}}
-        },
-        "routing":{
-            "downstream":{
-                "rules":[{
-                    "match":{"all":[{"network":"udp"},{"protocol":"stun"}]},
-                    "action":{"type":"route","target":"direct","override_address":format!("127.0.0.1:{echo_port}")}
-                }],
-                "default":{"type":"reject"}
-            },
-            "quic":{
-                "rules":[{"match":{"protocol":["stun","dtls"]},"action":{"type":"route","target":"vless"}}],
-                "default":{"type":"reject"}
-            }
-        }
-    }).to_string();
+    let inbound = quic_inbound(protocol, quic_port, &cert, &key);
+    let config = downstream_config(inbound, downstream_port, echo_port);
     let (_blazecore, _config) = start_blazecore_server(&config)?;
+    let singbox = peer_config(protocol, stream_mode, quic_port, socks_port);
+    let (_singbox, _config) = start_singbox_server(&singbox.to_string())?;
+    ports.wait_for_all_ports().await?;
+    verify_routing(protocol, socks_port, requested_target).await
+}
+
+fn peer_config(
+    protocol: &str,
+    stream_mode: bool,
+    quic_port: u16,
+    socks_port: u16,
+) -> serde_json::Value {
     let mut outbound = serde_json::json!({
         "type": protocol,
         "tag": "quic-out",
@@ -74,25 +50,25 @@ async fn check_proxy_routing(
         outbound["uuid"] = UUID.into();
         outbound["udp_relay_mode"] = if stream_mode { "quic" } else { "native" }.into();
     }
-    let singbox = serde_json::json!({
+    serde_json::json!({
         "log": { "level": "warn" },
         "inbounds": [{ "type": "socks", "listen": "0.0.0.0", "listen_port": socks_port }],
         "outbounds": [outbound],
         "route": { "final": "quic-out" }
-    });
-    let (_singbox, _config) = start_singbox_server(&singbox.to_string())?;
-    ports.wait_for_all_ports().await?;
+    })
+}
 
+async fn verify_routing(
+    protocol: &str,
+    socks_port: u16,
+    requested_target: std::net::SocketAddr,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
     let stun = [
         0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    assert!(
-        association
-            .send_to(requested_target, &stun)
-            .await?
-            .starts_with(&stun)
-    );
+    let reply = association.send_to(requested_target, &stun).await?;
+    assert!(reply.starts_with(&stun));
     for sequence in 0..3 {
         let payload = format!("{protocol}-routed-{sequence}");
         let reply = association
@@ -120,4 +96,57 @@ async fn tuic_udp_obeys_selected_proxy_chain()
 async fn tuic_udp_stream_mode_obeys_selected_proxy_chain()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     check_proxy_routing("tuic", true).await
+}
+
+fn quic_inbound(
+    protocol: &str,
+    quic_port: u16,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> serde_json::Value {
+    let mut inbound_protocol = serde_json::json!({"type":protocol,"password":"routing-test"});
+    match protocol {
+        "hysteria2" => inbound_protocol["udp_enabled"] = true.into(),
+        "tuic" => inbound_protocol["uuid"] = UUID.into(),
+        _ => unreachable!(),
+    }
+    serde_json::json!({
+        "listen":format!("0.0.0.0:{quic_port}"),"routing":"quic",
+        "transport":"quic",
+        "quic_settings":{"cert":cert,"key":key,"num_endpoints":1,"alpn_protocols":["h3"]},
+        "protocol":inbound_protocol
+    })
+}
+fn routing(echo_port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "downstream":{
+            "rules":[{
+                "match":{"all":[{"network":"udp"},{"protocol":"stun"}]},
+                "action":{"type":"route","target":"direct","override_address":format!("127.0.0.1:{echo_port}")}
+            }],
+            "default":{"type":"reject"}
+        },
+        "quic":{
+            "rules":[{"match":{"protocol":["stun","dtls"]},"action":{"type":"route","target":"vless"}}],
+            "default":{"type":"reject"}
+        }
+    })
+}
+fn downstream_config(inbound: serde_json::Value, downstream_port: u16, echo_port: u16) -> String {
+    serde_json::json!({
+        "version":1,
+        "inbounds":{
+            "downstream":{
+                "listen":format!("0.0.0.0:{downstream_port}"),"routing":"downstream",
+                "protocol":{"type":"vless","user_id":UUID}
+            },
+            "quic":inbound
+        },
+        "outbounds":{
+            "vless":{"server":format!("127.0.0.1:{downstream_port}"),
+                     "protocol":{"type":"vless","user_id":UUID}}
+        },
+        "routing":routing(echo_port)
+    })
+    .to_string()
 }

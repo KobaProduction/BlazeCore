@@ -181,6 +181,9 @@ mod tests {
         ]);
         assert_eq!(lookup.users.len(), 3);
 
+        check_users(&lookup);
+    }
+    fn check_users(lookup: &UserLookup) {
         let alice_header = format!("Basic {}", BASE64.encode("alice:alice123"));
         let bob_header = format!("Basic {}", BASE64.encode("bob:bob456"));
         let charlie_header = format!("Basic {}", BASE64.encode("charlie:charlie789"));

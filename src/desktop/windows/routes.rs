@@ -156,11 +156,7 @@ fn default_candidate(
         return None;
     }
     let family = unsafe { route.DestinationPrefix.Prefix.si_family };
-    let ipv6 = match family {
-        AF_INET => false,
-        AF_INET6 => true,
-        _ => return None,
-    };
+    let ipv6 = route_family(family)?;
     let mut interface = MIB_IPINTERFACE_ROW {
         Family: family,
         InterfaceLuid: route.InterfaceLuid,
@@ -172,6 +168,14 @@ fn default_candidate(
         index,
         route.Metric.saturating_add(interface.Metric),
     ))
+}
+
+fn route_family(family: u16) -> Option<bool> {
+    match family {
+        AF_INET => Some(false),
+        AF_INET6 => Some(true),
+        _ => None,
+    }
 }
 
 pub(super) struct RouteTable(Option<NonNull<MIB_IPFORWARD_TABLE2>>);

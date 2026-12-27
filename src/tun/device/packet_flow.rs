@@ -17,6 +17,24 @@ struct Queue {
     bytes: usize,
     closed: bool,
 }
+impl Queue {
+    fn push_batch<'a>(&mut self, packets: impl IntoIterator<Item = &'a [u8]>) -> usize {
+        let mut accepted = 0;
+        for packet in packets {
+            if self.packets.len() == MAX_QUEUED_PACKETS
+                || packet.len() > MAX_QUEUED_BYTES - self.bytes
+                || !valid_packet(packet)
+            {
+                break;
+            }
+            self.bytes += packet.len();
+            self.packets
+                .push_back(PacketBuffer::copy_from_slice(packet));
+            accepted += 1;
+        }
+        accepted
+    }
+}
 
 struct Ingress {
     queue: Mutex<Queue>,
@@ -36,20 +54,7 @@ impl PacketFlowInput {
         }
         // The worker drains queued packets before it waits again.
         let was_empty = queue.packets.is_empty();
-        let mut accepted = 0;
-        for packet in packets {
-            if queue.packets.len() == MAX_QUEUED_PACKETS
-                || packet.len() > MAX_QUEUED_BYTES - queue.bytes
-                || !valid_packet(packet)
-            {
-                break;
-            }
-            queue.bytes += packet.len();
-            queue
-                .packets
-                .push_back(PacketBuffer::copy_from_slice(packet));
-            accepted += 1;
-        }
+        let accepted = queue.push_batch(packets);
         drop(queue);
         if was_empty && accepted != 0 {
             self.ingress.wake.notify();

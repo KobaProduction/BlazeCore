@@ -6,7 +6,7 @@ use std::{
 };
 
 use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -51,21 +51,14 @@ where
 {
     const ATTEMPTS: u8 = 8;
     for attempt in 1..=ATTEMPTS {
-        let ipv4 = bind((Ipv4Addr::LOCALHOST, 0).into())
-            .await
-            .unwrap_or_else(|error| {
-                panic!("reserve an ephemeral IPv4 loopback {protocol} port: {error}")
-            });
+        let ipv4 = reserve_v4(protocol, bind((Ipv4Addr::LOCALHOST, 0).into())).await;
         let address = SocketAddr::new(
             Ipv6Addr::LOCALHOST.into(),
             local_addr(&ipv4).unwrap().port(),
         );
         match bind(address).await {
             Ok(ipv6) => return [ipv4, ipv6],
-            Err(error)
-                if attempt < ATTEMPTS
-                    && (error.kind() == io::ErrorKind::AddrInUse
-                        || (cfg!(windows) && error.raw_os_error() == Some(10013))) => {}
+            Err(error) if attempt < ATTEMPTS && address_conflict(&error) => {}
             Err(error) => {
                 panic!(
                     "bind shared loopback {protocol} {address} (attempt {attempt}/{ATTEMPTS}): {error}"
@@ -77,11 +70,7 @@ where
 }
 
 async fn socks_connect_reply(proxy: SocketAddr, target: &SocksDestination) -> (TcpStream, u8) {
-    let mut stream = TcpStream::connect(proxy).await.unwrap();
-    stream.write_all(&[5, 1, 0]).await.unwrap();
-    let mut greeting = [0; 2];
-    stream.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [5, 0]);
+    let mut stream = connect_proxy(proxy).await;
 
     // CONNECT and UDP ASSOCIATE datagrams use the same SOCKS address representation.
     let frame = encode_udp_datagram(target, &[]).unwrap();
@@ -101,6 +90,15 @@ async fn socks_connect_reply(proxy: SocketAddr, target: &SocksDestination) -> (T
         .await
         .unwrap();
     (stream, reply[1])
+}
+
+async fn connect_proxy(proxy: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    stream
 }
 
 async fn serve_tcp(origin: &Origin) {
@@ -157,6 +155,10 @@ async fn assert_udp_family(
         () = serve_udp(&origins[0]) => {},
         () = serve_udp(&origins[1]) => {},
     }
+    assert_udp_reply(association, expected).await;
+}
+
+async fn assert_udp_reply(association: Socks5UdpAssociation, expected: &Origin) {
     let mut buffer = [0; 64];
     let (length, relay) = association.socket().recv_from(&mut buffer).await.unwrap();
     assert_eq!(relay, association.relay_addr());
@@ -201,58 +203,12 @@ async fn named_direct_ip_family_selects_tcp_and_udp_and_preserves_a_routing_pin(
     let udp_target = SocksDestination::Hostname(HOST.to_owned(), udp_port);
     let dns_trap = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let dns = format!("udp://{}", dns_trap.local_addr().unwrap());
-    let reserve = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let (ipv4, ipv6, pinned) = (reserve(), reserve(), reserve());
-    let (ipv4_proxy, ipv6_proxy, pinned_proxy) = (
-        ipv4.local_addr().unwrap(),
-        ipv6.local_addr().unwrap(),
-        pinned.local_addr().unwrap(),
-    );
-    let listener = |address, rules| {
-        json!({
-            "address": address, "protocol": {"type": "socks"}, "sniff": false,
-            "dns": {"servers": dns, "hosts": {(HOST): ["127.0.0.1", "::1"]}},
-            "rules": rules,
-        })
-    };
-    let route = |chain| {
-        json!({
-            "conditions": {"all": [{"domain": [HOST]}, {"destination_port": [tcp_port, udp_port]}]},
-            "client_chain": chain,
-        })
-    };
-    let block = json!({"conditions": {"any_destination": true}, "action": "block"});
-    let config = json!([
-        {"client_group": "family-v4", "client_chain": "direct", "ip_family": "ipv4_only"},
-        {"client_group": "family-v6", "client_chain": "direct", "ip_family": "ipv6_only"},
-        listener(ipv4_proxy, json!([route("family-v4"), block])),
-        listener(ipv6_proxy, json!([route("family-v6"), block])),
-        listener(pinned_proxy, json!([
-            {
-                "conditions": {"all": [{"destination_port": [tcp_port]}, {"ip_cidr": ["127.0.0.1/32"]}]},
-                "client_chain": "family-v6",
-            },
-            {
-                "conditions": {"all": [{"domain": [HOST]}, {"destination_port": [tcp_port]}]},
-                "override_address": origins[1].tcp.local_addr().unwrap(),
-            },
-            block,
-        ]))
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop((ipv4, ipv6, pinned));
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
+    let (listeners, _process, _directory) = start_family(&origins, [tcp_port, udp_port], dns).await;
 
-    timeout(Duration::from_secs(8), async {
-        for (proxy, expected) in [(ipv4_proxy, &origins[0]), (ipv6_proxy, &origins[1])] {
-            assert_tcp_family(proxy, &tcp_target, &origins, expected).await;
-            assert_udp_family(proxy, &udp_target, &origins, expected).await;
-        }
-        assert_incompatible_pin_is_rejected(pinned_proxy, &tcp_target, &origins).await;
-    })
+    timeout(
+        Duration::from_secs(8),
+        check_families(listeners, &origins, [tcp_target, udp_target]),
+    )
     .await
     .expect("the owned SOCKS TCP/UDP IP family exchanges timed out");
     assert_eq!(
@@ -294,8 +250,97 @@ async fn assert_ipv4_udp_echo(
 async fn named_direct_ipv4_fragmentation_opt_in_preserves_udp_round_trip() {
     let selected = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let ordinary = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (proxy, _process, _directory) = launch_fragment_case(&selected, &ordinary).await;
+
+    let payload: [u8; 1301] = std::array::from_fn(|index| (index % 251) as u8);
+    timeout(Duration::from_secs(8), async {
+        let association = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
+            .await
+            .unwrap();
+        assert_ipv4_udp_echo(&association, &selected, &payload).await;
+        assert_ipv4_udp_echo(&association, &ordinary, &payload).await;
+        assert_no_duplicate(&selected, &ordinary).await;
+    })
+    .await
+    .expect("the owned IPv4 UDP echo did not complete");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn launch_fragment_case(
+    selected: &UdpSocket,
+    ordinary: &UdpSocket,
+) -> (SocketAddr, Process, tempfile::TempDir) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
+    let config = fragment_config(proxy, selected, ordinary);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop(reservation);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (proxy, process, directory)
+}
+
+async fn reserve_v4<S>(protocol: &str, bind: impl Future<Output = io::Result<S>>) -> S {
+    bind.await.unwrap_or_else(|error| {
+        panic!("reserve an ephemeral IPv4 loopback {protocol} port: {error}")
+    })
+}
+fn address_conflict(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.raw_os_error() == Some(10013))
+}
+
+fn family_config(
+    listeners: [SocketAddr; 3],
+    ports: [u16; 2],
+    dns: String,
+    fallback: SocketAddr,
+) -> Value {
+    let [ipv4_proxy, ipv6_proxy, pinned_proxy] = listeners;
+    let [tcp_port, udp_port] = ports;
+    let route = |chain| {
+        json!({
+            "conditions": {"all": [{"domain": [HOST]}, {"destination_port": [tcp_port, udp_port]}]},
+            "client_chain": chain,
+        })
+    };
+    let block = json!({"conditions": {"any_destination": true}, "action": "block"});
+    json!([
+        {"client_group": "family-v4", "client_chain": "direct", "ip_family": "ipv4_only"},
+        {"client_group": "family-v6", "client_chain": "direct", "ip_family": "ipv6_only"},
+        family_listener(&dns,ipv4_proxy, json!([route("family-v4"), block])),
+        family_listener(&dns,ipv6_proxy, json!([route("family-v6"), block])),
+        family_listener(&dns,pinned_proxy, pinned_rules(tcp_port,fallback,&block))
+    ])
+}
+
+async fn start_family(
+    origins: &[Origin; 2],
+    ports: [u16; 2],
+    dns: String,
+) -> ([SocketAddr; 3], Process, tempfile::TempDir) {
+    let reserve = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (ipv4, ipv6, pinned) = (reserve(), reserve(), reserve());
+    let (ipv4_proxy, ipv6_proxy, pinned_proxy) = (
+        ipv4.local_addr().unwrap(),
+        ipv6.local_addr().unwrap(),
+        pinned.local_addr().unwrap(),
+    );
+    let listeners = [ipv4_proxy, ipv6_proxy, pinned_proxy];
+    let config = family_config(listeners, ports, dns, origins[1].tcp.local_addr().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop((ipv4, ipv6, pinned));
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (listeners, process, directory)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn fragment_config(proxy: SocketAddr, selected: &UdpSocket, ordinary: &UdpSocket) -> Value {
     let route = |origin: &UdpSocket, outbound: &str| {
         json!({
             "conditions": {"all": [
@@ -305,42 +350,63 @@ async fn named_direct_ipv4_fragmentation_opt_in_preserves_udp_round_trip() {
             "client_chain": outbound,
         })
     };
-    let config = json!([
+    json!([
         {"client_group": "fragmentation-allowed", "client_chain": "direct",
          "ip_family": "ipv4_only", "udp_allow_ipv4_fragmentation": true},
         {"address": proxy, "protocol": {"type": "socks"}, "sniff": false,
-         "rules": [route(&selected, "fragmentation-allowed"), route(&ordinary, "direct"),
+         "rules": [route(selected, "fragmentation-allowed"), route(ordinary, "direct"),
                    {"conditions": {"any_destination": true}, "action": "block"}]},
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop(reservation);
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
+    ])
+}
 
-    let payload: [u8; 1301] = std::array::from_fn(|index| (index % 251) as u8);
-    timeout(Duration::from_secs(8), async {
-        let association = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
-            .await
-            .unwrap();
-        assert_ipv4_udp_echo(&association, &selected, &payload).await;
-        assert_ipv4_udp_echo(&association, &ordinary, &payload).await;
+#[cfg(any(windows, target_os = "linux"))]
+async fn assert_no_duplicate(selected: &UdpSocket, ordinary: &UdpSocket) {
+    let mut selected_extra = [0; 2048];
+    let mut ordinary_extra = [0; 2048];
+    assert!(
+        timeout(Duration::from_millis(100), async {
+            tokio::select! {
+                _packet = selected.recv_from(&mut selected_extra) => _packet,
+                _packet = ordinary.recv_from(&mut ordinary_extra) => _packet,
+            }
+        })
+        .await
+        .is_err(),
+        "the owned UDP origin received a duplicate datagram"
+    );
+}
 
-        let mut selected_extra = [0; 2048];
-        let mut ordinary_extra = [0; 2048];
-        assert!(
-            timeout(Duration::from_millis(100), async {
-                tokio::select! {
-                    _packet = selected.recv_from(&mut selected_extra) => _packet,
-                    _packet = ordinary.recv_from(&mut ordinary_extra) => _packet,
-                }
-            })
-            .await
-            .is_err(),
-            "the owned UDP origin received a duplicate datagram"
-        );
+fn pinned_rules(tcp_port: u16, fallback: SocketAddr, block: &Value) -> Value {
+    json!([
+        {
+            "conditions": {"all": [{"destination_port": [tcp_port]}, {"ip_cidr": ["127.0.0.1/32"]}]},
+            "client_chain": "family-v6",
+        },
+        {
+            "conditions": {"all": [{"domain": [HOST]}, {"destination_port": [tcp_port]}]},
+            "override_address": fallback,
+        },
+        block,
+    ])
+}
+
+fn family_listener(dns: &str, address: SocketAddr, rules: Value) -> Value {
+    json!({
+        "address": address, "protocol": {"type": "socks"}, "sniff": false,
+        "dns": {"servers": dns, "hosts": {(HOST): ["127.0.0.1", "::1"]}},
+        "rules": rules,
     })
-    .await
-    .expect("the owned IPv4 UDP echo did not complete");
+}
+
+async fn check_families(
+    [ipv4_proxy, ipv6_proxy, pinned_proxy]: [SocketAddr; 3],
+    origins: &[Origin; 2],
+    targets: [SocksDestination; 2],
+) {
+    let [tcp_target, udp_target] = targets;
+    for (proxy, expected) in [(ipv4_proxy, &origins[0]), (ipv6_proxy, &origins[1])] {
+        assert_tcp_family(proxy, &tcp_target, origins, expected).await;
+        assert_udp_family(proxy, &udp_target, origins, expected).await;
+    }
+    assert_incompatible_pin_is_rejected(pinned_proxy, &tcp_target, origins).await;
 }

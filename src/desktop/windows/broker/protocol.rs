@@ -118,6 +118,11 @@ impl Open {
                 "Windows capture route requires an adapter address of the same family",
             ));
         }
+        self.validate_dns()?;
+        Ok(config)
+    }
+
+    fn validate_dns(&self) -> io::Result<()> {
         for (index, dns) in self.dns.iter().enumerate() {
             let adjacent = self.networks.iter().any(|network| {
                 network.contains(*dns)
@@ -132,7 +137,7 @@ impl Open {
                 ));
             }
         }
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -153,15 +158,7 @@ mod tests {
 
     #[test]
     fn capture_request_checks_route_families_dns_peers_and_packet_lengths() {
-        let mut request = Open {
-            networks: vec!["192.0.2.1/24".parse().unwrap()],
-            mtu: 1400,
-            routes: vec![
-                "0.0.0.0/1".parse().unwrap(),
-                "192.0.2.2/32".parse().unwrap(),
-            ],
-            dns: vec!["192.0.2.2".parse().unwrap()],
-        };
+        let mut request = test_request();
         assert!(request.validate().is_ok());
         request.dns.push(request.dns[0]);
         assert!(request.validate().is_err());
@@ -177,5 +174,17 @@ mod tests {
         assert!(valid_packet(&packet, 40));
         assert!(!valid_packet(&packet[..39], 40));
         assert!(!valid_packet(&packet, 39));
+    }
+
+    fn test_request() -> Open {
+        Open {
+            networks: vec!["192.0.2.1/24".parse().unwrap()],
+            mtu: 1400,
+            routes: vec![
+                "0.0.0.0/1".parse().unwrap(),
+                "192.0.2.2/32".parse().unwrap(),
+            ],
+            dns: vec!["192.0.2.2".parse().unwrap()],
+        }
     }
 }

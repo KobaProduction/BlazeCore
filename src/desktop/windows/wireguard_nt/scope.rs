@@ -34,11 +34,7 @@ use super::super::routes::{RouteTable, check};
 const MAX_TABLE_ROWS: usize = 4096;
 
 pub(super) fn adapter_identity(plan: &WindowsWireguardInterfacePlan) -> io::Result<u64> {
-    if unsafe { GetCurrentThreadCompartmentId() } != NET_IF_COMPARTMENT_ID_PRIMARY {
-        return Err(invalid(
-            "WireGuardNT requires the primary Windows network compartment",
-        ));
-    }
+    verify_compartment()?;
     let adapter = interface(plan.adapter_guid)?;
     let length = adapter
         .Alias
@@ -57,6 +53,15 @@ pub(super) fn adapter_identity(plan: &WindowsWireguardInterfacePlan) -> io::Resu
     Ok(unsafe { adapter.InterfaceLuid.Value })
 }
 
+fn verify_compartment() -> io::Result<()> {
+    if unsafe { GetCurrentThreadCompartmentId() } != NET_IF_COMPARTMENT_ID_PRIMARY {
+        return Err(invalid(
+            "WireGuardNT requires the primary Windows network compartment",
+        ));
+    }
+    Ok(())
+}
+
 fn interface(guid: Uuid) -> io::Result<MIB_IF_ROW2> {
     let mut luid = NET_LUID_LH::default();
     let expected = GUID::from_u128(guid.as_u128());
@@ -66,6 +71,11 @@ fn interface(guid: Uuid) -> io::Result<MIB_IF_ROW2> {
         ..Default::default()
     };
     check(unsafe { GetIfEntry2(&mut interface) })?;
+    verify_guid(&interface, expected)?;
+    Ok(interface)
+}
+
+fn verify_guid(interface: &MIB_IF_ROW2, expected: GUID) -> io::Result<()> {
     let actual = interface.InterfaceGuid;
     if (actual.data1, actual.data2, actual.data3, actual.data4)
         != (
@@ -78,20 +88,14 @@ fn interface(guid: Uuid) -> io::Result<MIB_IF_ROW2> {
     {
         return Err(invalid("Windows interface GUID and LUID do not match"));
     }
-    Ok(interface)
+    Ok(())
 }
 
 pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<()> {
     if adapter_identity(plan)? != luid {
         return Err(invalid("WireGuardNT adapter LUID changed"));
     }
-    let underlay = interface(plan.underlay_guid)?;
-    let underlay_luid = unsafe { underlay.InterfaceLuid.Value };
-    if underlay.OperStatus != IfOperStatusUp || underlay_luid == luid {
-        return Err(invalid(
-            "WireGuardNT requires a distinct operational underlay interface",
-        ));
-    }
+    let underlay_luid = verify_underlay(plan, luid)?;
     let automatic_ipv4 = verify_addresses(plan, luid)?;
     let routes = RouteTable::read()?;
     let rows = routes.rows();
@@ -108,7 +112,37 @@ pub(super) fn verify(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Res
     Ok(())
 }
 
+fn verify_underlay(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<u64> {
+    let underlay = interface(plan.underlay_guid)?;
+    let underlay_luid = unsafe { underlay.InterfaceLuid.Value };
+    if underlay.OperStatus != IfOperStatusUp || underlay_luid == luid {
+        return Err(invalid(
+            "WireGuardNT requires a distinct operational underlay interface",
+        ));
+    }
+    Ok(underlay_luid)
+}
+
 fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Result<Vec<IpNetwork>> {
+    let InterfaceAddresses {
+        mut actual,
+        automatic_ipv4,
+    } = read_addresses(luid)?;
+    actual.sort_unstable();
+    if actual != plan.addresses {
+        return Err(invalid(
+            "WireGuardNT interface addresses do not match the operator preset",
+        ));
+    }
+    verify_families(plan, luid, &actual)?;
+    Ok(automatic_ipv4)
+}
+struct InterfaceAddresses {
+    actual: Vec<IpNetwork>,
+    automatic_ipv4: Vec<IpNetwork>,
+}
+
+fn read_addresses(luid: u64) -> io::Result<InterfaceAddresses> {
     let table = AddressTable::read()?;
     let mut actual = Vec::new();
     let mut automatic_ipv4 = Vec::new();
@@ -116,25 +150,36 @@ fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Resu
         if unsafe { row.InterfaceLuid.Value } != luid {
             continue;
         }
-        let address = ip(&row.Address)?;
-        // Windows assigns an automatic IPv6 link-local address to the interface.
-        if matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+        let Some(network) = interface_network(row)? else {
             continue;
-        }
-        let network = IpNetwork::new(address, row.OnLinkPrefixLength)
-            .map_err(|_| invalid("invalid WireGuardNT interface address prefix"))?;
+        };
         if is_automatic_ipv4_link_local(network, row) {
             automatic_ipv4.push(network);
         } else {
             actual.push(network);
         }
     }
-    actual.sort_unstable();
-    if actual != plan.addresses {
-        return Err(invalid(
-            "WireGuardNT interface addresses do not match the operator preset",
-        ));
+    Ok(InterfaceAddresses {
+        actual,
+        automatic_ipv4,
+    })
+}
+
+fn interface_network(row: &MIB_UNICASTIPADDRESS_ROW) -> io::Result<Option<IpNetwork>> {
+    let address = ip(&row.Address)?;
+    // Windows assigns an automatic IPv6 link-local address to the interface.
+    if matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+        return Ok(None);
     }
+    let network = IpNetwork::new(address, row.OnLinkPrefixLength)
+        .map_err(|_| invalid("invalid WireGuardNT interface address prefix"))?;
+    Ok(Some(network))
+}
+fn verify_families(
+    plan: &WindowsWireguardInterfacePlan,
+    luid: u64,
+    actual: &[IpNetwork],
+) -> io::Result<()> {
     for family in [AF_INET, AF_INET6] {
         if !actual
             .iter()
@@ -152,7 +197,7 @@ fn verify_addresses(plan: &WindowsWireguardInterfacePlan, luid: u64) -> io::Resu
             ));
         }
     }
-    Ok(automatic_ipv4)
+    Ok(())
 }
 
 fn is_automatic_ipv4_link_local(network: IpNetwork, row: &MIB_UNICASTIPADDRESS_ROW) -> bool {
@@ -175,13 +220,7 @@ fn verify_tunnel_routes(
         if local_route(row, prefix, &plan.addresses, &plan.routes, automatic_ipv4) {
             continue;
         }
-        if row.Publish
-            || row.Loopback
-            || row.ValidLifetime == 0
-            || !ip(&row.NextHop)?.is_unspecified()
-        {
-            return Err(invalid("unsupported route on the WireGuardNT adapter"));
-        }
+        check_tunnel_row(row)?;
         actual.push(prefix);
     }
     actual.sort_unstable();
@@ -189,6 +228,14 @@ fn verify_tunnel_routes(
         return Err(invalid(
             "WireGuardNT interface routes do not match the operator preset",
         ));
+    }
+    Ok(())
+}
+
+fn check_tunnel_row(row: &MIB_IPFORWARD_ROW2) -> io::Result<()> {
+    if row.Publish || row.Loopback || row.ValidLifetime == 0 || !ip(&row.NextHop)?.is_unspecified()
+    {
+        return Err(invalid("unsupported route on the WireGuardNT adapter"));
     }
     Ok(())
 }
@@ -242,34 +289,40 @@ fn validate_outer_route(
     endpoint: IpAddr,
     underlay: u64,
 ) -> io::Result<()> {
-    let (family, width) = if endpoint.is_ipv4() {
-        (AF_INET, 32)
-    } else {
-        (AF_INET6, 128)
-    };
     let mut matched = false;
     for row in rows {
-        if row.DestinationPrefix.PrefixLength != width
-            || unsafe { row.DestinationPrefix.Prefix.si_family } != family
-            || destination(row)?.network() != endpoint
-        {
+        if !matches_endpoint(row, endpoint)? {
             continue;
         }
-        // A second host route could compete under the driver's rules.
-        if matched
-            || unsafe { row.InterfaceLuid.Value } != underlay
-            || row.Loopback
-            || row.ValidLifetime == 0
-        {
-            return Err(invalid(
-                "WireGuardNT peer requires one exact host route on the underlay",
-            ));
-        }
+        check_host_route(row, underlay, matched)?;
         matched = true;
     }
     if !matched {
         return Err(invalid(
             "WireGuardNT peer has no exact host route on the underlay",
+        ));
+    }
+    Ok(())
+}
+fn matches_endpoint(row: &MIB_IPFORWARD_ROW2, endpoint: IpAddr) -> io::Result<bool> {
+    let (family, width) = if endpoint.is_ipv4() {
+        (AF_INET, 32)
+    } else {
+        (AF_INET6, 128)
+    };
+    Ok(row.DestinationPrefix.PrefixLength == width
+        && unsafe { row.DestinationPrefix.Prefix.si_family } == family
+        && destination(row)?.network() == endpoint)
+}
+fn check_host_route(row: &MIB_IPFORWARD_ROW2, underlay: u64, matched: bool) -> io::Result<()> {
+    // A second host route could compete under the driver's rules.
+    if matched
+        || unsafe { row.InterfaceLuid.Value } != underlay
+        || row.Loopback
+        || row.ValidLifetime == 0
+    {
+        return Err(invalid(
+            "WireGuardNT peer requires one exact host route on the underlay",
         ));
     }
     Ok(())
@@ -396,104 +449,4 @@ pub(super) fn interface_index(guid: Uuid) -> io::Result<u32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn competing_host_route_is_rejected_even_with_different_metrics() {
-        let endpoint = "192.0.2.2".parse().unwrap();
-        let mut expected = MIB_IPFORWARD_ROW2 {
-            InterfaceLuid: NET_LUID_LH { Value: 7 },
-            NextHop: crate::tun::sockaddr(Ipv4Addr::UNSPECIFIED.into()),
-            ValidLifetime: u32::MAX,
-            ..Default::default()
-        };
-        expected.DestinationPrefix.Prefix = crate::tun::sockaddr(endpoint);
-        expected.DestinationPrefix.PrefixLength = 32;
-        let competing = MIB_IPFORWARD_ROW2 {
-            InterfaceLuid: NET_LUID_LH { Value: 9 },
-            Metric: 10,
-            ..expected
-        };
-        assert!(validate_outer_route(&[expected], endpoint, 7).is_ok());
-        let gateway = MIB_IPFORWARD_ROW2 {
-            NextHop: crate::tun::sockaddr("192.0.2.1".parse().unwrap()),
-            ..expected
-        };
-        assert!(validate_outer_route(&[gateway], endpoint, 7).is_ok());
-        assert!(validate_outer_route(&[expected, competing], endpoint, 7).is_err());
-        assert!(validate_outer_route(&[competing], endpoint, 7).is_err());
-    }
-
-    #[test]
-    fn only_local_broadcast_routes_derived_from_configured_subnets_are_ignored() {
-        let local = MIB_IPFORWARD_ROW2 {
-            Protocol: MIB_IPPROTO_LOCAL,
-            ..Default::default()
-        };
-        let routes = ["198.18.171.0/24".parse().unwrap()];
-        let related = "198.18.171.255/32".parse().unwrap();
-        let unrelated = "198.18.172.255/32".parse().unwrap();
-        assert!(local_route(&local, related, &[], &routes, &[]));
-        assert!(!local_route(&local, unrelated, &[], &routes, &[]));
-        assert!(!local_route(
-            &MIB_IPFORWARD_ROW2::default(),
-            related,
-            &[],
-            &routes,
-            &[],
-        ));
-    }
-
-    #[test]
-    fn only_automatic_ipv4_link_local_addresses_and_their_local_routes_are_ignored() {
-        let address = "169.254.23.138/16".parse().unwrap();
-        let locally_assigned = MIB_UNICASTIPADDRESS_ROW {
-            PrefixOrigin: IpPrefixOriginWellKnown,
-            ..Default::default()
-        };
-        assert!(is_automatic_ipv4_link_local(address, &locally_assigned));
-        assert!(!is_automatic_ipv4_link_local(
-            address,
-            &MIB_UNICASTIPADDRESS_ROW::default()
-        ));
-        let local = MIB_IPFORWARD_ROW2 {
-            Protocol: MIB_IPPROTO_LOCAL,
-            ..Default::default()
-        };
-        for route in ["169.254.0.0/16", "169.254.23.138/32", "169.254.255.255/32"] {
-            let route = route.parse().unwrap();
-            assert!(local_route(&local, route, &[], &[], &[address]));
-            assert!(!local_route(&local, route, &[], &[], &[]));
-        }
-    }
-
-    #[test]
-    fn forwarding_route_must_cover_the_site_on_its_configured_interface() {
-        for (site, route) in [
-            ("192.0.2.0/25", "192.0.2.0/24"),
-            ("2001:db8:20::/64", "2001:db8:20::/56"),
-        ] {
-            let site: IpNetwork = site.parse().unwrap();
-            let route: IpNetwork = route.parse().unwrap();
-            let mut expected = MIB_IPFORWARD_ROW2 {
-                InterfaceLuid: NET_LUID_LH { Value: 7 },
-                ValidLifetime: u32::MAX,
-                ..Default::default()
-            };
-            expected.DestinationPrefix.Prefix = crate::tun::sockaddr(route.network());
-            expected.DestinationPrefix.PrefixLength = route.prefix();
-            let foreign = MIB_IPFORWARD_ROW2 {
-                InterfaceLuid: NET_LUID_LH { Value: 9 },
-                ..expected
-            };
-            let expired = MIB_IPFORWARD_ROW2 {
-                ValidLifetime: 0,
-                ..expected
-            };
-
-            assert!(verify_forwarding_route(&[expected, foreign], site, 7).is_ok());
-            assert!(verify_forwarding_route(&[foreign, expired], site, 7).is_err());
-        }
-    }
-}
+mod tests;

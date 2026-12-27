@@ -18,11 +18,7 @@ use super::reality_hello::MLKEM_CIPHERTEXT_LEN;
 use super::{CipherSuite, DEFAULT_CIPHER_SUITES, RealityClientConfig};
 
 pub(super) fn provider(suites: &[CipherSuite]) -> CryptoProvider {
-    let suites = if suites.is_empty() {
-        DEFAULT_CIPHER_SUITES
-    } else {
-        suites
-    };
+    let suites = selected(suites);
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = suites
         .iter()
@@ -39,6 +35,14 @@ pub(super) fn provider(suites: &[CipherSuite]) -> CryptoProvider {
         rustls::crypto::aws_lc_rs::kx_group::X25519,
     ];
     provider
+}
+
+fn selected(suites: &[CipherSuite]) -> &[CipherSuite] {
+    if suites.is_empty() {
+        DEFAULT_CIPHER_SUITES
+    } else {
+        suites
+    }
 }
 
 fn crypto_error() -> Error {
@@ -73,7 +77,7 @@ impl fmt::Debug for ClientAuthentication {
 
 pub(super) struct RealityVerifier {
     context: Arc<Mutex<VerificationContext>>,
-    mldsa: Option<super::reality_mldsa::VerifyKey>,
+    mldsa: Option<super::Mldsa65VerifyKey>,
     schemes: Vec<SignatureScheme>,
 }
 
@@ -112,13 +116,18 @@ struct ClientExchange {
     group: NamedGroup,
 }
 
-impl ActiveKeyExchange for ClientExchange {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
-        let offset = if self.group == NamedGroup::X25519MLKEM768 {
+impl ClientExchange {
+    fn peer_offset(&self) -> usize {
+        if self.group == NamedGroup::X25519MLKEM768 {
             MLKEM_CIPHERTEXT_LEN
         } else {
             0
-        };
+        }
+    }
+}
+impl ActiveKeyExchange for ClientExchange {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
+        let offset = self.peer_offset();
         let x25519_peer =
             peer.get(offset..)
                 .and_then(|p| p.try_into().ok())
@@ -159,6 +168,20 @@ impl ActiveKeyExchange for ClientExchange {
     }
 }
 
+type HybridShare = (Option<kem::DecapsulationKey>, Vec<u8>);
+
+fn hybrid_share(group: NamedGroup) -> Result<HybridShare, Error> {
+    Ok(if group == NamedGroup::X25519MLKEM768 {
+        let key = kem::DecapsulationKey::generate(&kem::ML_KEM_768).map_err(|_| crypto_error())?;
+        let public = key
+            .encapsulation_key()
+            .and_then(|key| key.key_bytes())
+            .map_err(|_| crypto_error())?;
+        (Some(key), public.as_ref().to_vec())
+    } else {
+        (None, Vec::new())
+    })
+}
 impl rustls::reality::ClientHooks for ClientAuthentication {
     fn start_key_exchange(
         &mut self,
@@ -175,17 +198,7 @@ impl rustls::reality::ClientHooks for ClientAuthentication {
         self.shared = Some(Zeroizing::new(
             perform_ecdh(&private, &self.server_key).map_err(|_| crypto_error())?,
         ));
-        let (mlkem, mut share) = if kx.name() == NamedGroup::X25519MLKEM768 {
-            let key =
-                kem::DecapsulationKey::generate(&kem::ML_KEM_768).map_err(|_| crypto_error())?;
-            let public = key
-                .encapsulation_key()
-                .and_then(|key| key.key_bytes())
-                .map_err(|_| crypto_error())?;
-            (Some(key), public.as_ref().to_vec())
-        } else {
-            (None, Vec::new())
-        };
+        let (mlkem, mut share) = hybrid_share(kx.name())?;
         share.extend_from_slice(public.as_ref());
         Ok(Box::new(ClientExchange {
             private,

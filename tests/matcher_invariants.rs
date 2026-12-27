@@ -16,38 +16,8 @@ fn traffic_sets_and_composites_match_membership_with_and_without_traffic() {
         ] {
             let network = Expression::Network(networks.clone());
             let protocol = Expression::Protocol(protocols.clone());
-            for (expression, union, inverted) in [
-                (
-                    Expression::All(vec![network.clone(), protocol.clone()]),
-                    false,
-                    false,
-                ),
-                (
-                    Expression::Any(vec![network.clone(), protocol.clone()]),
-                    true,
-                    false,
-                ),
-                (
-                    Expression::Not(Box::new(Expression::Any(vec![network, protocol]))),
-                    true,
-                    true,
-                ),
-            ] {
-                let mut compiler = Compiler::default();
-                let group = compiler.compile(expression).unwrap();
-                assert!(
-                    compiler
-                        .register_compiled_group("traffic".into(), group)
-                        .is_none()
-                );
-                let predicate = compiler
-                    .compile(Expression::RuleSourceGroup("traffic".into()))
-                    .unwrap();
-                if !networks.is_empty() && !protocols.is_empty() {
-                    assert!(predicate.dependencies.network);
-                    assert!(predicate.dependencies.protocol);
-                }
-                assert_traffic_cases(&predicate, &networks, &protocols, union, inverted);
+            for (expression, op) in composites(network, protocol) {
+                check_composite(expression, &networks, &protocols, op);
             }
         }
     }
@@ -57,8 +27,7 @@ fn assert_traffic_cases(
     predicate: &Predicate,
     networks: &[Network],
     protocols: &[Protocol],
-    union: bool,
-    inverted: bool,
+    op: Combination,
 ) {
     for traffic in [
         None,
@@ -73,28 +42,7 @@ fn assert_traffic_cases(
             protocol: Some(Protocol::Dtls),
         }),
     ] {
-        let network_matches = traffic.is_some_and(|value| networks.contains(&value.network));
-        let protocol_matches = traffic
-            .and_then(|value| value.protocol)
-            .is_some_and(|value| protocols.contains(&value));
-        let matches = if union {
-            network_matches || protocol_matches
-        } else {
-            network_matches && protocol_matches
-        };
-        let expected = if matches != inverted {
-            Outcome::Match
-        } else {
-            Outcome::Miss
-        };
-        assert_eq!(
-            predicate.evaluate_with_traffic(None, None, 443, traffic),
-            expected,
-            "networks={networks:?}, protocols={protocols:?}, union={union}, inverted={inverted}, traffic={traffic:?}"
-        );
-        if traffic.is_none() {
-            assert_eq!(predicate.evaluate(None, None, 443), expected);
-        }
+        check_traffic(predicate, networks, protocols, op, traffic);
     }
 }
 
@@ -108,24 +56,8 @@ fn next_port(state: &mut u64) -> u16 {
 fn port_range_union_matches_linear_oracle_and_boolean_composition() {
     let mut seed = 0x0051_10e5_2026_u64;
     for case in 0..128 {
-        let mut ranges = Vec::new();
-        for _ in 0..32 {
-            let start = next_port(&mut seed);
-            let end = start.saturating_add(next_port(&mut seed) % 256);
-            ranges.push((start, end));
-        }
-        ranges.extend([(0, 0), (u16::MAX, u16::MAX), ranges[0]]);
-        let expression = Expression::PortRanges(ranges.clone());
-        let predicate = Compiler::default().compile(expression.clone()).unwrap();
-        let inverted = Compiler::default()
-            .compile(Expression::Not(Box::new(expression.clone())))
-            .unwrap();
-        let combined = Compiler::default()
-            .compile(Expression::All(vec![
-                expression.clone(),
-                Expression::Any(vec![expression, Expression::Never]),
-            ]))
-            .unwrap();
+        let ranges = generate_ranges(&mut seed);
+        let rules = port_rules(&ranges);
         let queries = ranges
             .iter()
             .flat_map(|&(start, end)| [start.saturating_sub(1), start, end, end.saturating_add(1)])
@@ -134,26 +66,156 @@ fn port_range_union_matches_linear_oracle_and_boolean_composition() {
             let matches = ranges
                 .iter()
                 .any(|&(start, end)| start <= port && port <= end);
-            let (expected, inverted_expected) = if matches {
-                (Outcome::Match, Outcome::Miss)
-            } else {
-                (Outcome::Miss, Outcome::Match)
-            };
-            assert_eq!(
-                predicate.evaluate(None, None, port),
-                expected,
-                "case={case} port={port}"
-            );
-            assert_eq!(
-                combined.evaluate(None, None, port),
-                expected,
-                "case={case} port={port}"
-            );
-            assert_eq!(
-                inverted.evaluate(None, None, port),
-                inverted_expected,
-                "case={case} port={port}"
-            );
+            check_port(&rules, case, port, matches);
         }
     }
+}
+
+type Rule = std::sync::Arc<Predicate>;
+struct PortRules {
+    predicate: Rule,
+    inverted: Rule,
+    combined: Rule,
+}
+fn port_rules(ranges: &[(u16, u16)]) -> PortRules {
+    let expression = Expression::PortRanges(ranges.to_vec());
+    let predicate = Compiler::default().compile(expression.clone()).unwrap();
+    let inverted = Compiler::default()
+        .compile(Expression::Not(Box::new(expression.clone())))
+        .unwrap();
+    let combined = Compiler::default()
+        .compile(Expression::All(vec![
+            expression.clone(),
+            Expression::Any(vec![expression, Expression::Never]),
+        ]))
+        .unwrap();
+    PortRules {
+        predicate,
+        combined,
+        inverted,
+    }
+}
+
+fn check_port(rules: &PortRules, case: usize, port: u16, matches: bool) {
+    let (expected, inverted_expected) = if matches {
+        (Outcome::Match, Outcome::Miss)
+    } else {
+        (Outcome::Miss, Outcome::Match)
+    };
+    assert_eq!(
+        rules.predicate.evaluate(None, None, port),
+        expected,
+        "case={case} port={port}"
+    );
+    assert_eq!(
+        rules.combined.evaluate(None, None, port),
+        expected,
+        "case={case} port={port}"
+    );
+    assert_eq!(
+        rules.inverted.evaluate(None, None, port),
+        inverted_expected,
+        "case={case} port={port}"
+    );
+}
+
+fn check_composite(
+    expression: Expression,
+    networks: &[Network],
+    protocols: &[Protocol],
+    op: Combination,
+) {
+    let mut compiler = Compiler::default();
+    let group = compiler.compile(expression).unwrap();
+    assert!(
+        compiler
+            .register_compiled_group("traffic".into(), group)
+            .is_none()
+    );
+    let predicate = compiler
+        .compile(Expression::RuleSourceGroup("traffic".into()))
+        .unwrap();
+    if !networks.is_empty() && !protocols.is_empty() {
+        assert!(predicate.dependencies.network);
+        assert!(predicate.dependencies.protocol);
+    }
+    assert_traffic_cases(&predicate, networks, protocols, op);
+}
+
+#[derive(Clone, Copy)]
+enum Combination {
+    All,
+    Any,
+    Neither,
+}
+fn composites(network: Expression, protocol: Expression) -> [(Expression, Combination); 3] {
+    [
+        (
+            Expression::All(vec![network.clone(), protocol.clone()]),
+            Combination::All,
+        ),
+        (
+            Expression::Any(vec![network.clone(), protocol.clone()]),
+            Combination::Any,
+        ),
+        (
+            Expression::Not(Box::new(Expression::Any(vec![network, protocol]))),
+            Combination::Neither,
+        ),
+    ]
+}
+
+fn check_traffic(
+    predicate: &Predicate,
+    networks: &[Network],
+    protocols: &[Protocol],
+    op: Combination,
+    traffic: Option<Traffic>,
+) {
+    let union = !matches!(op, Combination::All);
+    let inverted = matches!(op, Combination::Neither);
+    let expected = expected_traffic(networks, protocols, traffic, op);
+    assert_eq!(
+        predicate.evaluate_with_traffic(None, None, 443, traffic),
+        expected,
+        "networks={networks:?}, protocols={protocols:?}, union={union}, inverted={inverted}, traffic={traffic:?}"
+    );
+    if traffic.is_none() {
+        assert_eq!(predicate.evaluate(None, None, 443), expected);
+    }
+}
+
+fn expected_traffic(
+    networks: &[Network],
+    protocols: &[Protocol],
+    traffic: Option<Traffic>,
+    op: Combination,
+) -> Outcome {
+    let union = !matches!(op, Combination::All);
+    let inverted = matches!(op, Combination::Neither);
+    let network_matches = traffic.is_some_and(|value| networks.contains(&value.network));
+    let protocol_matches = traffic
+        .and_then(|value| value.protocol)
+        .is_some_and(|value| protocols.contains(&value));
+    let matches = if union {
+        network_matches || protocol_matches
+    } else {
+        network_matches && protocol_matches
+    };
+    if matches != inverted {
+        Outcome::Match
+    } else {
+        Outcome::Miss
+    }
+}
+
+fn generate_ranges(seed: &mut u64) -> Vec<(u16, u16)> {
+    let mut ranges = Vec::new();
+    for _ in 0..32 {
+        let start = next_port(seed);
+        let end = start.saturating_add(next_port(seed) % 256);
+        ranges.push((start, end));
+    }
+    ranges.extend([(0, 0), (u16::MAX, u16::MAX), ranges[0]]);
+    ranges
 }

@@ -14,6 +14,7 @@ use super::packet::PacketBuffer;
 
 /// UDP payload with source and destination addresses in wire order.
 pub(crate) type UdpMessage = (PacketBuffer, SocketAddr, SocketAddr);
+type UdpPayload = (Range<usize>, SocketAddr, SocketAddr);
 
 /// Parse a raw IP packet containing UDP data.
 pub(crate) fn parse_udp_packet(mut packet: PacketBuffer) -> Option<UdpMessage> {
@@ -26,7 +27,7 @@ pub(crate) fn parse_udp_packet(mut packet: PacketBuffer) -> Option<UdpMessage> {
     Some((packet, src, dst))
 }
 
-fn parse_ipv4_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
+fn parse_ipv4_udp(packet: &[u8]) -> Option<UdpPayload> {
     let header = Ipv4HeaderSlice::from_slice(packet).ok()?;
     if header.protocol() != IpNumber::UDP || header.is_fragmenting_payload() {
         return None;
@@ -40,7 +41,7 @@ fn parse_ipv4_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr
     )
 }
 
-fn parse_ipv6_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
+fn parse_ipv6_udp(packet: &[u8]) -> Option<UdpPayload> {
     let header = Ipv6HeaderSlice::from_slice(packet).ok()?;
     if header.next_header() != IpNumber::UDP {
         return None;
@@ -60,7 +61,7 @@ fn parse_udp_payload(
     ip_header_len: usize,
     source: IpAddr,
     destination: IpAddr,
-) -> Option<(Range<usize>, SocketAddr, SocketAddr)> {
+) -> Option<UdpPayload> {
     let udp = UdpHeaderSlice::from_slice(ip_payload).ok()?;
     let udp_len = usize::from(udp.length());
     if !(UdpHeader::LEN..=ip_payload.len()).contains(&udp_len) {
@@ -79,25 +80,13 @@ pub(crate) fn build_udp_packet(
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
 ) -> io::Result<PacketBuffer> {
-    let builder = match (src_addr, dst_addr) {
-        (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
-            PacketBuilder::ipv4(
-                src.ip().octets(),
-                dst.ip().octets(),
-                64, // TTL matches the TCP stack for traffic routed beyond a tunnel peer.
-            )
-            .udp(src.port(), dst.port())
-        }
-        (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
-            PacketBuilder::ipv6(src.ip().octets(), dst.ip().octets(), 64)
-                .udp(src.port(), dst.port())
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IP version mismatch between source and destination",
-            ));
-        }
+    // TTL matches the TCP stack for traffic routed beyond a tunnel peer.
+    let builder = match (src_addr.ip(), dst_addr.ip()) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+            .udp(src_addr.port(), dst_addr.port()),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+            .udp(src_addr.port(), dst_addr.port()),
+        _ => return Err(address_mismatch()),
     };
     let packet_len = builder.size(payload.len());
     let mut packet = PacketBuffer::with_capacity(packet_len);
@@ -106,6 +95,12 @@ pub(crate) fn build_udp_packet(
         .write(&mut &mut packet[..], payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(packet)
+}
+fn address_mismatch() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "IP version mismatch between source and destination",
+    )
 }
 
 #[cfg(test)]

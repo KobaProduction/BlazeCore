@@ -68,9 +68,42 @@ pub(crate) struct Prepared {
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     endpoints: Vec<flow::PreparedEndpoint>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    echo_probes: Vec<flow::PreparedEchoProbe>,
 }
 
 impl Prepared {
+    pub(crate) fn validate_probe(&self) -> stdio::Result<()> {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        if !self.echo_probes.is_empty()
+            || self.endpoints.iter().any(|endpoint| endpoint.is_inbound())
+        {
+            return Err(stdio::ErrorKind::InvalidInput.into());
+        }
+        if self.packet.is_some() {
+            return Err(stdio::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    )))]
+    pub(crate) async fn probe_echo(
+        &self,
+        _: std::net::IpAddr,
+        _: std::time::Duration,
+    ) -> stdio::Result<std::time::Duration> {
+        Err(stdio::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(all(test, feature = "wireguard"))]
     pub async fn new(
         validated: &mut ValidatedConfigs,
@@ -95,49 +128,34 @@ impl Prepared {
         Self::for_workers(validated, inherited, &transport).await
     }
 
+    #[cfg(any(
+        test,
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", feature = "ffi")
+    ))]
     pub(crate) async fn for_workers(
         validated: &mut ValidatedConfigs,
         inherited: &[IpNetwork],
         transport: &ClientTransportFactory<'_>,
     ) -> stdio::Result<Self> {
-        #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
-        require_enabled_backends(validated)?;
-        let ranges: Result<Vec<IpNetwork>, _> = validated
-            .dns_groups
-            .iter()
-            .filter_map(|group| group.fake_ip.as_ref())
-            .flat_map(|options| options.ipv4_range.iter().chain(options.ipv6_range.iter()))
-            .map(|range| range.parse())
-            .collect();
-        let mut ranges = ranges.map_err(stdio::Error::other)?;
-        ranges.extend_from_slice(inherited);
-        if !ranges.is_empty() {
-            ranges.extend(
-                crate::config::tun_endpoint_ips(&validated.configs)
-                    .map(|ip| IpNetwork::from(ip.to_canonical())),
-            );
-            validated.validate_network_endpoints(&ranges)?;
-        }
-        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
-        if validated
-            .wireguard_endpoints
-            .iter()
-            .any(|device| device.traffic == crate::config::wireguard::WireguardTraffic::TcpUdp)
-        {
-            return Err(crate::config::wireguard::flow_stack_unavailable());
-        }
+        Self::for_reload(validated, inherited, transport, None).await
+    }
+
+    pub(crate) async fn for_reload(
+        validated: &mut ValidatedConfigs,
+        inherited: &[IpNetwork],
+        transport: &ClientTransportFactory<'_>,
+        previous: Option<&Self>,
+    ) -> stdio::Result<Self> {
+        let ranges = validated_ranges(validated, inherited)?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
         let resolver = crate::dns::wireguard_endpoint_resolver(validated, &ranges, transport)?;
-        #[cfg(all(
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        ))]
-        let mut prepared = Self::prepare_endpoints(validated, resolver.clone(), transport).await?;
-        #[cfg(not(all(
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        )))]
-        let mut prepared = Self::default();
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        let mut prepared =
+            Self::prepare_endpoints(validated, resolver.clone(), transport, previous).await?;
+        #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
+        let mut prepared = Self::prepare_endpoints(validated, transport, previous).await?;
         prepared.packet = crate::packet_router::Prepared::new(
             validated,
             &ranges,
@@ -147,6 +165,57 @@ impl Prepared {
         )
         .await?;
         Ok(prepared)
+    }
+
+    #[cfg(not(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    )))]
+    async fn prepare_endpoints(
+        _validated: &mut ValidatedConfigs,
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))] _resolver: std::sync::Arc<
+            dyn crate::resolver::Resolver,
+        >,
+        _transport: &ClientTransportFactory<'_>,
+        _previous: Option<&Self>,
+    ) -> stdio::Result<Self> {
+        Ok(Self::default())
+    }
+
+    /// Stage only client devices. Packet routers and bound servers require
+    /// ownership transfer of their sockets before they can be replaced.
+    pub(crate) async fn stage_clients(
+        &self,
+        dns: &mut DnsRegistry,
+        active: &Running,
+    ) -> stdio::Result<Running> {
+        if self.packet.is_some() || active.packet.is_some() {
+            return Err(stdio::Error::other(
+                "packet router cannot be changed in place",
+            ));
+        }
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        return self.stage_endpoints(dns, active).await;
+        #[cfg(not(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        )))]
+        {
+            let _ = dns;
+            Ok(Running::default())
+        }
+    }
+
+    pub(crate) fn commit_clients(&self, active: &mut Running, staged: Running) -> Running {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        let staged = self.retain_endpoints(active, staged);
+        std::mem::replace(active, staged)
     }
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
@@ -189,41 +258,50 @@ fn report_backend_fallback(
     }
 }
 
+fn validated_ranges(
+    validated: &mut ValidatedConfigs,
+    inherited: &[IpNetwork],
+) -> stdio::Result<Vec<IpNetwork>> {
+    #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+    require_enabled_backends(validated)?;
+    let mut ranges = fake_ip_ranges(validated)?;
+    ranges.extend_from_slice(inherited);
+    if !ranges.is_empty() {
+        ranges.extend(
+            crate::config::tun_endpoint_ips(&validated.configs)
+                .map(|ip| IpNetwork::from(ip.to_canonical())),
+        );
+        validated.validate_network_endpoints(&ranges)?;
+    }
+    #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+    if validated
+        .wireguard_endpoints
+        .iter()
+        .any(|device| device.traffic == crate::config::wireguard::WireguardTraffic::TcpUdp)
+    {
+        return Err(crate::config::wireguard::flow_stack_unavailable());
+    }
+    Ok(ranges)
+}
+
+fn fake_ip_ranges(validated: &ValidatedConfigs) -> stdio::Result<Vec<IpNetwork>> {
+    let ranges: Result<Vec<IpNetwork>, _> = validated
+        .dns_groups
+        .iter()
+        .filter_map(|group| group.fake_ip.as_ref())
+        .flat_map(|options| options.ipv4_range.iter().chain(options.ipv6_range.iter()))
+        .map(|range| range.parse())
+        .collect();
+    ranges.map_err(stdio::Error::other)
+}
+
 #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
 fn require_enabled_backends(validated: &mut ValidatedConfigs) -> stdio::Result<()> {
-    use crate::config::{
-        ResolvedClientProxyConfig, ResolvedConfig, ResolvedServerProxyConfig,
-        wireguard::resolve_backend,
-    };
-    use blazecore_domain::data_plane::Role;
-
     #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
     for endpoint in &validated.wireguard_endpoints {
         endpoint.validate()?;
     }
-    for config in &validated.configs {
-        if let ResolvedConfig::Server(server) = config
-            && let ResolvedServerProxyConfig::Wireguard(protocol) = &server.protocol
-        {
-            resolve_backend(
-                protocol.backend,
-                protocol.amnezia.is_some(),
-                protocol.peer_client_chain.is_some(),
-                Role::Server,
-            )?;
-        }
-    }
-    let mut require_client_backend = |client: &mut crate::config::ResolvedClientConfig| {
-        if let ResolvedClientProxyConfig::Wireguard(protocol) = &client.protocol {
-            resolve_backend(
-                protocol.backend,
-                protocol.amnezia.is_some(),
-                protocol.peer_client_chain.is_some(),
-                Role::Client,
-            )?;
-        }
-        Ok(())
-    };
+    require_server_backends(validated)?;
     validated.visit_clients(&mut require_client_backend)?;
     if let Some(catalog) = &mut validated.catalog {
         for node in catalog.nodes.values_mut() {
@@ -231,6 +309,39 @@ fn require_enabled_backends(validated: &mut ValidatedConfigs) -> stdio::Result<(
                 crate::config::resolved_visit::visit_client(client, &mut require_client_backend)?;
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+fn require_server_backends(validated: &ValidatedConfigs) -> stdio::Result<()> {
+    use crate::config::{ResolvedConfig, ResolvedServerProxyConfig, wireguard::resolve_backend};
+    use blazecore_domain::data_plane::Role;
+    for config in &validated.configs {
+        if let ResolvedConfig::Server(server) = config
+            && let ResolvedServerProxyConfig::Wireguard(protocol) = &server.protocol
+        {
+            resolve_backend(
+                protocol.backend,
+                protocol.amnezia.as_ref(),
+                protocol.peer_client_chain.is_some(),
+                Role::Server,
+            )?;
+        }
+    }
+    Ok(())
+}
+#[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
+fn require_client_backend(client: &mut crate::config::ResolvedClientConfig) -> stdio::Result<()> {
+    use crate::config::{ResolvedClientProxyConfig, wireguard::resolve_backend};
+    use blazecore_domain::data_plane::Role;
+    if let ResolvedClientProxyConfig::Wireguard(protocol) = &client.protocol {
+        resolve_backend(
+            protocol.backend,
+            protocol.amnezia.as_ref(),
+            protocol.peer_client_chain.is_some(),
+            Role::Client,
+        )?;
     }
     Ok(())
 }
@@ -243,9 +354,30 @@ pub(crate) struct Running {
         any(feature = "wireguard", feature = "amneziawg")
     ))]
     endpoints: Vec<flow::EndpointRuntime>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    retained_bindings: Vec<std::sync::Arc<flow::Connector>>,
+    #[cfg(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ))]
+    echo_probes: Vec<flow::ProbeRuntime>,
 }
 
 impl Running {
+    pub(crate) fn has_clients(&self) -> bool {
+        #[cfg(all(
+            any(feature = "flow-stack", not(target_os = "linux")),
+            any(feature = "wireguard", feature = "amneziawg")
+        ))]
+        if !self.endpoints.is_empty() {
+            return true;
+        }
+        self.packet.is_some()
+    }
+
     pub async fn stop(&mut self) {
         if let Some(packet) = &mut self.packet {
             packet.stop().await;

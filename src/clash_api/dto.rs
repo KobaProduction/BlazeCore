@@ -23,7 +23,22 @@ pub fn leaf_udp_support(catalog: &Catalog) -> HashMap<String, bool> {
 pub fn proxy(generation: &Generation, choices: &Choices, name: &str) -> Option<Value> {
     let node = generation.catalog.nodes.get(name)?;
     let udp = supports_udp(generation, choices, name);
-    let mut value = match node {
+    let mut value = describe(node, choices, name, udp);
+    generation.probes.decorate(name, &mut value);
+    if let Some(group) = generation.catalog.selection.automatic.0.get(name) {
+        let selected = automatic_member(generation, choices, group, false)?;
+        let health = group.health(&selected);
+        value["now"] = json!(selected);
+        value["udpNow"] = json!(automatic_member(generation, choices, group, true));
+        value["testUrl"] = json!(group.config.url);
+        value["health"] = json!(health);
+        value["alive"] = json!(health == "healthy");
+        value["history"] = generation.probes.url_history(&selected, &group.config.url);
+    }
+    Some(value)
+}
+fn describe(node: &CatalogNode, choices: &Choices, name: &str, udp: bool) -> Value {
+    match node {
         CatalogNode::Leaf(client) => {
             json!({"name":name,"type":protocol_type(&client.protocol),"udp":udp})
         }
@@ -39,38 +54,32 @@ pub fn proxy(generation: &Generation, choices: &Choices, name: &str) -> Option<V
         CatalogNode::Group {
             members,
             group_type,
-        } => {
-            let proxy_type = match group_type {
-                GroupType::Selector => "Selector",
-                GroupType::RoundRobin => "LoadBalance",
-                GroupType::UrlTest(_) => "URLTest",
-            };
-            let mut value = json!({
-                "name": name,
-                "type": proxy_type,
-                "all": members,
-                "udp": udp,
-            });
-            if let Some(selected) = choices.get(name) {
-                value["now"] = json!(selected);
-            }
-            value
-        }
-    };
-    generation.probes.decorate(name, &mut value);
-    if let Some(group) = generation.catalog.selection.automatic.0.get(name) {
-        let selected = automatic_member(generation, choices, group, false)?;
-        let health = group.health(&selected);
-        value["now"] = json!(selected);
-        value["udpNow"] = json!(automatic_member(generation, choices, group, true));
-        value["testUrl"] = json!(group.config.url);
-        value["health"] = json!(health);
-        value["alive"] = json!(health == "healthy");
-        value["history"] = generation.probes.url_history(&selected, &group.config.url);
+        } => describe_group(name, members, group_type, choices, udp),
     }
-    Some(value)
 }
-
+fn describe_group(
+    name: &str,
+    members: &[String],
+    group_type: &GroupType,
+    choices: &Choices,
+    udp: bool,
+) -> Value {
+    let proxy_type = match group_type {
+        GroupType::Selector => "Selector",
+        GroupType::RoundRobin => "LoadBalance",
+        GroupType::UrlTest(_) => "URLTest",
+    };
+    let mut value = json!({
+        "name": name,
+        "type": proxy_type,
+        "all": members,
+        "udp": udp,
+    });
+    if let Some(selected) = choices.get(name) {
+        value["now"] = json!(selected);
+    }
+    value
+}
 fn automatic_member(
     generation: &Generation,
     choices: &Choices,
@@ -93,47 +102,49 @@ fn supports_udp(generation: &Generation, choices: &Choices, name: &str) -> bool 
         if !visited.insert(name) {
             continue;
         }
-        match generation.catalog.nodes.get(name) {
-            Some(CatalogNode::Chain(chain)) => {
-                let Some(hop) = chain.hops.iter().last() else {
-                    continue;
-                };
-                pending.extend(hop.selections().iter().map(|selection| {
-                    match selection {
-                        ConfigSelection::GroupName(name) => api_group(name),
-                        ConfigSelection::Config(client) => client
-                            .control
-                            .as_ref()
-                            .map_or("DIRECT", |origin| origin.name.as_ref()),
-                    }
-                }));
-            }
-            Some(CatalogNode::Group {
-                members,
-                group_type,
-            }) => {
-                if *group_type == GroupType::Selector {
-                    if let Some(selected) = choices.get(name) {
-                        pending.push(selected);
-                    }
-                } else {
-                    pending.extend(members.iter().map(String::as_str));
-                }
-            }
-            _ if generation
-                .leaf_udp_support
-                .get(name)
-                .copied()
-                .unwrap_or(false) =>
-            {
-                return true;
-            }
-            _ => {}
+        if udp_branch(generation, choices, name, &mut pending) {
+            return true;
         }
     }
     false
 }
-
+fn udp_branch<'a>(
+    generation: &'a Generation,
+    choices: &'a Choices,
+    name: &str,
+    pending: &mut Vec<&'a str>,
+) -> bool {
+    match generation.catalog.nodes.get(name) {
+        Some(CatalogNode::Chain(chain)) => append_terminal(chain, pending),
+        Some(CatalogNode::Group {
+            group_type: GroupType::Selector,
+            ..
+        }) => {
+            if let Some(selected) = choices.get(name) {
+                pending.push(selected);
+            }
+        }
+        Some(CatalogNode::Group { members, .. }) => {
+            pending.extend(members.iter().map(String::as_str))
+        }
+        _ => return generation.leaf_udp_support.get(name) == Some(&true),
+    }
+    false
+}
+fn append_terminal<'a>(chain: &'a crate::config::ClientChain, pending: &mut Vec<&'a str>) {
+    let Some(hop) = chain.hops.iter().last() else {
+        return;
+    };
+    pending.extend(hop.selections().iter().map(|selection| {
+        match selection {
+            ConfigSelection::GroupName(name) => api_group(name),
+            ConfigSelection::Config(client) => client
+                .control
+                .as_ref()
+                .map_or("DIRECT", |origin| origin.name.as_ref()),
+        }
+    }));
+}
 pub fn proxies(generation: &Generation) -> Value {
     let choices = generation.catalog.selection.snapshot();
     let nodes: serde_json::Map<_, _> = generation
@@ -162,35 +173,8 @@ mod tests {
     use super::*;
     use crate::control::selection::SelectionOwner;
     use std::sync::Arc;
-
-    #[test]
-    fn relay_udp_support_follows_only_terminal_members_and_selector_choices() {
-        let configs = serde_json::from_value(json!([
-            {"client_group":"manual", "type":"selector", "default":"tcp", "client_chains":[
-                {"chain": [{"name":"tcp", "address":"192.0.2.1:80", "protocol":{"type":"http"}}]},
-                {"chain": [{"name":"udp", "address":"192.0.2.2:443", "protocol":{
-                    "type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-                }}]}
-            ]},
-            {"client_group":"prefix", "client_chains":[
-                {"address":"192.0.2.4:80", "protocol":{"type":"http"}}
-            ]},
-            {"client_group":"relays", "client_chains":[
-                {"name":"via-manual", "chain":["prefix", "manual"]},
-                {"name":"inline", "chain":["prefix",
-                    {"name":"inline-udp", "address":"192.0.2.3:443", "protocol":{
-                        "type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"
-                    }}
-                ]},
-                {"name":"pooled", "chain":[{"pool":["manual", "direct"]}]},
-                {"name":"pooled-prefix", "chain":[{"pool":["prefix", "prefix"]}, "manual"]}
-            ]}
-        ]))
-        .unwrap();
-        let catalog = crate::config::create_server_configs(configs)
-            .unwrap()
-            .catalog
-            .unwrap();
+    fn fixture(value: Value) -> (Generation, SelectionOwner) {
+        let catalog = read_catalog(value);
         let resources = crate::resources::test_support::new_scope(Default::default());
         let generation = Generation {
             id: 1,
@@ -207,6 +191,51 @@ mod tests {
         owner
             .activate(generation.catalog.selection.clone())
             .unwrap();
+        (generation, owner)
+    }
+
+    fn read_catalog(value: Value) -> Catalog {
+        let configs = serde_json::from_value(value).unwrap();
+        crate::config::create_server_configs(configs)
+            .unwrap()
+            .catalog
+            .unwrap()
+    }
+    fn relays() -> Value {
+        json!([
+                    {"client_group":"prefix", "client_chains":[
+                        {"address":"192.0.2.4:80", "protocol":{"type":"http"}}
+                    ]},
+                    {"client_group":"relays", "client_chains":[
+                        {"name":"via-manual", "chain":["prefix", "manual"]},
+                        {"name":"inline", "chain":["prefix",
+                            {"name":"inline-udp", "address":"192.0.2.3:443", "protocol":{
+                                "type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+                            }}
+                        ]},
+                        {"name":"pooled", "chain":[{"pool":["manual", "direct"]}]},
+                        {"name":"pooled-prefix", "chain":[{"pool":["prefix", "prefix"]}, "manual"]}
+                    ]}
+        ])
+    }
+    fn relay_config() -> Value {
+        let mut config = json!([
+                    {"client_group":"manual", "type":"selector", "default":"tcp", "client_chains":[
+                        {"chain": [{"name":"tcp", "address":"192.0.2.1:80", "protocol":{"type":"http"}}]},
+                        {"chain": [{"name":"udp", "address":"192.0.2.2:443", "protocol":{
+                            "type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+                        }}]}
+                    ]},
+        ]);
+        config
+            .as_array_mut()
+            .unwrap()
+            .extend(relays().as_array().unwrap().iter().cloned());
+        config
+    }
+    #[test]
+    fn relay_udp_support_follows_only_terminal_members_and_selector_choices() {
+        let (generation, mut owner) = fixture(relay_config());
         for (selected, expected) in [("tcp", false), ("udp", true)] {
             owner.select("manual", selected).unwrap();
             let choices = generation.catalog.selection.snapshot();
@@ -220,47 +249,24 @@ mod tests {
                 proxy(&generation, &choices, "pooled-prefix").unwrap()["udp"],
                 expected
             );
-            for (name, expected) in [
-                ("via-manual", json!(["prefix", "manual"])),
-                ("inline", json!(["prefix", "inline-udp"])),
-                ("pooled", json!(["pool[manual | DIRECT]"])),
-                ("pooled-prefix", json!(["pool[prefix | prefix]", "manual"])),
-            ] {
-                assert_eq!(proxy(&generation, &choices, name).unwrap()["all"], expected);
-            }
+            check_targets(&generation, &choices);
+        }
+    }
+
+    fn check_targets(generation: &Generation, choices: &Choices) {
+        for (name, expected) in [
+            ("via-manual", json!(["prefix", "manual"])),
+            ("inline", json!(["prefix", "inline-udp"])),
+            ("pooled", json!(["pool[manual | DIRECT]"])),
+            ("pooled-prefix", json!(["pool[prefix | prefix]", "manual"])),
+        ] {
+            assert_eq!(proxy(generation, choices, name).unwrap()["all"], expected);
         }
     }
 
     #[test]
     fn url_test_dto_reports_transport_eligible_members_and_url_health() {
-        let configs = serde_json::from_value(json!([
-            {"client_group":"manual", "type":"selector", "default":"tcp", "client_chains":[
-                {"chain": ["direct"]}, {"chain": [{"name":"tcp", "address":"proxy.invalid:80", "protocol":{"type":"http"}}]}
-            ]},
-            {"client_group":"auto", "type":"url-test", "url":"http://probe.invalid/", "client_chains":[
-                {"chain": ["manual"]}, {"chain": [{"name":"udp", "protocol":{"type":"direct"}}]}
-            ]}
-        ])).unwrap();
-        let catalog = crate::config::create_server_configs(configs)
-            .unwrap()
-            .catalog
-            .unwrap();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let generation = Generation {
-            id: 1,
-            leaf_udp_support: leaf_udp_support(&catalog),
-            catalog,
-            rules: Vec::new(),
-            probes: super::super::probes::ProbeState::new(
-                Arc::new(crate::resolver::NativeResolver::new()),
-                Vec::new(),
-                &resources,
-            ),
-        };
-        let mut owner = SelectionOwner::new(None).unwrap();
-        owner
-            .activate(generation.catalog.selection.clone())
-            .unwrap();
+        let (generation, mut owner) = fixture(automatic_config());
         let node = proxies(&generation)["proxies"]["auto"].clone();
         assert_eq!(node["now"], "manual");
         assert_eq!(node["udpNow"], "udp");
@@ -278,41 +284,44 @@ mod tests {
         owner.select("manual", "DIRECT").unwrap();
         assert_eq!(proxies(&generation)["proxies"]["auto"]["udpNow"], "manual");
     }
-
+    fn automatic_config() -> Value {
+        json!([            {"client_group":"manual", "type":"selector", "default":"tcp", "client_chains":[
+            {"chain": ["direct"]}, {"chain": [{"name":"tcp", "address":"proxy.invalid:80", "protocol":{"type":"http"}}]}
+        ]},
+        {"client_group":"auto", "type":"url-test", "url":"http://probe.invalid/", "client_chains":[
+            {"chain": ["manual"]}, {"chain": [{"name":"udp", "protocol":{"type":"direct"}}]}
+        ]}])
+    }
     #[test]
     fn catalog_dtos_preserve_group_types_members_and_selected_udp_support() {
-        let configs = serde_json::from_value(json!([
-            {"client_group":"child", "client_chains":[
-                {"chain": [{"name":"east", "address":"east.invalid:1080", "protocol":{"type":"socks"}}]},
-                {"chain": ["direct"]}
-            ]},
-            {"client_group":"outbound", "type":"selector", "default":"child", "client_chains":[
-                {"chain": ["child"]},
-                {"chain": [{"name":"west", "address":"west.invalid:1080", "protocol":{"type":"socks"}}]}
-            ]}
-        ]))
-        .unwrap();
-        let catalog = crate::config::create_server_configs(configs)
-            .unwrap()
-            .catalog
-            .unwrap();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let generation = Generation {
-            id: 1,
-            leaf_udp_support: leaf_udp_support(&catalog),
-            catalog,
-            rules: Vec::new(),
-            probes: super::super::probes::ProbeState::new(
-                Arc::new(crate::resolver::NativeResolver::new()),
-                Vec::new(),
-                &resources,
-            ),
-        };
-        let mut owner = SelectionOwner::new(None).unwrap();
-        owner
-            .activate(generation.catalog.selection.clone())
-            .unwrap();
+        let (generation, mut owner) = fixture(selected_catalog());
         let nodes = proxies(&generation);
+        check_leaves(&nodes);
+        check_groups(&generation, &nodes);
+        owner.select("outbound", "west").unwrap();
+        let selected = proxies(&generation);
+        assert_eq!(selected["proxies"]["outbound"]["now"], "west");
+        assert_eq!(selected["proxies"]["outbound"]["udp"], false);
+        assert_eq!(selected["proxies"]["child"], nodes["proxies"]["child"]);
+        assert_eq!(
+            groups(&generation)["proxies"][1],
+            selected["proxies"]["outbound"]
+        );
+    }
+
+    fn selected_catalog() -> Value {
+        json!([
+                            {"client_group":"child", "client_chains":[
+                                {"chain": [{"name":"east", "address":"east.invalid:1080", "protocol":{"type":"socks"}}]},
+                                {"chain": ["direct"]}
+                            ]},
+                            {"client_group":"outbound", "type":"selector", "default":"child", "client_chains":[
+                                {"chain": ["child"]},
+                                {"chain": [{"name":"west", "address":"west.invalid:1080", "protocol":{"type":"socks"}}]}
+                            ]}
+        ])
+    }
+    fn check_leaves(nodes: &Value) {
         for (name, kind, udp) in [
             ("DIRECT", "Direct", true),
             ("REJECT", "Reject", false),
@@ -324,6 +333,8 @@ mod tests {
                 json!({"name":name, "type":kind, "udp":udp, "alive":true, "history":[]})
             );
         }
+    }
+    fn check_groups(generation: &Generation, nodes: &Value) {
         assert_eq!(
             nodes["proxies"]["child"],
             json!({"name":"child", "type":"LoadBalance", "all":["east","DIRECT"], "udp":true, "alive":true, "history":[]})
@@ -333,25 +344,16 @@ mod tests {
             json!({"name":"outbound", "type":"Selector", "all":["child","west"], "now":"child", "udp":true, "alive":true, "history":[]})
         );
         assert_eq!(
-            groups(&generation),
+            groups(generation),
             json!({"proxies":[nodes["proxies"]["child"], nodes["proxies"]["outbound"]]})
         );
         assert!(
             proxy(
-                &generation,
+                generation,
                 &generation.catalog.selection.snapshot(),
                 "missing"
             )
             .is_none()
-        );
-        owner.select("outbound", "west").unwrap();
-        let selected = proxies(&generation);
-        assert_eq!(selected["proxies"]["outbound"]["now"], "west");
-        assert_eq!(selected["proxies"]["outbound"]["udp"], false);
-        assert_eq!(selected["proxies"]["child"], nodes["proxies"]["child"]);
-        assert_eq!(
-            groups(&generation)["proxies"][1],
-            selected["proxies"]["outbound"]
         );
     }
 }

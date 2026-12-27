@@ -133,6 +133,25 @@ struct Wire<'a, S, C> {
     on_connected: Option<C>,
 }
 
+impl<S: AsyncStream, C> Wire<'_, S, C> {
+    async fn send_early_data(
+        &mut self,
+        setup: &mut crate::tcp::tcp_handler::TcpClientSetupResult,
+    ) -> io::Result<()> {
+        if let Some(data) = setup.early_data.take() {
+            let flow = setup.client_stream.flow().cloned();
+            during_flow(
+                flow.as_deref(),
+                timeout_stream_setup(async {
+                    self.stream.write_all(&data).await?;
+                    self.stream.flush().await
+                }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
 impl<S: AsyncStream, C> Responses for Wire<'_, S, C>
 where
     C: FnOnce(&NetLocation) + Send,
@@ -150,17 +169,7 @@ where
             .setup
             .as_mut()
             .expect("acquired routes have a stream");
-        if let Some(data) = setup.early_data.take() {
-            let flow = setup.client_stream.flow().cloned();
-            during_flow(
-                flow.as_deref(),
-                timeout_stream_setup(async {
-                    self.stream.write_all(&data).await?;
-                    self.stream.flush().await
-                }),
-            )
-            .await?;
-        }
+        self.send_early_data(setup).await?;
         if !routed.prefix.is_empty() {
             timeout_stream_setup(async {
                 setup.client_stream.write_all(&routed.prefix).await?;

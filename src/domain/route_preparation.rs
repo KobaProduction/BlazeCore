@@ -56,13 +56,19 @@ pub enum DestinationOrigin {
     FakeDns,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HostInspection {
+    pub enabled: bool,
+    pub has_hostname_rules: bool,
+}
+
 impl DestinationOrigin {
     pub fn allows_hostname_hint(self) -> bool {
         self != Self::SuppliedHostname
     }
 
-    pub fn should_sniff(self, enabled: bool, has_hostname_rules: bool) -> bool {
-        enabled && has_hostname_rules && self.allows_hostname_hint()
+    pub fn should_sniff(self, inspection: HostInspection) -> bool {
+        inspection.enabled && inspection.has_hostname_rules && self.allows_hostname_hint()
     }
 }
 
@@ -76,14 +82,18 @@ pub struct CachePolicy {
     has_ip_rules: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheRules {
+    pub traffic_dependent: bool,
+    pub has_ip_rules: bool,
+}
+
 impl CachePolicy {
-    pub fn new(
-        rule_count: usize,
-        capacity: usize,
-        force: bool,
-        traffic_dependent: bool,
-        has_ip_rules: bool,
-    ) -> Self {
+    pub fn new(rule_count: usize, capacity: usize, force: bool, rules: CacheRules) -> Self {
+        let CacheRules {
+            traffic_dependent,
+            has_ip_rules,
+        } = rules;
         const RULE_COUNT_THRESHOLD: usize = 16;
         let capacity = if !traffic_dependent && (force || rule_count > RULE_COUNT_THRESHOLD) {
             NonZeroUsize::new(capacity)

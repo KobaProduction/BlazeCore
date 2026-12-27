@@ -81,14 +81,7 @@ impl TlsConnection {
             .ok_or(self.failed.unwrap_or(io::ErrorKind::WouldBlock))?;
         match connection.process_new_packets() {
             Ok(state) => Ok(state.plaintext_bytes_to_read()),
-            Err(error) if self.reality => {
-                let error = tls_error(error);
-                self.failed = Some(error.kind());
-                // A failed REALITY connection must expose neither plaintext nor queued alerts.
-                self.inner = None;
-                self.prefix = Bytes::new();
-                Err(error)
-            }
+            Err(error) if self.reality => Err(self.fail_reality(error)),
             Err(error) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -98,6 +91,15 @@ impl TlsConnection {
                 ),
             )),
         }
+    }
+
+    fn fail_reality(&mut self, error: rustls::Error) -> io::Error {
+        let error = tls_error(error);
+        self.failed = Some(error.kind());
+        // A failed REALITY connection must expose neither plaintext nor queued alerts.
+        self.inner = None;
+        self.prefix = Bytes::new();
+        error
     }
 
     pub fn feed(&mut self, mut data: &[u8]) -> io::Result<()> {
@@ -213,11 +215,7 @@ mod tests {
     #[test]
     fn only_reality_blocks_plaintext_until_authenticated() {
         for reality in [false, true] {
-            let mut connection = if reality {
-                TlsConnection::new_reality(client())
-            } else {
-                TlsConnection::new(client())
-            };
+            let mut connection = handshaking(reality);
             assert!(connection.is_client());
             assert!(!connection.is_server());
             assert_eq!(connection.is_reality(), reality);
@@ -235,16 +233,21 @@ mod tests {
         assert!(client.alpn_protocol().is_none() && server.alpn_protocol().is_none());
     }
 
+    fn handshaking(reality: bool) -> TlsConnection {
+        if reality {
+            TlsConnection::new_reality(client())
+        } else {
+            TlsConnection::new(client())
+        }
+    }
+
     #[test]
     fn reality_failure_discards_output_but_ordinary_tls_keeps_alerts() {
         for reality in [false, true] {
-            let mut connection = if reality {
-                let mut connection = TlsConnection::new_reality(client());
+            let mut connection = handshaking(reality);
+            if reality {
                 connection.set_staged_output(Bytes::from_static(b"staged"));
-                connection
-            } else {
-                TlsConnection::new(client())
-            };
+            }
             let error = connection.feed(&[23, 3, 3, 0, 1, 0]).unwrap_err();
             let mut output = Vec::new();
             while connection.wants_write() {
@@ -252,36 +255,43 @@ mod tests {
             }
             if reality {
                 assert!(output.is_empty());
-                assert!(!connection.wants_read());
-                assert_eq!(
-                    connection.process_new_packets().unwrap_err().kind(),
-                    error.kind()
-                );
-                assert_eq!(
-                    connection.read_tls(&mut io::empty()).unwrap_err().kind(),
-                    error.kind()
-                );
-                assert_eq!(
-                    connection.reader().read(&mut [0]).unwrap_err().kind(),
-                    error.kind()
-                );
-                assert_eq!(
-                    connection.writer().write(b"forbidden").unwrap_err().kind(),
-                    error.kind()
-                );
-                assert!(connection.is_handshaking() && connection.is_client());
+                assert_failed(&mut connection, error);
             } else {
-                let mut records = crate::crypto::tls_deframer::TlsDeframer::new();
-                records.feed(&output);
-                assert!(
-                    records
-                        .next_records()
-                        .unwrap()
-                        .iter()
-                        .any(|record| record[0] == 21)
-                );
+                assert_alert(&output);
             }
         }
+    }
+
+    fn assert_alert(output: &[u8]) {
+        let mut records = crate::crypto::tls_deframer::TlsDeframer::new();
+        records.feed(output);
+        assert!(
+            records
+                .next_records()
+                .unwrap()
+                .iter()
+                .any(|record| record[0] == 21)
+        );
+    }
+    fn assert_failed(connection: &mut TlsConnection, error: io::Error) {
+        assert!(!connection.wants_read());
+        assert_eq!(
+            connection.process_new_packets().unwrap_err().kind(),
+            error.kind()
+        );
+        assert_eq!(
+            connection.read_tls(&mut io::empty()).unwrap_err().kind(),
+            error.kind()
+        );
+        assert_eq!(
+            connection.reader().read(&mut [0]).unwrap_err().kind(),
+            error.kind()
+        );
+        assert_eq!(
+            connection.writer().write(b"forbidden").unwrap_err().kind(),
+            error.kind()
+        );
+        assert!(connection.is_handshaking() && connection.is_client());
     }
 
     #[test]

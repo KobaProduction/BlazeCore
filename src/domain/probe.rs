@@ -60,30 +60,10 @@ mod tests {
 
     #[test]
     fn only_satisfied_nonzero_delays_are_automatic_samples() {
-        assert_eq!(
-            Observation {
-                delay: 5,
-                satisfied: true
-            }
-            .automatic_sample(),
-            Some(5)
-        );
-        assert_eq!(
-            Observation {
-                delay: 5,
-                satisfied: false
-            }
-            .automatic_sample(),
-            None
-        );
-        assert_eq!(
-            Observation {
-                delay: 0,
-                satisfied: true
-            }
-            .automatic_sample(),
-            None
-        );
+        let sample = |delay, satisfied| Observation { delay, satisfied }.automatic_sample();
+        assert_eq!(sample(5, true), Some(5));
+        assert_eq!(sample(5, false), None);
+        assert_eq!(sample(0, true), None);
         assert_eq!(Observation::FAILED.automatic_sample(), None);
     }
 }

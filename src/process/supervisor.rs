@@ -15,11 +15,20 @@ use crate::{
     tcp::tcp_server::TcpListeners,
 };
 
-use super::reload_requests::{Outcome as ApiReloadOutcome, Request as ApiReload};
+use super::reload_requests::{Mode, Operation, Outcome as ApiReloadOutcome, Request as ApiReload};
+
+mod activation;
+mod candidate;
+mod initial;
+mod transactions;
+mod wait;
 use super::{
     ConfigWatches, PreparedServers, ReloadSignal, RunningServers, ShutdownSignals,
     prepare_tracking, remote_rule_change, wait_with_reconciliation,
 };
+#[cfg(all(unix, test))]
+use candidate::read_reload_input;
+use candidate::stage_reload;
 
 pub(super) struct RunOptions {
     pub(super) paths: Vec<String>,
@@ -29,6 +38,8 @@ pub(super) struct RunOptions {
     pub(super) inherited_tun_fds: super::InheritedTunFds,
 }
 
+mod host;
+
 pub(super) async fn run(
     options: RunOptions,
     control: &mut Option<ControlService>,
@@ -37,53 +48,33 @@ pub(super) async fn run(
     shutdown: &mut ShutdownSignals,
     reload: &mut ReloadSignal,
 ) -> io::Result<()> {
-    let RunOptions {
-        paths,
-        no_reload,
-        workers,
-        browser,
-        inherited_tun_fds,
-    } = options;
     let resources = crate::resources::ResourceScope::new(config::GlobalLimits::default())?;
     crate::resources::designate_snapshot(&resources);
-    let (change_tx, changes) = mpsc::channel(1);
-    let (api_reload, api_requests) = mpsc::channel(1);
-    let watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
-    let mut supervisor = Supervisor {
-        paths,
-        watches,
-        changes,
+    let host = host::Host {
         control,
         api,
         network,
         shutdown,
         reload,
-        api_reload,
-        api_requests,
-        recovery: Recovery::default(),
-        resources,
-        workers,
-        browser,
-        egress: super::EgressSockets::Standalone,
-        security: crate::tcp::tcp_server_handler_factory::ServerSecurity::new(std::sync::Arc::new(
-            crate::clock::RuntimeClock::default(),
-        )),
     };
-    let Some(mut prepared) = supervisor.prepare_initial().await? else {
-        return Ok(());
-    };
-    #[cfg(not(unix))]
-    let _ = inherited_tun_fds;
-    let mut running = RunningServers::default();
-    #[cfg(unix)]
-    running.use_inherited_tun_fds(inherited_tun_fds);
-    if !supervisor
-        .start_initial(&mut running, &mut prepared)
-        .await?
-    {
-        return Ok(());
+    host.serve(options, resources).await
+}
+
+impl Supervisor<'_> {
+    async fn run(&mut self, inherited_tun_fds: super::InheritedTunFds) -> io::Result<()> {
+        let Some(mut prepared) = self.prepare_initial().await? else {
+            return Ok(());
+        };
+        #[cfg(not(unix))]
+        let _ = inherited_tun_fds;
+        let mut running = RunningServers::default();
+        #[cfg(unix)]
+        running.use_inherited_tun_fds(inherited_tun_fds);
+        if !self.start_initial(&mut running, &mut prepared).await? {
+            return Ok(());
+        }
+        self.supervise(&mut running, &mut prepared).await
     }
-    supervisor.supervise(&mut running, &mut prepared).await
 }
 
 struct Supervisor<'a> {
@@ -173,10 +164,7 @@ impl ReloadTrigger {
 
     fn take_input(&mut self) -> ReloadInput {
         match self {
-            Self::Api(request) => request
-                .edits
-                .take()
-                .map_or(ReloadInput::Files { keep_edits: false }, ReloadInput::Edit),
+            Self::Api(_) => ReloadInput::Files { keep_edits: false },
             Self::NetworkRecovery(_) => ReloadInput::NetworkRecovery,
             _ => ReloadInput::Files { keep_edits: true },
         }
@@ -194,7 +182,7 @@ impl ReloadTrigger {
 
 enum ReloadInput {
     Files { keep_edits: bool },
-    Edit(Vec<config::runtime_edit::Edit>),
+    Staged(Box<config::ConfigCandidate>),
     NetworkRecovery,
 }
 
@@ -212,444 +200,166 @@ enum ReloadActivation {
     Shutdown,
 }
 
-impl blazecore_application::runtime::StartupMonitor for ShutdownSignals {
-    async fn shutdown_requested(&mut self) -> bool {
-        use futures::FutureExt;
-        tokio::task::unconstrained(self.recv())
-            .now_or_never()
-            .is_some()
-    }
+struct Reload {
+    trigger: ReloadTrigger,
+    policy: crate::config::runtime_change::FlowPolicy,
+    from_files: bool,
+    from_api: bool,
 }
-
-impl desktop_initial::Effects for Supervisor<'_> {
-    type Configs = config::ConfigCandidate;
-    type Candidate = PreparedServers;
-    type Error = io::Error;
-
-    async fn load_configs_unless_shutdown(&mut self) -> io::Result<Option<Self::Configs>> {
-        tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => Ok(None),
-            _result = config::load_config_candidate(&self.paths, true) => _result.map(Some),
-        }
-    }
-
-    async fn prepare_network_session(&mut self, configs: &Self::Configs) -> io::Result<()> {
-        let initial_factory = crate::tcp::chain_builder::ClientTransportFactory::new(
-            &self.resources,
-            self.workers,
-            self.security.clock(),
-            &self.egress,
-        );
-        *self.network = NetworkSession::prepare(&configs.configs, &initial_factory).await?;
-        self.egress = self.network.egress();
-        Ok(())
-    }
-
-    async fn prepare_tracked_candidate_unless_shutdown(
-        &mut self,
-        candidate: Self::Configs,
-    ) -> io::Result<Option<PreparedServers>> {
-        let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-            self.watches.discovered(paths, recovery, root)
-        };
-        tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => Ok(None),
-            _result = prepare_tracking(
-                &self.paths,
-                candidate.configs,
-                None,
-                None,
-                &mut discovered,
-                self.control,
-                super::PreparationServices {
-                    browser: &self.browser,
-                    network: self.network,
-                    resources: &self.resources,
-                    workers: self.workers,
-                    security: &self.security,
-                    egress: &self.egress,
-                },
-            ) => _result.map(|mut prepared| {
-                prepared.file_source = candidate.source.clone();
-                prepared.config_source = candidate.source;
-                Some(prepared)
-            }),
-        }
-    }
-
-    async fn prepare_and_attach_network(
-        &mut self,
-        _prepared: &mut PreparedServers,
-    ) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        self.network
-            .prepare_native_wireguard(_prepared.validated.linux_wireguard.clone())
-            .await?;
-        #[cfg(windows)]
-        self.network
-            .prepare_native_wireguard(_prepared.validated.windows_wireguard.clone())
-            .await?;
-        self.network.prepare_network().await?;
-        #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
+impl ReloadTrigger {
+    fn policy(&self) -> crate::config::runtime_change::FlowPolicy {
+        if let Self::Api(request) = self
+            && let Operation::Change(_, Mode::Switch(policy)) = &request.operation
         {
-            _prepared.capture = self.network.capture_attachment();
+            return *policy;
         }
-        Ok(())
-    }
-
-    fn reserve_listeners(&mut self, prepared: &mut PreparedServers) -> io::Result<()> {
-        prepared.tcp = TcpListeners::prepare_with_egress(
-            &prepared.validated.configs,
-            &TcpListeners::default(),
-            &[],
-            &prepared.egress,
-        )?;
-        Ok(())
-    }
-
-    fn activate_reload_watches(&mut self, prepared: &PreparedServers) {
-        self.watches.activated(&prepared.validated.reload_files);
+        Default::default()
     }
 }
-
 impl Supervisor<'_> {
-    async fn prepare_initial(&mut self) -> io::Result<Option<PreparedServers>> {
-        desktop_initial::prepare(self).await
-    }
-
-    async fn start_initial(
-        &mut self,
-        running: &mut RunningServers,
-        prepared: &mut PreparedServers,
-    ) -> io::Result<bool> {
-        blazecore_application::runtime::before_workers(
-            blazecore_domain::runtime::Mode::Initial,
-            &mut super::ActivationEffects {
-                control: self.control.as_ref(),
-                api: Some(self.api),
-                api_reload: Some(&self.api_reload),
-                network: Some(self.network),
-            },
-            prepared,
-            running,
-        )
-        .await
-        .map_err(|failure| failure.error)?;
-        let started = tokio::select! {
-            biased;
-            _ = self.shutdown.recv() => {
-                running.shutdown_network(&[prepared], self.network, self.control.as_ref()).await?;
-                return Ok(false);
-            }
-            _result = running.start(prepared) => _result,
-        };
-        if let Err(error) = started {
-            let _ = running
-                .shutdown_network(&[prepared], self.network, self.control.as_ref())
-                .await;
-            return Err(error);
-        }
-        let activation = blazecore_application::runtime::finish_initial(
-            &mut super::ActivationEffects {
-                control: self.control.as_ref(),
-                api: Some(self.api),
-                api_reload: Some(&self.api_reload),
-                network: Some(self.network),
-            },
-            prepared,
-            running,
-            self.shutdown,
-        )
-        .await;
-        match activation {
-            Ok(true) => {
-                #[cfg(unix)]
-                running.commit_tun_descriptors(prepared);
-                report_ready(io::stdout().lock());
-                Ok(true)
-            }
-            Ok(false) => {
-                running
-                    .shutdown_network(&[prepared], self.network, self.control.as_ref())
-                    .await?;
-                Ok(false)
-            }
-            Err(failure) => {
-                let cleanup = running
-                    .shutdown_network(&[prepared], self.network, self.control.as_ref())
-                    .await;
-                use blazecore_domain::runtime::Step;
-                let context = match failure.step {
-                    Step::ResumeControl | Step::CommitReadiness => "controller activation failed",
-                    Step::CheckTunWorkers => "TUN failed during startup",
-                    _ => "managed network activation failed",
-                };
-                Err(io::Error::other(format!(
-                    "{context}: {}; shutdown: {cleanup:?}",
-                    failure.error,
-                )))
-            }
-        }
-    }
-
     async fn supervise(
         &mut self,
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
-        while let Some(mut trigger) = self.wait_to_reload(running, prepared).await? {
-            if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
-                trigger.notify(ApiReloadOutcome::Stale);
+        let mut history = transactions::History::default();
+        while let Some(trigger) = self.wait_to_reload(running, prepared).await? {
+            let Some((input, reload)) = self.request(trigger, prepared, &history).await else {
                 continue;
-            }
-            self.recovery.attempting(&trigger);
-            let input = trigger.take_input();
-            let from_files = input.reads_files();
-            let from_api = matches!(&input, ReloadInput::Edit(_));
-            self.watches
-                .refresh_for_reload(&mut self.changes, from_files);
-            let Some(candidate) = self
-                .prepare_reload_candidate(running, prepared, input)
+            };
+            if !self
+                .reload(running, prepared, input, reload, &mut history)
                 .await?
-            else {
-                return Ok(());
-            };
-            let (mut candidate, edit_watcher) = match candidate {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    reject_reload(trigger, from_api, error);
-                    continue;
-                }
-            };
-            if let Err(error) =
-                reserve_reload(prepared, &mut candidate, self.control.as_ref()).await
             {
-                reject_reload(trigger, from_api, error);
-                continue;
-            }
-            // Keep replacement state out of the supervisor's native stack frame.
-            match Box::pin(self.activate_reload(
-                running,
-                prepared,
-                &mut candidate,
-                trigger.recovery_epoch(),
-            ))
-            .await?
-            {
-                ReloadActivation::Shutdown => return Ok(()),
-                ReloadActivation::Restored => {
-                    trigger.notify(ApiReloadOutcome::Rejected);
-                    continue;
-                }
-                ReloadActivation::Applied => {}
-            }
-            #[cfg(unix)]
-            running.commit_tun_descriptors(&candidate);
-            finish_reload_watches(
-                &mut self.watches,
-                &candidate.validated.reload_files,
-                from_files,
-                edit_watcher,
-            );
-            self.recovery.complete(&trigger);
-            let mut retired = std::mem::replace(prepared, candidate);
-            retired.certificates.shutdown().await;
-            report_ready(io::stdout().lock());
-            if let Some(generation) = &prepared.generation {
-                trigger.notify(ApiReloadOutcome::Applied(generation.id));
+                break;
             }
         }
         Ok(())
     }
-
-    async fn wait_to_reload(
+    async fn request(
+        &mut self,
+        mut trigger: ReloadTrigger,
+        prepared: &mut PreparedServers,
+        history: &transactions::History,
+    ) -> Option<(ReloadInput, Reload)> {
+        if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
+            trigger.notify(ApiReloadOutcome::Stale);
+            return None;
+        }
+        self.recovery.attempting(&trigger);
+        let policy = trigger.policy();
+        let input = match history.input(&mut trigger, prepared, &self.paths).await {
+            Ok(input) => input,
+            Err(outcome) => {
+                trigger.notify(outcome);
+                return None;
+            }
+        };
+        let reload = Reload::new(trigger, policy, &input);
+        Some((input, reload))
+    }
+    async fn reload(
         &mut self,
         running: &mut RunningServers,
         prepared: &mut PreparedServers,
-    ) -> io::Result<Option<ReloadTrigger>> {
-        let Self {
-            shutdown,
-            reload,
-            watches,
-            changes,
-            api_requests,
-            control,
-            network,
-            recovery,
-            ..
-        } = self;
-        let reconnect = network.reconnect_events();
-        let change = wait_with_reconciliation(
-            reload_work(
-                async {
-                    tokio::select! {
-                        biased;
-                        _ = reload.recv() => ReloadTrigger::Signal,
-                        Some(_request) = api_requests.recv() => ReloadTrigger::Api(_request),
-                        _ = remote_rule_change(prepared) => ReloadTrigger::Signal,
-                        _ = watches.changed(changes) => ReloadTrigger::Watch,
-                        _epoch = recovery.pending(reconnect) => ReloadTrigger::NetworkRecovery(_epoch),
-                    }
-                },
-                shutdown.recv(),
-                running.tun_failure(),
-            ),
-            network,
-        )
-        .await;
-        let Some(trigger) =
-            finish_reload_wait(change, running, prepared, network, control.as_ref()).await?
-        else {
-            return Ok(None);
-        };
-        if !matches!(trigger, ReloadTrigger::Watch) {
-            return Ok(Some(trigger));
-        }
-        let debounce = wait_with_reconciliation(
-            reload_work(
-                async {
-                    tokio::select! {
-                        biased;
-                        _ = reload.recv() => {}
-                        _ = watches.debounce(changes) => {}
-                    }
-                },
-                shutdown.recv(),
-                running.tun_failure(),
-            ),
-            network,
-        )
-        .await;
-        finish_reload_wait(debounce, running, prepared, network, control.as_ref())
-            .await
-            .map(|complete| complete.map(|()| trigger))
-    }
-
-    async fn prepare_reload_candidate(
-        &mut self,
-        running: &mut RunningServers,
-        prepared: &PreparedServers,
         input: ReloadInput,
-    ) -> io::Result<Option<io::Result<ReloadCandidate>>> {
-        let from_files = input.reads_files();
-        // Keep reconciling network changes while the configuration input is pending.
-        let read = wait_with_reconciliation(
-            reload_work(
-                read_reload_input(&self.paths, prepared, input),
-                self.shutdown.recv(),
-                running.tun_failure(),
-            ),
-            self.network,
-        )
-        .await;
-        let (configs, file_source) =
-            match finish_reload_wait(read, running, prepared, self.network, self.control.as_ref())
-                .await?
-            {
-                Some(Ok(configs)) => configs,
-                Some(Err(error)) => return Ok(Some(Err(error))),
-                None => return Ok(None),
-            };
-        let candidate = reload_work(
-            Box::pin(prepare_reload(
-                &self.paths,
-                configs,
-                &mut self.watches,
-                from_files,
-                prepared,
-                self.control,
-                self.network,
-            )),
-            self.shutdown.recv(),
-            running.tun_failure(),
-        )
-        .await;
-        let candidate = finish_reload_wait(
-            Ok(candidate),
-            running,
-            prepared,
-            self.network,
-            self.control.as_ref(),
-        )
-        .await?;
-        #[cfg(target_os = "linux")]
-        let candidate = candidate.map(|result| {
-            result.and_then(|(candidate, watcher)| {
-                self.network
-                    .validate_native_wireguard(candidate.validated.linux_wireguard.as_ref())?;
-                Ok((candidate, watcher))
-            })
-        });
-        #[cfg(windows)]
-        let candidate = candidate.map(|result| {
-            result.and_then(|(candidate, watcher)| {
-                self.network
-                    .validate_native_wireguard(candidate.validated.windows_wireguard.as_ref())?;
-                Ok((candidate, watcher))
-            })
-        });
-        Ok(candidate.map(|result| {
-            result.map(|(mut next, watcher)| {
-                next.file_source = file_source;
-                (next, watcher)
-            })
-        }))
+        reload: Reload,
+        history: &mut transactions::History,
+    ) -> io::Result<bool> {
+        self.watches
+            .refresh_for_reload(&mut self.changes, reload.from_files);
+        let Some(candidate) = self
+            .prepare_reload_candidate(running, prepared, input)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let mut candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => return reload.reject(error),
+        };
+        let stage = reload.stage(prepared, &mut candidate.0, running, self.control.as_ref());
+        if let Err(error) = stage.await {
+            return reload.reject(error);
+        }
+        self.apply(running, prepared, candidate, reload, history)
+            .await
     }
-
-    async fn activate_reload(
+    async fn apply(
         &mut self,
         running: &mut RunningServers,
+        prepared: &mut PreparedServers,
+        (mut candidate, watcher): ReloadCandidate,
+        reload: Reload,
+        history: &mut transactions::History,
+    ) -> io::Result<bool> {
+        let activation = self.activate_reload(running, prepared, &mut candidate, &reload);
+        // Keep replacement state out of the supervisor's native stack frame.
+        match Box::pin(activation).await? {
+            ReloadActivation::Shutdown => return Ok(false),
+            ReloadActivation::Restored => {
+                reload.trigger.notify(ApiReloadOutcome::Rejected);
+                return Ok(true);
+            }
+            ReloadActivation::Applied => {}
+        }
+        #[cfg(unix)]
+        running.commit_tun_descriptors(&candidate);
+        reload.finish_watches(&mut self.watches, &candidate, watcher);
+        self.recovery.complete(&reload.trigger);
+        history.record(prepared, &candidate);
+        reload.commit(prepared, candidate).await;
+        Ok(true)
+    }
+}
+impl Reload {
+    fn new(
+        trigger: ReloadTrigger,
+        policy: crate::config::runtime_change::FlowPolicy,
+        input: &ReloadInput,
+    ) -> Self {
+        let from_files = input.reads_files();
+        let from_api = matches!(input, ReloadInput::Staged(..));
+        Self {
+            trigger,
+            policy,
+            from_files,
+            from_api,
+        }
+    }
+    async fn stage(
+        &self,
         prepared: &mut PreparedServers,
         candidate: &mut PreparedServers,
-        recovery_epoch: Option<u64>,
-    ) -> io::Result<ReloadActivation> {
-        let replacement = blazecore_application::runtime::replace(
-            &mut super::CancellableReplacement {
-                effects: super::ReloadEffects {
-                    control: self.control.as_ref(),
-                    recovery_epoch,
-                    #[cfg(any(target_os = "linux", windows))]
-                    network: Some(self.network),
-                },
-                shutdown: self.shutdown,
-            },
-            prepared,
-            candidate,
-            running,
-        )
-        .await;
-        use blazecore_domain::runtime::Replacement;
-        match replacement {
-            Replacement::Applied => Ok(ReloadActivation::Applied),
-            Replacement::Cancelled => {
-                running
-                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
-                    .await?;
-                Ok(ReloadActivation::Shutdown)
-            }
-            Replacement::Restored(error) => {
-                eprintln!("Reload rejected; previous servers restored: {error}");
-                Ok(ReloadActivation::Restored)
-            }
-            Replacement::RetirementFailed(error) => {
-                let _ = running
-                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
-                    .await;
-                Err(error)
-            }
-            Replacement::Failed {
-                activation,
-                restoration,
-            } => {
-                let cleanup = running
-                    .shutdown_network(&[prepared, candidate], self.network, self.control.as_ref())
-                    .await;
-                Err(io::Error::other(format!(
-                    "Reload activation failed: {activation}; rollback failed: {restoration}; shutdown: {cleanup:?}"
-                )))
-            }
+        running: &mut RunningServers,
+        control: Option<&ControlService>,
+    ) -> io::Result<()> {
+        stage_reload(prepared, candidate, running, control, self.from_api).await
+    }
+    fn finish_watches(
+        &self,
+        watches: &mut ConfigWatches,
+        candidate: &PreparedServers,
+        watcher: Option<super::ConfigEditWatch>,
+    ) {
+        finish_reload_watches(
+            watches,
+            &candidate.validated.reload_files,
+            self.from_files,
+            watcher,
+        );
+    }
+    fn reject(self, error: io::Error) -> io::Result<bool> {
+        reject_reload(self.trigger, self.from_api, error);
+        Ok(true)
+    }
+    async fn commit(self, prepared: &mut PreparedServers, candidate: PreparedServers) {
+        let mut retired = std::mem::replace(prepared, candidate);
+        retired.certificates.shutdown().await;
+        report_ready(io::stdout().lock());
+        if let Some(generation) = &prepared.generation {
+            self.trigger
+                .notify(ApiReloadOutcome::Applied(generation.id));
         }
     }
 }
@@ -667,38 +377,6 @@ async fn reload_work<T>(
     }
 }
 
-async fn finish_reload_wait<T>(
-    outcome: io::Result<WaitOutcome<T>>,
-    running: &mut RunningServers,
-    prepared: &PreparedServers,
-    network: &mut NetworkSession,
-    control: Option<&ControlService>,
-) -> io::Result<Option<T>> {
-    match outcome {
-        Ok(WaitOutcome::Shutdown) => {
-            running
-                .shutdown_network(&[prepared], network, control)
-                .await?;
-            Ok(None)
-        }
-        Ok(WaitOutcome::TunFailure(error)) => {
-            let _ = running
-                .shutdown_network(&[prepared], network, control)
-                .await;
-            Err(error)
-        }
-        Ok(WaitOutcome::Ready(result)) => Ok(Some(result)),
-        Err(error) => {
-            let cleanup = running
-                .shutdown_network(&[prepared], network, control)
-                .await;
-            Err(io::Error::other(format!(
-                "managed network changed: {error}; shutdown: {cleanup:?}"
-            )))
-        }
-    }
-}
-
 fn reject_reload(trigger: ReloadTrigger, from_api: bool, error: io::Error) {
     if from_api {
         eprintln!("Runtime edit rejected; current servers retained");
@@ -706,87 +384,6 @@ fn reject_reload(trigger: ReloadTrigger, from_api: bool, error: io::Error) {
         eprintln!("Reload rejected; current servers retained: {error}");
     }
     trigger.notify(ApiReloadOutcome::Rejected);
-}
-
-async fn read_reload_input(
-    paths: &[String],
-    prepared: &PreparedServers,
-    input: ReloadInput,
-) -> io::Result<(
-    config::ConfigCandidate,
-    Option<std::sync::Arc<config::ConfigSource>>,
-)> {
-    match input {
-        ReloadInput::NetworkRecovery => Ok((
-            // Recreate the current services even when the configuration on disk is invalid.
-            config::ConfigCandidate {
-                configs: prepared.accepted_configs.clone(),
-                source: prepared.config_source.clone(),
-            },
-            prepared.file_source.clone(),
-        )),
-        ReloadInput::Edit(edits) => {
-            let source = prepared
-                .config_source
-                .clone()
-                .ok_or_else(|| io::Error::other("active configuration source is unavailable"))?;
-            let candidate = config::ConfigCandidate::edited(source, edits).await?;
-            Ok((candidate, prepared.file_source.clone()))
-        }
-        ReloadInput::Files { keep_edits } => {
-            let loaded = config::load_config_candidate(paths, true).await?;
-            let file_source = loaded.source.clone();
-            let candidate = match (&prepared.config_source, &prepared.file_source) {
-                (Some(active), Some(previous))
-                    if keep_edits
-                        && !std::sync::Arc::ptr_eq(active, previous)
-                        && file_source.as_deref() == Some(previous.as_ref()) =>
-                {
-                    config::ConfigCandidate::from_active_source(active.clone()).await?
-                }
-                _ => loaded,
-            };
-            Ok((candidate, file_source))
-        }
-    }
-}
-
-async fn prepare_reload(
-    paths: &[String],
-    candidate: config::ConfigCandidate,
-    watches: &mut ConfigWatches,
-    from_files: bool,
-    prepared: &PreparedServers,
-    control: &mut Option<ControlService>,
-    network: &NetworkSession,
-) -> io::Result<ReloadCandidate> {
-    let mut edit_watcher = Ok(None);
-    let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-        if from_files {
-            watches.discovered(paths, recovery, root);
-        } else {
-            edit_watcher = watches.watch_edit(paths, root);
-        }
-    };
-    let mut next = prepare_tracking(
-        paths,
-        candidate.configs,
-        Some(&prepared.dns),
-        Some(prepared),
-        &mut discovered,
-        control,
-        super::PreparationServices {
-            browser: &prepared.browser,
-            network,
-            resources: &prepared.resources,
-            workers: prepared.workers,
-            security: &prepared.security,
-            egress: &prepared.egress,
-        },
-    )
-    .await?;
-    next.config_source = candidate.source;
-    Ok((next, edit_watcher?))
 }
 
 fn finish_reload_watches(
@@ -800,23 +397,6 @@ fn finish_reload_watches(
     } else {
         watches.activated_edit(paths, edit_watcher);
     }
-}
-
-async fn reserve_reload(
-    prepared: &mut PreparedServers,
-    candidate: &mut PreparedServers,
-    control: Option<&ControlService>,
-) -> io::Result<()> {
-    blazecore_application::runtime::reserve(
-        &mut super::ReloadEffects {
-            control,
-            ..Default::default()
-        },
-        prepared,
-        candidate,
-        &mut RunningServers::default(),
-    )
-    .await
 }
 
 fn report_ready(mut output: impl io::Write) {
@@ -859,6 +439,14 @@ mod output_tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(retry.await, 2);
 
+        check_completed(&mut recovery, trigger, events, network).await;
+    }
+    async fn check_completed(
+        recovery: &mut Recovery,
+        trigger: ReloadTrigger,
+        events: tokio::sync::watch::Receiver<(bool, u64)>,
+        network: tokio::sync::watch::Sender<(bool, u64)>,
+    ) {
         recovery.complete(&trigger);
         let mut pending = Box::pin(recovery.pending(Some(events)));
         assert!(futures::poll!(&mut pending).is_pending());
@@ -877,220 +465,4 @@ mod output_tests {
 }
 
 #[cfg(all(unix, test))]
-mod tests {
-    use super::*;
-    use futures::FutureExt;
-    use std::{future, time::Duration};
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn reconciliation_keeps_pending_reload_input_open() {
-        let (change, changes) = mpsc::channel(1);
-        let (reconciled, mut acknowledgements) = mpsc::channel(1);
-        let mut network = NetworkSession::with_test_events(changes, reconciled);
-        let (started, mut start) = oneshot::channel();
-        let (loaded, input) = oneshot::channel();
-        let read = wait_with_reconciliation(
-            reload_work(
-                async {
-                    started.send(()).unwrap();
-                    input.await.unwrap()
-                },
-                future::pending(),
-                future::pending(),
-            ),
-            &mut network,
-        );
-        tokio::pin!(read);
-        assert!(read.as_mut().now_or_never().is_none());
-        start.try_recv().unwrap();
-
-        for _ in 0..2 {
-            change.try_send(()).unwrap();
-            assert!(read.as_mut().now_or_never().is_none());
-            acknowledgements.try_recv().unwrap();
-        }
-
-        loaded.send("config").unwrap();
-        assert!(matches!(read.await.unwrap(), WaitOutcome::Ready("config")));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reconciliation_preserves_watch_debounce_deadline() {
-        let (change, changes) = mpsc::channel(1);
-        let (reconciled, mut acknowledgements) = mpsc::channel(1);
-        let mut network = NetworkSession::with_test_events(changes, reconciled);
-        let (watch, mut watches) = mpsc::channel(1);
-        let mut config_watches = ConfigWatches::new(&[], watch, true).unwrap();
-        let debounce = wait_with_reconciliation(
-            reload_work(
-                config_watches.debounce(&mut watches),
-                future::pending(),
-                future::pending(),
-            ),
-            &mut network,
-        );
-        tokio::pin!(debounce);
-        assert!(debounce.as_mut().now_or_never().is_none());
-
-        let half_delay = super::super::RELOAD_DEBOUNCE / 2;
-        tokio::time::advance(half_delay).await;
-        change.try_send(()).unwrap();
-        assert!(debounce.as_mut().now_or_never().is_none());
-        acknowledgements.try_recv().unwrap();
-
-        tokio::time::advance(half_delay + Duration::from_millis(1)).await;
-        assert!(matches!(
-            debounce.as_mut().now_or_never(),
-            Some(Ok(WaitOutcome::Ready(())))
-        ));
-    }
-
-    #[tokio::test]
-    async fn network_recovery_keeps_live_edits_when_disk_config_is_invalid() {
-        use serde_json::json;
-        use std::{os::unix::fs::PermissionsExt, sync::Arc};
-
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("config.json");
-        let paths = [path.to_string_lossy().into_owned()];
-        let document = json!({
-            "version": 1,
-            "inbounds": {"proxy": {
-                "listen": "127.0.0.1:0", "protocol": {"type": "socks"},
-                "routing": "allow-all-direct"
-            }},
-            "management": {"listeners": {"admin": {
-                "path": directory.path().join("admin.sock"),
-                "secret": "test-auth-value", "management_api": true
-            }}}
-        });
-        std::fs::write(&path, document.to_string()).unwrap();
-        let mut prepared = super::super::prepare(&paths, None).await.unwrap();
-        let disk = config::load_config_candidate(&paths, true)
-            .await
-            .unwrap()
-            .source
-            .unwrap();
-        let edit = serde_json::from_value(json!([{
-            "op": "set",
-            "path": "/settings/anti_dpi_profiles/current",
-            "value": {"strategy": "http_host_case", "host_spelling": "HOST"}
-        }]))
-        .unwrap();
-        let active = config::ConfigCandidate::edited(disk.clone(), edit)
-            .await
-            .unwrap();
-        prepared.accepted_configs = active.configs;
-        prepared.config_source = active.source;
-        prepared.file_source = Some(disk.clone());
-        std::fs::write(&path, "{").unwrap();
-
-        let input = ReloadTrigger::NetworkRecovery(2).take_input();
-        assert!(!input.reads_files());
-        let (recovered, file_source) = read_reload_input(&paths, &prepared, input).await.unwrap();
-        assert_eq!(
-            serde_json::to_value(&recovered.configs).unwrap(),
-            serde_json::to_value(&prepared.accepted_configs).unwrap(),
-        );
-        assert!(Arc::ptr_eq(
-            recovered.source.as_ref().unwrap(),
-            prepared.config_source.as_ref().unwrap(),
-        ));
-        assert!(Arc::ptr_eq(file_source.as_ref().unwrap(), &disk));
-    }
-
-    #[test]
-    fn runtime_config_edit_preserves_pending_disk_reload_and_candidate_recovery() {
-        let (change, mut changes) = mpsc::channel(1);
-        let mut watches = ConfigWatches::new(&[], change.clone(), true).unwrap();
-        let disk_candidate = PathBuf::from("disk-candidate.json");
-        let dependency = PathBuf::from("missing-rule-set.json");
-        let edited = PathBuf::from("active-rule-set.json");
-        watches.discovered(
-            std::slice::from_ref(&disk_candidate),
-            std::slice::from_ref(&dependency),
-            None,
-        );
-        change.try_send(()).unwrap();
-        watches.recovery_tx.try_send(()).unwrap();
-
-        watches.refresh_for_reload(&mut changes, false);
-        watches.activated_edit(std::slice::from_ref(&edited), None);
-
-        changes.try_recv().unwrap();
-        watches.recovery_changes.try_recv().unwrap();
-        assert_eq!(watches.candidate, [disk_candidate]);
-        assert_eq!(watches.recovery, [dependency]);
-        assert_eq!(watches.active, [edited]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn runtime_config_edit_watches_new_file_before_and_after_activation() {
-        let directory = tempfile::tempdir().unwrap();
-        let dependency = directory.path().join("dependency.pem");
-        std::fs::write(&dependency, "original").unwrap();
-        let paths = std::slice::from_ref(&dependency);
-        let (change, mut changes) = mpsc::channel(1);
-        let mut watches = ConfigWatches::new(&[], change, false).unwrap();
-        let rejected = watches.watch_edit(paths, None).unwrap().unwrap();
-        std::fs::write(&dependency, "changed during rejected preparation").unwrap();
-        wait_for_pending_edit_event(&rejected).await;
-        assert!(changes.try_recv().is_err());
-        drop(rejected);
-        assert!(changes.try_recv().is_err());
-
-        let replacement = watches.watch_edit(paths, None).unwrap().unwrap();
-        std::fs::write(&dependency, "changed during accepted preparation").unwrap();
-        wait_for_pending_edit_event(&replacement).await;
-        assert!(changes.try_recv().is_err());
-
-        watches.activated_edit(paths, Some(replacement));
-        tokio::time::timeout(Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(watches.watch_edit(paths, None).unwrap().is_none());
-        std::fs::write(&dependency, "changed after activation").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_pending_edit_event(watch: &super::super::ConfigEditWatch) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while watch.events.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn reload_work_prefers_shutdown_and_tun_failure_over_ready_input() {
-        let failure = || io::Error::other("TUN stopped");
-        assert!(matches!(
-            reload_work(
-                future::ready(()),
-                future::ready(()),
-                future::ready(failure()),
-            )
-            .await,
-            WaitOutcome::Shutdown
-        ));
-        assert!(matches!(
-            reload_work(
-                future::ready(()),
-                future::pending(),
-                future::ready(failure()),
-            )
-            .await,
-            WaitOutcome::TunFailure(_)
-        ));
-    }
-}
+mod tests;

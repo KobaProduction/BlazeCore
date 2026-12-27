@@ -37,120 +37,8 @@ struct Held {
     flush: Option<Waker>,
 }
 
-struct SendQueue {
-    originals: Box<Originals>,
-    reordered: bool,
-    pacing: Option<SendPacing>,
-}
-
-impl SendQueue {
-    fn new(
-        mut originals: Box<Originals>,
-        timer: Pin<Box<Sleep>>,
-        validated: bool,
-        budget: QuicReorderBudget,
-    ) -> Self {
-        let validated = validated && originals.packet_number_span() <= MAX_REORDER_PN_SPAN;
-        let reordered = validated && originals.order_for_send(budget.initial_order());
-        let pacing = budget
-            .inter_send_delay_ms()
-            .filter(|_| validated)
-            .map(|delay_ms| SendPacing {
-                timer,
-                delay: Duration::from_millis(u64::from(delay_ms)),
-                armed: false,
-            });
-        Self {
-            originals,
-            reordered,
-            pacing,
-        }
-    }
-}
-
-struct SendPacing {
-    timer: Pin<Box<Sleep>>,
-    delay: Duration,
-    armed: bool,
-}
-
-impl SendPacing {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.armed {
-            self.timer.as_mut().poll(cx)
-        } else {
-            Poll::Ready(())
-        }
-    }
-
-    fn accepted(&mut self) {
-        self.timer.as_mut().reset(Instant::now() + self.delay);
-        self.armed = true;
-    }
-}
-
-struct StagedOriginal {
-    payload: Box<[u8]>,
-    packet_number: u64,
-}
-
-struct Originals {
-    packets: [Option<StagedOriginal>; QuicReorderBudget::MAX_INITIAL_DATAGRAMS as usize],
-    count: u8,
-}
-
-impl Originals {
-    fn new(payload: &[u8], packet_number: u64) -> Box<Self> {
-        let mut originals = Box::new(Self {
-            packets: [const { None }; QuicReorderBudget::MAX_INITIAL_DATAGRAMS as usize],
-            count: 0,
-        });
-        originals.push(payload, packet_number);
-        originals
-    }
-
-    fn push(&mut self, payload: &[u8], packet_number: u64) {
-        self.packets[usize::from(self.count)] = Some(StagedOriginal {
-            payload: payload.into(),
-            packet_number,
-        });
-        self.count += 1;
-    }
-
-    fn first_payload(&self) -> &[u8] {
-        &self.packets[0]
-            .as_ref()
-            .expect("held first original")
-            .payload
-    }
-
-    fn packet_number_span(&self) -> u64 {
-        let first = self.packets[0].as_ref().expect("held first original");
-        let last = self.packets[usize::from(self.count) - 1]
-            .as_ref()
-            .expect("held last original");
-        last.packet_number - first.packet_number
-    }
-
-    fn order_for_send(&mut self, order: Option<&[u8]>) -> bool {
-        let Some(order) = order else {
-            self.packets[..usize::from(self.count)].reverse();
-            return self.count > 1;
-        };
-        let mut originals = std::mem::take(&mut self.packets);
-        let indices = order
-            .iter()
-            .copied()
-            .filter(|&position| position <= self.count)
-            .map(|position| usize::from(position - 1));
-        let mut reordered = false;
-        for (next, previous) in indices.enumerate() {
-            self.packets[next] = originals[previous].take();
-            reordered |= next != previous;
-        }
-        reordered
-    }
-}
+mod queue;
+use queue::{Originals, SendQueue};
 
 struct RetryWatch {
     original: RetryOriginal,
@@ -164,6 +52,7 @@ pub(super) struct QuicInitialReorder {
     budget: QuicReorderBudget,
     flight: FirstFlight,
     retry: Option<Box<RetryWatch>>,
+    required: Option<super::required_udp::Required>,
 }
 
 impl QuicInitialReorder {
@@ -188,7 +77,19 @@ impl QuicInitialReorder {
                 terminal_write_error,
             },
             retry: None,
+            required: None,
         }
+    }
+
+    pub(super) fn required(mut self, policy: super::required_udp::Required) -> Self {
+        self.required = Some(policy);
+        self
+    }
+
+    fn reject(&mut self, policy: super::required_udp::Required) -> io::Error {
+        self.flight = FirstFlight::Failed;
+        self.retry = None;
+        policy.reject()
     }
 
     fn start_cold(&mut self, bytes: &[u8]) -> bool {
@@ -225,16 +126,15 @@ impl QuicInitialReorder {
         let progress = (Instant::now() < deadline)
             .then(|| held.assembly.push(held.originals.first_payload(), bytes))
             .flatten()
-            .filter(|_| Instant::now() < deadline);
+            .filter(|_| Instant::now() < deadline)
+            .filter(|progress| {
+                progress.complete || held.originals.count + 1 != self.budget.max_initial_datagrams()
+            });
         let Some(progress) = progress else {
-            self.finish_wait(held, false);
-            return false;
-        };
-        if !progress.complete && held.originals.count + 1 == self.budget.max_initial_datagrams() {
             // Drain the held FIFO before forwarding this non-partner as an ordinary write.
             self.finish_wait(held, false);
             return false;
-        }
+        };
         held.originals.push(bytes, progress.packet_number);
         if progress.complete {
             self.finish_wait(held, true);
@@ -277,12 +177,10 @@ impl QuicInitialReorder {
     }
 
     fn start_after_retry(&mut self, bytes: &[u8]) -> bool {
-        if self.retry.as_ref().is_none_or(|watch| {
-            watch.hint.is_none() || watch.original.matches_reorder_cold_initial(bytes)
-        }) {
+        let Some(watch) = self.take_retry(bytes) else {
             return false;
-        }
-        let watch = self.retry.take().expect("observed a Retry");
+        };
+
         let deadline = watch
             .first_accepted_deadline
             .expect("accepted a cold Initial");
@@ -301,6 +199,15 @@ impl QuicInitialReorder {
         false
     }
 
+    fn take_retry(&mut self, bytes: &[u8]) -> Option<Box<RetryWatch>> {
+        if self.retry.as_ref().is_none_or(|watch| {
+            watch.hint.is_none() || watch.original.matches_reorder_cold_initial(bytes)
+        }) {
+            return None;
+        }
+        self.retry.take()
+    }
+
     fn release(&mut self) {
         if matches!(self.flight, FirstFlight::Waiting(_))
             && let FirstFlight::Waiting(held) =
@@ -317,39 +224,24 @@ impl QuicInitialReorder {
                 _ => Poll::Ready(Ok(())),
             };
         };
-        for packet in &mut queue.originals.packets {
-            let Some(original) = packet else {
-                continue;
-            };
-            if let Some(pacing) = &mut queue.pacing {
-                ready!(pacing.poll(cx));
-            }
-            let sent = Pin::new(&mut *self.inner).poll_write_message(cx, &original.payload);
-            if let Err(error) = ready!(sent) {
-                self.flight = FirstFlight::Failed;
-                self.retry = None;
-                return Poll::Ready(Err(terminal_datagram_write(error)));
-            }
-            if let Some(pacing) = &mut queue.pacing {
-                pacing.accepted();
-            }
-            record_native_acceptance(self.retry.as_deref_mut(), original.packet_number);
-            *packet = None;
+        if !queue.reordered
+            && queue.pacing.is_none()
+            && let Some(policy) = self.required.take()
+        {
+            return Poll::Ready(Err(self.reject(policy)));
         }
-        if queue.reordered {
-            let count = queue.originals.count;
-            note_udp(
-                &*self.inner,
-                DatagramStrategy::QuicInitialReorder(self.budget),
-                if count == 2 {
-                    NoteEvent::InitialPairReordered
-                } else {
-                    NoteEvent::InitialFlightReordered(count)
-                },
-            );
+        if let Err(error) = ready!(queue.poll_send(cx, &mut *self.inner, self.retry.as_deref_mut()))
+        {
+            return self.fail_send(error);
         }
+        queue.report(&*self.inner, self.budget);
         self.flight = FirstFlight::Pass;
         Poll::Ready(Ok(()))
+    }
+    fn fail_send(&mut self, error: io::Error) -> Poll<io::Result<()>> {
+        self.flight = FirstFlight::Failed;
+        self.retry = None;
+        Poll::Ready(Err(terminal_datagram_write(error)))
     }
 
     fn poll_original(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<()>> {
@@ -359,15 +251,7 @@ impl QuicInitialReorder {
                 self.flight = FirstFlight::Pass;
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(error)) => {
-                self.retry = None;
-                if matches!(self.flight, FirstFlight::StrictPassthrough) {
-                    self.flight = FirstFlight::Failed;
-                    return Poll::Ready(Err(terminal_datagram_write(error)));
-                }
-                self.flight = FirstFlight::Pass;
-                Poll::Ready(Err(error))
-            }
+            Poll::Ready(Err(error)) => self.original_error(error),
             Poll::Pending => {
                 if matches!(self.flight, FirstFlight::Pass) {
                     self.flight = FirstFlight::PassthroughPending;
@@ -375,6 +259,16 @@ impl QuicInitialReorder {
                 Poll::Pending
             }
         }
+    }
+
+    fn original_error(&mut self, error: io::Error) -> Poll<io::Result<()>> {
+        self.retry = None;
+        if matches!(self.flight, FirstFlight::StrictPassthrough) {
+            self.flight = FirstFlight::Failed;
+            return Poll::Ready(Err(terminal_datagram_write(error)));
+        }
+        self.flight = FirstFlight::Pass;
+        Poll::Ready(Err(error))
     }
 
     fn observe_accepted_passthrough(&mut self, bytes: &[u8]) {
@@ -386,6 +280,30 @@ impl QuicInitialReorder {
         } else if let Some(number) = watch.original.reorder_cold_packet_number(bytes) {
             watch.packet_number_floor = watch.packet_number_floor.max(number);
         }
+    }
+    fn stage(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        match std::mem::replace(&mut self.flight, FirstFlight::Pass) {
+            FirstFlight::First {
+                terminal_write_error,
+            } => self.stage_first(bytes, terminal_write_error),
+            FirstFlight::Waiting(held) => Ok(self.collect(held, bytes)),
+            other => {
+                self.flight = other;
+                Ok(false)
+            }
+        }
+    }
+    fn stage_first(&mut self, bytes: &[u8], terminal_write_error: bool) -> io::Result<bool> {
+        if self.start_cold(bytes) {
+            return Ok(true);
+        }
+        if let Some(policy) = self.required.take() {
+            return Err(self.reject(policy));
+        }
+        if terminal_write_error {
+            self.flight = FirstFlight::StrictPassthrough;
+        }
+        Ok(false)
     }
 }
 
@@ -405,23 +323,8 @@ impl AsyncWriteMessage for QuicInitialReorder {
         bytes: &[u8],
     ) -> Poll<io::Result<()>> {
         self.expire_retry_watch();
-        match std::mem::replace(&mut self.flight, FirstFlight::Pass) {
-            FirstFlight::First {
-                terminal_write_error,
-            } => {
-                if self.start_cold(bytes) {
-                    return Poll::Ready(Ok(()));
-                }
-                if terminal_write_error {
-                    self.flight = FirstFlight::StrictPassthrough;
-                }
-            }
-            FirstFlight::Waiting(held) => {
-                if self.collect(held, bytes) {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            other => self.flight = other,
+        if self.stage(bytes)? {
+            return Poll::Ready(Ok(()));
         }
         ready!(self.drain(cx))?;
         if matches!(self.flight, FirstFlight::Pass) && self.start_after_retry(bytes) {
@@ -553,38 +456,11 @@ async fn default_initial_reorder_keeps_fifo_beyond_the_packet_number_window() {
 
 #[tokio::test(start_paused = true)]
 async fn staged_initial_reorder_projects_order_and_paces_only_committed_flights() {
-    let budget = QuicReorderBudget::default()
-        .with_max_initial_datagrams(4)
-        .unwrap()
-        .with_initial_order(&[4, 1, 3, 2])
-        .unwrap()
-        .with_inter_send_delay_ms(20)
-        .unwrap();
-    let originals = |last| {
-        let mut originals = Originals::new(b"first", 0);
-        originals.push(b"second", 1);
-        originals.push(b"third", last);
-        originals
-    };
-    let timer = || Box::pin(sleep_until(Instant::now() + Duration::from_secs(1)));
-    let order = |queue: &SendQueue| -> [u64; 3] {
-        std::array::from_fn(|index| {
-            queue.originals.packets[index]
-                .as_ref()
-                .unwrap()
-                .packet_number
-        })
-    };
+    let budget = reorder_budget();
     let mut queue = SendQueue::new(originals(126), timer(), true, budget);
     assert!(queue.reordered);
     assert_eq!(order(&queue), [0, 126, 1]);
-    let pacing = queue.pacing.as_mut().unwrap();
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(pacing.poll(&mut cx).is_ready());
-    pacing.accepted();
-    tokio::time::advance(Duration::from_millis(19)).await;
-    assert!(pacing.poll(&mut cx).is_pending());
-    std::future::poll_fn(|cx| pacing.poll(cx)).await;
+    check_pacing(&mut queue).await;
 
     for (validated, last) in [(false, 126), (true, 127)] {
         let queue = SendQueue::new(originals(last), timer(), validated, budget);
@@ -598,3 +474,8 @@ async fn staged_initial_reorder_projects_order_and_paces_only_committed_flights(
     assert!(!queue.reordered);
     assert!(queue.pacing.is_some());
 }
+
+#[cfg(test)]
+mod checks;
+#[cfg(test)]
+use checks::*;

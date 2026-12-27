@@ -13,14 +13,8 @@ fn rejected_replace_keeps_all_grants_and_revision() {
     let mut directory = Directory::default();
     let first = grant(1, 21, 100);
     let second = grant(2, 22, 100);
-    directory
-        .apply(
-            0,
-            [0; 32],
-            Change::Replace(vec![first.clone(), second.clone()]),
-            50,
-        )
-        .unwrap();
+    let initial = Change::Replace(vec![first.clone(), second.clone()]);
+    directory.apply(0, [0; 32], initial, 50).unwrap();
     let invalid = vec![grant(1, 23, 100), grant(2, 23, 100)];
     assert_eq!(
         directory
@@ -39,6 +33,20 @@ fn rotate_and_replay_preserve_newer_updates_and_expiry() {
     let old = grant(1, 21, 100);
     let rotated = grant(1, 22, 100);
     let other = grant(2, 23, 110);
+    apply_rotation(&mut directory, &old, &rotated, &other);
+    let retry = directory
+        .apply(1, [1; 32], Change::Upsert(rotated.clone()), 100)
+        .unwrap();
+    assert!(retry.replay);
+    assert_eq!(retry.revision, 2);
+    assert_eq!(directory.revision(), 3);
+    assert!(directory.lookup(old.credentials[0]).is_none());
+    assert!(directory.lookup(rotated.credentials[0]).is_some());
+    assert!(directory.lookup(other.credentials[0]).is_some());
+    assert_rejections(&mut directory, rotated, other);
+}
+
+fn apply_rotation(directory: &mut Directory, old: &Grant, rotated: &Grant, other: &Grant) {
     directory
         .apply(0, [0; 32], Change::Upsert(old.clone()), 50)
         .unwrap();
@@ -49,15 +57,9 @@ fn rotate_and_replay_preserve_newer_updates_and_expiry() {
     directory
         .apply(2, [2; 32], Change::Upsert(other.clone()), 50)
         .unwrap();
-    let retry = directory
-        .apply(1, [1; 32], Change::Upsert(rotated.clone()), 100)
-        .unwrap();
-    assert!(retry.replay);
-    assert_eq!(retry.revision, 2);
-    assert_eq!(directory.revision(), 3);
-    assert!(directory.lookup(old.credentials[0]).is_none());
-    assert!(directory.lookup(rotated.credentials[0]).is_some());
-    assert!(directory.lookup(other.credentials[0]).is_some());
+}
+
+fn assert_rejections(directory: &mut Directory, rotated: Grant, other: Grant) {
     assert_eq!(
         directory
             .apply(3, [4; 32], Change::Upsert(rotated), 100)

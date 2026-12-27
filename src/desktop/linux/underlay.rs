@@ -87,30 +87,41 @@ impl Monitor {
     // Retains losses even when a down/up burst finishes before the next dump.
     pub fn event(&self, message: &RouteNetlinkMessage) {
         let mut state = self.0.lock();
-        let lost = state.snapshot.0.iter().flatten().any(|path| match message {
-            RouteNetlinkMessage::DelLink(link) => link.header.index == path.index,
-            RouteNetlinkMessage::NewLink(link) => {
-                link.header.index == path.index
-                    && !link
-                        .header
-                        .flags
-                        .contains(LinkFlags::Up | LinkFlags::LowerUp)
-            }
-            RouteNetlinkMessage::DelAddress(address) => {
-                address.header.index == path.index && address.attributes.iter().any(|attribute| {
-                    matches!(attribute, AddressAttribute::Local(ip) | AddressAttribute::Address(ip)
-                            if Some(*ip) == path.source)
-                })
-            }
-            RouteNetlinkMessage::DelRoute(route) => {
-                routes::native_default(route)
-                    && matches_path(route, path.index, path.gateway, path.nexthop)
-                    && metric(route) == path.metric
-            }
-            _ => false,
-        });
+        let lost = state
+            .snapshot
+            .0
+            .iter()
+            .flatten()
+            .any(|path| lost_path(path, message));
         state.disrupted |= lost;
     }
+}
+
+fn lost_path(path: &Path, message: &RouteNetlinkMessage) -> bool {
+    match message {
+        RouteNetlinkMessage::DelLink(link) => link.header.index == path.index,
+        RouteNetlinkMessage::NewLink(link) => {
+            link.header.index == path.index
+                && !link
+                    .header
+                    .flags
+                    .contains(LinkFlags::Up | LinkFlags::LowerUp)
+        }
+        RouteNetlinkMessage::DelAddress(address) => lost_address(path, address),
+        RouteNetlinkMessage::DelRoute(route) => {
+            routes::native_default(route)
+                && matches_path(route, path.index, path.gateway, path.nexthop)
+                && metric(route) == path.metric
+        }
+        _ => false,
+    }
+}
+fn lost_address(path: &Path, address: &AddressMessage) -> bool {
+    address.header.index == path.index
+        && address.attributes.iter().any(|attribute| {
+            matches!(attribute, AddressAttribute::Local(ip) | AddressAttribute::Address(ip)
+                            if Some(*ip) == path.source)
+        })
 }
 
 fn metric(route: &RouteMessage) -> u32 {
@@ -175,36 +186,10 @@ fn matches_path(
 fn usable_addresses(addresses: &[AddressMessage], index: u32, ipv6: bool) -> BTreeSet<IpAddr> {
     let mut usable = BTreeSet::new();
     for address in addresses {
-        if address.header.index != index
-            || address
-                .header
-                .flags
-                .intersects(AddressHeaderFlags::Tentative | AddressHeaderFlags::Dadfailed)
-        {
+        if !is_usable(address, index) {
             continue;
         }
-        if address.attributes.iter().any(|attribute| {
-            matches!(attribute, AddressAttribute::Flags(flags)
-                if flags.intersects(AddressFlags::Tentative | AddressFlags::Dadfailed))
-        }) {
-            continue;
-        }
-        let local = address
-            .attributes
-            .iter()
-            .find_map(|attribute| match attribute {
-                AddressAttribute::Local(ip) => Some(*ip),
-                _ => None,
-            });
-        let ip = local.or_else(|| {
-            address
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    AddressAttribute::Address(ip) => Some(*ip),
-                    _ => None,
-                })
-        });
+        let ip = local_address(address);
         if let Some(ip) = ip
             && ip.is_ipv6() == ipv6
             && !ip.is_loopback()
@@ -215,22 +200,59 @@ fn usable_addresses(addresses: &[AddressMessage], index: u32, ipv6: bool) -> BTr
     }
     usable
 }
+fn is_usable(address: &AddressMessage, index: u32) -> bool {
+    if address.header.index != index
+        || address
+            .header
+            .flags
+            .intersects(AddressHeaderFlags::Tentative | AddressHeaderFlags::Dadfailed)
+    {
+        return false;
+    }
+    if address.attributes.iter().any(|attribute| {
+        matches!(attribute, AddressAttribute::Flags(flags)
+                if flags.intersects(AddressFlags::Tentative | AddressFlags::Dadfailed))
+    }) {
+        return false;
+    }
+    true
+}
+fn local_address(address: &AddressMessage) -> Option<IpAddr> {
+    let local = address
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            AddressAttribute::Local(ip) => Some(*ip),
+            _ => None,
+        });
+    local.or_else(|| {
+        address
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                AddressAttribute::Address(ip) => Some(*ip),
+                _ => None,
+            })
+    })
+}
 
 pub(super) async fn snapshot(handle: &Handle, owned_index: u32, mark: u32) -> io::Result<Snapshot> {
     let links = routes::request(handle.link().get().execute().try_collect::<Vec<_>>()).await?;
     let addresses =
         routes::request(handle.address().get().execute().try_collect::<Vec<_>>()).await?;
     let mut snapshot = Snapshot::default();
+    let interfaces = Interfaces {
+        links: &links,
+        addresses: &addresses,
+        owned_index,
+    };
     for ipv6 in [false, true] {
         let defaults = routes::dump(handle, ipv6).await?;
-        if !defaults.iter().any(routes::native_default) {
-            continue;
+        if defaults.iter().any(routes::native_default)
+            && let Some(route) = lookup_default(handle, mark, ipv6).await?
+        {
+            snapshot.0[usize::from(ipv6)] = interfaces.select_path(&route, &defaults, ipv6);
         }
-        let Some(route) = lookup_default(handle, mark, ipv6).await? else {
-            continue;
-        };
-        snapshot.0[usize::from(ipv6)] =
-            select_path(&route, &defaults, &links, &addresses, owned_index, ipv6);
     }
     Ok(snapshot)
 }
@@ -240,22 +262,7 @@ async fn lookup_default(
     mark: u32,
     ipv6: bool,
 ) -> io::Result<Option<RouteMessage>> {
-    // This is a read-only FIB lookup. It never sends a packet to the address.
-    let mut query = if ipv6 {
-        RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(
-                Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
-                128,
-            )
-            .mark(mark)
-            .build()
-    } else {
-        RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(Ipv4Addr::new(1, 1, 1, 1), 32)
-            .mark(mark)
-            .build()
-    };
-    query.header.flags.insert(RouteFlags::LookupTable);
+    let query = default_query(mark, ipv6);
     let mut response = handle.route().get(query).execute();
     routes::request(async {
         match response.try_next().await {
@@ -273,295 +280,100 @@ async fn lookup_default(
     .await
 }
 
-fn select_path(
-    route: &RouteMessage,
-    defaults: &[RouteMessage],
-    links: &[LinkMessage],
-    addresses: &[AddressMessage],
+fn default_query(mark: u32, ipv6: bool) -> RouteMessage {
+    // This is a read-only FIB lookup. It never sends a packet to the address.
+    let mut query = if ipv6 {
+        RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(
+                Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+                128,
+            )
+            .mark(mark)
+            .build()
+    } else {
+        RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::new(1, 1, 1, 1), 32)
+            .mark(mark)
+            .build()
+    };
+    query.header.flags.insert(RouteFlags::LookupTable);
+    query
+}
+struct Interfaces<'a> {
+    links: &'a [LinkMessage],
+    addresses: &'a [AddressMessage],
     owned_index: u32,
-    ipv6: bool,
-) -> Option<Path> {
-    let index = route
+}
+fn output_index(route: &RouteMessage) -> Option<u32> {
+    route
         .attributes
         .iter()
         .find_map(|attribute| match attribute {
             RouteAttribute::Oif(index) => Some(*index),
             _ => None,
-        })?;
-    if index == owned_index || routes::table(route) != 254 {
-        return None;
+        })
+}
+impl Interfaces<'_> {
+    fn active_name(&self, index: u32) -> Option<String> {
+        let link = self.links.iter().find(|link| link.header.index == index)?;
+        if !link
+            .header
+            .flags
+            .contains(LinkFlags::Up | LinkFlags::LowerUp)
+        {
+            return None;
+        }
+        link.attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::IfName(name) => Some(name.clone()),
+                _ => None,
+            })
     }
-    let gateway = route_gateway(&route.attributes);
-    let nexthop = nexthop(route);
-    let default = defaults
+    fn usable_addresses(&self, index: u32, ipv6: bool) -> Option<BTreeSet<IpAddr>> {
+        let addresses = usable_addresses(self.addresses, index, ipv6);
+        (!addresses.is_empty()).then_some(addresses)
+    }
+    fn select_path(
+        &self,
+        route: &RouteMessage,
+        defaults: &[RouteMessage],
+        ipv6: bool,
+    ) -> Option<Path> {
+        let index = output_index(route)?;
+        if index == self.owned_index || routes::table(route) != 254 {
+            return None;
+        }
+        let gateway = route_gateway(&route.attributes);
+        let nexthop = nexthop(route);
+        let default = matching_default(defaults, index, gateway, nexthop)?;
+        let name = self.active_name(index)?;
+        let addresses = self.usable_addresses(index, ipv6)?;
+        Some(Path {
+            index,
+            name,
+            gateway,
+            source: preferred_source(route),
+            preferred_source: preferred_source(default),
+            nexthop,
+            metric: metric(default),
+            addresses,
+        })
+    }
+}
+fn matching_default(
+    defaults: &[RouteMessage],
+    index: u32,
+    gateway: Option<IpAddr>,
+    nexthop: Option<u32>,
+) -> Option<&RouteMessage> {
+    defaults
         .iter()
         .filter(|route| {
             routes::native_default(route) && matches_path(route, index, gateway, nexthop)
         })
-        .min_by_key(|route| metric(route))?;
-    let link = links.iter().find(|link| link.header.index == index)?;
-    if !link
-        .header
-        .flags
-        .contains(LinkFlags::Up | LinkFlags::LowerUp)
-    {
-        return None;
-    }
-    let name = link
-        .attributes
-        .iter()
-        .find_map(|attribute| match attribute {
-            LinkAttribute::IfName(name) => Some(name.clone()),
-            _ => None,
-        })?;
-    let addresses = usable_addresses(addresses, index, ipv6);
-    if addresses.is_empty() {
-        return None;
-    }
-    Some(Path {
-        index,
-        name,
-        gateway,
-        source: preferred_source(route),
-        preferred_source: preferred_source(default),
-        nexthop,
-        metric: metric(default),
-        addresses,
-    })
+        .min_by_key(|route| metric(route))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn route_addresses_use_the_first_supported_attribute_of_each_kind() {
-        for (source, gateway, via) in [
-            (
-                "192.0.2.1",
-                "192.0.2.2",
-                RouteVia::Inet("192.0.2.3".parse().unwrap()),
-            ),
-            (
-                "2001:db8::1",
-                "2001:db8::2",
-                RouteVia::Inet6("2001:db8::3".parse().unwrap()),
-            ),
-        ] {
-            let source: IpAddr = source.parse().unwrap();
-            let gateway: IpAddr = gateway.parse().unwrap();
-            let via_ip = match via {
-                RouteVia::Inet(ip) => IpAddr::V4(ip),
-                RouteVia::Inet6(ip) => IpAddr::V6(ip),
-                _ => unreachable!(),
-            };
-            let mut route = RouteMessage::default();
-            assert_eq!(preferred_source(&route), None);
-            assert_eq!(route_gateway(&route.attributes), None);
-            route.attributes = vec![
-                RouteAttribute::PrefSource(RouteAddress::Other(vec![])),
-                RouteAttribute::Gateway(RouteAddress::Other(vec![])),
-                RouteAttribute::PrefSource(source.into()),
-                RouteAttribute::Gateway(gateway.into()),
-                RouteAttribute::Via(via),
-                RouteAttribute::PrefSource(gateway.into()),
-            ];
-            assert_eq!(preferred_source(&route), Some(source));
-            assert_eq!(route_gateway(&route.attributes), Some(gateway));
-            route.attributes.reverse();
-            assert_eq!(preferred_source(&route), Some(gateway));
-            assert_eq!(route_gateway(&route.attributes), Some(via_ip));
-        }
-    }
-
-    fn sample(ipv6: bool) -> Snapshot {
-        let mut snapshot = Snapshot::default();
-        let source: IpAddr = if ipv6 { "2001:db8::1" } else { "192.0.2.1" }
-            .parse()
-            .unwrap();
-        snapshot.0[usize::from(ipv6)] = Some(Path {
-            index: 2,
-            name: "native0".into(),
-            gateway: Some(
-                if ipv6 { "2001:db8::2" } else { "192.0.2.2" }
-                    .parse()
-                    .unwrap(),
-            ),
-            source: Some(source),
-            preferred_source: None,
-            nexthop: None,
-            metric: 100,
-            addresses: [source].into(),
-        });
-        snapshot
-    }
-
-    #[test]
-    fn identity_source_gateway_and_availability_changes_reset() {
-        for ipv6 in [false, true] {
-            let initial = sample(ipv6);
-            let monitor = Monitor::default();
-            monitor.initialize(initial.clone());
-            assert!(!monitor.update(initial.clone()));
-            for mutation in 0..4 {
-                let mut changed = initial.clone();
-                let path = changed.0[usize::from(ipv6)].as_mut().unwrap();
-                match mutation {
-                    0 => path.index += 1,
-                    1 => path.name = "native1".into(),
-                    2 => {
-                        path.gateway = Some(
-                            if ipv6 { "2001:db8::3" } else { "192.0.2.3" }
-                                .parse()
-                                .unwrap(),
-                        )
-                    }
-                    _ => {
-                        path.source = Some(
-                            if ipv6 { "2001:db8::4" } else { "192.0.2.4" }
-                                .parse()
-                                .unwrap(),
-                        );
-                        path.addresses = [path.source.unwrap()].into();
-                    }
-                }
-                monitor.initialize(initial.clone());
-                assert!(monitor.update(changed.clone()));
-                assert!(!monitor.update(changed));
-            }
-            monitor.initialize(initial.clone());
-            assert!(monitor.update(Snapshot::default()));
-            assert!(!monitor.available());
-            assert!(!monitor.update(Snapshot::default()));
-            assert!(monitor.update(initial));
-            assert!(monitor.available());
-        }
-    }
-
-    #[test]
-    fn metadata_and_unused_addresses_do_not_reset_but_source_removal_does() {
-        let monitor = Monitor::default();
-        let initial = sample(false);
-        monitor.initialize(initial.clone());
-        let mut changed = initial;
-        let path = changed.0[0].as_mut().unwrap();
-        path.metric = 200;
-        path.addresses.insert("192.0.2.4".parse().unwrap());
-        assert!(!monitor.update(changed.clone()));
-        changed.0[0]
-            .as_mut()
-            .unwrap()
-            .addresses
-            .remove(&"192.0.2.1".parse().unwrap());
-        assert!(monitor.update(changed));
-    }
-
-    #[test]
-    fn privacy_rotation_keeps_old_flows_but_explicit_source_changes_reset() {
-        let monitor = Monitor::default();
-        let initial = sample(true);
-        monitor.initialize(initial.clone());
-        let mut rotated = initial.clone();
-        let path = rotated.0[1].as_mut().unwrap();
-        path.source = Some("2001:db8::9".parse().unwrap());
-        path.addresses.insert(path.source.unwrap());
-        assert!(!monitor.update(rotated.clone()));
-        rotated.0[1]
-            .as_mut()
-            .unwrap()
-            .addresses
-            .remove(&"2001:db8::1".parse().unwrap());
-        assert!(!monitor.update(rotated.clone()));
-        rotated.0[1].as_mut().unwrap().preferred_source = Some("2001:db8::9".parse().unwrap());
-        assert!(monitor.update(rotated));
-    }
-
-    #[test]
-    fn multipath_defaults_match_the_selected_hop_and_preserve_loss_events() {
-        use rtnetlink::packet_route::route::{RouteNextHop, RouteType};
-        let initial = sample(false);
-        let path = initial.0[0].as_ref().unwrap();
-        let mut route = RouteMessage::default();
-        route.header.table = 254;
-        route.header.kind = RouteType::Unicast;
-        let mut hop = RouteNextHop::default();
-        hop.interface_index = path.index;
-        hop.attributes
-            .push(RouteAttribute::Gateway(RouteAddress::Inet(
-                "192.0.2.2".parse().unwrap(),
-            )));
-        route.attributes = vec![
-            RouteAttribute::MultiPath(vec![hop]),
-            RouteAttribute::Priority(100),
-        ];
-        assert!(matches_path(&route, path.index, path.gateway, None));
-        assert!(!matches_path(&route, 99, path.gateway, None));
-        let monitor = Monitor::default();
-        monitor.initialize(initial.clone());
-        monitor.event(&RouteNetlinkMessage::DelRoute(route));
-        assert!(monitor.update(initial));
-    }
-
-    #[test]
-    fn short_outages_survive_event_coalescing_without_tracking_unrelated_links() {
-        let monitor = Monitor::default();
-        let initial = sample(false);
-        monitor.initialize(initial.clone());
-        let mut link = rtnetlink::packet_route::link::LinkMessage::default();
-        link.header.index = 3;
-        monitor.event(&RouteNetlinkMessage::DelLink(link.clone()));
-        assert!(!monitor.update(initial.clone()));
-        link.header.index = 2;
-        monitor.event(&RouteNetlinkMessage::NewLink(link.clone()));
-        link.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
-        monitor.event(&RouteNetlinkMessage::NewLink(link));
-        assert!(monitor.update(initial.clone()));
-        assert!(!monitor.update(initial));
-    }
-
-    #[test]
-    fn unusable_addresses_and_lifetime_countdowns_are_ignored() {
-        let mut address = AddressMessage::default();
-        address.header.index = 2;
-        address
-            .attributes
-            .push(AddressAttribute::Address("2001:db8::1".parse().unwrap()));
-        assert_eq!(usable_addresses(&[address.clone()], 2, true).len(), 1);
-        assert!(usable_addresses(&[address.clone()], 3, true).is_empty());
-        address.header.flags = AddressHeaderFlags::Tentative;
-        assert!(usable_addresses(&[address.clone()], 2, true).is_empty());
-        address.header.flags = AddressHeaderFlags::empty();
-        address
-            .attributes
-            .push(AddressAttribute::Flags(AddressFlags::Dadfailed));
-        assert!(usable_addresses(&[address], 2, true).is_empty());
-    }
-
-    #[test]
-    fn local_address_takes_precedence_even_when_unusable() {
-        let local = "192.0.2.1".parse().unwrap();
-        let mut address = AddressMessage::default();
-        address.header.index = 2;
-        address.attributes = vec![
-            AddressAttribute::Address("192.0.2.2".parse().unwrap()),
-            AddressAttribute::Local(local),
-        ];
-        assert_eq!(
-            usable_addresses(&[address.clone()], 2, false),
-            [local].into()
-        );
-        assert!(usable_addresses(&[address.clone()], 2, true).is_empty());
-        address.attributes.reverse();
-        assert_eq!(
-            usable_addresses(&[address.clone()], 2, false),
-            [local].into()
-        );
-        for ip in ["0.0.0.0", "127.0.0.1", "::", "::1", "2001:db8::1"] {
-            address.attributes[0] = AddressAttribute::Local(ip.parse().unwrap());
-            assert!(
-                usable_addresses(&[address.clone()], 2, false).is_empty(),
-                "{ip}"
-            );
-        }
-    }
-}
+mod tests;

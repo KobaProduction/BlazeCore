@@ -45,7 +45,10 @@ fn client_config(
         .with_no_client_auth();
     tls.enable_early_data = true;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let config = quinn::ClientConfig::new(Arc::new(crypto));
+    transport(config)
+}
+fn transport(mut config: quinn::ClientConfig) -> quinn::ClientConfig {
     let mut transport = quinn::TransportConfig::default();
     transport
         .initial_mtu(1200)
@@ -69,32 +72,43 @@ async fn warm_ticket(origin: &quinn::Endpoint, config: quinn::ClientConfig) {
         let mut stream = connection.accept_uni().await.unwrap();
         assert_eq!(stream.read_to_end(WARMED.len()).await.unwrap(), WARMED);
     };
-    let serve = async {
-        let connection = origin.accept().await.unwrap().await.unwrap();
-        // The server can send this stream after processing Finished and issuing the session ticket.
-        let mut stream = connection.open_uni().await.unwrap();
-        stream.write_all(WARMED).await.unwrap();
-        stream.finish().unwrap();
-        connection
-    };
+    let serve = warm_server(origin);
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(receive, serve)
     })
     .await
     .expect("the local Quinn session did not warm a resumption ticket");
 }
-
+async fn warm_server(origin: &quinn::Endpoint) -> quinn::Connection {
+    let connection = origin.accept().await.unwrap().await.unwrap();
+    // The server can send this stream after processing Finished and issuing the session ticket.
+    let mut stream = connection.open_uni().await.unwrap();
+    stream.write_all(WARMED).await.unwrap();
+    stream.finish().unwrap();
+    connection
+}
 #[tokio::test]
 async fn resumed_v1_initial_with_early_data_retains_retry_identity_without_copying() {
-    let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
-    let certificate = cert.cert.der().clone();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-    let server =
-        quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+    let (server, config) = configs(rustls::NamedGroup::X25519);
     let origin = loopback_endpoint(Some(server));
-    let config = client_config(certificate, rustls::NamedGroup::X25519);
     warm_ticket(&origin, config.clone()).await;
 
+    let datagram = resumed(&origin, config);
+    let initial = Initial::parse(&datagram).expect("first resumed packet was not a v1 Initial");
+    assert!(initial.token.is_empty());
+    assert!(matches!(
+        &datagram[initial.packet.len()..],
+        [first, 0, 0, 0, 1, ..] if first & 0xf0 == 0xd0
+    ));
+    assert!(matches!(
+        RepeatInitial::start(&datagram),
+        Some(RepeatProgress::Complete { repeat: false })
+    ));
+    let original = RetryOriginal::from_cold_initial(&datagram)
+        .expect("a tokenless Initial coalesced with 0-RTT must retain Retry correlation");
+    assert!(original.matches_cold_initial(&datagram));
+}
+fn resumed(origin: &quinn::Endpoint, config: quinn::ClientConfig) -> Vec<u8> {
     // Queue a legal early application stream before the resumed connection can emit its Initial.
     let mut endpoint = quinn_proto::Endpoint::new(Arc::new(endpoint_config()), None, false, None);
     let now = std::time::Instant::now();
@@ -110,22 +124,16 @@ async fn resumed_v1_initial_with_early_data_retains_retry_identity_without_copyi
     let transmit = client.poll_transmit(now, 1, &mut datagram).unwrap();
     assert_eq!(datagram.len(), transmit.size);
     assert!(transmit.segment_size.is_none());
-
-    let initial = Initial::parse(&datagram).expect("first resumed packet was not a v1 Initial");
-    assert!(initial.token.is_empty());
-    assert!(matches!(
-        &datagram[initial.packet.len()..],
-        [first, 0, 0, 0, 1, ..] if first & 0xf0 == 0xd0
-    ));
-    assert!(matches!(
-        RepeatInitial::start(&datagram),
-        Some(RepeatProgress::Complete { repeat: false })
-    ));
-    let original = RetryOriginal::from_cold_initial(&datagram)
-        .expect("a tokenless Initial coalesced with 0-RTT must retain Retry correlation");
-    assert!(original.matches_cold_initial(&datagram));
+    datagram
 }
-
+fn configs(group: rustls::NamedGroup) -> (quinn::ServerConfig, quinn::ClientConfig) {
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
+    let certificate = cert.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let server =
+        quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+    (server, client_config(certificate, group))
+}
 fn transmit(connection: &mut quinn_proto::Connection, now: Instant) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let transmit = connection.poll_transmit(now, 1, &mut bytes)?;
@@ -189,48 +197,104 @@ fn fragmented_hello(initial: &[u8]) -> Box<RepeatInitial> {
 
 #[test]
 fn ack_only_server_initial_keeps_fragmented_hello_in_its_original_key_epoch() {
-    let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
-    let certificate = cert.cert.der().clone();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-    let server =
-        quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
-    let config = client_config(certificate, rustls::NamedGroup::X25519MLKEM768);
-    let mut server_endpoint = quinn_proto::Endpoint::new(
-        Arc::new(endpoint_config()),
-        Some(Arc::new(server)),
-        false,
-        None,
-    );
-    let mut client_endpoint =
-        quinn_proto::Endpoint::new(Arc::new(endpoint_config()), None, false, None);
-    let server_addr = "127.0.0.1:4433".parse().unwrap();
-    let client_addr = "127.0.0.1:4434".parse().unwrap();
-    let now = Instant::now();
-    let (_, mut client) = client_endpoint
-        .connect(now, config, server_addr, HOST)
-        .unwrap();
-    let first = transmit(&mut client, now).unwrap();
-    let initial = Initial::parse(&first).unwrap();
+    let mut fixture = Fixture::new();
+    let first = transmit(&mut fixture.client, fixture.now).unwrap();
     let mut pending = fragmented_hello(&first);
-
-    let mut buffer = Vec::new();
-    let Some(quinn_proto::DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
-        now,
-        client_addr,
-        None,
-        None,
-        first.as_slice().into(),
-        &mut buffer,
-    ) else {
-        panic!("the owned server must see the first client fragment");
-    };
-    let (_, mut server) = server_endpoint
-        .accept(incoming, now, &mut buffer, None)
-        .unwrap();
+    let mut server = fixture.accept(&first);
     let ack_wire =
-        transmit(&mut server, now).expect("Quinn did not acknowledge the first fragment");
+        transmit(&mut server, fixture.now).expect("Quinn did not acknowledge the first fragment");
+    let unauthenticated = observe(&first, &ack_wire, &mut pending);
+    let remainder = fixture.remainder(&ack_wire);
+    verify(&first, &ack_wire, &remainder, unauthenticated, pending);
+    let handshake = fixture.handshake(&mut server, &remainder);
+    let updated = Initial::parse(&remainder).unwrap();
+    assert_coalesced_handshake(&first, &ack_wire, &remainder, &handshake, &updated);
+}
+
+use quinn_proto::{Connection, Endpoint};
+struct Fixture {
+    client_endpoint: Endpoint,
+    server_endpoint: Endpoint,
+    client_addr: SocketAddr,
+    server_addr: SocketAddr,
+    client: Connection,
+    now: Instant,
+}
+impl Fixture {
+    fn new() -> Self {
+        let (server, config) = configs(rustls::NamedGroup::X25519MLKEM768);
+        let server_endpoint = Self::endpoint(Some(server));
+        let mut client_endpoint = Self::endpoint(None);
+        let server_addr = "127.0.0.1:4433".parse().unwrap();
+        let client_addr = "127.0.0.1:4434".parse().unwrap();
+        let now = Instant::now();
+        let (_, client) = client_endpoint
+            .connect(now, config, server_addr, HOST)
+            .unwrap();
+        Self {
+            client_endpoint,
+            server_endpoint,
+            client_addr,
+            server_addr,
+            client,
+            now,
+        }
+    }
+    fn endpoint(server: Option<quinn::ServerConfig>) -> Endpoint {
+        Endpoint::new(
+            Arc::new(endpoint_config()),
+            server.map(Arc::new),
+            false,
+            None,
+        )
+    }
+    fn accept(&mut self, first: &[u8]) -> Connection {
+        let now = self.now;
+        let mut buffer = Vec::new();
+        let Some(quinn_proto::DatagramEvent::NewConnection(incoming)) = self
+            .server_endpoint
+            .handle(now, self.client_addr, None, None, first.into(), &mut buffer)
+        else {
+            panic!("the owned server must see the first client fragment");
+        };
+        let (_, server) = self
+            .server_endpoint
+            .accept(incoming, now, &mut buffer, None)
+            .unwrap();
+        server
+    }
+    fn remainder(&mut self, ack: &[u8]) -> Vec<u8> {
+        self.now += Duration::from_millis(5);
+        deliver(
+            &mut self.client_endpoint,
+            &mut self.client,
+            self.now,
+            self.server_addr,
+            ack,
+        );
+        transmit(&mut self.client, self.now).unwrap()
+    }
+    fn handshake(&mut self, server: &mut Connection, remainder: &[u8]) -> Vec<u8> {
+        self.now += Duration::from_millis(5);
+        deliver(
+            &mut self.server_endpoint,
+            server,
+            self.now,
+            self.client_addr,
+            remainder,
+        );
+        capture_client_handshake(
+            &mut self.client_endpoint,
+            &mut self.client,
+            server,
+            self.now,
+            self.server_addr,
+        )
+    }
+}
+fn check_ack(initial: &Initial<'_>, ack_wire: &[u8]) {
     assert!(ack_wire.len() < 1200, "expected a short ACK-only Initial");
-    let ack = Initial::parse_packet(&ack_wire).unwrap();
+    let ack = Initial::parse_packet(ack_wire).unwrap();
     assert_eq!(ack.packet.len(), ack_wire.len());
     assert_eq!(ack.destination_id, initial.source_id);
     assert_ne!(ack.source_id, initial.destination_id);
@@ -242,50 +306,37 @@ fn ack_only_server_initial_keeps_fragmented_hello_in_its_original_key_epoch() {
         )
         .is_some()
     );
-
-    let mut unauthenticated = fragmented_hello(&first);
-    let mut bad_ack = ack_wire.clone();
+}
+fn observe(first: &[u8], ack_wire: &[u8], pending: &mut RepeatInitial) -> Box<RepeatInitial> {
+    check_ack(&Initial::parse(first).unwrap(), ack_wire);
+    let ack = Initial::parse_packet(ack_wire).unwrap();
+    let mut unauthenticated = fragmented_hello(first);
+    let mut bad_ack = ack_wire.to_vec();
     *bad_ack.last_mut().unwrap() ^= 1;
     unauthenticated.observe_server_initial(&bad_ack);
     assert!(unauthenticated.server_source_id.is_none());
-    pending.observe_server_initial(&ack_wire);
+    pending.observe_server_initial(ack_wire);
     assert_eq!(pending.server_source_id.as_deref(), Some(ack.source_id));
-
-    let now = now + Duration::from_millis(5);
-    deliver(
-        &mut client_endpoint,
-        &mut client,
-        now,
-        server_addr,
-        &ack_wire,
-    );
-    let remainder = transmit(&mut client, now).unwrap();
-    let updated = Initial::parse(&remainder).unwrap();
+    unauthenticated
+}
+fn verify(
+    first: &[u8],
+    ack_wire: &[u8],
+    remainder: &[u8],
+    unauthenticated: Box<RepeatInitial>,
+    pending: Box<RepeatInitial>,
+) {
+    let initial = Initial::parse(first).unwrap();
+    let ack = Initial::parse_packet(ack_wire).unwrap();
+    let updated = Initial::parse(remainder).unwrap();
     assert_eq!(updated.destination_id, ack.source_id);
     assert_eq!(updated.source_id, initial.source_id);
     assert!(updated.decrypt(|_| Some(())).is_none());
-    assert!(unauthenticated.observe(&remainder).is_none());
+    assert!(unauthenticated.observe(remainder).is_none());
     assert!(matches!(
-        pending.observe(&remainder),
+        pending.observe(remainder),
         Some(RepeatProgress::Complete { repeat: true })
     ));
-
-    let now = now + Duration::from_millis(5);
-    deliver(
-        &mut server_endpoint,
-        &mut server,
-        now,
-        client_addr,
-        &remainder,
-    );
-    let handshake = capture_client_handshake(
-        &mut client_endpoint,
-        &mut client,
-        &mut server,
-        now,
-        server_addr,
-    );
-    assert_coalesced_handshake(&first, &ack_wire, &remainder, &handshake, &updated);
 }
 
 fn assert_coalesced_handshake(

@@ -23,6 +23,9 @@ use crate::sniff::{HttpHeadFields, SNIFF_TIMEOUT, StreamProbe, ValidatedTls};
 
 use super::tcp_handler::TcpClientSetupResult;
 
+use crate::client_proxy_chain::ConnectedTcp;
+use crate::control::flows::FlowInfo;
+use crate::sniff::SniffResult;
 pub(crate) struct PreparedTcp {
     target: IngressTarget,
     prefix: Vec<u8>,
@@ -78,45 +81,49 @@ impl TcpRoute<'_> {
     pub(crate) async fn connect(self, resolver: &Arc<dyn Resolver>) -> io::Result<RoutedTcp> {
         let is_local_dns = matches!(&self.target, TcpRouteTarget::LocalDns(_));
         let mut prefix = self.prefix;
-        let (setup, direct_bound_addr) = match self.target {
-            TcpRouteTarget::LocalDns(context) => (
-                Some(TcpClientSetupResult {
-                    client_stream: context.tcp_stream(),
-                    early_data: None,
-                }),
-                None,
-            ),
-            TcpRouteTarget::Forward(ConnectDecision::Allow {
-                chain_group,
-                remote_location,
-            }) => {
-                let connected = chain_group
-                    .connect_tcp_with_info(
-                        remote_location,
-                        resolver,
-                        self.info,
-                        Some(TcpPrefix {
-                            bytes: &mut prefix,
-                            http_head_fields: self.http_head_fields,
-                            tls: self.tls,
-                            protocol: self.protocol,
-                        }),
-                    )
-                    .await?;
-                (Some(connected.setup), connected.direct_bound_addr)
-            }
-            TcpRouteTarget::Forward(ConnectDecision::Block) => (None, None),
+        let data = TcpPrefix {
+            bytes: &mut prefix,
+            http_head_fields: self.http_head_fields,
+            tls: self.tls,
+            protocol: self.protocol,
         };
+        let connected = self.target.acquire(resolver, self.info, data).await?;
+        let direct_bound_addr = connected.as_ref().and_then(|tcp| tcp.direct_bound_addr);
         Ok(RoutedTcp {
             wire_destination: self.wire_destination,
             is_local_dns,
-            setup,
+            setup: connected.map(|connection| connection.setup),
             prefix,
             direct_bound_addr,
         })
     }
 }
-
+impl TcpRouteTarget<'_> {
+    async fn acquire(
+        self,
+        resolver: &Arc<dyn Resolver>,
+        info: FlowInfo,
+        prefix: TcpPrefix<'_>,
+    ) -> io::Result<Option<ConnectedTcp>> {
+        match self {
+            Self::LocalDns(context) => Ok(Some(ConnectedTcp {
+                setup: TcpClientSetupResult {
+                    client_stream: context.tcp_stream(),
+                    early_data: None,
+                },
+                direct_bound_addr: None,
+            })),
+            Self::Forward(ConnectDecision::Allow {
+                chain_group,
+                remote_location,
+            }) => chain_group
+                .connect_tcp_with_info(remote_location, resolver, info, Some(prefix))
+                .await
+                .map(Some),
+            Self::Forward(ConnectDecision::Block) => Ok(None),
+        }
+    }
+}
 impl<'a> TcpRoute<'a> {
     async fn dial_for_profile(
         self,
@@ -144,7 +151,7 @@ impl PreparedTcp {
     pub(crate) fn new(
         selector: &ClientProxySelector,
         target: NetLocation,
-        mut prefix: Vec<u8>,
+        prefix: Vec<u8>,
     ) -> io::Result<Self> {
         let notes = selector.start_notes();
         if let Some(notes) = &notes {
@@ -152,39 +159,38 @@ impl PreparedTcp {
         }
         let target = selector.prepare(target.into())?;
         let notes = notes.filter(|_| matches!(target, IngressTarget::Forward(_)));
-        let (probe, selected_profile) = if let IngressTarget::Forward(target) = &target {
-            let use_hostname = selector.should_sniff(target);
-            let inspection = if use_hostname {
-                TcpInspection::BeforeRoute
-            } else {
-                selector.tcp_inspection(target)
-            };
-            let (probe, settings) = match inspection {
-                TcpInspection::Unneeded => (None, None),
-                TcpInspection::BeforeRoute => (
-                    Some(StreamProbe::from_prefix(std::mem::take(&mut prefix))),
-                    None,
-                ),
-                TcpInspection::SelectedProfile(settings) => (
-                    Some(StreamProbe::from_prefix_with_limit(
-                        std::mem::take(&mut prefix),
-                        settings.limit,
-                    )),
-                    Some(settings),
-                ),
-            };
-            (probe.map(|probe| (probe, use_hostname)), settings)
-        } else {
-            (None, None)
-        };
-        Ok(Self {
+        let mut prepared = Self {
             target,
             prefix,
-            probe,
-            selected_profile,
+            probe: None,
+            selected_profile: None,
             source: None,
             notes,
-        })
+        };
+        prepared.plan_probe(selector);
+        Ok(prepared)
+    }
+    fn plan_probe(&mut self, selector: &ClientProxySelector) {
+        let IngressTarget::Forward(target) = &self.target else {
+            return;
+        };
+        let use_hostname = selector.should_sniff(target);
+        let inspection = if use_hostname {
+            TcpInspection::BeforeRoute
+        } else {
+            selector.tcp_inspection(target)
+        };
+        if matches!(inspection, TcpInspection::Unneeded) {
+            return;
+        }
+        let prefix = std::mem::take(&mut self.prefix);
+        let probe = if let TcpInspection::SelectedProfile(settings) = inspection {
+            self.selected_profile = Some(settings);
+            StreamProbe::from_prefix_with_limit(prefix, settings.limit)
+        } else {
+            StreamProbe::from_prefix(prefix)
+        };
+        self.probe = Some((probe, use_hostname));
     }
 
     pub(crate) fn with_source(mut self, source: Option<std::net::SocketAddr>) -> Self {
@@ -236,101 +242,103 @@ impl PreparedTcp {
     }
 
     pub(crate) async fn inspect<R: AsyncRead + Unpin + ?Sized>(
-        mut self,
+        self,
         inbound: &mut R,
     ) -> io::Result<InspectedTcp> {
-        let (hostname, prefix, http_head_fields, tls) =
-            if let Some((probe, use_hostname)) = self.probe {
-                let timeout = self
-                    .selected_profile
-                    .map_or(SNIFF_TIMEOUT, |settings| settings.timeout.as_duration());
-                let result = probe.finish(inbound, timeout).await?;
-                let tls = result.validated_tls();
-                if let IngressTarget::Forward(target) = &mut self.target {
-                    target.traffic.protocol = result.protocol;
-                }
-                (
-                    if use_hostname { result.hostname } else { None },
-                    result.prefix,
-                    result.http_head_fields,
-                    tls,
-                )
-            } else {
-                (None, self.prefix, None, None)
-            };
-        Ok(InspectedTcp {
+        let mut inspected = InspectedTcp {
             target: self.target,
-            prefix,
-            hostname,
-            http_head_fields,
-            tls,
+            prefix: self.prefix,
             source: self.source,
             notes: self.notes,
-        })
+            hostname: None,
+            http_head_fields: None,
+            tls: None,
+        };
+        if let Some((probe, use_hostname)) = self.probe {
+            let timeout = self
+                .selected_profile
+                .map_or(SNIFF_TIMEOUT, |settings| settings.timeout.as_duration());
+            let result = probe.finish(inbound, timeout).await?;
+            inspected.apply(result, use_hostname);
+        }
+        Ok(inspected)
     }
 }
 
 impl InspectedTcp {
+    fn apply(&mut self, result: SniffResult, use_hostname: bool) {
+        self.tls = result.validated_tls();
+        if let IngressTarget::Forward(target) = &mut self.target {
+            target.traffic.protocol = result.protocol;
+        }
+        if use_hostname {
+            self.hostname = result.hostname;
+        }
+        self.prefix = result.prefix;
+        self.http_head_fields = result.http_head_fields;
+    }
+
+    fn flow_info(&mut self, selector: &ClientProxySelector) -> FlowInfo {
+        let mut info = FlowInfo::default();
+        if selector.tracks_flows()
+            && let IngressTarget::Forward(target) = &self.target
+        {
+            info = target.flow_info();
+            info.source = self.source;
+            info.sniff_host = self.hostname.clone();
+        }
+        info.notes = self.notes.take();
+        info
+    }
+    fn protocol(&self) -> Option<TcpProtocol> {
+        match &self.target {
+            IngressTarget::Forward(target) => crate::sniff::tcp_protocol(target.traffic.protocol),
+            IngressTarget::LocalDns { .. } => None,
+        }
+    }
     pub(crate) async fn evaluate<'a>(
-        self,
+        mut self,
         selector: &'a ClientProxySelector,
         resolver: &Arc<dyn Resolver>,
     ) -> io::Result<TcpRoute<'a>> {
-        let Self {
-            target,
-            prefix,
-            hostname,
-            http_head_fields,
-            tls,
-            source,
-            notes,
-        } = self;
-        let mut info = crate::control::flows::FlowInfo::default();
-        if selector.tracks_flows()
-            && let IngressTarget::Forward(target) = &target
-        {
-            info = target.flow_info();
-            info.source = source;
-            info.sniff_host = hostname.clone();
-        }
-        info.notes = notes;
-        let protocol = match &target {
-            IngressTarget::Forward(target) => crate::sniff::tcp_protocol(target.traffic.protocol),
-            IngressTarget::LocalDns { .. } => None,
-        };
-        let (wire_destination, target) = match target {
-            IngressTarget::LocalDns {
-                wire_destination,
-                context,
-            } => (wire_destination, TcpRouteTarget::LocalDns(context)),
-            IngressTarget::Forward(target) => {
-                let resolver =
-                    connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
-                let routed = selector
-                    .judge_prepared_with_notes(
-                        target,
-                        hostname.as_deref(),
-                        &resolver,
-                        info.notes.as_deref(),
-                    )
-                    .await?;
-                (
-                    routed.wire_destination,
-                    TcpRouteTarget::Forward(routed.decision),
-                )
-            }
-        };
+        let info = self.flow_info(selector);
+        let protocol = self.protocol();
+        let hostname = self.hostname.as_deref();
+        let (wire_destination, target) =
+            select_target(self.target, hostname, selector, resolver, &info).await?;
         Ok(TcpRoute {
             wire_destination,
             target,
-            prefix,
-            http_head_fields,
-            tls,
+            prefix: self.prefix,
+            http_head_fields: self.http_head_fields,
+            tls: self.tls,
             protocol,
             info,
         })
     }
 }
-
+async fn select_target<'a>(
+    target: IngressTarget,
+    hostname: Option<&str>,
+    selector: &'a ClientProxySelector,
+    resolver: &Arc<dyn Resolver>,
+    info: &FlowInfo,
+) -> io::Result<(NetLocation, TcpRouteTarget<'a>)> {
+    let target = match target {
+        IngressTarget::Forward(target) => target,
+        IngressTarget::LocalDns {
+            wire_destination,
+            context,
+        } => return Ok((wire_destination, TcpRouteTarget::LocalDns(context))),
+    };
+    let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
+    let routed = selector
+        .judge_prepared_with_notes(target, hostname, &resolver, info.notes.as_deref())
+        .await?;
+    Ok((
+        routed.wire_destination,
+        TcpRouteTarget::Forward(routed.decision),
+    ))
+}
 #[cfg(test)]
 pub(crate) mod tests;

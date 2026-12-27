@@ -39,6 +39,22 @@ pub(super) struct PeerRefresh {
     local: SocketAddr,
 }
 
+fn hostname_peers(config: &WireguardDeviceConfig, peers: &[PeerSettings]) -> Vec<HostnamePeer> {
+    config
+        .peers
+        .iter()
+        .zip(peers)
+        .filter_map(|(config, peer)| {
+            let host = NetLocation::from_str(config.endpoint.as_deref()?, None).ok()?;
+            host.address().hostname()?;
+            Some(HostnamePeer {
+                key: config.public_key.0,
+                host,
+                configured: peer.endpoint?,
+            })
+        })
+        .collect()
+}
 impl PeerRefresh {
     pub(super) fn new(
         config: &WireguardDeviceConfig,
@@ -47,20 +63,7 @@ impl PeerRefresh {
         resolver: Arc<dyn Resolver>,
         network: NetworkRevision,
     ) -> Option<Self> {
-        let peers: Vec<_> = config
-            .peers
-            .iter()
-            .zip(peers)
-            .filter_map(|(config, peer)| {
-                let host = NetLocation::from_str(config.endpoint.as_deref()?, None).ok()?;
-                host.address().hostname()?;
-                Some(HostnamePeer {
-                    key: config.public_key.0,
-                    host,
-                    configured: peer.endpoint?,
-                })
-            })
-            .collect();
+        let peers = hostname_peers(config, peers);
         if peers.is_empty() {
             return None;
         }
@@ -90,46 +93,54 @@ impl PeerRefresh {
         loop {
             self.wait().await;
             let at = self.network.checkpoint();
-            let peers = self.peers.clone();
-            let resolver = self.resolver.clone();
-            let local = self.local;
-            let queries = stream::iter(peers.into_iter().map(move |peer| {
-                let resolver = resolver.clone();
-                async move { resolve_endpoint(&peer, &resolver, local).await }
-            }))
-            .buffered(8)
-            .collect::<Vec<_>>();
-            let Ok(results) = self.network.while_current(at, queries).await else {
+            let Ok(results) = self.network.while_current(at, self.queries()).await else {
                 continue;
             };
-            self.retry = results.iter().any(Result::is_err).then(|| {
-                let delay = if self.at == at {
-                    self.retry.map_or(DNS_RETRY, |(_, previous)| {
-                        (previous * 2).clamp(DNS_RETRY, MAX_DNS_RETRY)
-                    })
-                } else {
-                    DNS_RETRY
-                };
-                (Instant::now() + delay, delay)
-            });
-            self.at = at;
-            return self
-                .peers
-                .iter_mut()
-                .zip(results)
-                .filter_map(|(peer, result)| {
-                    let endpoint = result.ok()?;
-                    if endpoint == peer.configured {
-                        return None;
-                    }
-                    peer.configured = endpoint;
-                    Some(PeerEndpointUpdate {
-                        key: peer.key,
-                        endpoint,
-                    })
-                })
-                .collect();
+            self.schedule_retry(at, results.iter().any(Result::is_err));
+            return self.apply_updates(results);
         }
+    }
+    async fn queries(&self) -> Vec<io::Result<SocketAddr>> {
+        let peers = self.peers.clone();
+        let resolver = self.resolver.clone();
+        let local = self.local;
+        stream::iter(peers.into_iter().map(move |peer| {
+            let resolver = resolver.clone();
+            async move { resolve_endpoint(&peer, &resolver, local).await }
+        }))
+        .buffered(8)
+        .collect()
+        .await
+    }
+    fn schedule_retry(&mut self, at: NetworkCheckpoint, failed: bool) {
+        self.retry = failed.then(|| {
+            let delay = if self.at == at {
+                self.retry.map_or(DNS_RETRY, |(_, previous)| {
+                    (previous * 2).clamp(DNS_RETRY, MAX_DNS_RETRY)
+                })
+            } else {
+                DNS_RETRY
+            };
+            (Instant::now() + delay, delay)
+        });
+        self.at = at;
+    }
+    fn apply_updates(&mut self, results: Vec<io::Result<SocketAddr>>) -> Vec<PeerEndpointUpdate> {
+        self.peers
+            .iter_mut()
+            .zip(results)
+            .filter_map(|(peer, result)| {
+                let endpoint = result.ok()?;
+                if endpoint == peer.configured {
+                    return None;
+                }
+                peer.configured = endpoint;
+                Some(PeerEndpointUpdate {
+                    key: peer.key,
+                    endpoint,
+                })
+            })
+            .collect()
     }
 }
 

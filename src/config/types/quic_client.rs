@@ -106,12 +106,6 @@ impl HoppingConfig {
     }
 
     pub(crate) fn interval(&self) -> io::Result<(u64, u64)> {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HY2 hopping requires interval_secs (default 30) or an ordered min_interval_secs/max_interval_secs pair, at least 5 seconds",
-            )
-        };
         let (min, max) = match (
             self.interval_secs,
             self.min_interval_secs,
@@ -120,7 +114,7 @@ impl HoppingConfig {
             (None, None, None) => (30, 30),
             (Some(interval), None, None) => (interval, interval),
             (None, Some(min), Some(max)) => (min, max),
-            _ => return Err(invalid()),
+            _ => return Err(invalid_interval()),
         };
         if min < 5
             || max < min
@@ -128,10 +122,16 @@ impl HoppingConfig {
                 .checked_add(std::time::Duration::from_secs(max))
                 .is_none()
         {
-            return Err(invalid());
+            return Err(invalid_interval());
         }
         Ok((min, max))
     }
+}
+fn invalid_interval() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "HY2 hopping requires interval_secs (default 30) or an ordered min_interval_secs/max_interval_secs pair, at least 5 seconds",
+    )
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -236,24 +236,7 @@ mod tests {
 
         let base = r#"{"address":"127.0.0.1:443","protocol":{"type":"tuic","password":"secret","uuid":"invalid"}}"#;
         let config: ClientConfig = serde_json::from_str(base).unwrap();
-        let placement_error =
-            "native QUIC clients require transport: quic at hop 0 without TCP settings";
-        for (first, transport, tcp_settings, expected) in [
-            (false, Transport::Quic, None, placement_error),
-            (true, Transport::Tcp, None, placement_error),
-            (
-                true,
-                Transport::Quic,
-                Some(crate::config::TcpConfig::default()),
-                placement_error,
-            ),
-            (
-                true,
-                Transport::Quic,
-                None,
-                "TUIC requires a hexadecimal UUID",
-            ),
-        ] {
+        for (first, transport, tcp_settings, expected) in placement_cases() {
             let raw = ClientConfig {
                 transport,
                 tcp_settings,
@@ -269,7 +252,32 @@ mod tests {
             }
         }
     }
-
+    type PlacementCase = (
+        bool,
+        Transport,
+        Option<crate::config::TcpConfig>,
+        &'static str,
+    );
+    fn placement_cases() -> [PlacementCase; 4] {
+        let placement_error =
+            "native QUIC clients require transport: quic at hop 0 without TCP settings";
+        [
+            (false, Transport::Quic, None, placement_error),
+            (true, Transport::Tcp, None, placement_error),
+            (
+                true,
+                Transport::Quic,
+                Some(crate::config::TcpConfig::default()),
+                placement_error,
+            ),
+            (
+                true,
+                Transport::Quic,
+                None,
+                "TUIC requires a hexadecimal UUID",
+            ),
+        ]
+    }
     #[test]
     fn hopping_ranges_and_intervals_are_validated() {
         let mut config = HoppingConfig {
@@ -286,6 +294,9 @@ mod tests {
         config.min_interval_secs = Some(5);
         config.max_interval_secs = Some(10);
         assert_eq!(config.interval().unwrap(), (5, 10));
+        reject_invalid_hops(config);
+    }
+    fn reject_invalid_hops(mut config: HoppingConfig) {
         config.interval_secs = Some(5);
         assert!(config.interval().is_err());
         config.interval_secs = None;

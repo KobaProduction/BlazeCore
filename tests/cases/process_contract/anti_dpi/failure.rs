@@ -1,7 +1,7 @@
 use std::{io::ErrorKind, net::SocketAddr, path::Path, process::Output, time::Duration};
 
 use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::process::Command;
@@ -29,7 +29,146 @@ async fn anti_dpi_startup_rejects_explicitly_incompatible_rule_transports() {
     // from a transport validation error in the normal startup command.
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
-    let mut config = json!([
+    let mut config = transport_config(address);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let mismatches = mismatches();
+    for (rule, expected) in mismatches {
+        config[5]["rules"] = json!([rule]);
+        replace_config(&path, &config);
+        for mode in ["check", "--no-reload"] {
+            check_rejection(mode, &path, expected).await;
+        }
+    }
+    check_compatible(config, path).await;
+    drop(reservation);
+}
+
+async fn check_compatible(mut config: Value, path: std::path::PathBuf) {
+    config[5]["rules"] = json!([
+        {"conditions": {"domain": ["mixed.test"]}, "anti_dpi": "split", "client_chain": "direct"},
+        {"conditions": {"protocol": "http"}, "client_chain": "strict-http"},
+        {"conditions": {"protocol": "quic"}, "client_chain": "strict-quic"},
+        {"conditions": {"network": "tcp"}, "client_chain": "dual-direct"},
+        {"conditions": {"network": "udp"}, "client_chain": "dual-direct"},
+    ]);
+    replace_config(&path, &config);
+    let valid = run_config("check", &path).await;
+    assert!(valid.status.success(), "{valid:?}");
+}
+
+#[tokio::test]
+async fn anti_dpi_rejects_udp_with_a_tcp_profile_without_falling_through() {
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = reservation.local_addr().unwrap();
+    let protected = SocketAddr::from(([127, 0, 0, 1], 443));
+    let ordinary = SocketAddr::from(([127, 0, 0, 1], 444));
+    let config = udp_config(proxy_addr, origin_addr, protected);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let _proxy = super::start_stand(&path, &config, reservation).await;
+
+    let setup_timeout = Duration::from_secs(3);
+    let association = connect_udp(proxy_addr, setup_timeout).await;
+    check_blocked_udp(&association, &origin, protected).await;
+    check_ordinary_udp(&association, &origin, ordinary, setup_timeout).await;
+}
+
+async fn connect_udp(proxy_addr: SocketAddr, setup_timeout: Duration) -> Socks5UdpAssociation {
+    timeout(
+        setup_timeout,
+        Socks5UdpAssociation::connect("127.0.0.1", proxy_addr.port()),
+    )
+    .await
+    .expect("SOCKS UDP association setup timed out")
+    .unwrap()
+}
+
+async fn check_blocked_udp(
+    association: &Socks5UdpAssociation,
+    origin: &UdpSocket,
+    protected: SocketAddr,
+) {
+    let observation_window = Duration::from_secs(1);
+    let mut buffer = [0; 64];
+    let (reply, delivery) = tokio::join!(
+        association.send_to_with_timeout(
+            SocksDestination::Ip(protected),
+            b"protected",
+            observation_window,
+        ),
+        timeout(observation_window, origin.recv_from(&mut buffer)),
+    );
+    assert!(
+        delivery.is_err(),
+        "the protected packet reached the Direct origin: {delivery:?}"
+    );
+    assert_eq!(reply.unwrap_err().kind(), ErrorKind::TimedOut);
+}
+
+async fn check_ordinary_udp(
+    association: &Socks5UdpAssociation,
+    origin: &UdpSocket,
+    ordinary: SocketAddr,
+    setup_timeout: Duration,
+) {
+    let mut buffer = [0; 64];
+    let ordinary_exchange = async {
+        let (size, peer) = origin.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..size], b"ordinary");
+        origin.send_to(b"accepted", peer).await.unwrap();
+    };
+    let target = SocksDestination::Ip(ordinary);
+    let send = association.send_to_with_timeout(target, b"ordinary", setup_timeout);
+    let (reply, ()) = timeout(setup_timeout, async {
+        tokio::join!(send, ordinary_exchange)
+    })
+    .await
+    .expect("the ordinary UDP packet did not traverse the Direct rule");
+    assert_eq!(reply.unwrap(), b"accepted");
+}
+
+#[tokio::test]
+async fn anti_dpi_tcp_reports_refused_direct_dial_without_falling_through() {
+    // Keep ownership of the refused port throughout the test without listening.
+    let refused = TcpSocket::new_v4().unwrap();
+    refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let ordinary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (proxy_addr, _process, _directory) = start_refused_case(&refused, &ordinary).await;
+
+    timeout(Duration::from_secs(5), async {
+        let (mut client, request) = request_refused(proxy_addr).await;
+        // Darwin needs an unbound port for a deterministic localhost refusal.
+        #[cfg(target_os = "macos")]
+        drop(refused);
+        client.write_all(&request).await.unwrap();
+        assert_refused(&mut client, &ordinary).await;
+        assert_ordinary(proxy_addr, &ordinary).await;
+    })
+    .await
+    .expect("refused profiled CONNECT or ordinary control did not finish");
+}
+
+async fn start_refused_case(
+    refused: &TcpSocket,
+    ordinary: &TcpListener,
+) -> (SocketAddr, Process, tempfile::TempDir) {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = reservation.local_addr().unwrap();
+    let config = tcp_config(proxy_addr, refused, ordinary);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop(reservation);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (proxy_addr, process, directory)
+}
+
+fn transport_config(address: SocketAddr) -> Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {
             "split": {"strategy": "tls_record_split"},
             "http": {"strategy": "http_host_case", "trim_host_ows": true},
@@ -42,69 +181,11 @@ async fn anti_dpi_startup_rejects_explicitly_incompatible_rule_transports() {
         {"client_group": "strict-quic", "client_chain": "direct",
          "anti_dpi": {"udp": {"quic": "repeat", "unmatched": "reject"}}},
         {"address": address, "protocol": {"type": "socks"}, "sniff": false, "rules": []},
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    let mismatches = [
-        (
-            json!({"conditions": {"network": "udp"}, "anti_dpi": "split", "client_chain": "direct"}),
-            "anti_dpi TCP profile is incompatible with a UDP-only rule",
-        ),
-        (
-            json!({"conditions": {"protocol": "quic"}, "client_chain": "tcp-direct"}),
-            "anti_dpi TCP profile is incompatible with a UDP-only rule",
-        ),
-        (
-            json!({"conditions": {"network": "tcp"}, "anti_dpi": "repeat", "client_chain": "direct"}),
-            "anti_dpi UDP profile is incompatible with a TCP-only rule",
-        ),
-        (
-            json!({"conditions": {"protocol": "tls"}, "client_chain": "strict-http"}),
-            "anti_dpi strict TCP protocol map rejects every possible match for this rule",
-        ),
-        (
-            json!({"conditions": {"protocol": "discord"}, "client_chain": "strict-quic"}),
-            "anti_dpi strict UDP protocol map rejects every possible match for this rule",
-        ),
-    ];
-    for (rule, expected) in mismatches {
-        config[5]["rules"] = json!([rule]);
-        replace_config(&path, &config);
-        for mode in ["check", "--no-reload"] {
-            let output = run_config(mode, &path).await;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{mode}: {stdout}\n{stderr}");
-            assert!(
-                stdout.contains(expected) || stderr.contains(expected),
-                "{mode}: {stdout}\n{stderr}"
-            );
-            assert!(!stdout.contains("Servers ready"), "{mode}: {stdout}");
-        }
-    }
-
-    config[5]["rules"] = json!([
-        {"conditions": {"domain": ["mixed.test"]}, "anti_dpi": "split", "client_chain": "direct"},
-        {"conditions": {"protocol": "http"}, "client_chain": "strict-http"},
-        {"conditions": {"protocol": "quic"}, "client_chain": "strict-quic"},
-        {"conditions": {"network": "tcp"}, "client_chain": "dual-direct"},
-        {"conditions": {"network": "udp"}, "client_chain": "dual-direct"},
-    ]);
-    replace_config(&path, &config);
-    let valid = run_config("check", &path).await;
-    assert!(valid.status.success(), "{valid:?}");
-    drop(reservation);
+    ])
 }
 
-#[tokio::test]
-async fn anti_dpi_rejects_udp_with_a_tcp_profile_without_falling_through() {
-    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin.local_addr().unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_addr = reservation.local_addr().unwrap();
-    let protected = SocketAddr::from(([127, 0, 0, 1], 443));
-    let ordinary = SocketAddr::from(([127, 0, 0, 1], 444));
-    let config = json!([
+fn udp_config(proxy_addr: SocketAddr, origin_addr: SocketAddr, protected: SocketAddr) -> Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {"split": {"strategy": "tls_record_split"}}}},
         {
             "address": proxy_addr,
@@ -122,71 +203,11 @@ async fn anti_dpi_rejects_udp_with_a_tcp_profile_without_falling_through() {
                 },
             ],
         },
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    drop(reservation);
-    let mut proxy = Process::start(&path, &["--no-reload"]);
-    proxy.wait_for("Servers ready").await;
-
-    let setup_timeout = Duration::from_secs(3);
-    let association = timeout(
-        setup_timeout,
-        Socks5UdpAssociation::connect("127.0.0.1", proxy_addr.port()),
-    )
-    .await
-    .expect("SOCKS UDP association setup timed out")
-    .unwrap();
-    let observation_window = Duration::from_secs(1);
-    let mut buffer = [0; 64];
-    let (reply, delivery) = tokio::join!(
-        association.send_to_with_timeout(
-            SocksDestination::Ip(protected),
-            b"protected",
-            observation_window,
-        ),
-        timeout(observation_window, origin.recv_from(&mut buffer)),
-    );
-    assert!(
-        delivery.is_err(),
-        "the protected packet reached the Direct origin: {delivery:?}"
-    );
-    assert_eq!(reply.unwrap_err().kind(), ErrorKind::TimedOut);
-
-    let ordinary_exchange = async {
-        let (size, peer) = origin.recv_from(&mut buffer).await.unwrap();
-        assert_eq!(&buffer[..size], b"ordinary");
-        origin.send_to(b"accepted", peer).await.unwrap();
-    };
-    let (reply, ()) = timeout(setup_timeout, async {
-        tokio::join!(
-            association.send_to_with_timeout(
-                SocksDestination::Ip(ordinary),
-                b"ordinary",
-                setup_timeout,
-            ),
-            ordinary_exchange,
-        )
-    })
-    .await
-    .expect("the ordinary UDP packet did not traverse the Direct rule");
-    assert_eq!(reply.unwrap(), b"accepted");
+    ])
 }
 
-#[tokio::test]
-async fn anti_dpi_tcp_reports_refused_direct_dial_without_falling_through() {
-    // Keep ownership of the refused port throughout the test without listening.
-    let refused = TcpSocket::new_v4().unwrap();
-    refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let ordinary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_addr = reservation.local_addr().unwrap();
-    let config = json!([
+fn tcp_config(proxy_addr: SocketAddr, refused: &TcpSocket, ordinary: &TcpListener) -> Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {
             "split": {"strategy": "tcp_hostname_split", "points": ["middle"]}
         }}},
@@ -199,49 +220,85 @@ async fn anti_dpi_tcp_reports_refused_direct_dial_without_falling_through() {
             {"conditions": {"any_destination": true},
              "override_address": ordinary.local_addr().unwrap()}
         ]},
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop(reservation);
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
+    ])
+}
 
-    timeout(Duration::from_secs(5), async {
-        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-        client.write_all(&[5, 1, 0]).await.unwrap();
-        let mut greeting = [0; 2];
-        client.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [5, 0]);
-        let mut request = vec![5, 1, 0, 3, PROTECTED.len() as u8];
-        request.extend_from_slice(PROTECTED.as_bytes());
-        request.extend_from_slice(&443_u16.to_be_bytes());
-        // Darwin needs an unbound port for a deterministic localhost refusal.
-        #[cfg(target_os = "macos")]
-        drop(refused);
-        client.write_all(&request).await.unwrap();
-        // The earlier TLS rule targets another host, and the later one cannot change this match.
-        // The refused dial must report failure before any prefix bytes are sent.
-        let mut reply = [0; 10];
-        client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply, [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+fn mismatches() -> [(Value, &'static str); 5] {
+    [
+        split_udp_mismatch(),
+        (
+            json!({"conditions": {"protocol": "quic"}, "client_chain": "tcp-direct"}),
+            "anti_dpi TCP profile is incompatible with a UDP-only rule",
+        ),
+        (
+            json!({"conditions": {"network": "tcp"}, "anti_dpi": "repeat", "client_chain": "direct"}),
+            "anti_dpi UDP profile is incompatible with a TCP-only rule",
+        ),
+        (
+            json!({"conditions": {"protocol": "tls"}, "client_chain": "strict-http"}),
+            "anti_dpi strict TCP protocol map rejects every possible match for this rule",
+        ),
+        (
+            json!({"conditions": {"protocol": "discord"}, "client_chain": "strict-quic"}),
+            "anti_dpi strict UDP protocol map rejects every possible match for this rule",
+        ),
+    ]
+}
 
-        assert!(
-            timeout(Duration::from_millis(100), ordinary.accept())
-                .await
-                .is_err(),
-            "the failed profiled CONNECT dialed the later ordinary route"
-        );
-        let mut client = socks_connection(proxy_addr, ORDINARY).await;
-        client.write_all(b"ordinary").await.unwrap();
-        let (mut upstream, _) = ordinary.accept().await.unwrap();
-        let mut upload = [0; 8];
-        upstream.read_exact(&mut upload).await.unwrap();
-        assert_eq!(&upload, b"ordinary");
-        upstream.write_all(b"+").await.unwrap();
-        assert_eq!(client.read_u8().await.unwrap(), b'+');
-    })
-    .await
-    .expect("refused profiled CONNECT or ordinary control did not finish");
+async fn check_rejection(mode: &str, path: &std::path::Path, expected: &str) {
+    let output = run_config(mode, path).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{mode}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains(expected) || stderr.contains(expected),
+        "{mode}: {stdout}\n{stderr}"
+    );
+    assert!(!stdout.contains("Servers ready"), "{mode}: {stdout}");
+}
+
+async fn request_refused(proxy_addr: SocketAddr) -> (TcpStream, Vec<u8>) {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    client.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let mut request = vec![5, 1, 0, 3, PROTECTED.len() as u8];
+    request.extend_from_slice(PROTECTED.as_bytes());
+    request.extend_from_slice(&443_u16.to_be_bytes());
+    (client, request)
+}
+
+async fn assert_refused(client: &mut TcpStream, ordinary: &TcpListener) {
+    // The earlier TLS rule targets another host, and the later one cannot change this match.
+    // The refused dial must report failure before any prefix bytes are sent.
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+
+    assert!(
+        timeout(Duration::from_millis(100), ordinary.accept())
+            .await
+            .is_err(),
+        "the failed profiled CONNECT dialed the later ordinary route"
+    );
+}
+
+async fn assert_ordinary(proxy_addr: SocketAddr, ordinary: &TcpListener) {
+    let mut client = socks_connection(proxy_addr, ORDINARY).await;
+    client.write_all(b"ordinary").await.unwrap();
+    let (mut upstream, _) = ordinary.accept().await.unwrap();
+    let mut upload = [0; 8];
+    upstream.read_exact(&mut upload).await.unwrap();
+    assert_eq!(&upload, b"ordinary");
+    upstream.write_all(b"+").await.unwrap();
+    assert_eq!(client.read_u8().await.unwrap(), b'+');
+}
+
+fn split_udp_mismatch() -> (Value, &'static str) {
+    (
+        json!({"conditions": {"network": "udp"}, "anti_dpi": "split", "client_chain": "direct"}),
+        "anti_dpi TCP profile is incompatible with a UDP-only rule",
+    )
 }

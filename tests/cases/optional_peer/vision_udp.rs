@@ -21,87 +21,19 @@ async fn exercise(xray: bool) -> Result<(), Box<dyn std::error::Error>> {
         let (cert, key) = generate_test_cert_files()?;
         let cert_path: &Path = cert.as_ref();
         let key_path: &Path = key.as_ref();
-        let decoy = start_tls_stream_echo_server("0.0.0.0", 0, cert_path, key_path, TlsVersion::Tls13Only).await?;
+        let decoy =
+            start_tls_stream_echo_server("0.0.0.0", 0, cert_path, key_path, TlsVersion::Tls13Only)
+                .await?;
         let echo = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"\x16\x03\x03").await?;
         let tcp_echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-        let private = [42; 32];
-        let public = aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, &private)
-            .unwrap().compute_public_key().unwrap();
-        for (reality, buffer_size) in [(false, None), (false, Some(8)), (true, None)] {
-            let mut ports = PortHelper::new();
-            let (_, peer_port) = ports.get_localhost_listener_port();
-            let (_, blazecore_port) = ports.get_localhost_listener_port();
-            let (_, http_port) = ports.get_localhost_listener_port();
-            let inner = json!({"type": "vless", "user_id": UUID, "udp_enabled": true});
-            let outbound = if reality {
-                json!({"type": "reality", "public_key": URL_SAFE_NO_PAD.encode(public.as_ref()),
-                    "short_id": "0123456789abcdef", "sni_hostname": "test.local", "vision": true, "protocol": inner})
-            } else {
-                json!({"type": "tls", "verify": false, "sni_hostname": "test.local",
-                    "tls_buffer_size": buffer_size, "vision": true, "protocol": inner})
-            };
-            let mut blazecore = json!([{
-                "address": format!("0.0.0.0:{blazecore_port}"),
-                "protocol": {"type": "vless", "user_id": UUID, "udp_enabled": true},
-                "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [{
-                    "address": format!("127.0.0.1:{peer_port}"), "protocol": outbound
-                }]}]
-            }]);
-            let mut http = blazecore[0].clone();
-            http["address"] = format!("0.0.0.0:{http_port}").into();
-            http["protocol"] = json!({"type": "http"});
-            blazecore.as_array_mut().unwrap().push(http);
-            let _peer = if xray {
-                let transport = if reality {
-                    json!({"network": "tcp", "security": "reality", "realitySettings": {
-                        "target": format!("127.0.0.1:{}", decoy.local_addr().port()),
-                        "serverNames": ["test.local"], "privateKey": URL_SAFE_NO_PAD.encode(private),
-                        "shortIds": ["0123456789abcdef"]
-                    }})
-                } else {
-                    json!({"network": "tcp", "security": "tls", "tlsSettings": {
-                        "certificates": [{"certificateFile": cert_path, "keyFile": key_path}]
-                    }})
-                };
-                super::tls_hybrid::start_xray(json!({
-                    "log": {"loglevel": "warning"},
-                    "inbounds": [{"listen": "0.0.0.0", "port": peer_port, "protocol": "vless",
-                        "settings": {"decryption": "none", "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
-                        "streamSettings": transport}],
-                    "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
-                }))?
-            } else {
-                let tls = if reality {
-                    json!({"enabled": true, "server_name": "test.local", "reality": {
-                        "enabled": true, "handshake": {"server": "127.0.0.1", "server_port": decoy.local_addr().port()},
-                        "private_key": URL_SAFE_NO_PAD.encode(private), "short_id": ["0123456789abcdef"]
-                    }})
-                } else {
-                    json!({"enabled": true, "certificate_path": cert_path, "key_path": key_path})
-                };
-                start_singbox_server(&json!({
-                    "log": {"level": "warn"},
-                    "inbounds": [{"type": "vless", "listen": "0.0.0.0", "listen_port": peer_port,
-                        "users": [{"uuid": UUID, "flow": "xtls-rprx-vision"}], "tls": tls}],
-                    "outbounds": [{"type": "direct"}]
-                }).to_string())?
-            };
-            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
-            ports.wait_for_all_ports().await?;
-            let target = VlessDestination::Ip(([127, 0, 0, 1], echo.local_addr().port()).into());
-            let mut client = VlessUdpClient::connect(TcpStream::connect(("127.0.0.1", blazecore_port)).await?, parse_uuid(UUID)?, target).await?;
-            let payloads = [b"one\x16".to_vec(), b"two\x16\x03\x03".to_vec(), b"embedded\x16\x03\x01\x00\x05\x01".to_vec(), vec![42; 7000]];
-            for data in payloads.iter().cycle().take(12) {
-                client.send_packet(data).await?;
-                let mut data = data.clone();
-                data.extend_from_slice(b"\x16\x03\x03");
-                assert_eq!(client.recv_packet(Duration::from_secs(5)).await?, data,
-                    "xray={xray}, reality={reality}, tls_buffer_size={buffer_size:?}");
-            }
-            super::tls_hybrid::echo_through_http(http_port, tcp_echo.local_addr().port()).await?;
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
-    }).await?
+        let ports = (
+            decoy.local_addr().port(),
+            echo.local_addr().port(),
+            tcp_echo.local_addr().port(),
+        );
+        run(xray, cert_path, key_path, ports).await
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -113,4 +45,177 @@ async fn blazecore_outbound_to_xray_tls_and_reality() -> Result<(), Box<dyn std:
 async fn blazecore_outbound_to_sing_box_tls_and_reality() -> Result<(), Box<dyn std::error::Error>>
 {
     exercise(false).await
+}
+
+struct Environment<'a> {
+    xray: bool,
+    cert_path: &'a Path,
+    key_path: &'a Path,
+    decoy: u16,
+    echo: u16,
+    tcp_echo: u16,
+    private: [u8; 32],
+    public: &'a [u8],
+}
+type Peer = (
+    blazecore_test_support::process::ProcessGuard,
+    tempfile::NamedTempFile,
+);
+
+fn xray_peer(env: &Environment<'_>, reality: bool, peer_port: u16) -> std::io::Result<Peer> {
+    let transport = if reality {
+        json!({"network": "tcp", "security": "reality", "realitySettings": {
+            "target": format!("127.0.0.1:{}", env.decoy),
+            "serverNames": ["test.local"], "privateKey": URL_SAFE_NO_PAD.encode(env.private),
+            "shortIds": ["0123456789abcdef"]
+        }})
+    } else {
+        json!({"network": "tcp", "security": "tls", "tlsSettings": {
+            "certificates": [{"certificateFile": env.cert_path, "keyFile": env.key_path}]
+        }})
+    };
+    super::tls_hybrid::start_xray(json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "0.0.0.0", "port": peer_port, "protocol": "vless",
+            "settings": {"decryption": "none", "clients": [{"id": UUID, "flow": "xtls-rprx-vision"}]},
+            "streamSettings": transport}],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
+    }))
+}
+fn singbox_peer(env: &Environment<'_>, reality: bool, peer_port: u16) -> std::io::Result<Peer> {
+    let tls = if reality {
+        json!({"enabled": true, "server_name": "test.local", "reality": {
+            "enabled": true, "handshake": {"server": "127.0.0.1", "server_port": env.decoy},
+            "private_key": URL_SAFE_NO_PAD.encode(env.private), "short_id": ["0123456789abcdef"]
+        }})
+    } else {
+        json!({"enabled": true, "certificate_path": env.cert_path, "key_path": env.key_path})
+    };
+    start_singbox_server(
+        &json!({
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "vless", "listen": "0.0.0.0", "listen_port": peer_port,
+                "users": [{"uuid": UUID, "flow": "xtls-rprx-vision"}], "tls": tls}],
+            "outbounds": [{"type": "direct"}]
+        })
+        .to_string(),
+    )
+}
+fn client_config(
+    blazecore_port: u16,
+    peer_port: u16,
+    http_port: u16,
+    outbound: serde_json::Value,
+) -> serde_json::Value {
+    let mut blazecore = json!([{
+        "address": format!("0.0.0.0:{blazecore_port}"),
+        "protocol": {"type": "vless", "user_id": UUID, "udp_enabled": true},
+        "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [{
+            "address": format!("127.0.0.1:{peer_port}"), "protocol": outbound
+        }]}]
+    }]);
+    let mut http = blazecore[0].clone();
+    http["address"] = format!("0.0.0.0:{http_port}").into();
+    http["protocol"] = json!({"type": "http"});
+    blazecore.as_array_mut().unwrap().push(http);
+    blazecore
+}
+fn outbound(env: &Environment<'_>, reality: bool, buffer_size: Option<usize>) -> serde_json::Value {
+    let inner = json!({"type": "vless", "user_id": UUID, "udp_enabled": true});
+    if reality {
+        json!({"type": "reality", "public_key": URL_SAFE_NO_PAD.encode(env.public),
+                    "short_id": "0123456789abcdef", "sni_hostname": "test.local", "vision": true, "protocol": inner})
+    } else {
+        json!({"type": "tls", "verify": false, "sni_hostname": "test.local",
+                    "tls_buffer_size": buffer_size, "vision": true, "protocol": inner})
+    }
+}
+async fn exchange(
+    env: &Environment<'_>,
+    reality: bool,
+    buffer_size: Option<usize>,
+    blazecore_port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let xray = env.xray;
+    let target = VlessDestination::Ip(([127, 0, 0, 1], env.echo).into());
+    let stream = TcpStream::connect(("127.0.0.1", blazecore_port)).await?;
+    let mut client = VlessUdpClient::connect(stream, parse_uuid(UUID)?, target).await?;
+    let payloads = payloads();
+    for data in payloads.iter().cycle().take(12) {
+        client.send_packet(data).await?;
+        let mut data = data.clone();
+        data.extend_from_slice(b"\x16\x03\x03");
+        assert_eq!(
+            client.recv_packet(Duration::from_secs(5)).await?,
+            data,
+            "xray={xray}, reality={reality}, tls_buffer_size={buffer_size:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn run_case(
+    env: &Environment<'_>,
+    reality: bool,
+    buffer_size: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ports = PortHelper::new();
+    let (_, peer_port) = ports.get_localhost_listener_port();
+    let (_, blazecore_port) = ports.get_localhost_listener_port();
+    let (_, http_port) = ports.get_localhost_listener_port();
+    let protocol = outbound(env, reality, buffer_size);
+    let blazecore = client_config(blazecore_port, peer_port, http_port, protocol);
+    let _peer = if env.xray {
+        xray_peer(env, reality, peer_port)?
+    } else {
+        singbox_peer(env, reality, peer_port)?
+    };
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
+    ports.wait_for_all_ports().await?;
+    exchange(env, reality, buffer_size, blazecore_port).await?;
+    super::tls_hybrid::echo_through_http(http_port, env.tcp_echo).await?;
+
+    Ok(())
+}
+
+async fn run(
+    xray: bool,
+    cert_path: &Path,
+    key_path: &Path,
+    ports: (u16, u16, u16),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (decoy, echo, tcp_echo) = ports;
+    let private = [42; 32];
+    let public = public_key(&private);
+    let env = Environment {
+        xray,
+        cert_path,
+        key_path,
+        decoy,
+        echo,
+        tcp_echo,
+        private,
+        public: &public,
+    };
+    for (reality, buffer_size) in [(false, None), (false, Some(8)), (true, None)] {
+        run_case(&env, reality, buffer_size).await?;
+    }
+    Ok::<_, Box<dyn std::error::Error>>(())
+}
+fn public_key(private: &[u8; 32]) -> Vec<u8> {
+    let public =
+        aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, private)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+    public.as_ref().to_vec()
+}
+
+fn payloads() -> [Vec<u8>; 4] {
+    [
+        b"one\x16".to_vec(),
+        b"two\x16\x03\x03".to_vec(),
+        b"embedded\x16\x03\x01\x00\x05\x01".to_vec(),
+        vec![42; 7000],
+    ]
 }

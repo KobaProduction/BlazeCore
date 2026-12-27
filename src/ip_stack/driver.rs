@@ -1,6 +1,7 @@
 //! Owns the queued IP stack and exposes its packet and connection channels.
 
 mod device;
+mod echo;
 mod flows;
 mod frame;
 mod worker;
@@ -31,6 +32,8 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct StackHandle {
     commands: mpsc::Sender<Command>,
+    probes: Arc<echo::Probes>,
+    replies: mpsc::Sender<PacketBuffer>,
     pub wake: Wake,
     running: Arc<AtomicBool>,
 }
@@ -65,6 +68,26 @@ impl StackHandle {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard TCP connect timed out"))?
     }
+    pub async fn echo(
+        &self,
+        local: IpAddr,
+        remote: IpAddr,
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        echo::measure(
+            &self.probes,
+            &self.replies,
+            &self.wake,
+            local,
+            remote,
+            timeout,
+        )
+        .await
+    }
+
     pub async fn open_udp(&self, target: SocketAddr) -> io::Result<UdpConnection> {
         let (tx, rx) = oneshot::channel();
         let _cancel = WakeOnDrop(self.wake.clone());
@@ -119,12 +142,44 @@ impl PacketStack {
         limits: PacketResourceLimits,
     ) -> io::Result<Self> {
         limits.validate()?;
-        let (wake, wake_rx) = Wake::new()?;
-        let running = Arc::new(AtomicBool::new(true));
-        let drops = Arc::new(AtomicU64::new(0));
-        let counts = Arc::new(FlowCounts::default());
+        let (mut stack, worker) = Worker::setup(mtu, &limits)?;
+        let settings = worker::Settings {
+            addresses,
+            inbound,
+            limits,
+        };
+        let thread = thread::Builder::new()
+            .name("blazecore-wireguard-stack".into())
+            .spawn(move || worker.start(settings))?;
+        stack.thread = Some(thread);
+        Ok(stack)
+    }
+}
+struct Stop(Arc<AtomicBool>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+struct Worker {
+    device: QueueDevice,
+    channels: worker::Channels,
+    state: worker::State,
+    done: oneshot::Sender<()>,
+}
+struct StackChannels {
+    input: mpsc::Sender<PacketBuffer>,
+    tcp: mpsc::Receiver<AcceptedTcp>,
+    udp: mpsc::Receiver<PacketBuffer>,
+    replies: mpsc::Sender<PacketBuffer>,
+    commands: mpsc::Sender<Command>,
+}
+impl StackChannels {
+    fn pair(
+        limits: &PacketResourceLimits,
+        wake_rx: super::wake::WakeReceiver,
+    ) -> (Self, worker::Channels) {
         let (input, input_rx) = mpsc::channel(QUEUE_CAPACITY);
-        let (output_tx, output) = mpsc::channel(QUEUE_CAPACITY);
         let accept_capacity = limits
             .tcp_connection_limit()
             .map_or(QUEUE_CAPACITY, |limit| limit.max(QUEUE_CAPACITY));
@@ -132,62 +187,93 @@ impl PacketStack {
         let (udp_tx, udp) = mpsc::channel(QUEUE_CAPACITY);
         let (replies, replies_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (commands, command_rx) = mpsc::channel(QUEUE_CAPACITY);
-        let (done_tx, done) = oneshot::channel();
-        let handle = StackHandle {
-            commands,
-            wake: wake.clone(),
-            running: running.clone(),
+        let worker = worker::Channels {
+            wake_rx,
+            input: input_rx,
+            replies: replies_rx,
+            commands: command_rx,
+            accepted: tcp_tx,
+            inbound_udp: udp_tx,
         };
-        let device = QueueDevice {
+        (Self::new(input, tcp, udp, replies, commands), worker)
+    }
+    fn new(
+        input: mpsc::Sender<PacketBuffer>,
+        tcp: mpsc::Receiver<AcceptedTcp>,
+        udp: mpsc::Receiver<PacketBuffer>,
+        replies: mpsc::Sender<PacketBuffer>,
+        commands: mpsc::Sender<Command>,
+    ) -> Self {
+        Self {
+            input,
+            tcp,
+            udp,
+            replies,
+            commands,
+        }
+    }
+}
+impl Worker {
+    fn setup(mtu: u16, limits: &PacketResourceLimits) -> io::Result<(PacketStack, Self)> {
+        let (wake, wake_rx) = Wake::new()?;
+        let (channels, worker) = StackChannels::pair(limits, wake_rx);
+        let (output_tx, output) = mpsc::channel(QUEUE_CAPACITY);
+        let (done_tx, done) = oneshot::channel();
+        let stack = Self::stack(channels, output, done, wake.clone());
+        let state = worker::State {
+            running: stack.handle.running.clone(),
+            wake,
+            counts: stack.counts.clone(),
+        };
+        let device = Self::device(output_tx, &stack, mtu);
+        let worker = Self {
+            device,
+            channels: worker,
+            state,
+            done: done_tx,
+        };
+        Ok((stack, worker))
+    }
+
+    fn device(output_tx: mpsc::Sender<PacketBuffer>, stack: &PacketStack, mtu: u16) -> QueueDevice {
+        QueueDevice {
             packet: None,
             output: output_tx,
+            probes: stack.handle.probes.clone(),
             mtu: mtu as usize,
-            drops: drops.clone(),
+            drops: stack.drops.clone(),
+        }
+    }
+    fn stack(
+        channels: StackChannels,
+        output: mpsc::Receiver<PacketBuffer>,
+        done: oneshot::Receiver<()>,
+        wake: Wake,
+    ) -> PacketStack {
+        let handle = StackHandle {
+            commands: channels.commands,
+            probes: Arc::default(),
+            replies: channels.replies.clone(),
+            wake,
+            running: Arc::new(AtomicBool::new(true)),
         };
-        let worker_counts = counts.clone();
-        let thread = thread::Builder::new()
-            .name("blazecore-wireguard-stack".into())
-            .spawn(move || {
-                struct Stop(Arc<AtomicBool>);
-                impl Drop for Stop {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _stop = Stop(running.clone());
-                worker::run(
-                    device,
-                    worker::Settings {
-                        addresses,
-                        inbound,
-                        limits,
-                    },
-                    worker::Channels {
-                        wake_rx,
-                        input: input_rx,
-                        replies: replies_rx,
-                        commands: command_rx,
-                        accepted: tcp_tx,
-                        inbound_udp: udp_tx,
-                    },
-                    running,
-                    wake,
-                    worker_counts,
-                );
-                let _ = done_tx.send(());
-            })?;
-        Ok(Self {
-            thread: Some(thread),
+        PacketStack {
+            thread: None,
             handle,
-            input,
+            input: channels.input,
             output: Some(output),
-            tcp: Some(tcp),
-            udp: Some(udp),
-            replies,
+            tcp: Some(channels.tcp),
+            udp: Some(channels.udp),
+            replies: channels.replies,
             done,
-            drops,
-            counts,
-        })
+            drops: Arc::new(AtomicU64::new(0)),
+            counts: Arc::default(),
+        }
+    }
+    fn start(self, settings: worker::Settings) {
+        let _stop = Stop(self.state.running.clone());
+        worker::run(self.device, settings, self.channels, self.state);
+        let _ = self.done.send(());
     }
 }
 

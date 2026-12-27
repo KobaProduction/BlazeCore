@@ -74,26 +74,30 @@ fn serve(service: &Service, handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        let listener = pipe::listen(pipe::NAME, &service.sid, true)?;
-        report(
-            handle,
-            SERVICE_RUNNING,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
-            false,
-        )?;
-        let task = server::run(listener, service.stop.clone(), || {
-            pipe::listen(pipe::NAME, &service.sid, false)
-        });
-        tokio::pin!(task);
-        tokio::select! {
-            _result = &mut task => _result,
-            _ = service.stop.cancelled() => {
-                let status = report(handle, SERVICE_STOP_PENDING, 0, false);
-                task.await.and(status)
-            }
+    runtime.block_on(serve_async(service, handle))
+}
+async fn serve_async(service: &Service, handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+    let listener = pipe::listen(pipe::NAME, &service.sid, true)?;
+    report_running(handle)?;
+    let task = server::run(listener, service.stop.clone(), || {
+        pipe::listen(pipe::NAME, &service.sid, false)
+    });
+    tokio::pin!(task);
+    tokio::select! {
+        _result = &mut task => _result,
+        _ = service.stop.cancelled() => {
+            let status = report(handle, SERVICE_STOP_PENDING, 0, false);
+            task.await.and(status)
         }
-    })
+    }
+}
+fn report_running(handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+    report(
+        handle,
+        SERVICE_RUNNING,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        false,
+    )
 }
 
 unsafe extern "system" fn control(
@@ -165,6 +169,17 @@ pub(in crate::desktop::windows) fn running_pid() -> io::Result<Option<u32>> {
         }
         Err(error) => return Err(error),
     };
+    let status = query_status(&service)?;
+    if status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "BlazeCoreTun is installed but not running",
+        ));
+    }
+    Ok(Some(status.dwProcessId))
+}
+
+fn query_status(service: &Handle) -> io::Result<SERVICE_STATUS_PROCESS> {
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0;
     let result = unsafe {
@@ -179,13 +194,7 @@ pub(in crate::desktop::windows) fn running_pid() -> io::Result<Option<u32>> {
     if result == 0 {
         return Err(io::Error::last_os_error());
     }
-    if status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "BlazeCoreTun is installed but not running",
-        ));
-    }
-    Ok(Some(status.dwProcessId))
+    Ok(status)
 }
 
 pub(super) fn verify_peer(pipe: &NamedPipeClient, expected: u32) -> io::Result<()> {

@@ -1,0 +1,75 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }},
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "exit.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "socks-hop",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "socks"
+        }}
+      }}
+    ]
+  }},
+  {{
+    "client_group": "vless-hop",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "exit.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "two-hop-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8",
+        "client_chain": {{
+          "chain": [
+            "socks-hop",
+            "vless-hop"
+          ]
+        }}
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "two-hop-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

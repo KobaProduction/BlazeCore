@@ -1,0 +1,15 @@
+mixed-port: {mihomo_port}
+mode: rule
+log-level: debug
+ipv6: false
+proxies:
+  - name: anytls-proxy
+    type: anytls
+    server: {blazecore_ip}
+    port: {blazecore_port}
+    password: {PASSWORD}
+    udp: true
+    sni: test.local
+    skip-cert-verify: true
+rules:
+  - MATCH,anytls-proxy

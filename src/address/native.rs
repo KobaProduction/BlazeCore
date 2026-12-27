@@ -61,12 +61,14 @@ mod tests {
     use crate::socket_util::EgressSockets;
     use std::{io, sync::Arc};
 
+    fn protected_sockets() -> EgressSockets {
+        EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
+            panic!("converting a bind address must not open a socket")
+        })))
+    }
     #[test]
     fn protected_bind_accepts_ip_literals_and_rejects_native_hostname_lookup() {
-        let protected =
-            EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
-                panic!("converting a bind address must not open a socket")
-            })));
+        let protected = protected_sockets();
         let lookup = |_: &str| -> io::Result<[SocketAddr; 1]> {
             panic!("protected bind must not call native lookup")
         };

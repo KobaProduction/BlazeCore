@@ -24,17 +24,29 @@ pub(super) struct Policy {
     lifetime: (u32, u32),
 }
 
+impl Route {
+    fn choose(&self, may_grow: bool) -> Option<Arc<Reuse>> {
+        let warm = self
+            .clients
+            .iter()
+            .filter(|client| client.keep_idle())
+            .count();
+        if may_grow && warm < self.warm_connections {
+            None
+        } else {
+            use rand::seq::IteratorRandom;
+            self.clients
+                .iter()
+                .filter(|client| client.admits())
+                .choose(&mut rand::rng())
+                .cloned()
+        }
+    }
+}
 impl Policy {
     pub(super) fn new(xmux: Option<&XhttpXmux>, hard_cap: Option<usize>) -> io::Result<Self> {
         let Some(xmux) = xmux.filter(|config| !config.is_zero()) else {
-            return Ok(Self {
-                connections: if hard_cap.is_some() { (0, 0) } else { (3, 3) },
-                concurrency: (0, 0),
-                hard_cap,
-                uses: (0, 0),
-                requests: (600, 900),
-                lifetime: (1800, 3000),
-            });
+            return Ok(Self::defaults(hard_cap));
         };
         let connections = xmux.max_connections.bounds((0, 0), false)?;
         let concurrency = xmux.max_concurrency.bounds((0, 0), false)?;
@@ -51,6 +63,16 @@ impl Policy {
         })
     }
 
+    fn defaults(hard_cap: Option<usize>) -> Self {
+        Self {
+            connections: if hard_cap.is_some() { (0, 0) } else { (3, 3) },
+            concurrency: (0, 0),
+            hard_cap,
+            uses: (0, 0),
+            requests: (600, 900),
+            lifetime: (1800, 3000),
+        }
+    }
     fn route(&self) -> Route {
         Route {
             warm_connections: (sample(self.connections) as usize)
@@ -121,22 +143,7 @@ impl<K: Clone + Eq + Hash> Pool<K> {
         {
             return client.clone();
         }
-        let warm = route
-            .clients
-            .iter()
-            .filter(|client| client.keep_idle())
-            .count();
-        let selected = if may_grow && warm < route.warm_connections {
-            None
-        } else {
-            use rand::seq::IteratorRandom;
-            route
-                .clients
-                .iter()
-                .filter(|client| client.admits())
-                .choose(&mut rand::rng())
-                .cloned()
-        };
+        let selected = route.choose(may_grow);
         let selected = selected.unwrap_or_else(|| {
             let client = Arc::new(self.policy.client(route.concurrency));
             route.clients.push(client.clone());
@@ -261,11 +268,7 @@ mod tests {
 
     #[test]
     fn xmux_counts_each_session_once_and_retains_existing_sessions() {
-        let config = serde_json::from_value(serde_json::json!({
-            "maxConcurrency": 1, "cMaxReuseTimes": 2, "hMaxRequestTimes": 3,
-        }))
-        .unwrap();
-        let pool = Pool::new(Some(&config), Some(3)).unwrap();
+        let pool = test_pool();
         let first = Arc::new(());
         let second = Arc::new(());
         let first_client = pool.select(&0, Some(&first), true);
@@ -283,6 +286,16 @@ mod tests {
         first_client.used_request();
         assert!(first_client.take_packet());
         assert!(!first_client.take_packet());
+        check_replacement(&pool, first_client, second);
+    }
+    fn test_pool() -> Pool<i32> {
+        let config = serde_json::from_value(
+            serde_json::json!({"maxConcurrency":1,"cMaxReuseTimes":2,"hMaxRequestTimes":3}),
+        )
+        .unwrap();
+        Pool::new(Some(&config), Some(3)).unwrap()
+    }
+    fn check_replacement(pool: &Pool<i32>, first_client: Arc<Reuse>, second: Arc<()>) {
         let replacement = pool.packet_client(&0, &first_client);
         assert!(!Arc::ptr_eq(&first_client, &replacement));
         assert!(replacement.admits());

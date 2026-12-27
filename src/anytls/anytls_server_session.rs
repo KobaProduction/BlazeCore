@@ -106,27 +106,72 @@ impl Drop for SessionRunGuard<'_> {
     }
 }
 
-pub struct ServerSessionOptions {
-    pub udp_enabled: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct ServerRoutes {
+    pub(super) resolver: Arc<dyn Resolver>,
+    proxy_provider: Arc<ClientProxySelector>,
+    udp_enabled: bool,
+}
+impl ServerRoutes {
+    pub(crate) fn new(
+        resolver: Arc<dyn Resolver>,
+        proxy_provider: Arc<ClientProxySelector>,
+        udp_enabled: bool,
+    ) -> Self {
+        Self {
+            resolver,
+            proxy_provider,
+            udp_enabled,
+        }
+    }
+}
+pub(super) struct ServerSessionOptions {
+    pub routes: ServerRoutes,
     pub user_name: String,
 }
+struct FrameBuffer {
+    /// Padding state (client only)
+    send_padding: AtomicBool,
+    pkt_counter: AtomicU32,
 
-/// AnyTLS Session manages multiplexed streams over a connection
-pub struct AnyTlsSession {
-    resources: Arc<ResourceScope>,
+    /// Buffering state (for initial settings+SYN coalescing)
+    buffering: AtomicBool,
+    buffer: Mutex<Vec<u8>>,
+
+    /// Reusable write buffer to avoid allocations in hot path
+    write_buf: Mutex<BytesMut>,
+}
+impl Default for FrameBuffer {
+    fn default() -> Self {
+        Self {
+            send_padding: AtomicBool::new(false), // Server doesn't pad by default
+            pkt_counter: AtomicU32::new(0),
+            buffering: AtomicBool::new(false),
+            buffer: Mutex::new(Vec::new()),
+            // Pre-allocate write buffer for max frame size (64KB + header + some margin)
+            write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
+        }
+    }
+}
+
+struct Transport {
     /// Underlying connection (split into reader/writer)
     reader: Mutex<Box<dyn AsyncRead + Send + Unpin>>,
     writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    /// Channel for receiving outgoing data from streams (bounded for backpressure)
+    outgoing_rx: Mutex<mpsc::Receiver<(u32, Bytes)>>,
+    outgoing_tx: mpsc::Sender<(u32, Bytes)>,
+}
+/// AnyTLS Session manages multiplexed streams over a connection
+pub struct AnyTlsSession {
+    resources: Arc<ResourceScope>,
+    io: Transport,
 
     /// Stream management (bounded channels for backpressure)
     streams: RwLock<HashMap<u32, mpsc::Sender<Bytes>>>,
 
     /// Active stream handler tasks (for cancellation on session close)
     stream_tasks: SyncMutex<HashMap<u32, JoinHandle<()>>>,
-
-    /// Channel for receiving outgoing data from streams (bounded for backpressure)
-    outgoing_rx: Mutex<mpsc::Receiver<(u32, Bytes)>>,
-    outgoing_tx: mpsc::Sender<(u32, Bytes)>,
 
     /// Session state
     is_closed: Arc<AtomicBool>,
@@ -138,16 +183,7 @@ pub struct AnyTlsSession {
     /// Client/Server mode
     is_client: bool,
 
-    /// Padding state (client only)
-    send_padding: AtomicBool,
-    pkt_counter: AtomicU32,
-
-    /// Buffering state (for initial settings+SYN coalescing)
-    buffering: AtomicBool,
-    buffer: Mutex<Vec<u8>>,
-
-    /// Reusable write buffer to avoid allocations in hot path
-    write_buf: Mutex<BytesMut>,
+    output: FrameBuffer,
 
     /// Protocol version negotiation
     peer_version: AtomicU8,
@@ -182,8 +218,7 @@ impl AnyTlsSession {
     pub fn new_server_with_initial_data<IO>(
         conn: IO,
         padding: Arc<PaddingFactory>,
-        resolver: Arc<dyn Resolver>,
-        proxy_provider: Arc<ClientProxySelector>,
+
         options: ServerSessionOptions,
         initial_data: Option<Box<[u8]>>,
         resources: &Arc<ResourceScope>,
@@ -191,45 +226,54 @@ impl AnyTlsSession {
     where
         IO: crate::async_stream::AsyncStream + 'static,
     {
-        let ServerSessionOptions {
-            udp_enabled,
-            user_name,
-        } = options;
         let peer = conn.peer_addr();
+        let mut session = Self::create(conn, padding, options, resources);
+        session.peer = peer;
+        session.initial_data = std::sync::Mutex::new(initial_data);
+        Arc::new(session)
+    }
+    fn create<IO: crate::async_stream::AsyncStream + 'static>(
+        conn: IO,
+        padding: Arc<PaddingFactory>,
+        options: ServerSessionOptions,
+        resources: &Arc<ResourceScope>,
+    ) -> Self {
         let (reader, writer) = tokio::io::split(conn);
-        // Use bounded channel for outgoing data to provide backpressure
-        // Buffer size is per-session, shared across all streams
         let (outgoing_tx, outgoing_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER * 4);
-
-        Arc::new(Self {
-            resources: resources.clone(),
-            peer,
+        let io = Transport {
             reader: Mutex::new(Box::new(reader)),
             writer: Mutex::new(Box::new(writer)),
-            streams: RwLock::new(HashMap::new()),
-            stream_tasks: SyncMutex::new(HashMap::new()),
             outgoing_rx: Mutex::new(outgoing_rx),
             outgoing_tx,
-            is_closed: Arc::new(AtomicBool::new(false)),
+        };
+        Self::from_transport(io, padding, options, resources)
+    }
+    fn from_transport(
+        io: Transport,
+        padding: Arc<PaddingFactory>,
+        options: ServerSessionOptions,
+        resources: &Arc<ResourceScope>,
+    ) -> Self {
+        Self {
+            io,
+            resources: resources.clone(),
+            streams: RwLock::default(),
+            stream_tasks: SyncMutex::default(),
+            is_closed: Arc::default(),
             cancel: CancellationToken::new(),
             padding,
             is_client: false,
-            send_padding: AtomicBool::new(false), // Server doesn't pad by default
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
-            // Pre-allocate write buffer for max frame size (64KB + header + some margin)
-            write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
-            peer_version: AtomicU8::new(0),
-            received_client_settings: AtomicBool::new(false),
-            // Stream handling dependencies (always required)
-            resolver,
-            tcp_ingress: proxy_provider.clone().into(),
-            proxy_provider,
-            udp_enabled,
-            user_name,
-            initial_data: std::sync::Mutex::new(initial_data),
-        })
+            output: FrameBuffer::default(),
+            peer_version: AtomicU8::default(),
+            received_client_settings: AtomicBool::default(),
+            resolver: options.routes.resolver,
+            tcp_ingress: options.routes.proxy_provider.clone().into(),
+            proxy_provider: options.routes.proxy_provider,
+            udp_enabled: options.routes.udp_enabled,
+            user_name: options.user_name,
+            peer: None,
+            initial_data: std::sync::Mutex::default(),
+        }
     }
 
     /// Create a minimal server session for testing protocol framing.
@@ -248,10 +292,6 @@ impl AnyTlsSession {
         use crate::client_proxy_selector::ConnectRule;
         use crate::resolver::NativeResolver;
 
-        let (reader, writer) = tokio::io::split(conn);
-        // Use bounded channel for outgoing data to provide backpressure
-        let (outgoing_tx, outgoing_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER * 4);
-
         // Create a "block all" proxy selector - tests that need real routing should
         // use the full constructor with proper dependencies
         let proxy_provider = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
@@ -259,33 +299,11 @@ impl AnyTlsSession {
             crate::client_proxy_selector::ConnectAction::Block,
         )]));
 
-        Arc::new(Self {
-            resources: resources.clone(),
-            reader: Mutex::new(Box::new(reader)),
-            writer: Mutex::new(Box::new(writer)),
-            streams: RwLock::new(HashMap::new()),
-            stream_tasks: SyncMutex::new(HashMap::new()),
-            outgoing_rx: Mutex::new(outgoing_rx),
-            outgoing_tx,
-            is_closed: Arc::new(AtomicBool::new(false)),
-            cancel: CancellationToken::new(),
-            padding,
-            is_client: false,
-            send_padding: AtomicBool::new(false),
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
-            write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
-            peer_version: AtomicU8::new(0),
-            received_client_settings: AtomicBool::new(false),
-            resolver: Arc::new(NativeResolver),
-            tcp_ingress: proxy_provider.clone().into(),
-            proxy_provider,
-            udp_enabled: false,
+        let options = ServerSessionOptions {
+            routes: ServerRoutes::new(Arc::new(NativeResolver), proxy_provider, false),
             user_name: String::new(),
-            peer: None,
-            initial_data: std::sync::Mutex::new(None),
-        })
+        };
+        Arc::new(Self::create(conn, padding, options, resources))
     }
 
     /// Check if the session is closed
@@ -318,7 +336,7 @@ impl AnyTlsSession {
     /// Close the session and allow a bounded transport shutdown.
     pub async fn close(&self) {
         self.close_state();
-        if let Ok(mut writer) = self.writer.try_lock() {
+        if let Ok(mut writer) = self.io.writer.try_lock() {
             let _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, writer.shutdown()).await;
         }
     }
@@ -342,744 +360,10 @@ impl AnyTlsSession {
         self.close().await;
         result
     }
-
-    /// Process outgoing data from streams
-    async fn process_outgoing(&self) {
-        let mut rx = self.outgoing_rx.lock().await;
-
-        while let Some((stream_id, data)) = rx.recv().await {
-            if self.is_closed() {
-                break;
-            }
-
-            // Check if this is a FIN signal (empty data)
-            if data.is_empty() {
-                // Send FIN frame
-                let frame = Frame::control(Command::Fin, stream_id);
-                if let Err(e) = self.write_frame(&frame).await {
-                    log::debug!("Failed to send FIN for stream {}: {}", stream_id, e);
-                }
-
-                // Remove stream from map
-                let mut streams = self.streams.write();
-                streams.remove(&stream_id);
-            } else {
-                // Send data frame
-                let frame = Frame::data(stream_id, data);
-                if let Err(e) = self.write_frame(&frame).await {
-                    log::debug!("Failed to send data for stream {}: {}", stream_id, e);
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Main receive loop - reads frames and dispatches them
-    async fn recv_loop(self: &Arc<Self>) -> io::Result<()> {
-        let mut buffer = BytesMut::with_capacity(8192);
-
-        // Prepend any initial data that was buffered during auth
-        if let Some(initial) = self.initial_data.lock().unwrap().take() {
-            buffer.extend_from_slice(&initial);
-        }
-
-        loop {
-            if self.is_closed() {
-                return Ok(());
-            }
-
-            // Decode and process any frames already in buffer (from initial data)
-            while let Some(frame) = FrameCodec::decode(&mut buffer)? {
-                if let Err(e) = self.handle_frame(frame).await {
-                    log::warn!("Error handling frame: {}", e);
-                    return Err(e);
-                }
-            }
-
-            // Read more data from connection
-            let n = {
-                let mut reader = self.reader.lock().await;
-                match reader.read_buf(&mut buffer).await {
-                    Ok(0) => return Ok(()), // Connection closed
-                    Ok(n) => n,
-                    Err(e) => return Err(e),
-                }
-            };
-
-            log::trace!("Read {} bytes from connection", n);
-        }
-    }
-
-    /// Handle a received frame
-    async fn handle_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        match frame.cmd {
-            Command::Psh => self.handle_push_frame(frame).await?,
-
-            Command::Syn => self.handle_syn_frame(frame).await?,
-
-            Command::SynAck => self.handle_synack_frame(frame).await?,
-
-            Command::Fin => self.handle_fin_frame(frame).await?,
-
-            Command::Waste => {
-                // Padding - just discard
-                log::trace!("Received {} bytes of padding", frame.data.len());
-            }
-
-            Command::Settings => self.handle_settings_frame(frame).await?,
-
-            Command::ServerSettings => self.handle_server_settings_frame(frame).await?,
-
-            Command::UpdatePaddingScheme => {
-                // Server updates padding scheme (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-                log::info!("Received padding scheme update from server");
-                // Note: In a full implementation, we'd update the padding factory here
-            }
-
-            Command::Alert => {
-                return Err(io::Error::other(format!(
-                    "AnyTLS client sent ALERT (stream {}, {} bytes)",
-                    frame.stream_id,
-                    frame.data.len()
-                )));
-            }
-
-            Command::HeartRequest => {
-                // Send heart response
-                let response = Frame::control(Command::HeartResponse, frame.stream_id);
-                self.write_control_frame(&response).await?;
-            }
-
-            Command::HeartResponse => {
-                // Heartbeat response - just acknowledge
-                log::trace!("Received heartbeat response");
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn handle_push_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Skip zero-length PSH frames (matches reference implementation)
-        if frame.data.is_empty() {
-            log::trace!("Ignoring zero-length PSH for stream {}", frame.stream_id);
-            return Ok(());
-        }
-
-        // Data frame - forward to stream
-        // Clone sender and release lock before async send to avoid deadlock
-        let tx = {
-            let streams = self.streams.read();
-            streams.get(&frame.stream_id).cloned()
-        };
-        if let Some(tx) = tx {
-            // Async send provides backpressure - blocks if stream channel is full
-            // This matches Go's channel behavior (head-of-line blocking)
-            if tx.send(frame.data).await.is_err() {
-                log::trace!("Stream {} channel closed", frame.stream_id);
-            }
-        } else {
-            log::trace!("Data for unknown stream {}", frame.stream_id);
-        }
-
-        Ok(())
-    }
-
-    async fn handle_syn_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Stream open request (server side)
-        if self.is_client {
-            log::warn!("Received SYN on client side");
-            return Ok(());
-        }
-
-        // Check if we've received client settings
-        if !self.received_client_settings.load(Ordering::Relaxed) {
-            // Send alert - client must send settings first
-            let alert_frame = Frame::with_data(
-                Command::Alert,
-                0,
-                Bytes::from("client did not send its settings"),
-            );
-            self.write_control_frame(&alert_frame).await?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "client did not send settings",
-            ));
-        }
-
-        let stream_id = frame.stream_id;
-        if self.streams.read().contains_key(&stream_id) {
-            return Ok(());
-        }
-        let permit = if self
-            .resources
-            .limits()
-            .max_streams_per_connection
-            .is_none_or(|limit| self.stream_tasks.lock().len() < limit)
-        {
-            self.resources.try_stream()
-        } else {
-            None
-        };
-        let Some(permit) = permit else {
-            self.write_control_frame(&Frame::control(Command::Fin, stream_id))
-                .await?;
-            return Ok(());
-        };
-        // Hold task registration until spawn is recorded, so fast completion cannot
-        // remove a missing handle and leave a completed task in the map.
-        let mut tasks = self.stream_tasks.lock();
-        if self.is_closed() || tasks.contains_key(&stream_id) {
-            return Ok(());
-        }
-
-        // Check if stream already exists and register atomically
-        // This prevents race conditions with duplicate SYNs
-        let stream_opt = self.register_incoming_stream(stream_id);
-
-        if let Some(stream) = stream_opt {
-            let session = Arc::clone(self);
-            let handle = tokio::spawn(crate::inbound_access::inherit_accounting(async move {
-                let _permit = permit;
-                if let Err(e) = session.handle_new_stream(stream).await {
-                    log::debug!("AnyTLS stream {} error: {}", stream_id, e);
-                }
-                let mut tasks = session.stream_tasks.lock();
-                session.streams.write().remove(&stream_id);
-                tasks.remove(&stream_id);
-            }));
-            tasks.insert(stream_id, handle);
-        }
-
-        Ok(())
-    }
-
-    fn register_incoming_stream(&self, stream_id: u32) -> Option<AnyTlsStream> {
-        let mut streams = self.streams.write();
-        use std::collections::hash_map::Entry;
-        match streams.entry(stream_id) {
-            Entry::Occupied(_) => {
-                log::warn!("Duplicate SYN for stream {}", stream_id);
-                None
-            }
-            Entry::Vacant(entry) => {
-                // Create new stream with bounded channel for backpressure
-                let (data_tx, data_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
-                let mut stream = AnyTlsStream::new(
-                    stream_id,
-                    data_rx,
-                    self.outgoing_tx.clone(),
-                    Arc::clone(&self.is_closed),
-                );
-                stream.peer = self.peer;
-                entry.insert(data_tx);
-                Some(stream)
-            }
-        }
-    }
-
-    async fn handle_synack_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Server acknowledges stream (client side)
-        if !self.is_client {
-            log::warn!("Received SYNACK on server side");
-            return Ok(());
-        }
-
-        // Handle SYNACK - for now just log
-        if !frame.data.is_empty() {
-            let error_msg = String::from_utf8_lossy(&frame.data);
-            log::warn!(
-                "Stream {} error from server: {}",
-                frame.stream_id,
-                error_msg
-            );
-        } else {
-            log::debug!("Stream {} acknowledged", frame.stream_id);
-        }
-
-        Ok(())
-    }
-
-    async fn handle_fin_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Stream close - remove from map first, then signal EOF
-        // This matches reference implementation and prevents races where
-        // new data arrives for a closing stream
-        let stream_tx = {
-            let mut streams = self.streams.write();
-            streams.remove(&frame.stream_id)
-        };
-
-        // Signal EOF to stream (empty bytes)
-        // Use async send for consistency, though FIN is typically not backpressured
-        if let Some(tx) = stream_tx {
-            let _ = tx.send(Bytes::new()).await;
-        }
-
-        Ok(())
-    }
-
-    async fn handle_settings_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Client settings (server side)
-        if self.is_client {
-            return Ok(());
-        }
-
-        self.received_client_settings.store(true, Ordering::Relaxed);
-
-        let settings = StringMap::from_bytes(&frame.data);
-
-        // Check padding-md5
-        if settings
-            .get("padding-md5")
-            .is_none_or(|client_md5| client_md5 != self.padding.md5())
-            && self.padding.raw_scheme().len() <= u16::MAX as usize
-        {
-            // Send updated padding scheme
-            let update_frame = Frame::with_data(
-                Command::UpdatePaddingScheme,
-                0,
-                Bytes::copy_from_slice(self.padding.raw_scheme()),
-            );
-            self.write_control_frame(&update_frame).await?;
-        }
-
-        // Check client version
-        if let Some(v) = settings
-            .get("v")
-            .and_then(|s| s.parse::<u8>().ok())
-            .filter(|&v| v >= 2)
-        {
-            self.peer_version.store(v, Ordering::Relaxed);
-
-            // Send server settings
-            let mut server_settings = StringMap::new();
-            server_settings.insert("v", "2");
-            let settings_frame = Frame::with_data(
-                Command::ServerSettings,
-                0,
-                Bytes::from(server_settings.to_bytes()),
-            );
-            self.write_control_frame(&settings_frame).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn handle_server_settings_frame(self: &Arc<Self>, frame: Frame) -> io::Result<()> {
-        // Server settings (client side)
-        if !self.is_client {
-            return Ok(());
-        }
-
-        let settings = StringMap::from_bytes(&frame.data);
-        if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
-            self.peer_version.store(v, Ordering::Relaxed);
-        }
-
-        Ok(())
-    }
-
-    /// Write a frame to the connection with padding applied
-    async fn write_frame(&self, frame: &Frame) -> io::Result<()> {
-        // Use reusable write buffer to avoid allocation
-        let mut write_buf = self.write_buf.lock().await;
-        write_buf.clear();
-        frame.encode_into(&mut write_buf)?;
-
-        // Handle buffering
-        if self.buffering.load(Ordering::Relaxed) {
-            let mut buffer = self.buffer.lock().await;
-            buffer.extend_from_slice(&write_buf);
-            return Ok(());
-        }
-
-        // Flush any buffered data
-        {
-            let mut buffer = self.buffer.lock().await;
-            if !buffer.is_empty() {
-                // Prepend buffered data
-                let mut combined = BytesMut::from(&buffer[..]);
-                combined.extend_from_slice(&write_buf);
-                write_buf.clear();
-                write_buf.extend_from_slice(&combined);
-                buffer.clear();
-            }
-        }
-
-        // Apply padding if enabled
-        if self.send_padding.load(Ordering::Relaxed) {
-            // Use fetch_add + 1 to match Go's Add() semantics (returns new value)
-            // This ensures packets 1-7 get padded (not 0-7), matching reference implementations
-            let pkt = self.pkt_counter.fetch_add(1, Ordering::SeqCst) + 1;
-
-            if pkt < self.padding.stop() {
-                // Need to take ownership for padding function
-                let data = write_buf.split();
-                return self.write_with_padding(data, pkt).await;
-            } else {
-                self.send_padding.store(false, Ordering::Relaxed);
-            }
-        }
-
-        // Write directly
-        let mut writer = self.writer.lock().await;
-        writer.write_all(&write_buf).await?;
-        writer.flush().await
-    }
-
-    /// Write data with padding applied according to scheme
-    async fn write_with_padding(&self, mut data: BytesMut, pkt: u32) -> io::Result<()> {
-        let pkt_sizes = self.padding.generate_record_payload_sizes(pkt);
-
-        let mut writer = self.writer.lock().await;
-
-        for size in pkt_sizes {
-            if size == CHECK_MARK {
-                if data.is_empty() {
-                    break;
-                }
-                continue;
-            }
-
-            let size = size as usize;
-
-            if data.len() > size {
-                writer.write_all(&data[..size]).await?;
-                data = data.split_off(size);
-            } else {
-                let payload_len = data.len();
-                if data.is_empty() {
-                    append_padding(&mut data, size, false);
-                } else {
-                    append_padding(&mut data, size - payload_len, true);
-                }
-                writer.write_all(&data).await?;
-                data.clear();
-            }
-        }
-
-        if !data.is_empty() {
-            writer.write_all(&data).await?;
-        }
-
-        writer.flush().await
-    }
-
-    /// Send SYNACK for a stream (server side, protocol v2)
-    pub async fn send_synack(&self, stream_id: u32, error: Option<&str>) -> io::Result<()> {
-        if self.peer_version() < 2 {
-            return Ok(());
-        }
-
-        let frame = if let Some(err) = error {
-            Frame::with_data(Command::SynAck, stream_id, Bytes::from(err.to_string()))
-        } else {
-            Frame::control(Command::SynAck, stream_id)
-        };
-
-        self.write_control_frame(&frame).await
-    }
-
-    /// Write a control frame with timeout
-    ///
-    /// Control frames (Settings, Alert, SYNACK, etc.) should complete quickly.
-    /// If they timeout, the connection is likely dead and should be closed.
-    async fn write_control_frame(&self, frame: &Frame) -> io::Result<()> {
-        match tokio::time::timeout(CONTROL_FRAME_TIMEOUT, self.write_frame(frame)).await {
-            Ok(result) => result,
-            Err(_) => {
-                log::warn!(
-                    "Control frame write timed out after {:?}, closing session",
-                    CONTROL_FRAME_TIMEOUT
-                );
-                self.close().await;
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "control frame write timed out",
-                ))
-            }
-        }
-    }
-
-    /// Handle a new stream by reading destination and routing appropriately
-    async fn handle_new_stream(&self, mut stream: AnyTlsStream) -> io::Result<()> {
-        let stream_id = stream.id();
-
-        // Read destination address (SOCKS5 address format)
-        let destination = setup_timeout(read_location_direct(&mut stream)).await?;
-
-        log::debug!(
-            "AnyTLS stream {} (user: {}) -> {}",
-            stream_id,
-            self.user_name,
-            destination
-        );
-
-        // Check for UoT magic addresses
-        if let Address::Hostname(host) = destination.address() {
-            if host == UOT_V2_MAGIC_ADDRESS {
-                return self.handle_uot_v2(stream).await;
-            } else if host == UOT_V1_MAGIC_ADDRESS {
-                return self.handle_uot_v1(stream).await;
-            }
-        }
-
-        // Regular TCP forwarding with proper routing
-        self.handle_tcp_forward(stream, destination).await
-    }
-
-    /// Handle regular TCP forwarding with ClientProxySelector routing
-    async fn handle_tcp_forward(
-        &self,
-        stream: AnyTlsStream,
-        destination: NetLocation,
-    ) -> io::Result<()> {
-        let stream_id = stream.id();
-        let service = self.tcp_ingress.clone().bind(self.resolver.clone());
-        let (mut stream, setup) = ingress::setup(self, stream, destination, &service).await?;
-        drop(service);
-        let mut client_stream = setup.client_stream;
-        let flow = client_stream.flow().cloned();
-        log::debug!("AnyTLS stream {} connected to destination", stream_id);
-        let result = copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
-        let cancelled = tokio::select! {
-            biased;
-            _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => true,
-            _ = tokio::time::timeout(CONTROL_FRAME_TIMEOUT, async {
-                let _ = stream.shutdown().await;
-                let _ = client_stream.shutdown().await;
-            }) => false,
-        };
-        if cancelled {
-            drop(client_stream);
-            stream.close_read();
-            cancelled_fin(&mut stream).await;
-        }
-        if let Err(error) = &result {
-            log::debug!("AnyTLS stream {} ended: {}", stream_id, error);
-        } else {
-            log::debug!("AnyTLS stream {} completed", stream_id);
-        }
-        result
-    }
-
-    /// Handle UoT V2 stream (sp.v2.udp-over-tcp.arpa)
-    async fn handle_uot_v2(&self, mut stream: AnyTlsStream) -> io::Result<()> {
-        let stream_id = stream.id();
-        if !self.udp_enabled {
-            log::debug!(
-                "AnyTLS stream {} UoT V2 rejected: UDP not enabled",
-                stream_id
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "UDP not enabled for AnyTLS",
-            ));
-        }
-
-        // Read UoT V2 request header: isConnect(u8) + destination(SOCKS5 format)
-        let (is_connect, destination) = setup_timeout(async {
-            Ok((
-                stream.read_u8().await?,
-                read_location_direct(&mut stream).await?,
-            ))
-        })
-        .await?;
-
-        log::debug!(
-            "AnyTLS stream {} UoT V2 (user: {}, connect={}) -> {}",
-            stream_id,
-            self.user_name,
-            is_connect,
-            destination
-        );
-
-        if is_connect == 1 {
-            // V2 Connect Mode: Single destination, length-prefixed packets
-            self.handle_uot_v2_connect(stream, destination).await
-        } else {
-            // V2 Non-Connect: Same as V1 (multi-destination)
-            self.handle_uot_multi_destination(stream).await
-        }
-    }
-
-    /// Handle UoT V1 stream (sp.udp-over-tcp.arpa) - multi-destination mode
-    async fn handle_uot_v1(&self, stream: AnyTlsStream) -> io::Result<()> {
-        let stream_id = stream.id();
-        if !self.udp_enabled {
-            log::debug!(
-                "AnyTLS stream {} UoT V1 rejected: UDP not enabled",
-                stream_id
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "UDP not enabled for AnyTLS",
-            ));
-        }
-
-        log::debug!(
-            "AnyTLS stream {} UoT V1 (user: {})",
-            stream_id,
-            self.user_name
-        );
-
-        self.handle_uot_multi_destination(stream).await
-    }
-
-    /// Handle UoT V2 Connect Mode (single destination)
-    async fn handle_uot_v2_connect(
-        &self,
-        mut stream: AnyTlsStream,
-        destination: NetLocation,
-    ) -> io::Result<()> {
-        let stream_id = stream.id();
-
-        let mut inbound = fixed::DeferredVless::new(&mut stream, AnyTlsDatagramAck(self));
-        let setup = match self.setup_fixed_uot(&mut inbound, destination).await {
-            Ok(setup) => setup,
-            Err(failure) => {
-                drop(inbound);
-                return Err(self.fail_fixed_uot(&mut stream, failure).await);
-            }
-        };
-        let mut server_stream = inbound.into_framed();
-        let optimistic = !setup.reply.may_fail();
-        let setup = setup.outbound;
-        let flow = setup.stream.flow().cloned();
-        let synack = async {
-            if !optimistic {
-                self.send_synack(stream_id, None).await
-            } else {
-                Ok(())
-            }
-        };
-        tokio::pin!(synack);
-        tokio::select! {
-            _result = &mut synack => _result?,
-            _ = crate::control::tracked_stream::wait_cancel(flow.as_deref()) => {
-                drop(setup.stream);
-                drop(server_stream);
-                stream.close_read();
-                // A partially written shared control frame must finish before FIN.
-                let _ = synack.await;
-                cancelled_fin(&mut stream).await;
-                return Err(crate::control::tracked_stream::cancelled());
-            }
-        }
-        let mut client_stream = setup.stream;
-        let result = crate::control::tracked_stream::during_flow(
-            flow.as_deref(),
-            copy_bidirectional_message(&mut server_stream, &mut client_stream, false, false),
-        )
-        .await;
-        let cancelled =
-            shutdown_uot_relay(&mut server_stream, &mut client_stream, flow.as_deref()).await;
-        drop(server_stream);
-        if cancelled {
-            drop(client_stream);
-            stream.close_read();
-            cancelled_fin(&mut stream).await;
-        }
-        result
-    }
-
-    async fn setup_fixed_uot(
-        &self,
-        inbound: &mut FixedUotSetup<'_, '_>,
-        destination: NetLocation,
-    ) -> Result<fixed::FixedSetup, fixed::FixedError> {
-        use fixed::{DeadlineProfile, EarlyAction, FixedRequest, SetupTimeout};
-
-        fixed::setup_fixed(
-            inbound,
-            &self.proxy_provider,
-            &self.resolver,
-            SetupTimeout::new(STREAM_SETUP_TIMEOUT, "AnyTLS stream setup timed out"),
-            FixedRequest {
-                destination,
-                source: self.peer,
-                early_action: EarlyAction::Acknowledge,
-                deadlines: DeadlineProfile::RouteAndAcquire,
-            },
-        )
-        .await
-    }
-
-    async fn fail_fixed_uot(
-        &self,
-        stream: &mut AnyTlsStream,
-        failure: fixed::FixedError,
-    ) -> io::Error {
-        use blazecore_application::datagram_setup::Stage;
-
-        if failure.stage == Stage::EarlyAction {
-            return fixed::into_io_error(failure);
-        }
-        let optimistic = !failure.reply.may_fail();
-        let failure = UotSetupFailure {
-            blocked: fixed::route_permission_denial(&failure),
-            error: fixed::into_io_error(failure),
-        };
-        let (error, message) = failure.response();
-        self.fail_udp(stream, optimistic, &message).await;
-        error
-    }
-
-    async fn fail_udp(&self, stream: &mut AnyTlsStream, optimistic: bool, message: &str) {
-        if !optimistic {
-            let _ = self.send_synack(stream.id(), Some(message)).await;
-            return;
-        }
-        stream.close_read();
-        if !matches!(
-            tokio::time::timeout(CONTROL_FRAME_TIMEOUT, stream.shutdown()).await,
-            Ok(Ok(()))
-        ) {
-            // Drop cannot reliably queue FIN on a saturated server channel.
-            self.close_state();
-        }
-    }
-
-    /// Handle UoT multi-destination mode (V1 and V2 non-connect)
-    ///
-    /// Uses connect_udp for proper proxy chaining support.
-    async fn handle_uot_multi_destination(&self, stream: AnyTlsStream) -> io::Result<()> {
-        let stream_id = stream.id();
-
-        log::debug!(
-            "AnyTLS stream {} UoT multi-dest: starting per-destination routing",
-            stream_id
-        );
-
-        // Wrap AnyTlsStream as AsyncTargetedMessageStream (UotV1ServerStream)
-        let server_stream: Box<dyn AsyncTargetedMessageStream> =
-            Box::new(UotV1ServerStream::new_uot(stream));
-
-        // Send successful SYNACK (protocol v2)
-        let _ = self.send_synack(stream_id, None).await;
-
-        // Run per-destination routing
-        let result = run_udp_routing(
-            ServerStream::Targeted(server_stream),
-            self.proxy_provider.clone(),
-            self.resolver.clone(),
-            false, // no initial flush needed
-            &self.resources,
-        )
-        .await;
-
-        if let Err(e) = &result {
-            log::debug!("AnyTLS stream {} UoT multi-dest ended: {}", stream_id, e);
-        } else {
-            log::debug!("AnyTLS stream {} UoT multi-dest completed", stream_id);
-        }
-
-        result
-    }
 }
+mod forward;
+mod receive;
+mod send;
 
 #[cfg(test)]
 mod tests;

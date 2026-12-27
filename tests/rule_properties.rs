@@ -53,45 +53,16 @@ fn random(state: &mut u64) -> usize {
 fn bounded_rule_mutations_are_deterministic_and_do_not_panic() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source");
-    let seeds = [
-        (
-            Format::SingboxJson,
-            include_bytes!("fixtures/rule_sets/singbox.json").as_slice(),
-        ),
-        (
-            Format::Srs,
-            include_bytes!("fixtures/rule_sets/singbox-v2.srs").as_slice(),
-        ),
-        (
-            Format::MihomoText,
-            include_bytes!("fixtures/rule_sets/mihomo-domain.txt").as_slice(),
-        ),
-    ];
-    let comparable = |result: std::io::Result<Vec<Outcome>>| {
-        result.map_err(|error| (error.kind(), error.to_string()))
-    };
     let mut state = SEED;
     let mut cases = 0;
-    for (format, seed) in seeds {
+    for (format, seed) in seeds() {
         // Ensure the reserved budget still reaches successful parsing, not just rejection.
         assert!(
             load_outcomes(&path, seed, format, BUDGET).is_ok(),
             "seed {format:?}"
         );
         for case in 0..96 {
-            let mut bytes = seed.to_vec();
-            let index = random(&mut state) % bytes.len();
-            match case % 4 {
-                0 => bytes.truncate(index),
-                1 => bytes[index] ^= (random(&mut state) as u8) | 1,
-                2 => bytes.insert(index, random(&mut state) as u8),
-                _ => bytes.extend_from_slice(&[0xff, 0, b'{', b']']),
-            }
-            assert_eq!(
-                comparable(load_outcomes(&path, &bytes, format, BUDGET)),
-                comparable(load_outcomes(&path, &bytes, format, BUDGET)),
-                "seed={SEED:#x}, format={format:?}, case={case}, bytes={bytes:?}"
-            );
+            check_mutation(&path, format, seed, &mut state, case);
             cases += 1;
         }
     }
@@ -118,31 +89,79 @@ fn generated_domain_rules_agree_for_shared_normalized_subset() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source");
     for count in [1, 2, 16, 32] {
-        let names: Vec<_> = (0..count).map(|i| format!("h{i}.example")).collect();
-        let variants: Vec<_> = names
-            .iter()
-            .map(|s| format!("{}.", s.to_uppercase()))
-            .collect();
-        let json = serde_json::json!({"version": 2, "rules": [{"domain": names}]});
-        let parse = |bytes: &[u8], format| {
-            std::fs::write(&path, bytes).unwrap();
-            load_source(&rule_source(&path, format), &mut Compiler::default()).unwrap()
+        check_domains(&path, count);
+    }
+}
+
+fn check_mutation(path: &Path, format: Format, seed: &[u8], state: &mut u64, case: usize) {
+    let comparable = |result: std::io::Result<Vec<Outcome>>| {
+        result.map_err(|error| (error.kind(), error.to_string()))
+    };
+    let mut bytes = seed.to_vec();
+    let index = random(state) % bytes.len();
+    match case % 4 {
+        0 => bytes.truncate(index),
+        1 => bytes[index] ^= (random(state) as u8) | 1,
+        2 => bytes.insert(index, random(state) as u8),
+        _ => bytes.extend_from_slice(&[0xff, 0, b'{', b']']),
+    }
+    assert_eq!(
+        comparable(load_outcomes(path, &bytes, format, BUDGET)),
+        comparable(load_outcomes(path, &bytes, format, BUDGET)),
+        "seed={SEED:#x}, format={format:?}, case={case}, bytes={bytes:?}"
+    );
+}
+
+fn seeds() -> [(Format, &'static [u8]); 3] {
+    [
+        (
+            Format::SingboxJson,
+            include_bytes!("fixtures/rule_sets/singbox.json").as_slice(),
+        ),
+        (
+            Format::Srs,
+            include_bytes!("fixtures/rule_sets/singbox-v2.srs").as_slice(),
+        ),
+        (
+            Format::MihomoText,
+            include_bytes!("fixtures/rule_sets/mihomo-domain.txt").as_slice(),
+        ),
+    ]
+}
+
+fn check_domains(path: &Path, count: usize) {
+    let names: Vec<_> = (0..count).map(|i| format!("h{i}.example")).collect();
+    let variants: Vec<_> = names
+        .iter()
+        .map(|s| format!("{}.", s.to_uppercase()))
+        .collect();
+    let json = serde_json::json!({"version": 2, "rules": [{"domain": names}]});
+    let parse = |bytes: &[u8], format| {
+        std::fs::write(path, bytes).unwrap();
+        load_source(&rule_source(path, format), &mut Compiler::default()).unwrap()
+    };
+    let json_rules = parse(json.to_string().as_bytes(), Format::SingboxJson);
+    // Sing-box literals preserve upstream case semantics; only Mihomo folds
+    // pattern case. Compare the intentionally shared normalized subset.
+    let text_rules = parse(variants.join("\n").as_bytes(), Format::MihomoText);
+    verify_domain_rules(count, &json_rules, &text_rules);
+}
+
+fn verify_domain_rules(
+    count: usize,
+    json_rules: &blazecore::rules::Predicate,
+    text_rules: &blazecore::rules::Predicate,
+) {
+    for i in 0..=count {
+        let expected = if i < count {
+            Outcome::Match
+        } else {
+            Outcome::Miss
         };
-        let json_rules = parse(json.to_string().as_bytes(), Format::SingboxJson);
-        // Sing-box literals preserve upstream case semantics; only Mihomo folds
-        // pattern case. Compare the intentionally shared normalized subset.
-        let text_rules = parse(variants.join("\n").as_bytes(), Format::MihomoText);
-        for i in 0..=count {
-            let expected = if i < count {
-                Outcome::Match
-            } else {
-                Outcome::Miss
-            };
-            for query in [format!("h{i}.example"), format!("H{i}.EXAMPLE.")] {
-                let name = blazecore::rules::domain::normalize(&query).unwrap();
-                assert_eq!(json_rules.evaluate(Some(&name), None, 443), expected);
-                assert_eq!(text_rules.evaluate(Some(&name), None, 443), expected);
-            }
+        for query in [format!("h{i}.example"), format!("H{i}.EXAMPLE.")] {
+            let name = blazecore::rules::domain::normalize(&query).unwrap();
+            assert_eq!(json_rules.evaluate(Some(&name), None, 443), expected);
+            assert_eq!(text_rules.evaluate(Some(&name), None, 443), expected);
         }
     }
 }

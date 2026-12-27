@@ -1,0 +1,32 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_targets": {{
+          "test.local": {{
+            "cert": {2:?},
+            "key": {3:?},
+            "protocol": {{
+              "type": "vmess",
+              "user_id": "{4}",
+              "cipher": "{5}"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

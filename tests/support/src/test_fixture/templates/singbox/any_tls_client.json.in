@@ -1,0 +1,21 @@
+{{
+  "log": {{"level": "debug"}},
+  "inbounds": [{{
+    "type": "http",
+    "tag": "http-in",
+    "listen": "{}",
+    "listen_port": {}
+  }}],
+  "outbounds": [{{
+    "type": "anytls",
+    "tag": "anytls-out",
+    "server": "{}",
+    "server_port": {},
+    "password": "{}",
+    "tls": {{
+      "enabled": true,
+      "insecure": true,
+      "server_name": "{}"
+    }}
+  }}]
+}}

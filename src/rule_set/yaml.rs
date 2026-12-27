@@ -14,6 +14,19 @@ const READ_AHEAD: usize = 128 * 1024;
 
 pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<String>> {
     budget.charge(PARSER_SCRATCH, 0).map_err(invalid_error)?;
+    let text = provider_text(bytes)?;
+    let remaining = Cell::new(READ_AHEAD);
+    let exceeded = Cell::new(false);
+    let input = bounded_input(text, &remaining, &exceeded);
+    let mut next = events(input, &remaining, &exceeded);
+    open_payload(&mut next)?;
+    let entries = read_entries(&mut next, budget)?;
+    for expected in [Event::MappingEnd, Event::DocumentEnd, Event::StreamEnd] {
+        expect(next()?, expected)?;
+    }
+    Ok(entries)
+}
+fn provider_text(bytes: &[u8]) -> io::Result<&str> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 provider"))?;
     if text.chars().any(|c| {
         matches!(c, '\0'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{84}' | '\u{86}'..='\u{9f}')
@@ -21,12 +34,17 @@ pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<St
         return Err(invalid("invalid YAML control character"));
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let remaining = Cell::new(READ_AHEAD);
-    let exceeded = Cell::new(false);
+    Ok(text)
+}
+fn bounded_input<'a>(
+    text: &'a str,
+    remaining: &'a Cell<usize>,
+    exceeded: &'a Cell<bool>,
+) -> impl Iterator<Item = char> + 'a {
     let mut chars = text.chars();
     // The scanner can buffer complex keys before emitting an event. Bound input
     // consumed per event as well as the entries retained by this decoder.
-    let input = std::iter::from_fn(|| {
+    std::iter::from_fn(move || {
         if exceeded.get() {
             return None;
         }
@@ -37,9 +55,15 @@ pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<St
         };
         remaining.set(left);
         Some(ch)
-    });
+    })
+}
+fn events<'a>(
+    input: impl Iterator<Item = char> + 'a,
+    remaining: &'a Cell<usize>,
+    exceeded: &'a Cell<bool>,
+) -> impl FnMut() -> io::Result<Event> + 'a {
     let mut parser = Parser::new(input);
-    let mut next = || -> io::Result<Event> {
+    move || {
         remaining.set(READ_AHEAD);
         let result = parser.next_token();
         if exceeded.get() {
@@ -48,7 +72,9 @@ pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<St
         result
             .map(|(event, _)| event)
             .map_err(|e| invalid(format!("Mihomo YAML: {e}")))
-    };
+    }
+}
+fn open_payload(next: &mut impl FnMut() -> io::Result<Event>) -> io::Result<()> {
     for expected in [
         Event::StreamStart,
         Event::DocumentStart,
@@ -60,25 +86,18 @@ pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<St
         Event::Scalar(key, _, 0, None) if key == "payload" => {}
         _ => return Err(invalid("Mihomo YAML requires a payload field")),
     }
-    expect(next()?, Event::SequenceStart(0, None))?;
+    expect(next()?, Event::SequenceStart(0, None))
+}
+fn read_entries(
+    next: &mut impl FnMut() -> io::Result<Event>,
+    budget: &mut dyn Charge,
+) -> io::Result<Vec<String>> {
     let mut entries = Vec::new();
     loop {
         match next()? {
             Event::SequenceEnd => break,
             Event::Scalar(value, style, 0, None) => {
-                if value.len() > MAX_STRING_BYTES {
-                    return Err(invalid("provider entry exceeds 64 KiB"));
-                }
-                // Preserve YAML's distinction between plain numbers/bools/null
-                // and strings. Only this bounded scalar goes through serde_yaml.
-                if style == TScalarStyle::Plain
-                    && !matches!(
-                        serde_yaml::from_str::<serde_yaml::Value>(&value),
-                        Ok(serde_yaml::Value::String(_))
-                    )
-                {
-                    return Err(invalid("Mihomo payload entries must be strings"));
-                }
+                validate(&value, style)?;
                 budget
                     .charge(value.capacity().saturating_mul(4).saturating_add(256), 1)
                     .map_err(invalid_error)?;
@@ -91,10 +110,23 @@ pub(super) fn decode(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<St
             }
         }
     }
-    for expected in [Event::MappingEnd, Event::DocumentEnd, Event::StreamEnd] {
-        expect(next()?, expected)?;
-    }
     Ok(entries)
+}
+fn validate(value: &str, style: TScalarStyle) -> io::Result<()> {
+    if value.len() > MAX_STRING_BYTES {
+        return Err(invalid("provider entry exceeds 64 KiB"));
+    }
+    // Preserve YAML's distinction between plain numbers/bools/null
+    // and strings. Only this bounded scalar goes through serde_yaml.
+    if style == TScalarStyle::Plain
+        && !matches!(
+            serde_yaml::from_str::<serde_yaml::Value>(value),
+            Ok(serde_yaml::Value::String(_))
+        )
+    {
+        return Err(invalid("Mihomo payload entries must be strings"));
+    }
+    Ok(())
 }
 
 fn expect(actual: Event, expected: Event) -> io::Result<()> {
@@ -126,6 +158,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        check_long_entry();
+    }
+    fn check_long_entry() {
         let entry = "a".repeat(64 * 1024);
         assert_eq!(
             decode(
@@ -168,6 +203,10 @@ mod tests {
                 .to_string()
                 .contains("untagged strings")
         );
+        check_budget();
+        check_read_ahead();
+    }
+    fn check_budget() {
         let entries = format!("payload: [{}]", "a,".repeat(350_000));
         let mut budget = Compiler::default();
         budget
@@ -179,6 +218,8 @@ mod tests {
                 .to_string()
                 .contains("budget")
         );
+    }
+    fn check_read_ahead() {
         for text in [
             format!("{{[{}]: a}}", "a,".repeat(350_000)),
             format!("payload: ['{}']", "a".repeat(1_000_000)),

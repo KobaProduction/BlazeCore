@@ -18,41 +18,9 @@ impl Session {
         plan: LinuxWireguardPlan,
         events: &NetworkEvents,
     ) -> io::Result<Self> {
-        let mut hash = Context::new(&SHA256);
-        for interface in &plan.interfaces {
-            hash.update(&super::lease::generation_fingerprint(interface)?);
-        }
-        let fingerprint = hash.finish().as_ref().try_into().unwrap();
+        let fingerprint = Self::fingerprint(&plan)?;
         let journal = Journal::lock(fingerprint)?;
-        let mut errors = Vec::new();
-        let previous = journal
-            .filter_indices()
-            .map(|indices| Filter::new(journal.clone(), &plan, fingerprint, indices))
-            .transpose()?;
-        if let Some(filter) = &previous
-            && let Err(error) = filter.quiesce().await
-        {
-            errors.push(error.to_string());
-        }
-        let mut leases = Vec::new();
-        for interface in &plan.interfaces {
-            match Lease::prepare(
-                interface.clone(),
-                events,
-                journal.interface(&interface.scope.device_name),
-            )
-            .await
-            {
-                Ok(lease) => leases.push(lease),
-                Err(error) => errors.push(error.to_string()),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(io::Error::other(errors.join("; ")));
-        }
-        if let Some(filter) = previous {
-            filter.recover().await?;
-        }
+        let leases = Self::recover_interfaces(&plan, events, &journal, fingerprint).await?;
         let indices = super::scope::route_devices(events.handle(), &plan, false).await?;
         let filter = Filter::new(journal.clone(), &plan, fingerprint, indices.clone())?;
         let cadence = Duration::from_secs(3);
@@ -66,6 +34,61 @@ impl Session {
             filter,
             recheck,
         })
+    }
+    fn fingerprint(plan: &LinuxWireguardPlan) -> io::Result<[u8; 32]> {
+        let mut hash = Context::new(&SHA256);
+        for interface in &plan.interfaces {
+            hash.update(&super::lease::generation_fingerprint(interface)?);
+        }
+        let fingerprint = hash.finish().as_ref().try_into().unwrap();
+        Ok(fingerprint)
+    }
+    async fn recover_interfaces(
+        plan: &LinuxWireguardPlan,
+        events: &NetworkEvents,
+        journal: &Journal,
+        fingerprint: [u8; 32],
+    ) -> io::Result<Vec<Lease>> {
+        let mut errors = Vec::new();
+        let previous = journal
+            .filter_indices()
+            .map(|indices| Filter::new(journal.clone(), plan, fingerprint, indices))
+            .transpose()?;
+        if let Some(filter) = &previous
+            && let Err(error) = filter.quiesce().await
+        {
+            errors.push(error.to_string());
+        }
+        let leases = Self::acquire(plan, events, journal, &mut errors).await;
+        if !errors.is_empty() {
+            return Err(io::Error::other(errors.join("; ")));
+        }
+        if let Some(filter) = previous {
+            filter.recover().await?;
+        }
+        Ok(leases)
+    }
+
+    async fn acquire(
+        plan: &LinuxWireguardPlan,
+        events: &NetworkEvents,
+        journal: &Journal,
+        errors: &mut Vec<String>,
+    ) -> Vec<Lease> {
+        let mut leases = Vec::new();
+        for interface in &plan.interfaces {
+            match Lease::prepare(
+                interface.clone(),
+                events,
+                journal.interface(&interface.scope.device_name),
+            )
+            .await
+            {
+                Ok(lease) => leases.push(lease),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        leases
     }
     pub(crate) fn same_settings(&self, proposed: &LinuxWireguardPlan) -> bool {
         self.plan.same_settings(proposed)

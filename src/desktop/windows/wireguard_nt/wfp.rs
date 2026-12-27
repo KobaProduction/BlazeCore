@@ -75,6 +75,13 @@ impl Objects {
             quiesce: (0..quiesce).map(|i| id((filters + i) as u32 + 3)).collect(),
         }
     }
+    fn sublayer(&self, rule: &Rule) -> Uuid {
+        if rule.sources {
+            self.sources
+        } else {
+            self.traffic
+        }
+    }
 }
 impl Guard {
     pub(super) fn open(objects: Objects, policy: Policy, identity: Identity) -> io::Result<Self> {
@@ -83,6 +90,16 @@ impl Guard {
         {
             return Err(invalid());
         }
+        let engine = Self::open_engine()?;
+        Ok(Self {
+            engine,
+            objects,
+            policy,
+            identity,
+        })
+    }
+
+    fn open_engine() -> io::Result<HANDLE> {
         let mut engine = ptr::null_mut();
         // Flags=0: this is intentionally NOT a dynamic session.
         let session = FWPM_SESSION0 {
@@ -98,12 +115,7 @@ impl Guard {
                 &mut engine,
             )
         })?;
-        Ok(Self {
-            engine,
-            objects,
-            policy,
-            identity,
-        })
+        Ok(engine)
     }
     pub(super) fn present(&self) -> io::Result<bool> {
         let mut raw = ptr::null_mut();
@@ -126,6 +138,11 @@ impl Guard {
                 super::state::Presence::Active
             });
         }
+        self.verify_absent()?;
+        Ok(super::state::Presence::Absent)
+    }
+
+    fn verify_absent(&self) -> io::Result<()> {
         for id in [self.objects.traffic, self.objects.sources] {
             if !absent(FWP_E_SUBLAYER_NOT_FOUND as u32, |raw| unsafe {
                 FwpmSubLayerGetByKey0(self.engine, &guid(id), raw)
@@ -140,44 +157,51 @@ impl Guard {
                 return Err(invalid());
             }
         }
-        Ok(super::state::Presence::Absent)
+        Ok(())
     }
     pub(super) fn install(&self) -> io::Result<()> {
         self.transaction(|| {
             let mut name = wide(super::service::NAME);
             let tag = self.identity.stamp()?;
-            let provider = FWPM_PROVIDER0 {
-                providerKey: guid(self.objects.provider),
-                flags: FWPM_PROVIDER_FLAG_PERSISTENT,
-                displayData: FWPM_DISPLAY_DATA0 {
-                    name: name.as_mut_ptr(),
-                    description: ptr::null_mut(),
-                },
-                serviceName: name.as_mut_ptr(),
-                providerData: blob(&tag),
-            };
-            check(unsafe { FwpmProviderAdd0(self.engine, &provider, ptr::null_mut()) })?;
-            let mut provider_key = guid(self.objects.provider);
-            for id in [self.objects.traffic, self.objects.sources] {
-                let layer = FWPM_SUBLAYER0 {
-                    subLayerKey: guid(id),
-                    flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
-                    displayData: FWPM_DISPLAY_DATA0 {
-                        name: name.as_mut_ptr(),
-                        description: ptr::null_mut(),
-                    },
-                    providerKey: &mut provider_key,
-                    providerData: blob(&tag),
-                    weight: u16::MAX,
-                };
-                check(unsafe { FwpmSubLayerAdd0(self.engine, &layer, ptr::null_mut()) })?;
-            }
+            self.install_provider(&mut name, &tag)?;
+            self.install_sublayers(&mut name, &tag)?;
             self.add_rules(&self.policy.rules, &self.objects.filters)?;
             self.add_rules(&self.policy.quiesce, &self.objects.quiesce)?;
             // Read back the installed specification before the transaction can
             // leave a persistent generation behind.
             self.verify_mode(true)
         })
+    }
+    fn install_provider(&self, name: &mut [u16], tag: &[u8]) -> io::Result<()> {
+        let provider = FWPM_PROVIDER0 {
+            providerKey: guid(self.objects.provider),
+            flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: name.as_mut_ptr(),
+                description: ptr::null_mut(),
+            },
+            serviceName: name.as_mut_ptr(),
+            providerData: blob(tag),
+        };
+        check(unsafe { FwpmProviderAdd0(self.engine, &provider, ptr::null_mut()) })
+    }
+    fn install_sublayers(&self, name: &mut [u16], tag: &[u8]) -> io::Result<()> {
+        let mut provider_key = guid(self.objects.provider);
+        for id in [self.objects.traffic, self.objects.sources] {
+            let layer = FWPM_SUBLAYER0 {
+                subLayerKey: guid(id),
+                flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: name.as_mut_ptr(),
+                    description: ptr::null_mut(),
+                },
+                providerKey: &mut provider_key,
+                providerData: blob(tag),
+                weight: u16::MAX,
+            };
+            check(unsafe { FwpmSubLayerAdd0(self.engine, &layer, ptr::null_mut()) })?;
+        }
+        Ok(())
     }
     pub(super) fn verify(&self) -> io::Result<()> {
         self.verify_mode(false)
@@ -295,159 +319,30 @@ impl Guard {
     fn verify_sublayers(&self) -> io::Result<u16> {
         let mut lowest_owned_weight = u16::MAX;
         for id in [self.objects.traffic, self.objects.sources] {
-            let mut raw = ptr::null_mut();
-            check(unsafe { FwpmSubLayerGetByKey0(self.engine, &guid(id), &mut raw) })?;
-            if raw.is_null() {
-                return Err(invalid());
-            }
-            let _memory = Memory(raw.cast());
-            let s = unsafe { &*raw };
-            if s.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
-                || s.providerKey.is_null()
-                || !same(unsafe { *s.providerKey }, guid(self.objects.provider))
-                || !equal_blob(s.providerData, &self.identity.stamp()?)
-            {
-                return Err(invalid());
-            }
+            let weight = self.sublayer_weight(id)?;
             // BFE may assign distinct effective weights for sublayers requested
             // at maximum priority. Compare foreign policy against that readback.
-            lowest_owned_weight = lowest_owned_weight.min(s.weight);
+            lowest_owned_weight = lowest_owned_weight.min(weight);
         }
         Ok(lowest_owned_weight)
     }
-    fn verify_membership(&self, quiesced: bool) -> io::Result<()> {
-        let mut enumeration = ptr::null_mut();
-        check(unsafe { FwpmFilterCreateEnumHandle0(self.engine, ptr::null(), &mut enumeration) })?;
-        let result = self.inspect_membership(enumeration, quiesced);
-        unsafe { FwpmFilterDestroyEnumHandle0(self.engine, enumeration) };
-        result
-    }
-    fn inspect_membership(&self, enumeration: HANDLE, quiesced: bool) -> io::Result<()> {
-        let mut membership = FilterMembership::new(&self.objects, &self.policy, quiesced);
-        for _ in 0..256 {
-            let mut entries = ptr::null_mut();
-            let mut count = 0;
-            check(unsafe {
-                FwpmFilterEnum0(self.engine, enumeration, 256, &mut entries, &mut count)
-            })?;
-            let _memory = Memory(entries.cast());
-            if count > 256 || (count != 0 && entries.is_null()) {
-                return Err(invalid());
-            }
-            if count == 0 {
-                return membership.finish();
-            }
-            for raw in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
-                if raw.is_null() {
-                    return Err(invalid());
-                }
-                let filter = unsafe { &**raw };
-                let provider = if filter.providerKey.is_null() {
-                    None
-                } else {
-                    Some(uuid(unsafe { *filter.providerKey }))
-                };
-                membership.observe(uuid(filter.filterKey), provider, uuid(filter.subLayerKey))?;
-            }
+
+    fn sublayer_weight(&self, id: Uuid) -> io::Result<u16> {
+        let mut raw = ptr::null_mut();
+        check(unsafe { FwpmSubLayerGetByKey0(self.engine, &guid(id), &mut raw) })?;
+        if raw.is_null() {
+            return Err(invalid());
         }
-        Err(io::Error::other(
-            "WFP owned membership enumeration exceeds limit",
-        ))
-    }
-    fn reject_foreign_sublayers(&self, lowest_owned_weight: u16) -> io::Result<()> {
-        let mut enumeration = ptr::null_mut();
-        check(unsafe {
-            FwpmSubLayerCreateEnumHandle0(self.engine, ptr::null(), &mut enumeration)
-        })?;
-        let result = self.competing_sublayers(enumeration, lowest_owned_weight);
-        unsafe { FwpmSubLayerDestroyEnumHandle0(self.engine, enumeration) };
-        let foreign = result?;
-        if foreign.is_empty() {
-            return Ok(());
+        let _memory = Memory(raw.cast());
+        let s = unsafe { &*raw };
+        if s.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
+            || s.providerKey.is_null()
+            || !same(unsafe { *s.providerKey }, guid(self.objects.provider))
+            || !equal_blob(s.providerData, &self.identity.stamp()?)
+        {
+            return Err(invalid());
         }
-        check(unsafe { FwpmFilterCreateEnumHandle0(self.engine, ptr::null(), &mut enumeration) })?;
-        let result = self.inspect_overrides(enumeration, &foreign);
-        unsafe { FwpmFilterDestroyEnumHandle0(self.engine, enumeration) };
-        result
-    }
-    fn competing_sublayers(
-        &self,
-        enumeration: HANDLE,
-        lowest_owned_weight: u16,
-    ) -> io::Result<Vec<GUID>> {
-        let mut foreign = Vec::new();
-        for _ in 0..128 {
-            let mut entries = ptr::null_mut();
-            let mut count = 0;
-            check(unsafe {
-                FwpmSubLayerEnum0(self.engine, enumeration, 256, &mut entries, &mut count)
-            })?;
-            let _memory = Memory(entries.cast());
-            if count > 256 || (count != 0 && entries.is_null()) {
-                return Err(invalid());
-            }
-            if count == 0 {
-                return Ok(foreign);
-            }
-            for p in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
-                if p.is_null() {
-                    return Err(invalid());
-                }
-                let layer = unsafe { &**p };
-                let own = [self.objects.traffic, self.objects.sources]
-                    .iter()
-                    .any(|id| same(guid(*id), layer.subLayerKey));
-                if !own
-                    && !layer.providerKey.is_null()
-                    && same(unsafe { *layer.providerKey }, guid(self.objects.provider))
-                {
-                    return Err(invalid());
-                }
-                if layer.weight >= lowest_owned_weight && !own {
-                    foreign.push(layer.subLayerKey);
-                }
-            }
-        }
-        Err(io::Error::other("WFP sublayer enumeration exceeds limit"))
-    }
-    fn inspect_overrides(&self, enumeration: HANDLE, foreign: &[GUID]) -> io::Result<()> {
-        for _ in 0..256 {
-            let mut entries = ptr::null_mut();
-            let mut count = 0;
-            check(unsafe {
-                FwpmFilterEnum0(self.engine, enumeration, 256, &mut entries, &mut count)
-            })?;
-            let _memory = Memory(entries.cast());
-            if count > 256 || (count != 0 && entries.is_null()) {
-                return Err(invalid());
-            }
-            if count == 0 {
-                return Ok(());
-            }
-            for p in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
-                if p.is_null() {
-                    return Err(invalid());
-                }
-                if self.conflicting_override(unsafe { &**p }, foreign) {
-                    return Err(io::Error::other(
-                        "foreign WFP hard permit or callout at equal or higher priority conflicts with native protection",
-                    ));
-                }
-            }
-        }
-        Err(io::Error::other("WFP filter enumeration exceeds limit"))
-    }
-    fn conflicting_override(&self, filter: &FWPM_FILTER0, foreign: &[GUID]) -> bool {
-        let priority = foreign.iter().any(|id| same(*id, filter.subLayerKey));
-        let relevant = self
-            .policy
-            .rules
-            .iter()
-            .any(|r| same(layer(r.layer), filter.layerKey));
-        let hard_permit = filter.action.r#type == FWP_ACTION_PERMIT
-            && filter.flags & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT != 0;
-        let callout = filter.action.r#type & FWP_ACTION_FLAG_CALLOUT != 0;
-        priority && relevant && (hard_permit || callout)
+        Ok(s.weight)
     }
 }
 impl Drop for Guard {
@@ -467,259 +362,12 @@ fn equal_blob(blob: FWP_BYTE_BLOB, expected: &[u8]) -> bool {
             || (!blob.data.is_null()
                 && unsafe { std::slice::from_raw_parts(blob.data, expected.len()) } == expected))
 }
-struct Filter {
-    raw: FWPM_FILTER0,
-    _conditions: Vec<FWPM_FILTER_CONDITION0>,
-    _display_name: Vec<u16>,
-    _values: Vec<Storage>,
-    _provider: Box<GUID>,
-    _weight: Box<u64>,
-    _tag: Vec<u8>,
-}
-impl Filter {
-    fn new(rule: &Rule, id: Uuid, objects: &Objects, identity: &Identity) -> io::Result<Self> {
-        rule.validate()?;
-        let mut values = Vec::new();
-        let mut conditions = Vec::new();
-        for c in &rule.conditions {
-            let storage = Storage::new(c, identity)?;
-            conditions.push(storage.condition(c));
-            values.push(storage);
-        }
-        let mut provider = Box::new(guid(objects.provider));
-        let mut weight = Box::new(rule.weight);
-        let mut tag = serde_json::to_vec(rule).map_err(io::Error::other)?;
-        let mut display_name = super::service::wide(super::service::NAME);
-        let raw = FWPM_FILTER0 {
-            filterKey: guid(id),
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: display_name.as_mut_ptr(),
-                description: ptr::null_mut(),
-            },
-            providerKey: &mut *provider,
-            providerData: blob(&tag),
-            flags: FWPM_FILTER_FLAG_PERSISTENT,
-            layerKey: layer(rule.layer),
-            subLayerKey: guid(if rule.sources {
-                objects.sources
-            } else {
-                objects.traffic
-            }),
-            weight: FWP_VALUE0 {
-                r#type: FWP_UINT64,
-                Anonymous: FWP_VALUE0_0 {
-                    uint64: &mut *weight,
-                },
-            },
-            numFilterConditions: conditions.len() as u32,
-            filterCondition: conditions.as_mut_ptr(),
-            action: FWPM_ACTION0 {
-                r#type: if rule.permit {
-                    FWP_ACTION_PERMIT
-                } else {
-                    FWP_ACTION_BLOCK
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // Default flags keep permits soft and blocks hard; never CLEAR_ACTION_RIGHT on a permit.
-        tag.shrink_to_fit();
-        let mut raw = raw;
-        raw.providerData = blob(&tag);
-        Ok(Self {
-            raw,
-            _conditions: conditions,
-            _display_name: display_name,
-            _values: values,
-            _provider: provider,
-            _weight: weight,
-            _tag: tag,
-        })
-    }
-    fn matches(&self, actual: &FWPM_FILTER0) -> bool {
-        let expected = &self.raw;
-        // BFE may index persistent filters on readback. The remaining flags
-        // still have to match, including flags that alter enforcement.
-        if actual.flags & !FWPM_FILTER_FLAG_INDEXED != expected.flags
-            || !same(actual.layerKey, expected.layerKey)
-            || !same(actual.subLayerKey, expected.subLayerKey)
-            || actual.providerKey.is_null()
-            || !same(unsafe { *actual.providerKey }, *self._provider)
-            || !equal_blob(actual.providerData, &self._tag)
-            || actual.action.r#type != expected.action.r#type
-            || actual.weight.r#type != FWP_UINT64
-            || unsafe { actual.weight.Anonymous.uint64 }.is_null()
-            || unsafe { *actual.weight.Anonymous.uint64 } != *self._weight
-            || actual.numFilterConditions != expected.numFilterConditions
-            || actual.filterCondition.is_null()
-        {
-            return false;
-        }
-        let actual = unsafe {
-            std::slice::from_raw_parts(actual.filterCondition, actual.numFilterConditions as usize)
-        };
-        self._conditions
-            .iter()
-            .all(|e| actual.iter().any(|a| condition_equal(a, e)))
-    }
-}
-enum Storage {
-    Small(FWP_CONDITION_VALUE0),
-    U64(Box<u64>),
-    V4(Box<FWP_V4_ADDR_AND_MASK>),
-    V6(Box<FWP_V6_ADDR_AND_MASK>),
-    Bytes(Box<FWP_BYTE_BLOB>, bool),
-}
-impl Storage {
-    fn new(c: &Condition, identity: &Identity) -> io::Result<Self> {
-        Ok(match c.value {
-            Value::U8(v) => Self::Small(FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_CONDITION_VALUE0_0 { uint8: v },
-            }),
-            Value::U16(v) => Self::Small(FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT16,
-                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: v },
-            }),
-            Value::U32(v) => Self::Small(FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT32,
-                Anonymous: FWP_CONDITION_VALUE0_0 { uint32: v },
-            }),
-            Value::U64(v) => Self::U64(Box::new(v)),
-            Value::Prefix(ipnetwork::IpNetwork::V4(p)) => {
-                Self::V4(Box::new(FWP_V4_ADDR_AND_MASK {
-                    addr: u32::from(p.network()),
-                    mask: u32::from(p.mask()),
-                }))
-            }
-            Value::Prefix(ipnetwork::IpNetwork::V6(p)) => {
-                Self::V6(Box::new(FWP_V6_ADDR_AND_MASK {
-                    addr: p.network().octets(),
-                    prefixLength: p.prefix(),
-                }))
-            }
-            Value::App => Self::Bytes(Box::new(blob(&identity.app)), false),
-            Value::Service => Self::Bytes(Box::new(blob(&identity.descriptor)), true),
-        })
-    }
-    fn condition(&self, c: &Condition) -> FWPM_FILTER_CONDITION0 {
-        let (kind, data) = match self {
-            Self::Small(v) => {
-                return FWPM_FILTER_CONDITION0 {
-                    fieldKey: field(c.field),
-                    matchType: matching(c),
-                    conditionValue: *v,
-                };
-            }
-            Self::U64(v) => (
-                FWP_UINT64,
-                FWP_CONDITION_VALUE0_0 {
-                    uint64: (&**v as *const u64).cast_mut(),
-                },
-            ),
-            Self::V4(v) => (
-                FWP_V4_ADDR_MASK,
-                FWP_CONDITION_VALUE0_0 {
-                    v4AddrMask: (&**v as *const FWP_V4_ADDR_AND_MASK).cast_mut(),
-                },
-            ),
-            Self::V6(v) => (
-                FWP_V6_ADDR_MASK,
-                FWP_CONDITION_VALUE0_0 {
-                    v6AddrMask: (&**v as *const FWP_V6_ADDR_AND_MASK).cast_mut(),
-                },
-            ),
-            Self::Bytes(v, sd) => (
-                if *sd {
-                    FWP_SECURITY_DESCRIPTOR_TYPE
-                } else {
-                    FWP_BYTE_BLOB_TYPE
-                },
-                FWP_CONDITION_VALUE0_0 {
-                    byteBlob: (&**v as *const FWP_BYTE_BLOB).cast_mut(),
-                },
-            ),
-        };
-        FWPM_FILTER_CONDITION0 {
-            fieldKey: field(c.field),
-            matchType: matching(c),
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: kind,
-                Anonymous: data,
-            },
-        }
-    }
-}
-fn matching(c: &Condition) -> FWP_MATCH_TYPE {
-    if c.field == Field::Flags {
-        FWP_MATCH_FLAGS_ALL_SET
-    } else if c.not {
-        FWP_MATCH_NOT_EQUAL
-    } else {
-        FWP_MATCH_EQUAL
-    }
-}
-fn condition_equal(a: &FWPM_FILTER_CONDITION0, b: &FWPM_FILTER_CONDITION0) -> bool {
-    if !same(a.fieldKey, b.fieldKey)
-        || a.matchType != b.matchType
-        || a.conditionValue.r#type != b.conditionValue.r#type
-    {
-        return false;
-    }
-    let (a, b) = (a.conditionValue, b.conditionValue);
-    // Both unions are selected by their checked discriminant, and WFP owns all readback storage.
-    unsafe {
-        match a.r#type {
-            FWP_UINT8 => a.Anonymous.uint8 == b.Anonymous.uint8,
-            FWP_UINT16 => a.Anonymous.uint16 == b.Anonymous.uint16,
-            FWP_UINT32 => a.Anonymous.uint32 == b.Anonymous.uint32,
-            FWP_UINT64 => {
-                !a.Anonymous.uint64.is_null() && *a.Anonymous.uint64 == *b.Anonymous.uint64
-            }
-            FWP_V4_ADDR_MASK => {
-                !a.Anonymous.v4AddrMask.is_null()
-                    && (*a.Anonymous.v4AddrMask).addr == (*b.Anonymous.v4AddrMask).addr
-                    && (*a.Anonymous.v4AddrMask).mask == (*b.Anonymous.v4AddrMask).mask
-            }
-            FWP_V6_ADDR_MASK => {
-                !a.Anonymous.v6AddrMask.is_null()
-                    && (*a.Anonymous.v6AddrMask).addr == (*b.Anonymous.v6AddrMask).addr
-                    && (*a.Anonymous.v6AddrMask).prefixLength
-                        == (*b.Anonymous.v6AddrMask).prefixLength
-            }
-            FWP_BYTE_BLOB_TYPE | FWP_SECURITY_DESCRIPTOR_TYPE => {
-                !a.Anonymous.byteBlob.is_null()
-                    && equal_blob(
-                        *a.Anonymous.byteBlob,
-                        std::slice::from_raw_parts(
-                            (*b.Anonymous.byteBlob).data,
-                            (*b.Anonymous.byteBlob).size as usize,
-                        ),
-                    )
-            }
-            _ => false,
-        }
-    }
-}
-fn field(f: Field) -> GUID {
-    match f {
-        Field::App => FWPM_CONDITION_ALE_APP_ID,
-        Field::Service => FWPM_CONDITION_ALE_USER_ID,
-        Field::Protocol => FWPM_CONDITION_IP_PROTOCOL,
-        Field::LocalPort => FWPM_CONDITION_IP_LOCAL_PORT,
-        Field::RemotePort => FWPM_CONDITION_IP_REMOTE_PORT,
-        Field::Remote => FWPM_CONDITION_IP_REMOTE_ADDRESS,
-        Field::NextHop => FWPM_CONDITION_IP_NEXTHOP_INTERFACE,
-        Field::Arrival => FWPM_CONDITION_IP_ARRIVAL_INTERFACE,
-        Field::Egress => FWPM_CONDITION_IP_FORWARD_INTERFACE,
-        Field::Ingress => FWPM_CONDITION_SOURCE_INTERFACE_INDEX,
-        Field::Source => FWPM_CONDITION_IP_SOURCE_ADDRESS,
-        Field::Destination => FWPM_CONDITION_IP_DESTINATION_ADDRESS,
-        Field::Compartment => FWPM_CONDITION_COMPARTMENT_ID,
-        Field::Flags => FWPM_CONDITION_FLAGS,
-    }
-}
+mod conditions;
+mod filter;
+mod membership;
+use filter::Filter;
+#[cfg(test)]
+use membership::FilterMembership;
 fn layer(l: Layer) -> GUID {
     match l {
         Layer::Bind4 => FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
@@ -759,77 +407,7 @@ fn absent<T>(not_found: u32, read: impl FnOnce(*mut *mut T) -> u32) -> io::Resul
     let _memory = Memory(raw.cast());
     Ok(false)
 }
-fn uuid(g: GUID) -> Uuid {
-    Uuid::from_fields(g.data1, g.data2, g.data3, &g.data4)
-}
-struct FilterMembership {
-    provider: Uuid,
-    sublayers: [Uuid; 2],
-    expected: std::collections::BTreeMap<Uuid, Uuid>,
-    seen: std::collections::BTreeSet<Uuid>,
-}
-impl FilterMembership {
-    fn new(objects: &Objects, policy: &Policy, quiesced: bool) -> Self {
-        let expected = objects
-            .filters
-            .iter()
-            .zip(&policy.rules)
-            .map(|(key, rule)| {
-                (
-                    *key,
-                    if rule.sources {
-                        objects.sources
-                    } else {
-                        objects.traffic
-                    },
-                )
-            })
-            .collect();
-        let mut expected: std::collections::BTreeMap<Uuid, Uuid> = expected;
-        if quiesced {
-            expected.extend(
-                objects
-                    .quiesce
-                    .iter()
-                    .zip(&policy.quiesce)
-                    .map(|(key, rule)| {
-                        (
-                            *key,
-                            if rule.sources {
-                                objects.sources
-                            } else {
-                                objects.traffic
-                            },
-                        )
-                    }),
-            );
-        }
-        Self {
-            provider: objects.provider,
-            sublayers: [objects.traffic, objects.sources],
-            expected,
-            seen: std::collections::BTreeSet::new(),
-        }
-    }
-    fn observe(&mut self, key: Uuid, provider: Option<Uuid>, sublayer: Uuid) -> io::Result<()> {
-        if provider != Some(self.provider) && !self.sublayers.contains(&sublayer) {
-            return Ok(());
-        }
-        if provider != Some(self.provider)
-            || self.expected.get(&key) != Some(&sublayer)
-            || !self.seen.insert(key)
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-    fn finish(&self) -> io::Result<()> {
-        if self.seen.len() != self.expected.len() {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-}
+
 #[cfg(test)]
 mod membership_tests {
     use super::*;

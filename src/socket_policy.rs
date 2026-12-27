@@ -138,51 +138,61 @@ impl LinuxSocketPolicy {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn local_address(
-    address: std::net::IpAddr,
-    interface: Option<&std::ffi::CStr>,
-) -> io::Result<bool> {
-    struct Addresses(*mut libc::ifaddrs);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            unsafe { libc::freeifaddrs(self.0) };
-        }
+struct Addresses(*mut libc::ifaddrs);
+#[cfg(target_os = "linux")]
+impl Drop for Addresses {
+    fn drop(&mut self) {
+        unsafe { libc::freeifaddrs(self.0) };
     }
+}
+#[cfg(target_os = "linux")]
+fn addresses() -> io::Result<Addresses> {
     let mut addresses = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addresses) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let addresses = Addresses(addresses);
+    Ok(Addresses(addresses))
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn local_address(
+    address: std::net::IpAddr,
+    interface: Option<&std::ffi::CStr>,
+) -> io::Result<bool> {
+    let addresses = addresses()?;
     let mut current = addresses.0;
     while !current.is_null() {
         let entry = unsafe { &*current };
         let matches_interface = interface.is_none_or(|name| {
             !entry.ifa_name.is_null() && unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) == name }
         });
-        if matches_interface && !entry.ifa_addr.is_null() {
-            let ip = unsafe {
-                match i32::from((*entry.ifa_addr).sa_family) {
-                    libc::AF_INET => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
-                        (*(entry.ifa_addr as *const libc::sockaddr_in))
-                            .sin_addr
-                            .s_addr
-                            .to_ne_bytes(),
-                    ))),
-                    libc::AF_INET6 => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-                        (*(entry.ifa_addr as *const libc::sockaddr_in6))
-                            .sin6_addr
-                            .s6_addr,
-                    ))),
-                    _ => None,
-                }
-            };
-            if ip == Some(address) {
-                return Ok(true);
-            }
+        if matches_interface && entry_address(entry) == Some(address) {
+            return Ok(true);
         }
         current = entry.ifa_next;
     }
     Ok(false)
+}
+#[cfg(target_os = "linux")]
+fn entry_address(entry: &libc::ifaddrs) -> Option<std::net::IpAddr> {
+    if entry.ifa_addr.is_null() {
+        return None;
+    }
+    unsafe {
+        match i32::from((*entry.ifa_addr).sa_family) {
+            libc::AF_INET => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                (*(entry.ifa_addr as *const libc::sockaddr_in))
+                    .sin_addr
+                    .s_addr
+                    .to_ne_bytes(),
+            ))),
+            libc::AF_INET6 => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                (*(entry.ifa_addr as *const libc::sockaddr_in6))
+                    .sin6_addr
+                    .s6_addr,
+            ))),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -200,22 +210,21 @@ mod tests {
         }
     }
 
+    use crate::socket_util::EgressSockets;
+    use crate::tcp::chain_builder::ClientTransportFactory;
+    use crate::thread_util::WorkerCount;
+    fn make(mark: u32) -> Arc<LinuxSocketPolicy> {
+        LinuxSocketPolicy::new(
+            "test0".into(),
+            mark,
+            0x60000000,
+            vec!["10.233.0.1/30".parse().unwrap()],
+            vec!["192.0.2.53:53".parse().unwrap()],
+        )
+        .unwrap()
+    }
     #[tokio::test]
     async fn managed_resolution_is_scoped_and_never_falls_back() {
-        use crate::socket_util::EgressSockets;
-        use crate::tcp::chain_builder::ClientTransportFactory;
-        use crate::thread_util::WorkerCount;
-
-        let make = |mark| {
-            LinuxSocketPolicy::new(
-                "test0".into(),
-                mark,
-                0x60000000,
-                vec!["10.233.0.1/30".parse().unwrap()],
-                vec!["192.0.2.53:53".parse().unwrap()],
-            )
-            .unwrap()
-        };
         let policy = make(0x40000000);
         let independent = make(0x20000000);
         let resolver: Arc<dyn Resolver> = Arc::new(Unavailable);
@@ -225,7 +234,18 @@ mod tests {
         let other = EgressSockets::ManagedLinux(independent);
         assert!(egress.same_owner(&egress.clone()));
         assert!(!egress.same_owner(&other));
-
+        check_marks(&egress);
+        check_resolution(&egress).await;
+        check_bind(&egress);
+        check_endpoints(&egress);
+        policy.retire();
+        assert_eq!(
+            egress.managed_bootstrap().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(other.managed_bootstrap().unwrap().is_some());
+    }
+    fn check_marks(egress: &EgressSockets) {
         let peer = "127.0.0.1:9".parse().unwrap();
         assert!(egress.tcp_for(Some("test0".into()), peer).is_err());
         for socket in [
@@ -244,21 +264,29 @@ mod tests {
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
             }
         }
+        check_standalone();
+    }
+    fn check_standalone() {
+        let peer = "127.0.0.1:9".parse().unwrap();
         let standalone = EgressSockets::Standalone.udp_for(peer, None).unwrap();
         assert_eq!(socket2::SockRef::from(&standalone).mark().unwrap(), 0);
+    }
+    async fn check_resolution(egress: &EgressSockets) {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let clock = Arc::default();
         let factory =
-            ClientTransportFactory::new(&resources, WorkerCount::STANDALONE, &clock, &egress);
+            ClientTransportFactory::new(&resources, WorkerCount::STANDALONE, &clock, egress);
         let error = crate::dns::scoped_native_resolver(&factory)
             .resolve_location(&crate::address::NetLocation::from_str("localhost:53", None).unwrap())
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "controlled bootstrap failed");
+    }
+    fn check_bind(egress: &EgressSockets) {
         let bind = |range| {
             crate::address::NetLocationPortRange::from_str(range)
                 .unwrap()
-                .to_socket_addrs_for(&egress)
+                .to_socket_addrs_for(egress)
         };
         assert!(bind("localhost:80").is_err());
         assert!(bind("127.0.0.1:80").is_ok());
@@ -269,6 +297,8 @@ mod tests {
                 "[fe80::1%2]:81".parse().unwrap(),
             ]
         );
+    }
+    fn check_endpoints(egress: &EgressSockets) {
         for address in ["127.0.0.53", "::ffff:127.0.0.1", "10.233.0.2"] {
             assert!(egress.check_dns_endpoint(address.parse().unwrap()).is_err());
         }
@@ -283,11 +313,5 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        policy.retire();
-        assert_eq!(
-            egress.managed_bootstrap().unwrap_err().kind(),
-            io::ErrorKind::NotConnected
-        );
-        assert!(other.managed_bootstrap().unwrap().is_some());
     }
 }

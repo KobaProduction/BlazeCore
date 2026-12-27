@@ -60,19 +60,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Header, Failure> {
 }
 
 fn ipv4(bytes: &[u8]) -> Result<Header, Failure> {
-    if bytes.len() < 20 {
-        return Err(Failure::Malformed);
-    }
-    let header = usize::from(bytes[0] & 15) * 4;
-    let total = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
-    if header < 20
-        || header > bytes.len()
-        || total != bytes.len()
-        || bytes[6] & 0x80 != 0
-        || checksum(&bytes[..header]) != 0
-    {
-        return Err(Failure::Malformed);
-    }
+    let header = ipv4_length(bytes)?;
     let fragment = u16::from_be_bytes([bytes[6], bytes[7]]);
     if fragment & 0x4000 != 0 && fragment & 0x3fff != 0 {
         return Err(Failure::Malformed);
@@ -90,6 +78,23 @@ fn ipv4(bytes: &[u8]) -> Result<Header, Failure> {
         hop: bytes[8],
         family: Family::V4 { header, fragment },
     })
+}
+
+fn ipv4_length(bytes: &[u8]) -> Result<usize, Failure> {
+    if bytes.len() < 20 {
+        return Err(Failure::Malformed);
+    }
+    let header = usize::from(bytes[0] & 15) * 4;
+    let total = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if header < 20
+        || header > bytes.len()
+        || total != bytes.len()
+        || bytes[6] & 0x80 != 0
+        || checksum(&bytes[..header]) != 0
+    {
+        return Err(Failure::Malformed);
+    }
+    Ok(header)
 }
 
 fn ipv6(bytes: &[u8]) -> Result<Header, Failure> {
@@ -113,10 +118,7 @@ fn fragment_options(mut options: &[u8]) -> Result<Vec<u8>, Failure> {
             0 => break,
             1 => options = &options[1..],
             _ => {
-                let length = usize::from(*options.get(1).ok_or(Failure::Malformed)?);
-                if length < 2 || length > options.len() {
-                    return Err(Failure::Malformed);
-                }
+                let length = option_size(options)?;
                 if kind & 0x80 != 0 {
                     copied.extend_from_slice(&options[..length]);
                 }
@@ -130,6 +132,14 @@ fn fragment_options(mut options: &[u8]) -> Result<Vec<u8>, Failure> {
     Ok(copied)
 }
 
+fn option_size(options: &[u8]) -> Result<usize, Failure> {
+    let length = usize::from(*options.get(1).ok_or(Failure::Malformed)?);
+    if length < 2 || length > options.len() {
+        return Err(Failure::Malformed);
+    }
+    Ok(length)
+}
+
 pub(super) fn forward(
     mut packet: PacketBuffer,
     header: Header,
@@ -139,26 +149,11 @@ pub(super) fn forward(
     if decrement_hop && header.hop <= 1 {
         return Err((Failure::HopLimit, packet));
     }
-    if packet.len() > usize::from(mtu)
-        && matches!(
-            header.family,
-            Family::V6
-                | Family::V4 {
-                    fragment: 0x4000..=0x5fff,
-                    ..
-                }
-        )
-    {
+    if packet.len() > usize::from(mtu) && forbids_fragmentation(header.family) {
         return Err((Failure::Mtu(mtu), packet));
     }
     if decrement_hop {
-        match header.family {
-            Family::V4 { header, .. } => {
-                packet[8] -= 1;
-                update_v4_checksum(&mut packet[..header]);
-            }
-            Family::V6 => packet[7] -= 1,
-        }
+        decrement(&mut packet, header.family);
     }
     if packet.len() <= usize::from(mtu) {
         return Ok(vec![packet]);
@@ -169,6 +164,25 @@ pub(super) fn forward(
                 .map_err(|error| (error, packet))
         }
         _ => Err((Failure::Mtu(mtu), packet)),
+    }
+}
+fn forbids_fragmentation(family: Family) -> bool {
+    matches!(
+        family,
+        Family::V6
+            | Family::V4 {
+                fragment: 0x4000..=0x5fff,
+                ..
+            }
+    )
+}
+fn decrement(packet: &mut [u8], family: Family) {
+    match family {
+        Family::V4 { header, .. } => {
+            packet[8] -= 1;
+            update_v4_checksum(&mut packet[..header]);
+        }
+        Family::V6 => packet[7] -= 1,
     }
 }
 
@@ -191,32 +205,44 @@ fn fragment_v4(
         } else {
             copied.as_slice()
         };
-        let length = 20 + options.len();
-        let capacity = mtu.checked_sub(length).ok_or(Failure::Malformed)?;
-        let remaining = payload.len() - offset;
-        let size = if remaining > capacity {
-            capacity / 8 * 8
-        } else {
-            remaining
-        };
-        if size == 0 {
-            return Err(Failure::Malformed);
-        }
-        let more = offset + size < payload.len() || original & 0x2000 != 0;
-        let position = usize::from(original & 0x1fff) + offset / 8;
-        let mut bytes = Vec::with_capacity(length + size);
-        bytes.extend_from_slice(&packet[..20]);
-        bytes.extend_from_slice(options);
-        bytes.extend_from_slice(&payload[offset..offset + size]);
-        bytes[0] = 0x40 | (length / 4) as u8;
-        bytes[2..4].copy_from_slice(&((length + size) as u16).to_be_bytes());
-        bytes[6..8]
-            .copy_from_slice(&((position as u16) | if more { 0x2000 } else { 0 }).to_be_bytes());
-        update_v4_checksum(&mut bytes[..length]);
-        fragments.push(PacketBuffer::copy_from_slice(&bytes));
+        let size = fragment_size(mtu, 20 + options.len(), payload.len() - offset)?;
+        let flags = fragment_flags(original, offset, size, payload.len());
+        let data = &payload[offset..offset + size];
+        fragments.push(build_fragment(packet, options, data, flags));
         offset += size;
     }
     Ok(fragments)
+}
+
+fn fragment_flags(original: u16, offset: usize, size: usize, total: usize) -> u16 {
+    let more = offset + size < total || original & 0x2000 != 0;
+    let position = usize::from(original & 0x1fff) + offset / 8;
+    position as u16 | if more { 0x2000 } else { 0 }
+}
+fn fragment_size(mtu: usize, length: usize, remaining: usize) -> Result<usize, Failure> {
+    let capacity = mtu.checked_sub(length).ok_or(Failure::Malformed)?;
+    let size = if remaining > capacity {
+        capacity / 8 * 8
+    } else {
+        remaining
+    };
+    if size == 0 {
+        return Err(Failure::Malformed);
+    }
+    Ok(size)
+}
+fn build_fragment(packet: &[u8], options: &[u8], data: &[u8], flags: u16) -> PacketBuffer {
+    let length = 20 + options.len();
+    let size = data.len();
+    let mut bytes = Vec::with_capacity(length + size);
+    bytes.extend_from_slice(&packet[..20]);
+    bytes.extend_from_slice(options);
+    bytes.extend_from_slice(data);
+    bytes[0] = 0x40 | (length / 4) as u8;
+    bytes[2..4].copy_from_slice(&((length + size) as u16).to_be_bytes());
+    bytes[6..8].copy_from_slice(&flags.to_be_bytes());
+    update_v4_checksum(&mut bytes[..length]);
+    PacketBuffer::copy_from_slice(&bytes)
 }
 
 pub(super) fn update_v4_checksum(header: &mut [u8]) {
@@ -236,14 +262,7 @@ pub(super) fn upper_layer(bytes: &[u8], header: Header) -> Option<(u8, usize)> {
         let length = match next {
             0 | 43 | 60 => (usize::from(*bytes.get(offset + 1)?) + 1) * 8,
             51 => (usize::from(*bytes.get(offset + 1)?) + 2) * 4,
-            44 => {
-                let fragment =
-                    u16::from_be_bytes([*bytes.get(offset + 2)?, *bytes.get(offset + 3)?]);
-                if fragment & 0xfff8 != 0 {
-                    return None;
-                }
-                8
-            }
+            44 => fragment_length(bytes, offset)?,
             _ => return Some((next, offset)),
         };
         next = *bytes.get(offset)?;
@@ -253,6 +272,14 @@ pub(super) fn upper_layer(bytes: &[u8], header: Header) -> Option<(u8, usize)> {
         }
     }
     None
+}
+
+fn fragment_length(bytes: &[u8], offset: usize) -> Option<usize> {
+    let fragment = u16::from_be_bytes([*bytes.get(offset + 2)?, *bytes.get(offset + 3)?]);
+    if fragment & 0xfff8 != 0 {
+        return None;
+    }
+    Some(8)
 }
 
 pub(super) fn plain_control(bytes: &[u8], header: Header) -> bool {

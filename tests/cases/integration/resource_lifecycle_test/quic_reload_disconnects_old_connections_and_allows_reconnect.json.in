@@ -1,0 +1,25 @@
+[
+  {{
+    "address": "0.0.0.0:{quic_port}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 2,
+      "alpn_protocols": [
+        "reload-test"
+      ]
+    }},
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }},
+  {{
+    "address": "0.0.0.0:{readiness_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]

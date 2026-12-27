@@ -18,33 +18,7 @@ fn start_filtered_server(
         .tempfile_in(directory)?;
     config_file.write_all(blazecore_test_support::config::prepare(config)?.as_bytes())?;
     config_file.flush()?;
-    let log = File::create(directory.join("server.log"))?;
-    let stderr = log.try_clone()?;
-    let executable = std::env::current_exe()?;
-    let mut config_env = OsString::from("BLAZECORE_TEST_OFFLOAD_CONFIG=");
-    config_env.push(config_file.path());
-    let mut result_env = OsString::from("BLAZECORE_TEST_OFFLOAD_RESULT=");
-    result_env.push(directory.join("exit"));
-    let guard = spawn_privileged_process(
-        Path::new("/usr/bin/env"),
-        "offload-filtered-blazecore",
-        |command| {
-            // Explicit assignments survive sudo implementations that ignore -E.
-            command
-                .arg(config_env)
-                .arg(format!("BLAZECORE_TEST_OFFLOAD_IOCTL={request}"))
-                .arg(result_env)
-                .arg(executable)
-                .args([
-                    "--exact",
-                    "tun_kernel::offload_failure::filtered_server",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .stdout(Stdio::from(log))
-                .stderr(Stdio::from(stderr));
-        },
-    )?;
+    let guard = spawn_filtered(directory, request, &config_file)?;
     Ok((guard, config_file))
 }
 
@@ -62,47 +36,8 @@ fn filtered_server() -> io::Result<()> {
 
     // Handoff must work even when sudo creates root-only files by default.
     unsafe { libc::umask(0o077) };
-
-    let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    let load = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-    let equal = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
-    let argument = std::mem::offset_of!(libc::seccomp_data, args)
-        + std::mem::size_of::<u64>()
-        + if cfg!(target_endian = "big") { 4 } else { 0 };
-    let mut filter = [
-        instruction(
-            load,
-            0,
-            0,
-            std::mem::offset_of!(libc::seccomp_data, nr) as u32,
-        ),
-        instruction(equal, 0, 3, libc::SYS_ioctl as u32),
-        instruction(load, 0, 0, argument as u32),
-        instruction(equal, 0, 1, request),
-        instruction(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32),
-        instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
-    ];
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_mut_ptr(),
-    };
-    // Install after sudo, on the isolated test thread that spawns BlazeCore.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0
-        || unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let probe = File::open("/dev/null")?;
-    assert_eq!(
-        unsafe { libc::ioctl(probe.as_raw_fd(), request as _, 0) },
-        -1
-    );
-    assert_eq!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::EACCES)
-    );
-    publish_handoff(&result.with_extension("armed"), &request.to_string())?;
+    install_filter(request)?;
+    assert_denied(result, request)?;
 
     let status = Command::new(env!("CARGO_BIN_EXE_blazecore"))
         .args(["-t", "2", "--no-reload"])
@@ -120,28 +55,14 @@ fn publish_handoff(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 async fn wait_for_exit(directory: &Path) -> io::Result<i32> {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            match fs::read_to_string(directory.join("exit")) {
-                Ok(code) => {
-                    return code
-                        .parse()
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        io::Error::other(format!(
-            "filtered BlazeCore did not exit: {}",
-            fs::read_to_string(directory.join("server.log")).unwrap_or_default()
-        ))
-    })?
+    timeout(Duration::from_secs(10), read_exit(directory))
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "filtered BlazeCore did not exit: {}",
+                fs::read_to_string(directory.join("server.log")).unwrap_or_default()
+            ))
+        })?
 }
 
 fn assert_filter_armed(directory: &Path, request: u32) -> io::Result<()> {
@@ -171,60 +92,207 @@ async fn negotiation_failure_obeys_startup_policy() -> io::Result<()> {
     ] {
         let request = request as u32;
         for offload in [None, Some(false)] {
-            let directory = tempfile::tempdir()?;
-            let tun = KernelTun::start_with(false, offload, 1500, 32768, |config| {
-                start_filtered_server(config, request, directory.path())
-            })
-            .await
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}; ioctl={request:#x}, offload={offload:?}: {}",
-                        fs::read_to_string(directory.path().join("server.log")).unwrap_or_default()
-                    ),
-                )
-            })?;
-            assert_filter_armed(directory.path(), request)?;
-            let flags = fs::read_to_string(format!("/sys/class/net/{}/tun_flags", tun.name))?;
-            let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            assert_eq!(flags & libc::IFF_VNET_HDR as u32, 0);
-            timeout(TEST_TIMEOUT, async {
-                let connection = tun.connect_tcp(peer.local_addr().port()).await?;
-                bulk_echo(connection, 4 * 1024 * 1024 + 7, 0).await
-            })
-            .await??;
-            let log = fs::read_to_string(directory.path().join("server.log"))?;
-            assert_eq!(
-                log.contains("TUN transmit offload unavailable"),
-                offload.is_none()
-            );
-            let name = tun.name.clone();
-            drop(tun);
-            assert_interface_removed(&name)?;
+            optional_offload(request, offload, &peer).await?;
         }
-
-        let directory = tempfile::tempdir()?;
-        let name = format!("shdeny{:08x}", rand::random::<u32>());
-        let config = format!(
-            r#"[{{"device_name":"{name}","address":"10.203.254.1","netmask":"255.255.255.255","segmentation_offload":true}}]"#
-        );
-        let (process, _config) = start_filtered_server(&config, request, directory.path())?;
-        let code = wait_for_exit(directory.path()).await?;
-        let log = fs::read_to_string(directory.path().join("server.log"))?;
-        assert_filter_armed(directory.path(), request)?;
-        assert_eq!(code, 1, "required offload must fail startup: {log}");
-        assert!(
-            log.contains("Permission denied"),
-            "wrong startup failure: {log}"
-        );
-        assert!(
-            !log.contains("Servers ready"),
-            "startup falsely succeeded: {log}"
-        );
-        assert_interface_removed(&name)?;
-        drop(process);
+        required_offload(request).await?;
     }
     Ok(())
+}
+
+fn spawn_filtered(
+    directory: &std::path::Path,
+    request: u32,
+    config_file: &tempfile::NamedTempFile,
+) -> io::Result<ProcessGuard> {
+    let log = File::create(directory.join("server.log"))?;
+    let stderr = log.try_clone()?;
+    let executable = std::env::current_exe()?;
+    let mut config_env = OsString::from("BLAZECORE_TEST_OFFLOAD_CONFIG=");
+    config_env.push(config_file.path());
+    let mut result_env = OsString::from("BLAZECORE_TEST_OFFLOAD_RESULT=");
+    result_env.push(directory.join("exit"));
+    spawn_child(request, config_env, result_env, executable, (log, stderr))
+}
+
+fn spawn_child(
+    request: u32,
+    config_env: OsString,
+    result_env: OsString,
+    executable: std::path::PathBuf,
+    (log, stderr): (File, File),
+) -> io::Result<ProcessGuard> {
+    spawn_privileged_process(
+        Path::new("/usr/bin/env"),
+        "offload-filtered-blazecore",
+        |command| {
+            // Explicit assignments survive sudo implementations that ignore -E.
+            command
+                .arg(config_env)
+                .arg(format!("BLAZECORE_TEST_OFFLOAD_IOCTL={request}"))
+                .arg(result_env)
+                .arg(executable)
+                .args([
+                    "--exact",
+                    "tun_kernel::offload_failure::filtered_server",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(stderr));
+        },
+    )
+}
+
+fn install_filter(request: u32) -> io::Result<()> {
+    let mut filter = filter_instructions(request);
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // Install after sudo, on the isolated test thread that spawns BlazeCore.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0
+        || unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn assert_denied(result: &std::path::Path, request: u32) -> io::Result<()> {
+    let probe = File::open("/dev/null")?;
+    assert_eq!(
+        unsafe { libc::ioctl(probe.as_raw_fd(), request as _, 0) },
+        -1
+    );
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::EACCES)
+    );
+    publish_handoff(&result.with_extension("armed"), &request.to_string())?;
+    Ok(())
+}
+
+fn filter_instructions(request: u32) -> [libc::sock_filter; 6] {
+    let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let load = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    let equal = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let argument = ioctl_argument();
+    [
+        instruction(
+            load,
+            0,
+            0,
+            std::mem::offset_of!(libc::seccomp_data, nr) as u32,
+        ),
+        instruction(equal, 0, 3, libc::SYS_ioctl as u32),
+        instruction(load, 0, 0, argument as u32),
+        instruction(equal, 0, 1, request),
+        instruction(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32),
+        instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ]
+}
+fn ioctl_argument() -> usize {
+    std::mem::offset_of!(libc::seccomp_data, args)
+        + std::mem::size_of::<u64>()
+        + if cfg!(target_endian = "big") { 4 } else { 0 }
+}
+
+async fn read_exit(directory: &std::path::Path) -> io::Result<i32> {
+    loop {
+        match fs::read_to_string(directory.join("exit")) {
+            Ok(code) => {
+                return code
+                    .parse()
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn optional_offload(
+    request: u32,
+    offload: Option<bool>,
+    peer: &blazecore_test_support::test_servers::TestServer,
+) -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let tun = start_optional(request, offload, &directory).await?;
+    verify_flags(&directory, request, &tun)?;
+    timeout(TEST_TIMEOUT, async {
+        let connection = tun.connect_tcp(peer.local_addr().port()).await?;
+        bulk_echo(connection, 4 * 1024 * 1024 + 7, 0).await
+    })
+    .await??;
+    let log = fs::read_to_string(directory.path().join("server.log"))?;
+    assert_eq!(
+        log.contains("TUN transmit offload unavailable"),
+        offload.is_none()
+    );
+    let name = tun.name.clone();
+    drop(tun);
+    assert_interface_removed(&name)?;
+
+    Ok(())
+}
+
+async fn start_optional(
+    request: u32,
+    offload: Option<bool>,
+    directory: &tempfile::TempDir,
+) -> io::Result<KernelTun> {
+    let tun = KernelTun::start_with(false, offload, 1500, 32768, |config| {
+        start_filtered_server(config, request, directory.path())
+    })
+    .await
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; ioctl={request:#x}, offload={offload:?}: {}",
+                fs::read_to_string(directory.path().join("server.log")).unwrap_or_default()
+            ),
+        )
+    })?;
+    Ok(tun)
+}
+
+fn verify_flags(directory: &tempfile::TempDir, request: u32, tun: &KernelTun) -> io::Result<()> {
+    assert_filter_armed(directory.path(), request)?;
+    let flags = fs::read_to_string(format!("/sys/class/net/{}/tun_flags", tun.name))?;
+    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    assert_eq!(flags & libc::IFF_VNET_HDR as u32, 0);
+    Ok(())
+}
+
+async fn required_offload(request: u32) -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let name = format!("shdeny{:08x}", rand::random::<u32>());
+    let config = format!(
+        r#"[{{"device_name":"{name}","address":"10.203.254.1","netmask":"255.255.255.255","segmentation_offload":true}}]"#
+    );
+    let (process, _config) = start_filtered_server(&config, request, directory.path())?;
+    let code = wait_for_exit(directory.path()).await?;
+    let log = fs::read_to_string(directory.path().join("server.log"))?;
+    assert_filter_armed(directory.path(), request)?;
+    verify_rejection(code, &log);
+    assert_interface_removed(&name)?;
+    drop(process);
+    Ok(())
+}
+
+fn verify_rejection(code: i32, log: &str) {
+    assert_eq!(code, 1, "required offload must fail startup: {log}");
+    assert!(
+        log.contains("Permission denied"),
+        "wrong startup failure: {log}"
+    );
+    assert!(
+        !log.contains("Servers ready"),
+        "startup falsely succeeded: {log}"
+    );
 }

@@ -57,6 +57,22 @@ fn canonical_component(value: &str) -> bool {
 }
 
 pub(super) fn listen(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
+    let descriptor = security_descriptor(sid)?;
+    let mut security = SECURITY_ATTRIBUTES {
+        nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // CreateNamedPipe copies the descriptor before returning.
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(name, (&raw mut security).cast())
+    }
+}
+
+fn security_descriptor(sid: &str) -> io::Result<Local> {
     // LocalSystem owns the pipe; only the configured operator can open the client endpoint.
     let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;0x{ACCESS:08X};;;{sid})"));
     let mut descriptor = Local(ptr::null_mut());
@@ -71,18 +87,7 @@ pub(super) fn listen(name: &str, sid: &str, first: bool) -> io::Result<NamedPipe
     {
         return Err(io::Error::last_os_error());
     }
-    let mut security = SECURITY_ATTRIBUTES {
-        nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
-    // CreateNamedPipe copies the descriptor before returning.
-    unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name, (&raw mut security).cast())
-    }
+    Ok(descriptor)
 }
 
 pub(super) async fn open_when_idle(name: &str) -> io::Result<NamedPipeClient> {
@@ -148,16 +153,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_waits_until_the_previous_pipe_is_released() {
         let name = format!(r"\\.\pipe\BlazeCore.Tun.Reconnect.{}", std::process::id());
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&name)
-            .unwrap();
-        let previous = open(&name).unwrap();
-        server.connect().await.unwrap();
-        assert_eq!(
-            open(&name).unwrap_err().raw_os_error(),
-            Some(ERROR_PIPE_BUSY as i32)
-        );
+        let (server, previous) = busy_pipe(&name).await;
 
         let opened = open_when_idle(&name);
         let release = async {
@@ -173,5 +169,19 @@ mod tests {
         .await
         .unwrap();
         assert!(client.is_ok());
+    }
+
+    async fn busy_pipe(name: &str) -> (NamedPipeServer, NamedPipeClient) {
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(name)
+            .unwrap();
+        let previous = open(name).unwrap();
+        server.connect().await.unwrap();
+        assert_eq!(
+            open(name).unwrap_err().raw_os_error(),
+            Some(ERROR_PIPE_BUSY as i32)
+        );
+        (server, previous)
     }
 }

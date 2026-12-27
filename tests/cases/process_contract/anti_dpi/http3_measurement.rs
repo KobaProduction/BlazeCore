@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::super::diagnostics::{SECRET, connections_snapshot_after_close};
-use super::process_usage::sample;
+use super::process_usage::{ProcessUsage, sample};
 use super::{PROTECTED, Process, Reply, origin, serve_probe};
 
 const WARMUP_GETS: usize = 8;
@@ -35,92 +35,23 @@ async fn anti_dpi_measure_http3_quic_repeat_on_windows() {
 }
 
 async fn measure_block(endpoint: &quinn::Endpoint, ca: &[u8], profiled: bool) -> Value {
-    let origin_addr = endpoint.local_addr().unwrap();
-    let reservations = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [baseline, strategy, controller] =
-        reservations.each_ref().map(|tcp| tcp.local_addr().unwrap());
-    let directory = tempfile::tempdir().unwrap();
-    let config_file = directory.path().join("stand.json");
-    std::fs::write(
-        &config_file,
-        blazecore_test_support::config::to_string(&stand(
-            baseline,
-            strategy,
-            controller,
-            origin_addr,
-            profiled,
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    drop(reservations);
-    let mut process = Process::start(&config_file, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
-
-    let target = format!(
-        "https://{PROTECTED}:{}/test?phase=http3",
-        origin_addr.port()
-    );
-    let request = || ProbeRequest {
-        target: &target,
-        baseline,
-        strategy,
-        transport: Transport::Http3,
-        get_body: true,
-        ca_pem: Some(ca),
-    };
+    let mut run = Run::launch(endpoint, profiled).await;
     for _ in 0..WARMUP_GETS / 2 {
-        probe_pair(endpoint, request()).await;
+        probe_pair(endpoint, run.request(ca)).await;
     }
-    let repeats_before = repeats(&connections_snapshot_after_close(controller).await);
-    let start_usage = sample(&process.child).unwrap();
-    let start = Instant::now();
-    let mut peak_working_set = start_usage.working_set_bytes;
-    let mut working_set_samples = 1;
-    let mut totals = Samples::default();
-    for pair in 1..=MEASURED_GETS / 2 {
-        for probe in probe_pair(endpoint, request()).await {
-            totals.add(probe);
-        }
-        if pair % 8 == 0 && pair < MEASURED_GETS / 2 {
-            peak_working_set =
-                peak_working_set.max(sample(&process.child).unwrap().working_set_bytes);
-            working_set_samples += 1;
-        }
-    }
-    let elapsed = start.elapsed();
-    let end_usage = sample(&process.child).unwrap();
-    peak_working_set = peak_working_set.max(end_usage.working_set_bytes);
-    working_set_samples += 1;
-    let repeats_after = repeats(&connections_snapshot_after_close(controller).await);
+    let repeats_before = repeats(&connections_snapshot_after_close(run.controller).await);
+    let (mut totals, usage) = run.sample_pairs(endpoint, ca).await;
+    let repeats_after = repeats(&connections_snapshot_after_close(run.controller).await);
     let datagrams = repeats_after.0 - repeats_before.0;
     let payload_bytes = repeats_after.1 - repeats_before.1;
     assert_eq!(datagrams > 0, profiled);
     assert_eq!(payload_bytes > 0, profiled);
-    let pid = process.child.id();
-    process.stop(false);
+    let pid = run.process.child.id();
+    run.process.stop(false);
 
     totals.elapsed_ms.sort_unstable();
     assert_eq!(totals.elapsed_ms.len(), MEASURED_GETS);
-    json!({
-        "pid": pid,
-        "workers": 1,
-        "warmup_gets": WARMUP_GETS,
-        "successful_gets": MEASURED_GETS,
-        "body_bytes_per_get": BODY.len(),
-        "wall_ms": elapsed.as_secs_f64() * 1000.0,
-        "user_100ns_delta": end_usage.user_100ns - start_usage.user_100ns,
-        "kernel_100ns_delta": end_usage.kernel_100ns - start_usage.kernel_100ns,
-        "working_set_bytes_start": start_usage.working_set_bytes,
-        "working_set_bytes_end": end_usage.working_set_bytes,
-        "working_set_bytes_sampled_max": peak_working_set,
-        "working_set_sample_count": working_set_samples,
-        "get_elapsed_ms_p50": totals.elapsed_ms[(MEASURED_GETS * 50).div_ceil(100) - 1],
-        "get_elapsed_ms_p95": totals.elapsed_ms[(MEASURED_GETS * 95).div_ceil(100) - 1],
-        "socks_traffic": totals.traffic,
-        "repeat_datagrams": datagrams,
-        "repeat_payload_bytes": payload_bytes,
-    })
+    report(pid, usage, totals, (datagrams, payload_bytes))
 }
 
 fn stand(
@@ -153,8 +84,7 @@ fn stand(
 }
 
 async fn probe_pair(endpoint: &quinn::Endpoint, request: ProbeRequest<'_>) -> [Sample; 2] {
-    let baseline_done = Notify::new();
-    let strategy_done = Notify::new();
+    let [baseline_done, strategy_done] = [Notify::new(), Notify::new()];
     let probe = async {
         let report = compare(request).await;
         baseline_done.notify_one();
@@ -171,7 +101,10 @@ async fn probe_pair(endpoint: &quinn::Endpoint, request: ProbeRequest<'_>) -> [S
     .await
     .expect("a local HTTP/3 comparison did not finish");
     assert_eq!(report.transport, Transport::Http3);
-    let samples = [report.baseline, report.strategy];
+    check_samples([report.baseline, report.strategy])
+}
+
+fn check_samples(samples: [Sample; 2]) -> [Sample; 2] {
     for probe in &samples {
         assert!(probe.reachable(), "{probe:?}");
         assert_eq!(probe.status, Some(200));
@@ -195,11 +128,17 @@ fn repeats(snapshot: &Value) -> (u64, u64) {
 
 #[derive(Default)]
 struct Samples {
+    peak: usize,
+    count: usize,
     elapsed_ms: Vec<u64>,
     traffic: SocksTraffic,
 }
 
 impl Samples {
+    fn observe(&mut self, usage: &ProcessUsage) {
+        self.peak = self.peak.max(usage.working_set_bytes);
+        self.count += 1;
+    }
     fn add(&mut self, probe: Sample) {
         self.elapsed_ms.push(probe.elapsed_ms);
         self.traffic.tcp_sent_bytes += probe.socks_traffic.tcp_sent_bytes;
@@ -207,4 +146,127 @@ impl Samples {
         self.traffic.udp_sent_bytes += probe.socks_traffic.udp_sent_bytes;
         self.traffic.udp_received_bytes += probe.socks_traffic.udp_received_bytes;
     }
+}
+
+struct Run {
+    process: Process,
+    _directory: tempfile::TempDir,
+    baseline: SocketAddr,
+    strategy: SocketAddr,
+    controller: SocketAddr,
+    target: String,
+}
+
+struct Usage {
+    start_usage: ProcessUsage,
+    end_usage: ProcessUsage,
+
+    elapsed: Duration,
+}
+
+impl Run {
+    async fn launch(endpoint: &quinn::Endpoint, profiled: bool) -> Self {
+        let origin_addr = endpoint.local_addr().unwrap();
+        let reservations = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [baseline, strategy, controller] =
+            reservations.each_ref().map(|tcp| tcp.local_addr().unwrap());
+        let (process, directory) = Self::start_process(
+            reservations,
+            stand(baseline, strategy, controller, origin_addr, profiled),
+        )
+        .await;
+        let target = Self::target_url(origin_addr);
+        Self {
+            process,
+            _directory: directory,
+            baseline,
+            strategy,
+            controller,
+            target,
+        }
+    }
+
+    fn target_url(origin_addr: SocketAddr) -> String {
+        format!(
+            "https://{PROTECTED}:{}/test?phase=http3",
+            origin_addr.port()
+        )
+    }
+
+    async fn start_process(
+        reservations: [TcpListener; 3],
+        settings: Value,
+    ) -> (Process, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let config_file = directory.path().join("stand.json");
+        super::write_stand(&config_file, &settings);
+        drop(reservations);
+        let mut process = Process::start(&config_file, &["--no-reload"]);
+        process.wait_for("Servers ready").await;
+        (process, directory)
+    }
+    fn request<'a>(&'a self, ca: &'a [u8]) -> ProbeRequest<'a> {
+        ProbeRequest {
+            target: &self.target,
+            baseline: self.baseline,
+            strategy: self.strategy,
+            transport: Transport::Http3,
+            get_body: true,
+            ca_pem: Some(ca),
+        }
+    }
+    async fn sample_pairs(&self, endpoint: &quinn::Endpoint, ca: &[u8]) -> (Samples, Usage) {
+        let start_usage = sample(&self.process.child).unwrap();
+        let start = Instant::now();
+        let mut totals = Samples::default();
+        totals.observe(&start_usage);
+        self.collect(endpoint, ca, &mut totals).await;
+        let elapsed = start.elapsed();
+        let end_usage = sample(&self.process.child).unwrap();
+        totals.observe(&end_usage);
+        (
+            totals,
+            Usage {
+                start_usage,
+                end_usage,
+                elapsed,
+            },
+        )
+    }
+    async fn collect(&self, endpoint: &quinn::Endpoint, ca: &[u8], totals: &mut Samples) {
+        for pair in 1..=MEASURED_GETS / 2 {
+            for probe in probe_pair(endpoint, self.request(ca)).await {
+                totals.add(probe);
+            }
+            if pair % 8 == 0 && pair < MEASURED_GETS / 2 {
+                totals.observe(&sample(&self.process.child).unwrap());
+            }
+        }
+    }
+}
+fn report(
+    pid: u32,
+    usage: Usage,
+    totals: Samples,
+    (datagrams, payload_bytes): (u64, u64),
+) -> Value {
+    json!({
+        "pid": pid,
+        "workers": 1,
+        "warmup_gets": WARMUP_GETS,
+        "successful_gets": MEASURED_GETS,
+        "body_bytes_per_get": BODY.len(),
+        "wall_ms": usage.elapsed.as_secs_f64() * 1000.0,
+        "user_100ns_delta": usage.end_usage.user_100ns - usage.start_usage.user_100ns,
+        "kernel_100ns_delta": usage.end_usage.kernel_100ns - usage.start_usage.kernel_100ns,
+        "working_set_bytes_start": usage.start_usage.working_set_bytes,
+        "working_set_bytes_end": usage.end_usage.working_set_bytes,
+        "working_set_bytes_sampled_max": totals.peak,
+        "working_set_sample_count": totals.count,
+        "get_elapsed_ms_p50": totals.elapsed_ms[(MEASURED_GETS * 50).div_ceil(100) - 1],
+        "get_elapsed_ms_p95": totals.elapsed_ms[(MEASURED_GETS * 95).div_ceil(100) - 1],
+        "socks_traffic": totals.traffic,
+        "repeat_datagrams": datagrams,
+        "repeat_payload_bytes": payload_bytes,
+    })
 }

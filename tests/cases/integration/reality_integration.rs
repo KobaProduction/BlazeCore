@@ -32,6 +32,12 @@ async fn separate_mode_uploads() -> Result<(), Box<dyn std::error::Error>> {
         .with_local_http_server()
         .build()
         .await?;
+    upload_both_sizes(fixture).await
+}
+
+async fn upload_both_sizes(
+    fixture: blazecore_test_support::test_fixture::BuiltFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
     let url = format!(
         "http://{}:{}/echo",
         fixture.local_server_ip().unwrap(),

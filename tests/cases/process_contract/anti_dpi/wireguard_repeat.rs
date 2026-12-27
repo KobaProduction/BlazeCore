@@ -7,7 +7,7 @@ use gotatun::{
     packet::{Packet, WgKind},
     x25519::{PublicKey, StaticSecret},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{net::UdpSocket, time::timeout};
 
 use super::{Process, replace_config};
@@ -57,25 +57,22 @@ async fn complete_handshake(
         .into_bytes();
     assert_eq!(first.as_ref().len(), 148);
     let (response, (peer, expected)) = tokio::join!(
-        socks.send_to_with_timeout(target.clone(), first.as_ref(), EXCHANGE_TIMEOUT),
-        async {
-            // Only the second, byte-identical datagram reaches the fresh WireGuard peer.
-            let (peer, _) = expect_native(origin, first.as_ref()).await;
-            assert!(peer.ip().is_loopback());
-            let (copy_peer, copy) = expect_native(origin, first.as_ref()).await;
-            assert_eq!(copy_peer, peer);
-            let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) =
-                server.handle_incoming_packet(decode_wireguard(&copy))
-            else {
-                panic!("the WireGuard responder did not accept the copied initiation");
-            };
-            let response = response.into_bytes();
-            origin.send_to(response.as_ref(), peer).await.unwrap();
-            (peer, response)
-        },
+        socks.send_to_with_timeout(target, first.as_ref(), EXCHANGE_TIMEOUT),
+        respond_to_copy(origin, first.as_ref(), server),
     );
     let response = response.unwrap();
-    assert_eq!(response, expected.as_ref());
+    assert_eq!(response, expected);
+    send_keepalive(socks, origin, peer, (client, server), response).await
+}
+
+async fn send_keepalive(
+    socks: &Socks5UdpAssociation,
+    origin: &UdpSocket,
+    peer: std::net::SocketAddr,
+    (client, server): (&mut Tunn, &mut Tunn),
+    response: Vec<u8>,
+) -> SocketAddr {
+    let target = SocksDestination::Ip(origin.local_addr().unwrap());
     let TunnResult::WriteToNetwork(WgKind::Data(keepalive)) =
         client.handle_incoming_packet(decode_wireguard(&response))
     else {
@@ -83,12 +80,7 @@ async fn complete_handshake(
     };
 
     let keepalive = keepalive.into_bytes();
-    let frame = encode_udp_datagram(&target, keepalive.as_ref()).unwrap();
-    socks
-        .socket()
-        .send_to(&frame, socks.relay_addr())
-        .await
-        .unwrap();
+    send_keepalive_frame(socks, target, keepalive.as_ref()).await;
     let (sender, received) = expect_native(origin, keepalive.as_ref()).await;
     assert_eq!(sender, peer);
     assert!(matches!(
@@ -96,6 +88,19 @@ async fn complete_handshake(
         TunnResult::WriteToTunnel(packet) if packet.is_empty()
     ));
     peer
+}
+
+async fn send_keepalive_frame(
+    socks: &Socks5UdpAssociation,
+    target: SocksDestination,
+    keepalive: &[u8],
+) {
+    let frame = encode_udp_datagram(&target, keepalive).unwrap();
+    socks
+        .socket()
+        .send_to(&frame, socks.relay_addr())
+        .await
+        .unwrap();
 }
 
 fn test_ip_packet(source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -131,26 +136,13 @@ async fn exchange_transport(
         .encapsulate_with_session(Packet::from_bytes(request.as_slice().into()))
         .unwrap()
         .into_bytes();
+    let destination = SocksDestination::Ip(origin.local_addr().unwrap());
     let (received, expected_wire_reply) = tokio::join!(
-        socks.send_to_with_timeout(
-            SocksDestination::Ip(origin.local_addr().unwrap()),
-            encrypted.as_ref(),
-            EXCHANGE_TIMEOUT,
-        ),
-        async {
-            let (sender, wire) = expect_native(origin, encrypted.as_ref()).await;
-            assert_eq!(sender, peer);
-            assert_decrypted(server, &wire, &request);
-            let response = server
-                .encapsulate_with_session(Packet::from_bytes(reply.as_slice().into()))
-                .unwrap()
-                .into_bytes();
-            origin.send_to(response.as_ref(), peer).await.unwrap();
-            response
-        },
+        socks.send_to_with_timeout(destination, encrypted.as_ref(), EXCHANGE_TIMEOUT),
+        respond_to_request(origin, peer, server, encrypted.as_ref(), (&request, &reply)),
     );
     let response = received.unwrap();
-    assert_eq!(response, expected_wire_reply.as_ref());
+    assert_eq!(response, expected_wire_reply);
     assert_decrypted(client, &response, &reply);
 }
 
@@ -162,14 +154,14 @@ async fn check_wireguard_route(proxy: SocketAddr, origin: &UdpSocket) {
     let mut server = tunnel(42, 41);
     let peer = complete_handshake(&socks, origin, &mut client, &mut server).await;
     exchange_transport(&socks, origin, peer, &mut client, &mut server).await;
+    follow_up(&socks, origin, peer).await;
+}
 
+async fn follow_up(socks: &Socks5UdpAssociation, origin: &UdpSocket, peer: std::net::SocketAddr) {
     let follow_up = b"ordinary UDP on the established destination";
+    let destination = SocksDestination::Ip(origin.local_addr().unwrap());
     let (reply, ()) = tokio::join!(
-        socks.send_to_with_timeout(
-            SocksDestination::Ip(origin.local_addr().unwrap()),
-            follow_up,
-            EXCHANGE_TIMEOUT,
-        ),
+        socks.send_to_with_timeout(destination, follow_up, EXCHANGE_TIMEOUT),
         async {
             assert_eq!(expect_native(origin, follow_up).await.0, peer);
             origin.send_to(follow_up, peer).await.unwrap();
@@ -190,24 +182,7 @@ async fn anti_dpi_wireguard_repeat_completes_native_handshake_and_transport_afte
     let mapped = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let route = |origin: &UdpSocket| {
-        json!({"all": [
-            {"network": "udp"},
-            {"destination_port": [origin.local_addr().unwrap().port()]},
-        ]})
-    };
-    let config = json!([
-        {"global_settings": {"anti_dpi_profiles": {
-            "initiation": {"strategy": "wireguard_initiation_repeat"},
-        }}},
-        {"client_group": "wireguard-direct", "client_chain": "direct",
-         "anti_dpi": {"udp": {"wireguard": "initiation", "unmatched": "reject"}}},
-        {"address": proxy, "protocol": {"type": "socks"}, "sniff": false, "rules": [
-            {"conditions": route(&fixed), "anti_dpi": "initiation"},
-            {"conditions": route(&mapped), "client_chain": "wireguard-direct"},
-            {"conditions": {"any_destination": true}, "action": "block"},
-        ]},
-    ]);
+    let config = route_config(proxy, &fixed, &mapped);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     replace_config(&path, &config);
@@ -221,4 +196,68 @@ async fn anti_dpi_wireguard_repeat_completes_native_handshake_and_transport_afte
     })
     .await
     .expect("the native WireGuard SOCKS exchanges did not finish");
+}
+
+async fn respond_to_copy(
+    origin: &UdpSocket,
+    first: &[u8],
+    server: &mut Tunn,
+) -> (SocketAddr, Vec<u8>) {
+    // Only the second, byte-identical datagram reaches the fresh WireGuard peer.
+    let (peer, _) = expect_native(origin, first).await;
+    assert!(peer.ip().is_loopback());
+    let (copy_peer, copy) = expect_native(origin, first).await;
+    assert_eq!(copy_peer, peer);
+    let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) =
+        server.handle_incoming_packet(decode_wireguard(&copy))
+    else {
+        panic!("the WireGuard responder did not accept the copied initiation");
+    };
+    let response = response.into_bytes();
+    origin.send_to(response.as_ref(), peer).await.unwrap();
+    (peer, response.as_ref().to_vec())
+}
+
+async fn respond_to_request(
+    origin: &UdpSocket,
+    peer: std::net::SocketAddr,
+    server: &mut Tunn,
+    encrypted: &[u8],
+    (request, reply): (&[u8], &[u8]),
+) -> Vec<u8> {
+    let (sender, wire) = expect_native(origin, encrypted).await;
+    assert_eq!(sender, peer);
+    assert_decrypted(server, &wire, request);
+    let response = server
+        .encapsulate_with_session(Packet::from_bytes(reply.into()))
+        .unwrap()
+        .into_bytes();
+    origin.send_to(response.as_ref(), peer).await.unwrap();
+    response.as_ref().to_vec()
+}
+
+fn route(origin: &UdpSocket) -> Value {
+    json!({"all": [
+        {"network": "udp"},
+        {"destination_port": [origin.local_addr().unwrap().port()]},
+    ]})
+}
+
+fn route_config(
+    proxy: std::net::SocketAddr,
+    fixed: &tokio::net::UdpSocket,
+    mapped: &tokio::net::UdpSocket,
+) -> Value {
+    json!([
+        {"global_settings": {"anti_dpi_profiles": {
+            "initiation": {"strategy": "wireguard_initiation_repeat"},
+        }}},
+        {"client_group": "wireguard-direct", "client_chain": "direct",
+         "anti_dpi": {"udp": {"wireguard": "initiation", "unmatched": "reject"}}},
+        {"address": proxy, "protocol": {"type": "socks"}, "sniff": false, "rules": [
+            {"conditions": route(fixed), "anti_dpi": "initiation"},
+            {"conditions": route(mapped), "client_chain": "wireguard-direct"},
+            {"conditions": {"any_destination": true}, "action": "block"},
+        ]},
+    ])
 }

@@ -88,6 +88,10 @@ impl Journal {
         file.write_all(&data)?;
         file.sync_all()?;
         drop(file);
+        self.commit_staging()
+    }
+
+    fn commit_staging(&self) -> io::Result<()> {
         let source: Vec<_> = self.staging.as_os_str().encode_wide().chain([0]).collect();
         let destination: Vec<_> = self.path.as_os_str().encode_wide().chain([0]).collect();
         if unsafe {

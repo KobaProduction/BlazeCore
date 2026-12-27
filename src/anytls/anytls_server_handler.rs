@@ -14,12 +14,12 @@ use tokio::io::AsyncWriteExt;
 
 use crate::address::NetLocation;
 use crate::anytls::anytls_padding::PaddingFactory;
-use crate::anytls::anytls_server_session::AnyTlsSession;
+use crate::anytls::anytls_server_session::{AnyTlsSession, ServerRoutes, ServerSessionOptions};
 use crate::async_stream::AsyncStream;
-use crate::client_proxy_selector::ClientProxySelector;
+
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::inbound_access::{AccessSession, anytls_key, authenticated_setup};
-use crate::resolver::Resolver;
+
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
@@ -71,43 +71,26 @@ pub struct AnyTlsServerHandler {
     authentication: Authentication,
     /// Padding factory for traffic obfuscation
     padding: Arc<PaddingFactory>,
-    /// Resolver for destination addresses
-    resolver: Arc<dyn Resolver>,
-    /// Proxy provider for routing decisions
-    proxy_provider: Arc<ClientProxySelector>,
+    routes: ServerRoutes,
     resources: Arc<crate::resources::ResourceScope>,
-    /// UDP enabled for UoT support
-    udp_enabled: bool,
     /// Fallback destination for failed authentication
     fallback: Option<NetLocation>,
 }
 
 impl AnyTlsServerHandler {
-    /// Create a new AnyTLS server handler.
-    ///
-    /// # Arguments
-    /// * `users` - Vec of (name, password) tuples for authentication
-    /// * `padding` - Padding factory for traffic obfuscation
-    /// * `resolver` - DNS resolver for destination addresses
-    /// * `proxy_provider` - Proxy selector for routing decisions
-    /// * `udp_enabled` - Whether UDP-over-TCP is enabled
-    /// * `fallback` - Optional fallback destination for failed auth
+    /// Create an isolated handler with static credentials.
     #[cfg(test)]
     pub fn new(
         users: Vec<(String, String)>,
         padding: Arc<PaddingFactory>,
-        resolver: Arc<dyn Resolver>,
-        proxy_provider: Arc<ClientProxySelector>,
-        udp_enabled: bool,
+        routes: ServerRoutes,
         fallback: Option<NetLocation>,
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
         Self::for_runtime(
             Authentication::from_passwords(users),
             padding,
-            resolver,
-            proxy_provider,
-            udp_enabled,
+            routes,
             fallback,
             &crate::tcp::chain_builder::ClientTransportFactory::new(
                 resources,
@@ -121,20 +104,16 @@ impl AnyTlsServerHandler {
     pub(crate) fn for_runtime(
         authentication: Authentication,
         padding: Arc<PaddingFactory>,
-        resolver: Arc<dyn Resolver>,
-        proxy_provider: Arc<ClientProxySelector>,
-        udp_enabled: bool,
+        routes: ServerRoutes,
         fallback: Option<NetLocation>,
         factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> Self {
         Self {
             authentication,
             padding,
-            resolver,
-            proxy_provider,
+            routes,
             resources: factory.resources().clone(),
             egress: factory.egress().clone(),
-            udp_enabled,
             fallback,
         }
     }
@@ -185,18 +164,23 @@ impl AnyTlsServerHandler {
                     session: None,
                 }))
             }
-            Authentication::Managed => {
-                let key = anytls_key(reader.peek_slice(stream, 32).await?);
-                Ok(self
-                    .resources
-                    .inbound_access()
-                    .login(key)
-                    .map(|session| Authorized {
-                        user_name: "managed".into(),
-                        session: Some(session),
-                    }))
-            }
+            Authentication::Managed => self.authenticate_managed(stream, reader).await,
         }
+    }
+    async fn authenticate_managed(
+        &self,
+        stream: &mut Box<dyn AsyncStream>,
+        reader: &mut StreamReader,
+    ) -> io::Result<Option<Authorized>> {
+        let key = anytls_key(reader.peek_slice(stream, 32).await?);
+        Ok(self
+            .resources
+            .inbound_access()
+            .login(key)
+            .map(|session| Authorized {
+                user_name: "managed".into(),
+                session: Some(session),
+            }))
     }
 
     async fn start_session(
@@ -205,32 +189,18 @@ impl AnyTlsServerHandler {
         mut reader: StreamReader,
         user_name: String,
     ) -> io::Result<TcpServerSetupResult> {
-        let mut padding_len = reader.read_u16_be(&mut server_stream).await? as usize;
-
-        // Skip padding bytes (consume them from the reader)
-        while padding_len > 0 {
-            let chunk = padding_len.min(8192);
-            reader.read_slice(&mut *server_stream, chunk).await?;
-            padding_len -= chunk;
-        }
-
-        // Get any remaining unparsed data that may have been buffered
-        let initial_data = reader.unparsed_data_owned();
-
-        // Create session with all dependencies for internal stream handling
+        skip_padding(&mut server_stream, &mut reader).await?;
+        let options = ServerSessionOptions {
+            routes: self.routes.clone(),
+            user_name,
+        };
         let session = AnyTlsSession::new_server_with_initial_data(
             server_stream,
-            Arc::clone(&self.padding),
-            Arc::clone(&self.resolver),
-            Arc::clone(&self.proxy_provider),
-            crate::anytls::anytls_server_session::ServerSessionOptions {
-                udp_enabled: self.udp_enabled,
-                user_name,
-            },
-            initial_data,
+            self.padding.clone(),
+            options,
+            reader.unparsed_data_owned(),
             &self.resources,
         );
-
         // Keep the session outside the handshake timeout, but owned by the caller.
         Ok(TcpServerSetupResult::Session(Box::pin(async move {
             if let Err(e) = session.run().await {
@@ -244,17 +214,30 @@ impl AnyTlsServerHandler {
     /// proxying failed auth attempts to the configured fallback destination.
     async fn fallback_to_dest(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         reader: StreamReader,
         fallback: &NetLocation,
     ) -> std::io::Result<TcpServerSetupResult> {
+        let dest_stream = self
+            .connect_fallback(fallback, reader.unparsed_data())
+            .await?;
+
+        log::debug!("AnyTLS FALLBACK: Spawning bidirectional copy");
+
+        // Return the transfer to the caller so cancellation owns the entire connection.
+        Ok(TcpServerSetupResult::Session(Box::pin(relay(
+            client_stream,
+            dest_stream,
+        ))))
+    }
+    async fn connect_fallback(
+        &self,
+        fallback: &NetLocation,
+        unconsumed_data: &[u8],
+    ) -> io::Result<Box<dyn AsyncStream>> {
         log::debug!("AnyTLS FALLBACK: Connecting to fallback: {}", fallback);
-
-        // Get the unconsumed data from the reader (includes auth header)
-        let unconsumed_data = reader.unparsed_data();
-
-        // Resolve and connect to the fallback destination
-        let dest_addr = crate::resolver::resolve_single_address(&self.resolver, fallback).await?;
+        let dest_addr =
+            crate::resolver::resolve_single_address(&self.routes.resolver, fallback).await?;
 
         log::debug!("AnyTLS FALLBACK: Resolved {} to {}", fallback, dest_addr);
 
@@ -271,187 +254,43 @@ impl AnyTlsServerHandler {
             write_all(&mut dest_stream, unconsumed_data).await?;
             dest_stream.flush().await?;
         }
+        Ok(dest_stream)
+    }
+}
+async fn skip_padding(
+    server_stream: &mut Box<dyn AsyncStream>,
+    reader: &mut StreamReader,
+) -> io::Result<()> {
+    let mut padding_len = reader.read_u16_be(server_stream).await? as usize;
 
-        log::debug!("AnyTLS FALLBACK: Spawning bidirectional copy");
+    // Skip padding bytes (consume them from the reader)
+    while padding_len > 0 {
+        let chunk = padding_len.min(8192);
+        reader.read_slice(&mut **server_stream, chunk).await?;
+        padding_len -= chunk;
+    }
+    Ok(())
+}
+async fn relay(mut client_stream: Box<dyn AsyncStream>, mut dest_stream: Box<dyn AsyncStream>) {
+    let result = copy_bidirectional(
+        &mut *client_stream,
+        &mut *dest_stream,
+        false, // client doesn't need initial flush
+        false, // dest doesn't need initial flush
+    )
+    .await;
 
-        // Return the transfer to the caller so cancellation owns the entire connection.
-        Ok(TcpServerSetupResult::Session(Box::pin(async move {
-            let result = copy_bidirectional(
-                &mut *client_stream,
-                &mut *dest_stream,
-                false, // client doesn't need initial flush
-                false, // dest doesn't need initial flush
-            )
-            .await;
+    futures::join!(
+        crate::util::shutdown_stream(&mut client_stream),
+        crate::util::shutdown_stream(&mut dest_stream),
+    );
 
-            futures::join!(
-                crate::util::shutdown_stream(&mut client_stream),
-                crate::util::shutdown_stream(&mut dest_stream),
-            );
-
-            if let Err(e) = result {
-                log::debug!("AnyTLS FALLBACK: Connection ended: {}", e);
-            } else {
-                log::debug!("AnyTLS FALLBACK: Connection completed");
-            }
-        })))
+    if let Err(e) = result {
+        log::debug!("AnyTLS FALLBACK: Connection ended: {}", e);
+    } else {
+        log::debug!("AnyTLS FALLBACK: Connection completed");
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::address::Address;
-    use crate::resolver::NativeResolver;
-    use std::io::ErrorKind;
-    use std::time::Duration;
-    use tokio::io::AsyncReadExt;
-
-    use crate::anytls::password_hash as compute_password_hash;
-
-    fn handler(fallback: Option<NetLocation>) -> AnyTlsServerHandler {
-        AnyTlsServerHandler::new(
-            vec![("alice".into(), "secret123".into())],
-            PaddingFactory::default_factory(),
-            Arc::new(NativeResolver::new()),
-            Arc::new(ClientProxySelector::new(Vec::new())),
-            false,
-            fallback,
-            &crate::resources::test_support::new_scope(Default::default()),
-        )
-    }
-
-    #[tokio::test]
-    async fn invalid_credentials_are_rejected_at_both_authentication_stages() {
-        for corrupt_index in [0, 8] {
-            let mut auth = compute_password_hash("secret123");
-            auth[corrupt_index] ^= 1;
-            let (io, mut peer) = tokio::io::duplex(1024);
-            let offered = if corrupt_index == 0 { 8 } else { 32 };
-            peer.write_all(&auth[..offered]).await.unwrap();
-            let error = tokio::time::timeout(
-                Duration::from_secs(2),
-                handler(None).setup_server_stream(Box::new(io)),
-            )
-            .await
-            .expect("authentication waited for more bytes")
-            .err()
-            .expect("invalid credentials created a session");
-            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        }
-    }
-
-    #[tokio::test]
-    async fn complete_authentication_and_padding_are_required_for_a_session() {
-        let mut auth = compute_password_hash("secret123").to_vec();
-        auth.extend_from_slice(&[0, 3, 1, 2, 3]);
-        for len in 0..auth.len() {
-            let (io, mut peer) = tokio::io::duplex(1024);
-            peer.write_all(&auth[..len]).await.unwrap();
-            peer.shutdown().await.unwrap();
-            let error = handler(None)
-                .setup_server_stream(Box::new(io))
-                .await
-                .err()
-                .expect("truncated authentication created a session");
-            assert_eq!(error.kind(), ErrorKind::ConnectionAborted, "len={len}");
-        }
-
-        let (io, mut peer) = tokio::io::duplex(1024);
-        peer.write_all(&auth).await.unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            handler(None).setup_server_stream(Box::new(io)),
-        )
-        .await
-        .expect("complete authentication stalled")
-        .unwrap();
-        let TcpServerSetupResult::Session(session) = result else {
-            panic!("valid credentials did not create a session");
-        };
-        drop(session);
-        let read = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1]))
-            .await
-            .expect("unpolled session retained the stream");
-        assert_eq!(read.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn fallback_preserves_bytes_and_session_owns_both_connections() {
-        for corrupt_index in [0, 8] {
-            for start_session in [false, true] {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-                    let fallback = NetLocation::new(
-                        Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
-                        listener.local_addr().unwrap().port(),
-                    );
-                    let mut flight = compute_password_hash("secret123").to_vec();
-                    flight[corrupt_index] ^= 1;
-                    flight.extend_from_slice(b"buffered");
-                    let (io, mut peer) = tokio::io::duplex(1024);
-                    peer.write_all(&flight).await.unwrap();
-                    let result = handler(Some(fallback))
-                        .setup_server_stream(Box::new(io))
-                        .await
-                        .unwrap();
-                    let TcpServerSetupResult::Session(mut session) = result else {
-                        panic!("expected fallback session");
-                    };
-                    let (mut remote, _) = listener.accept().await.unwrap();
-                    let mut received = vec![0; flight.len()];
-                    remote.read_exact(&mut received).await.unwrap();
-                    assert_eq!(received, flight);
-
-                    if start_session {
-                        let exchange = async {
-                            peer.write_all(b"live").await.unwrap();
-                            let mut received = [0; 4];
-                            remote.read_exact(&mut received).await.unwrap();
-                            assert_eq!(&received, b"live");
-                            remote.write_all(b"back").await.unwrap();
-                            peer.read_exact(&mut received).await.unwrap();
-                            assert_eq!(&received, b"back");
-                        };
-                        tokio::select! {
-                            () = &mut session => panic!("fallback ended before the exchange"),
-                            () = exchange => {},
-                        }
-                    }
-                    drop(session);
-                    assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
-                    assert_eq!(remote.read(&mut [0; 1]).await.unwrap(), 0);
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("corrupt_index={corrupt_index}, running={start_session}")
-                });
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn authentication_accepts_full_u16_padding_with_fragmented_input() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (io, mut peer) = tokio::io::duplex(127);
-            let sending = tokio::spawn(async move {
-                peer.write_all(&compute_password_hash("secret123"))
-                    .await
-                    .unwrap();
-                peer.write_all(&u16::MAX.to_be_bytes()).await.unwrap();
-                peer.write_all(&vec![0; u16::MAX as usize]).await.unwrap();
-                peer
-            });
-            let result = handler(None)
-                .setup_server_stream(Box::new(io))
-                .await
-                .unwrap();
-            assert!(matches!(result, TcpServerSetupResult::Session(_)));
-            drop(result);
-            let mut peer = sending.await.unwrap();
-            assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
-        })
-        .await
-        .unwrap();
-    }
-}
+mod tests;

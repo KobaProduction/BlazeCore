@@ -17,6 +17,19 @@ pub(super) struct ProcessUsage {
 
 pub(super) fn sample(child: &Child) -> io::Result<ProcessUsage> {
     let handle = child.as_handle();
+    let (user, kernel) = process_times(handle)?;
+    let memory = process_memory(handle)?;
+
+    Ok(ProcessUsage {
+        user_100ns: ticks(user),
+        kernel_100ns: ticks(kernel),
+        working_set_bytes: memory.WorkingSetSize,
+    })
+}
+
+fn process_times(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> io::Result<(FILETIME, FILETIME)> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -34,7 +47,12 @@ pub(super) fn sample(child: &Child) -> io::Result<ProcessUsage> {
     if success == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok((user, kernel))
+}
 
+fn process_memory(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> io::Result<PROCESS_MEMORY_COUNTERS> {
     const SIZE: u32 = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let mut memory = PROCESS_MEMORY_COUNTERS {
         cb: SIZE,
@@ -45,12 +63,7 @@ pub(super) fn sample(child: &Child) -> io::Result<ProcessUsage> {
     if success == 0 {
         return Err(io::Error::last_os_error());
     }
-
-    Ok(ProcessUsage {
-        user_100ns: ticks(user),
-        kernel_100ns: ticks(kernel),
-        working_set_bytes: memory.WorkingSetSize,
-    })
+    Ok(memory)
 }
 
 fn ticks(time: FILETIME) -> u64 {

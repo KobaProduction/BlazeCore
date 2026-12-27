@@ -41,101 +41,8 @@ impl QuicRetirements {
     }
 }
 
-pub(crate) struct QuicListener(pub crate::quic_endpoint::QuicEndpoint);
-
-impl QuicListener {
-    #[cfg(test)]
-    pub fn bind_all(
-        address: std::net::SocketAddr,
-        config: quinn::ServerConfig,
-        count: usize,
-        memory_bytes: usize,
-        resources: &Arc<crate::resources::ResourceScope>,
-    ) -> std::io::Result<Vec<Self>> {
-        Self::bind_all_with_egress(
-            address,
-            config,
-            count,
-            memory_bytes,
-            resources,
-            &crate::socket_util::EgressSockets::Standalone,
-        )
-    }
-
-    pub(crate) fn bind_all_with_egress(
-        address: std::net::SocketAddr,
-        config: quinn::ServerConfig,
-        count: usize,
-        memory_bytes: usize,
-        resources: &Arc<crate::resources::ResourceScope>,
-        egress: &crate::socket_util::EgressSockets,
-    ) -> std::io::Result<Vec<Self>> {
-        Self::bind_all_with_endpoint_config(
-            address,
-            config,
-            count,
-            memory_bytes,
-            |_| {},
-            resources,
-            egress,
-        )
-    }
-
-    pub fn bind_all_with_endpoint_config(
-        address: std::net::SocketAddr,
-        config: quinn::ServerConfig,
-        count: usize,
-        memory_bytes: usize,
-        configure_endpoint: impl Fn(&mut quinn::EndpointConfig),
-        resources: &Arc<crate::resources::ResourceScope>,
-        egress: &crate::socket_util::EgressSockets,
-    ) -> std::io::Result<Vec<Self>> {
-        let reuse_port = cfg!(all(
-            unix,
-            not(any(target_os = "solaris", target_os = "illumos"))
-        ));
-        let count = if reuse_port { count } else { count.min(1) };
-        (0..count)
-            .map(|_| {
-                let socket = egress.udp_listener(
-                    address.is_ipv6(),
-                    None,
-                    Some(address),
-                    reuse_port,
-                    Some(resources.limits().quic_socket_buffer),
-                )?;
-                let mut endpoint_config = quinn::EndpointConfig::default();
-                configure_endpoint(&mut endpoint_config);
-                let (endpoint, released) = crate::quic_endpoint::QuicEndpoint::listen(
-                    endpoint_config,
-                    config.clone(),
-                    socket.into(),
-                    memory_bytes,
-                    resources.clone(),
-                )?;
-                let _ = QUIC_RETIREMENTS.try_with(|retirements| {
-                    retirements.0.lock().push(released);
-                });
-                Ok(Self(endpoint))
-            })
-            .collect()
-    }
-}
-
-impl std::ops::Deref for QuicListener {
-    type Target = crate::quic_endpoint::QuicEndpoint;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for QuicListener {
-    fn drop(&mut self) {
-        // Old reuse-port sockets must not keep serving a previous QUIC generation.
-        self.0.close(0u32.into(), b"server listener stopped");
-    }
-}
+mod quic;
+pub(crate) use quic::{QuicBinding, QuicListener};
 
 /// Accepted connections may drain after reload, but cannot outlive its deadline.
 pub(crate) struct ListenerTasks {
@@ -182,258 +89,29 @@ impl Drop for ListenerTasks {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let mut tasks = std::mem::take(&mut self.tasks);
+        let tasks = std::mem::take(&mut self.tasks);
         let deadline = tokio::time::Instant::now() + self.grace;
         runtime.spawn(async move {
-            let drained = tokio::time::timeout_at(deadline, async {
-                while let Some(result) = tasks.join_next().await {
-                    if let Err(error) = result {
-                        log::warn!("Draining connection task failed: {error}");
-                    }
-                }
-            })
-            .await;
-            if drained.is_err() {
-                log::info!(
-                    "Reload grace expired; cancelling {} connections",
-                    tasks.len()
-                );
-                tasks.shutdown().await;
+            drain(tasks, deadline).await;
+        });
+    }
+}
+async fn drain(mut tasks: JoinSet<()>, deadline: tokio::time::Instant) {
+    let drained = tokio::time::timeout_at(deadline, async {
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                log::warn!("Draining connection task failed: {error}");
             }
-        });
+        }
+    })
+    .await;
+    if drained.is_err() {
+        log::info!(
+            "Reload grace expired; cancelling {} connections",
+            tasks.len()
+        );
+        tasks.shutdown().await;
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn activation_retirement_timeout_retains_pending_socket_releases() {
-        let retirements = QuicRetirements::default();
-        let (socket, released) = oneshot::channel();
-        retirements.0.lock().push(released);
-        assert_eq!(
-            retirements.wait().await.unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
-        assert_eq!(retirements.0.lock().len(), 1);
-        drop(socket);
-        retirements.wait().await.unwrap();
-        assert!(retirements.0.lock().is_empty());
-    }
-
-    #[tokio::test]
-    async fn retirement_does_not_wait_for_a_slow_peer_close_timer() {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let mut config = quinn::ServerConfig::with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-        Arc::get_mut(&mut config.transport)
-            .unwrap()
-            .initial_rtt(Duration::from_secs(2));
-        let retirements = QuicRetirements::default();
-        let listener = retirements
-            .track(async {
-                QuicListener::bind_all("127.0.0.1:0".parse().unwrap(), config, 1, 1, &resources)
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-            })
-            .await;
-        let address = listener.local_addr().unwrap();
-        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        client.set_default_client_config(
-            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
-        );
-        let connecting = client.connect(address, "localhost").unwrap();
-        let incoming = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        client.close(0u32.into(), b"abandon handshake");
-        drop((connecting, client));
-        let pending = incoming.accept().unwrap();
-        drop(pending);
-        drop(listener);
-        tokio::time::timeout(Duration::from_secs(3), retirements.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        drop(std::net::UdpSocket::bind(address).unwrap());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reload_preserves_active_work_then_cancels_stalled_connections() {
-        let marker = Arc::new(());
-        let owned = marker.clone();
-        let mut tasks = ListenerTasks::with_grace(Duration::from_secs(300));
-        let (tx, rx) = oneshot::channel();
-        tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            tx.send(()).unwrap();
-        });
-        tasks.spawn(async move {
-            let _owned = owned;
-            std::future::pending::<()>().await;
-        });
-        tokio::task::yield_now().await;
-        drop(tasks);
-        tokio::time::advance(Duration::from_secs(61)).await;
-        rx.await.unwrap();
-        assert_eq!(Arc::strong_count(&marker), 2);
-        tokio::time::advance(Duration::from_secs(240)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(Arc::strong_count(&marker), 1);
-    }
-
-    #[tokio::test]
-    async fn zero_grace_cancels_immediately() {
-        let marker = Arc::new(());
-        let owned = marker.clone();
-        let mut tasks = ListenerTasks::with_grace(Duration::ZERO);
-        tasks.spawn(async move {
-            let _owned = owned;
-            std::future::pending::<()>().await;
-        });
-        drop(tasks);
-        tokio::task::yield_now().await;
-        assert_eq!(Arc::strong_count(&marker), 1);
-    }
-
-    #[tokio::test]
-    async fn quic_reload_disconnects_connections_and_accepts_new_peers() {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        // Concurrent harness forks can retain even CLOEXEC sockets until exec completes.
-        if std::env::var_os("BLAZECORE_QUIC_RETIREMENT_TEST_CHILD").is_none() {
-            blazecore_test_support::isolated::run_isolated(
-                "listener_tasks::tests::quic_reload_disconnects_connections_and_accepts_new_peers",
-                "BLAZECORE_QUIC_RETIREMENT_TEST_CHILD",
-                "1",
-            );
-            return;
-        }
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_config = quinn::ServerConfig::with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-        let memory_bytes = crate::resources::configure_quic_with_limits(
-            &mut server_config,
-            100,
-            0,
-            resources.limits(),
-        );
-        let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        #[cfg(windows)]
-        assert_eq!(
-            QuicListener::bind_all(
-                "0.0.0.0:0".parse().unwrap(),
-                server_config.clone(),
-                4,
-                memory_bytes,
-                &resources,
-            )
-            .unwrap()
-            .len(),
-            1,
-        );
-        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        assert!(
-            QuicListener::bind_all(
-                occupied.local_addr().unwrap(),
-                server_config.clone(),
-                1,
-                memory_bytes,
-                &resources,
-            )
-            .is_err()
-        );
-        let create_listener = |address| {
-            QuicListener::bind_all(address, server_config.clone(), 1, memory_bytes, &resources)
-                .unwrap()
-                .pop()
-                .unwrap()
-        };
-        let retirements = QuicRetirements::default();
-        // Keeps the released port out of the OS ephemeral pool used by parallel tests.
-        let start = rand::random::<u16>() % 10000;
-        let reservation = (0..10000)
-            .map(|offset| 10000 + (start + offset) % 10000)
-            .find_map(|port| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok())
-            .expect("no non-ephemeral UDP test port available");
-        let bind_address = reservation.local_addr().unwrap();
-        drop(reservation);
-        let listener = retirements
-            .track(async { create_listener(bind_address) })
-            .await;
-        let bind_address = listener.local_addr().unwrap();
-        let target = std::net::SocketAddr::from(([127, 0, 0, 1], bind_address.port()));
-        let create_client = || {
-            let mut client = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-            client.set_default_client_config(client_config.clone());
-            client
-        };
-        let client = create_client();
-        let (client_conn, server_conn) = tokio::join!(
-            async { client.connect(target, "localhost").unwrap().await.unwrap() },
-            async {
-                listener
-                    .accept()
-                    .await
-                    .unwrap()
-                    .accept()
-                    .unwrap()
-                    .await
-                    .unwrap()
-            },
-        );
-        client_conn
-            .send_datagram(bytes::Bytes::from_static(b"before"))
-            .unwrap();
-        assert_eq!(server_conn.read_datagram().await.unwrap(), b"before"[..]);
-
-        drop(listener);
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), server_conn.closed())
-                .await
-                .unwrap(),
-            quinn::ConnectionError::LocallyClosed,
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), client_conn.closed())
-                .await
-                .unwrap(),
-            quinn::ConnectionError::ApplicationClosed(_),
-        ));
-        drop(server_conn);
-        drop(client_conn);
-        retirements.wait().await.unwrap();
-        // A non-reuse socket proves retirement released the kernel port, not just Quinn state.
-        drop(std::net::UdpSocket::bind(bind_address).unwrap());
-        let listener = create_listener(bind_address);
-        for _ in 0..12 {
-            let client = create_client();
-            let (connected, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(
-                    async { client.connect(target, "localhost").unwrap().await },
-                    async { listener.accept().await.unwrap().accept().unwrap().await },
-                )
-            })
-            .await
-            .expect("reload lost a new QUIC handshake");
-            connected.unwrap().close(0u32.into(), b"done");
-            accepted.unwrap();
-        }
-    }
-}
+mod tests;

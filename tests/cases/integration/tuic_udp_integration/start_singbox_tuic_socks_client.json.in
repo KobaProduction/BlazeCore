@@ -1,0 +1,26 @@
+{{
+  "log": {{"level": "debug"}},
+  "inbounds": [{{
+    "type": "socks",
+    "tag": "socks-in",
+    "listen": "{}",
+    "listen_port": {},
+    "udp_timeout": "30s"
+  }}],
+  "outbounds": [{{
+    "type": "tuic",
+    "tag": "tuic-out",
+    "server": "{}",
+    "server_port": {},
+    "uuid": "{}",
+    "password": "{}",
+    "tls": {{
+      "enabled": true,
+      "insecure": true,
+      "alpn": ["h3"]
+    }}
+  }}],
+  "route": {{
+    "final": "tuic-out"
+  }}
+}}

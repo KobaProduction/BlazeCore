@@ -86,6 +86,20 @@ impl FixedUdpSetup for ClientProxySelector {
         resolver: &Arc<dyn Resolver>,
         request: FixedRequest,
     ) -> Result<FixedSetup, FixedError> {
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        if let Some(next) = self.current_route() {
+            return setup_fixed(
+                inbound,
+                &next.selector,
+                &next.resolver,
+                SetupTimeout::STANDARD,
+                request,
+            )
+            .await;
+        }
         setup_fixed(inbound, self, resolver, SetupTimeout::STANDARD, request).await
     }
 }
@@ -220,6 +234,17 @@ impl<S: AsyncStream, A: Acknowledge<S>> FixedInbound for DeferredVless<S, A> {
     }
 }
 
+impl FixedRequest {
+    fn into_setup(self) -> datagram_setup::Request<'static, NetLocation> {
+        datagram_setup::Request {
+            requested: self.destination,
+            first_datagram: FirstDatagram::Peek,
+            reply_format: ReplyFormat::Wire,
+            early_action: self.early_action,
+            deadlines: self.deadlines,
+        }
+    }
+}
 pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
     inbound: &mut I,
     selector: &ClientProxySelector,
@@ -227,25 +252,8 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
     timeout: SetupTimeout,
     request: FixedRequest,
 ) -> Result<FixedSetup, FixedError> {
-    let mut context = FixedContext {
-        inbound,
-        selector,
-        resolver,
-        source: request.source,
-        auto_authority: None,
-    };
-    let result = datagram_setup::setup(
-        &mut context,
-        &timeout,
-        datagram_setup::Request {
-            requested: request.destination,
-            first_datagram: FirstDatagram::Peek,
-            reply_format: ReplyFormat::Wire,
-            early_action: request.early_action,
-            deadlines: request.deadlines,
-        },
-    )
-    .await?;
+    let mut context = FixedContext::new(inbound, selector, resolver, request.source);
+    let result = datagram_setup::setup(&mut context, &timeout, request.into_setup()).await?;
     context.inbound.replay(result.replay);
     Ok(FixedSetup {
         outbound: UdpSetup {
@@ -265,6 +273,23 @@ struct FixedContext<'a, I: ?Sized> {
     resolver: &'a Arc<dyn Resolver>,
     source: Option<SocketAddr>,
     auto_authority: Option<crate::sniff::udp::AutoAuthority>,
+}
+
+impl<'a, I: ?Sized> FixedContext<'a, I> {
+    fn new(
+        inbound: &'a mut I,
+        selector: &'a ClientProxySelector,
+        resolver: &'a Arc<dyn Resolver>,
+        source: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            inbound,
+            selector,
+            resolver,
+            source,
+            auto_authority: None,
+        }
+    }
 }
 
 impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
@@ -314,7 +339,7 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
         crate::sniff::udp::inspect_for_route(
             datagram,
             self.selector.wants_hostname_hint(),
-            false,
+            crate::sniff::udp::QuicRetention::Datagram,
             self.auto_authority,
         )
     }

@@ -67,12 +67,7 @@ pub(in super::super) enum DeviceChanges<'a> {
     SocketPort {
         listen_port: u16,
     },
-    Configure {
-        private_key: &'a [u8; 32],
-        listen_port: u16,
-        fwmark: u32,
-        peers: &'a [PeerConfig<'a>],
-    },
+    Configure(DeviceConfig<'a>),
     Clear,
     ConfigureIdentity {
         private_key: &'a [u8; 32],
@@ -94,41 +89,50 @@ pub(super) fn set_interface(
     protocol: Protocol,
     changes: DeviceChanges<'_>,
 ) -> io::Result<()> {
+    use DeviceChanges::*;
     select_interface(request, index)?;
-    let (private_key, port, mark, peers) = match changes {
-        DeviceChanges::SocketPreset {
+    match changes {
+        SocketPreset {
             listen_port,
             fwmark,
-        } => {
-            request.attribute(DEVICE_LISTEN_PORT, &listen_port.to_ne_bytes())?;
-            return request.attribute(DEVICE_FWMARK, &fwmark.to_ne_bytes());
+        } => socket_settings(request, listen_port, fwmark),
+        SocketPort { listen_port } => {
+            request.attribute(DEVICE_LISTEN_PORT, &listen_port.to_ne_bytes())
         }
-        DeviceChanges::SocketPort { listen_port } => {
-            return request.attribute(DEVICE_LISTEN_PORT, &listen_port.to_ne_bytes());
-        }
-        DeviceChanges::Configure {
-            private_key,
-            listen_port,
-            fwmark,
-            peers,
-        } => (private_key, listen_port, fwmark, Some(peers)),
-        DeviceChanges::Clear => (&[0; 32], 0, 0, None),
-        DeviceChanges::ConfigureIdentity { private_key, peers } => {
+        ConfigureIdentity { private_key, peers } => {
             request.attribute(DEVICE_PRIVATE_KEY, private_key)?;
-            return encode_device_peers(request, protocol, peers);
+            encode_device_peers(request, protocol, peers)
         }
-        DeviceChanges::ClearIdentity { private_key, peers } => {
-            return clear_identity(request, private_key, peers);
-        }
-    };
+        ClearIdentity { private_key, peers } => clear_identity(request, private_key, peers),
+        Configure(config) => config.encode(request, protocol),
+        Clear => replace_device(request, &[0; 32], 0, 0),
+    }
+}
+pub(in super::super) struct DeviceConfig<'a> {
+    pub(in super::super) private_key: &'a [u8; 32],
+    pub(in super::super) listen_port: u16,
+    pub(in super::super) fwmark: u32,
+    pub(in super::super) peers: &'a [PeerConfig<'a>],
+}
+impl DeviceConfig<'_> {
+    fn encode(self, request: &mut Request, protocol: Protocol) -> io::Result<()> {
+        replace_device(request, self.private_key, self.listen_port, self.fwmark)?;
+        encode_device_peers(request, protocol, self.peers)
+    }
+}
+fn replace_device(
+    request: &mut Request,
+    private_key: &[u8; 32],
+    port: u16,
+    mark: u32,
+) -> io::Result<()> {
     request.attribute(DEVICE_FLAGS, &REPLACE_PEERS.to_ne_bytes())?;
     request.attribute(DEVICE_PRIVATE_KEY, private_key)?;
+    socket_settings(request, port, mark)
+}
+fn socket_settings(request: &mut Request, port: u16, mark: u32) -> io::Result<()> {
     request.attribute(DEVICE_LISTEN_PORT, &port.to_ne_bytes())?;
-    request.attribute(DEVICE_FWMARK, &mark.to_ne_bytes())?;
-    if let Some(peers) = peers {
-        encode_device_peers(request, protocol, peers)?;
-    }
-    Ok(())
+    request.attribute(DEVICE_FWMARK, &mark.to_ne_bytes())
 }
 
 fn encode_device_peers(
@@ -172,14 +176,7 @@ fn encode_peer(request: &mut Request, protocol: Protocol, peer: PeerConfig<'_>) 
     request.attribute(PEER_PUBLIC_KEY, peer.public_key)?;
     request.attribute(PEER_PRESHARED_KEY, peer.preshared_key.unwrap_or(&[0; 32]))?;
     request.attribute(PEER_FLAGS, &REPLACE_ALLOWED_IPS.to_ne_bytes())?;
-    match protocol {
-        Protocol::Wireguard => {
-            let keepalive = u16::try_from(peer.keepalive)
-                .map_err(|_| invalid("invalid plain WireGuard peer keepalive"))?;
-            request.attribute(PEER_KEEPALIVE, &keepalive.to_ne_bytes())?;
-        }
-        Protocol::Amneziawg => request.attribute(PEER_KEEPALIVE, &peer.keepalive.to_ne_bytes())?,
-    }
+    put_keepalive(request, protocol, peer.keepalive)?;
     if let Some(endpoint) = peer.endpoint {
         put_endpoint(request, endpoint)?;
     }
@@ -189,6 +186,18 @@ fn encode_peer(request: &mut Request, protocol: Protocol, peer: PeerConfig<'_>) 
         }
         Ok(())
     })
+}
+
+fn put_keepalive(request: &mut Request, protocol: Protocol, keepalive: u32) -> io::Result<()> {
+    match protocol {
+        Protocol::Wireguard => {
+            let keepalive = u16::try_from(keepalive)
+                .map_err(|_| invalid("invalid plain WireGuard peer keepalive"))?;
+            request.attribute(PEER_KEEPALIVE, &keepalive.to_ne_bytes())?;
+        }
+        Protocol::Amneziawg => request.attribute(PEER_KEEPALIVE, &keepalive.to_ne_bytes())?,
+    }
+    Ok(())
 }
 
 fn put_endpoint(request: &mut Request, endpoint: SocketAddr) -> io::Result<()> {
@@ -279,16 +288,12 @@ impl<'a> DeviceDump<'a> {
         family: WireguardFamily,
         reply: Message<'_>,
     ) -> io::Result<()> {
-        if reply.kind != family.0 {
-            return Err(invalid("unexpected WireGuard family in device reply"));
-        }
+        let attrs = device_attributes(family, &reply)?;
         let mut fragment = DeviceAttributes::default();
         let mut peers = None;
         #[cfg(feature = "amneziawg")]
-        let mut profile = self.expected.amnezia.map(|profile| {
-            awg::ProfileReadback::new(&profile.settings, profile.protection.as_deref())
-        });
-        for attribute in reply.generic(GET_DEVICE, family.version())? {
+        let mut profile = self.profile();
+        for attribute in attrs {
             let attribute = attribute?;
             match attribute.kind {
                 DEVICE_PEERS => unique(&mut peers, attribute.nested()?)?,
@@ -301,6 +306,21 @@ impl<'a> DeviceDump<'a> {
         if let Some(profile) = profile {
             profile.finish(fragment.index.is_some() || self.attributes.index.is_none())?;
         }
+        self.merge_fragment(fragment, peers, family.1)
+    }
+
+    #[cfg(feature = "amneziawg")]
+    fn profile(&self) -> Option<awg::ProfileReadback<'a>> {
+        self.expected.amnezia.map(|profile| {
+            awg::ProfileReadback::new(&profile.settings, profile.protection.as_deref())
+        })
+    }
+    fn merge_fragment(
+        &mut self,
+        fragment: DeviceAttributes,
+        peers: Option<Attributes<'_>>,
+        protocol: Protocol,
+    ) -> io::Result<()> {
         if fragment
             .index
             .is_some_and(|index| index != self.index.get())
@@ -312,7 +332,7 @@ impl<'a> DeviceDump<'a> {
             return Err(invalid("missing identity in WireGuard device reply"));
         }
         if let Some(peers) = peers {
-            self.read_peers(peers, family.1)?;
+            self.read_peers(peers, protocol)?;
         }
         Ok(())
     }
@@ -320,17 +340,7 @@ impl<'a> DeviceDump<'a> {
     fn read_peers(&mut self, peers: Attributes<'_>, protocol: Protocol) -> io::Result<()> {
         for peer in peers {
             let peer = peer?;
-            if peer.kind != 0 {
-                return Err(invalid("invalid WireGuard peer list item"));
-            }
-            let mut key = None;
-            for attribute in peer.nested()? {
-                let attribute = attribute?;
-                if attribute.kind == PEER_PUBLIC_KEY {
-                    unique(&mut key, attribute.scalar::<32>()?)?;
-                }
-            }
-            let key = key.ok_or_else(|| invalid("missing WireGuard peer key"))?;
+            let key = peer_key(&peer)?;
             let psk = self
                 .expected
                 .peers
@@ -339,14 +349,18 @@ impl<'a> DeviceDump<'a> {
                 .and_then(|p| p.preshared_key.as_ref().map(|k| &k.0))
                 .or(self.expected.psk);
             let update = PeerReadback::parse(peer.nested()?, psk, protocol)?;
-            if let Some(current) = self.peers.iter_mut().find(|p| p.public_key == key) {
-                update.extend(current)?;
-            } else {
-                if self.peers.len() == 64 {
-                    return Err(invalid("native WireGuard peer limit exceeded"));
-                }
-                self.peers.push(update.finish()?);
+            self.add_peer(key, update)?;
+        }
+        Ok(())
+    }
+    fn add_peer(&mut self, key: [u8; 32], update: PeerReadback) -> io::Result<()> {
+        if let Some(current) = self.peers.iter_mut().find(|p| p.public_key == key) {
+            update.extend(current)?;
+        } else {
+            if self.peers.len() == 64 {
+                return Err(invalid("native WireGuard peer limit exceeded"));
             }
+            self.peers.push(update.finish()?);
         }
         Ok(())
     }
@@ -421,196 +435,36 @@ fn device_name(attribute: Attribute<'_>) -> io::Result<Vec<u8>> {
     Ok(name.to_vec())
 }
 
-#[derive(Default)]
-struct PeerReadback {
-    public_key: Option<[u8; 32]>,
-    has_preshared_key: Option<bool>,
-    preshared_key_matches: bool,
-    endpoint: Option<SocketAddr>,
-    keepalive: Option<u32>,
-    allowed_ips: Vec<IpNetwork>,
-    last_handshake: Option<u64>,
-    rx_bytes: Option<u64>,
-    tx_bytes: Option<u64>,
+fn device_attributes<'a>(
+    family: WireguardFamily,
+    reply: &Message<'a>,
+) -> io::Result<Attributes<'a>> {
+    if reply.kind != family.0 {
+        return Err(invalid("unexpected WireGuard family in device reply"));
+    }
+    reply.generic(GET_DEVICE, family.version())
 }
-
-impl PeerReadback {
-    fn parse(
-        attributes: Attributes<'_>,
-        expected_psk: Option<&[u8; 32]>,
-        protocol: Protocol,
-    ) -> io::Result<Self> {
-        let mut peer = Self {
-            preshared_key_matches: expected_psk.is_none(),
-            ..Self::default()
-        };
-        let mut protocol_version = None;
-        let mut flags = None;
-        for attribute in attributes {
-            let attribute = attribute?;
-            match attribute.kind {
-                PEER_PUBLIC_KEY => unique(&mut peer.public_key, attribute.scalar()?)?,
-                PEER_PRESHARED_KEY => {
-                    let nonzero = nonzero_key(&attribute)?;
-                    unique(&mut peer.has_preshared_key, nonzero)?;
-                    let expected = expected_psk.unwrap_or(&[0; 32]);
-                    peer.preshared_key_matches =
-                        bool::from(attribute.data.ct_eq(expected.as_slice()));
-                }
-                PEER_ENDPOINT => unique(&mut peer.endpoint, read_endpoint(attribute)?)?,
-                PEER_KEEPALIVE => {
-                    unique(&mut peer.keepalive, read_keepalive(attribute, protocol)?)?
-                }
-                PEER_FLAGS if protocol == Protocol::Amneziawg => {
-                    unique(&mut flags, u32::from_ne_bytes(attribute.scalar()?))?;
-                }
-                PEER_HANDSHAKE => unique(&mut peer.last_handshake, handshake(attribute)?)?,
-                PEER_RX_BYTES => {
-                    unique(&mut peer.rx_bytes, u64::from_ne_bytes(attribute.scalar()?))?
-                }
-                PEER_TX_BYTES => {
-                    unique(&mut peer.tx_bytes, u64::from_ne_bytes(attribute.scalar()?))?
-                }
-                PEER_PREFIXES => read_prefixes(attribute.nested()?, &mut peer.allowed_ips)?,
-                PEER_PROTOCOL_VERSION => {
-                    let version = u32::from_ne_bytes(attribute.scalar()?);
-                    unique(&mut protocol_version, version)?;
-                    if version != 1 {
-                        return Err(invalid("unsupported WireGuard peer protocol version"));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if protocol == Protocol::Amneziawg && flags != Some(awg::PEER_PROTOCOL_FLAG) {
-            return Err(invalid("invalid native AmneziaWG peer flags"));
-        }
-        Ok(peer)
+fn peer_key(peer: &Attribute<'_>) -> io::Result<[u8; 32]> {
+    if peer.kind != 0 {
+        return Err(invalid("invalid WireGuard peer list item"));
     }
-
-    fn finish(self) -> io::Result<PeerSnapshot> {
-        Ok(PeerSnapshot {
-            public_key: self
-                .public_key
-                .ok_or_else(|| invalid("missing WireGuard peer key"))?,
-            has_preshared_key: self.has_preshared_key.unwrap_or(false),
-            preshared_key_matches: self.preshared_key_matches,
-            endpoint: self.endpoint,
-            keepalive: self.keepalive.unwrap_or(0),
-            allowed_ips: self.allowed_ips,
-            last_handshake: self.last_handshake.filter(|time| *time != 0),
-            rx_bytes: self.rx_bytes.unwrap_or(0),
-            tx_bytes: self.tx_bytes.unwrap_or(0),
-        })
-    }
-
-    fn extend(self, current: &mut PeerSnapshot) -> io::Result<()> {
-        if self.public_key != Some(current.public_key)
-            || self.has_preshared_key.is_some()
-            || self.endpoint.is_some()
-            || self.keepalive.is_some()
-            || self.last_handshake.is_some()
-            || self.rx_bytes.is_some()
-            || self.tx_bytes.is_some()
-        {
-            return Err(invalid(
-                "unexpected extra peer data in single-peer WireGuard dump",
-            ));
+    let mut key = None;
+    for attribute in peer.nested()? {
+        let attribute = attribute?;
+        if attribute.kind == PEER_PUBLIC_KEY {
+            unique(&mut key, attribute.scalar::<32>()?)?;
         }
-        if current.allowed_ips.len() + self.allowed_ips.len() > MAX_PREFIXES {
-            return Err(invalid("WireGuard peer prefix limit exceeded"));
-        }
-        current.allowed_ips.extend(self.allowed_ips);
-        Ok(())
     }
+    key.ok_or_else(|| invalid("missing WireGuard peer key"))
 }
-
-fn read_keepalive(attribute: Attribute<'_>, protocol: Protocol) -> io::Result<u32> {
-    match protocol {
-        Protocol::Wireguard => Ok(u32::from(u16::from_ne_bytes(attribute.scalar()?))),
-        Protocol::Amneziawg => Ok(u32::from_ne_bytes(attribute.scalar()?)),
-    }
-}
-
 fn nonzero_key(attribute: &Attribute<'_>) -> io::Result<bool> {
     if attribute.flags != 0 || attribute.data.len() != 32 {
         return Err(invalid("invalid WireGuard secret key attribute"));
     }
     Ok(attribute.data.iter().any(|byte| *byte != 0))
 }
-
-fn handshake(attribute: Attribute<'_>) -> io::Result<u64> {
-    let value: [u8; 16] = attribute.scalar()?;
-    let seconds = i64::from_ne_bytes(value[..8].try_into().unwrap());
-    let fraction = i64::from_ne_bytes(value[8..].try_into().unwrap());
-    if seconds < 0 || !(0..1_000_000_000).contains(&fraction) {
-        return Err(invalid("invalid WireGuard handshake timestamp"));
-    }
-    Ok(seconds as u64)
-}
-
-fn read_endpoint(attribute: Attribute<'_>) -> io::Result<SocketAddr> {
-    let bytes = attribute.data;
-    if attribute.flags != 0 || bytes.len() < 4 {
-        return Err(invalid("invalid WireGuard peer socket address"));
-    }
-    let family = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
-    let port = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
-    match (family, bytes.len()) {
-        (IPV4, 16) => {
-            let address: [u8; 4] = bytes[4..8].try_into().unwrap();
-            Ok(SocketAddrV4::new(Ipv4Addr::from(address), port).into())
-        }
-        (IPV6, 28) => {
-            let address: [u8; 16] = bytes[8..24].try_into().unwrap();
-            let flow = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-            let scope = u32::from_ne_bytes(bytes[24..28].try_into().unwrap());
-            Ok(SocketAddrV6::new(Ipv6Addr::from(address), port, flow, scope).into())
-        }
-        _ => Err(invalid("unsupported WireGuard peer socket address")),
-    }
-}
-
-fn read_prefixes(prefixes: Attributes<'_>, output: &mut Vec<IpNetwork>) -> io::Result<()> {
-    for prefix in prefixes {
-        let prefix = prefix?;
-        if prefix.kind != 0 || output.len() == MAX_PREFIXES {
-            return Err(invalid("invalid WireGuard peer prefix list"));
-        }
-        output.push(read_prefix(prefix.nested()?)?);
-    }
-    Ok(())
-}
-
-fn read_prefix(attributes: Attributes<'_>) -> io::Result<IpNetwork> {
-    let mut family = None;
-    let mut address = None;
-    let mut prefix = None;
-    for attribute in attributes {
-        let attribute = attribute?;
-        match attribute.kind {
-            IP_FAMILY => unique(&mut family, u16::from_ne_bytes(attribute.scalar()?))?,
-            IP_ADDRESS if attribute.flags == 0 => unique(&mut address, attribute.data)?,
-            IP_PREFIX => unique(&mut prefix, attribute.scalar::<1>()?[0])?,
-            _ => {}
-        }
-    }
-    let ip = match (family, address) {
-        (Some(IPV4), Some(&[a, b, c, d])) => IpAddr::V4(Ipv4Addr::from([a, b, c, d])),
-        (Some(IPV6), Some(bytes)) if bytes.len() == 16 => {
-            let address: [u8; 16] = bytes.try_into().unwrap();
-            IpAddr::V6(Ipv6Addr::from(address))
-        }
-        _ => return Err(invalid("invalid WireGuard peer IP address")),
-    };
-    let prefix = prefix.ok_or_else(|| invalid("missing WireGuard IP prefix length"))?;
-    let network =
-        IpNetwork::new(ip, prefix).map_err(|_| invalid("invalid WireGuard IP prefix length"))?;
-    if network.network() != ip {
-        return Err(invalid("WireGuard peer prefix contains host bits"));
-    }
-    Ok(network)
-}
+mod peer;
+use peer::PeerReadback;
 
 #[cfg(test)]
 mod tests;

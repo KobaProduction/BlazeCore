@@ -1,0 +1,37 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "reality_targets": {{
+          "{2}": {{
+            "private_key": "{3}",
+            "short_ids": [
+              "{4}"
+            ],
+            "dest": "{5}",
+            "max_time_diff": 60000,
+            "vision": true,
+            "protocol": {{
+              "type": "vless",
+              "user_id": "{6}",
+              "udp_enabled": false
+            }}
+          }}
+        }}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

@@ -34,19 +34,7 @@ impl FakeDnsResponder {
         if let Some(decision) = precheck(request) {
             return decision;
         }
-        if !request.answers.is_empty()
-            || !request.authorities.is_empty()
-            || !request.additionals.is_empty()
-            || request.metadata.truncation
-            || request.metadata.response_code != ResponseCode::NoError
-        {
-            return DnsDecision::Forward;
-        }
-        let query = &request.queries[0];
-        if query.query_class != DNSClass::IN {
-            return DnsDecision::Forward;
-        }
-        let Some(name) = canonical_hostname(&query.name.to_ascii()) else {
+        let Some(name) = Self::candidate(request) else {
             return DnsDecision::Forward;
         };
         if self
@@ -57,6 +45,25 @@ impl FakeDnsResponder {
         {
             return DnsDecision::Forward;
         }
+        self.answer(request, &name)
+    }
+    fn candidate(request: &Message) -> Option<String> {
+        if !request.answers.is_empty()
+            || !request.authorities.is_empty()
+            || !request.additionals.is_empty()
+            || request.metadata.truncation
+            || request.metadata.response_code != ResponseCode::NoError
+        {
+            return None;
+        }
+        let query = &request.queries[0];
+        if query.query_class != DNSClass::IN {
+            return None;
+        }
+        canonical_hostname(&query.name.to_ascii())
+    }
+    fn answer(&self, request: &Message, name: &str) -> DnsDecision {
+        let query = &request.queries[0];
         if matches!(query.query_type, RecordType::HTTPS | RecordType::SVCB)
             && self.options.https_records == HttpsRecords::Suppress
         {
@@ -75,7 +82,7 @@ impl FakeDnsResponder {
                 }
             };
         }
-        self.synthetic_answer(request, &name, ipv6)
+        self.synthetic_answer(request, name, ipv6)
     }
 
     fn synthetic_answer(&self, request: &Message, name: &str, ipv6: bool) -> DnsDecision {
@@ -210,13 +217,7 @@ mod tests {
             panic!()
         };
         let answer = Message::from_vec(&answer.to_vec().unwrap()).unwrap();
-        assert_eq!(answer.metadata.id, 123);
-        assert_eq!(answer.queries[0].name.to_ascii(), "MiXeD.Example.");
-        assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
-        assert!(answer.metadata.recursion_desired && answer.metadata.checking_disabled);
-        assert!(!answer.metadata.authentic_data && !answer.metadata.authoritative);
-        assert!(answer.edns.as_ref().unwrap().flags().dnssec_ok);
-        assert_eq!(answer.answers[0].ttl, SYNTHETIC_TTL);
+        check_question(&answer);
         let RData::A(ip) = answer.answers[0].data else {
             panic!()
         };
@@ -225,27 +226,19 @@ mod tests {
             Some("mixed.example")
         );
     }
-
+    fn check_question(answer: &Message) {
+        assert_eq!(answer.metadata.id, 123);
+        assert_eq!(answer.queries[0].name.to_ascii(), "MiXeD.Example.");
+        assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+        assert!(answer.metadata.recursion_desired && answer.metadata.checking_disabled);
+        assert!(!answer.metadata.authentic_data && !answer.metadata.authoritative);
+        assert!(answer.edns.as_ref().unwrap().flags().dnssec_ok);
+        assert_eq!(answer.answers[0].ttl, SYNTHETIC_TTL);
+    }
     #[test]
     fn forwarding_is_not_empty_success() {
         let responder = responder(FakeIpOptions::default());
-        for kind in [
-            RecordType::AAAA,
-            RecordType::HTTPS,
-            RecordType::SVCB,
-            RecordType::TXT,
-            RecordType::MX,
-            RecordType::SRV,
-            RecordType::PTR,
-            RecordType::CNAME,
-            RecordType::ANY,
-            RecordType::DNSKEY,
-        ] {
-            assert!(matches!(
-                responder.decide(&request("example.test", kind)),
-                DnsDecision::Forward
-            ));
-        }
+        forward_types(&responder);
         for name in ["127.0.0.1.", "bad_name.example"] {
             assert!(matches!(
                 responder.decide(&request(name, RecordType::A)),
@@ -264,7 +257,25 @@ mod tests {
         multiple.metadata.message_type = MessageType::Response;
         assert!(matches!(responder.decide(&multiple), DnsDecision::Drop));
     }
-
+    fn forward_types(responder: &FakeDnsResponder) {
+        for kind in [
+            RecordType::AAAA,
+            RecordType::HTTPS,
+            RecordType::SVCB,
+            RecordType::TXT,
+            RecordType::MX,
+            RecordType::SRV,
+            RecordType::PTR,
+            RecordType::CNAME,
+            RecordType::ANY,
+            RecordType::DNSKEY,
+        ] {
+            assert!(matches!(
+                responder.decide(&request("example.test", kind)),
+                DnsDecision::Forward
+            ));
+        }
+    }
     #[test]
     fn family_and_https_policies_respect_exclusions() {
         let responder = responder(FakeIpOptions {
@@ -279,6 +290,13 @@ mod tests {
                 DnsDecision::Forward
             ));
         }
+        check_empty(&responder);
+        assert!(matches!(
+            responder.decide(&request("notcorp.example", RecordType::A)),
+            DnsDecision::Answer(_)
+        ));
+    }
+    fn check_empty(responder: &FakeDnsResponder) {
         for kind in [RecordType::AAAA, RecordType::HTTPS, RecordType::SVCB] {
             let DnsDecision::Answer(answer) = responder.decide(&request("example.test", kind))
             else {
@@ -287,12 +305,7 @@ mod tests {
             assert!(answer.answers.is_empty());
             assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
         }
-        assert!(matches!(
-            responder.decide(&request("notcorp.example", RecordType::A)),
-            DnsDecision::Answer(_)
-        ));
     }
-
     #[test]
     fn ipv6_question_is_independent_of_transport() {
         let responder = responder(FakeIpOptions {

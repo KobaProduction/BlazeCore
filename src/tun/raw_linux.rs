@@ -34,23 +34,7 @@ pub(crate) async fn start_raw_tun(
         .packet_port
         .clone()
         .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
-    let fd = match fd {
-        Some(fd) => fd,
-        None if config.linux_packet_bridge => open_named_bridge(&config)?,
-        None => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "stack: raw_ip requires an explicitly inherited TUN descriptor",
-            ));
-        }
-    };
-    let device = UnixPacketIo::attach(
-        fd,
-        config.mtu,
-        config.packet_information.unwrap_or(false),
-        false,
-    )?;
-    device.verify_packet_bridge(&config)?;
+    let device = open_device(fd, &config)?;
     spawn_tun_task(TunShutdown::Managed, move |shutdown, ready| async move {
         let mut ready = Some(ready);
         let result =
@@ -59,4 +43,23 @@ pub(crate) async fn start_raw_tun(
         report_startup(result, ready)
     })
     .await
+}
+fn open_device(fd: Option<OwnedFd>, config: &ResolvedTunConfig) -> io::Result<UnixPacketIo> {
+    let fd = match fd {
+        Some(fd) => fd,
+        None if config.linux_packet_bridge => open_named_bridge(config)?,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stack: raw_ip requires an explicitly inherited TUN descriptor",
+            ));
+        }
+    };
+    let framing = super::device::unix::Framing {
+        packet_information: config.packet_information.unwrap_or(false),
+        offload: false,
+    };
+    let device = UnixPacketIo::attach(fd, config.mtu, framing)?;
+    device.verify_packet_bridge(config)?;
+    Ok(device)
 }

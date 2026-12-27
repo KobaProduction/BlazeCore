@@ -129,17 +129,7 @@ struct GatewayTarget {
 
 impl GatewayTarget {
     fn validate(target: &str) -> io::Result<Self> {
-        let url = Url::parse(target).map_err(|_| invalid("invalid Discord Gateway WSS URL"))?;
-        if url.scheme() != "wss"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.port() == Some(0)
-        {
-            return Err(invalid(
-                "expected a WSS URL without credentials or a fragment and with a nonzero port",
-            ));
-        }
+        let url = Self::parse(target)?;
         let host = url
             .host_str()
             .ok_or_else(|| invalid("Discord Gateway WSS URL requires a host"))?
@@ -156,6 +146,21 @@ impl GatewayTarget {
             destination,
             server_name,
         })
+    }
+
+    fn parse(target: &str) -> io::Result<Url> {
+        let url = Url::parse(target).map_err(|_| invalid("invalid Discord Gateway WSS URL"))?;
+        if url.scheme() != "wss"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+        {
+            return Err(invalid(
+                "expected a WSS URL without credentials or a fragment and with a nonzero port",
+            ));
+        }
+        Ok(url)
     }
 }
 
@@ -247,6 +252,14 @@ async fn attempt(
         traffic: TrafficCounter::new(),
     };
     let outcome = run_attempt(exchange(socks, target, tls, &mut progress), timeout).await;
+    sample(start, progress, outcome)
+}
+
+fn sample(
+    start: Instant,
+    progress: GatewayProgress,
+    outcome: Result<NonZeroU64, super::AttemptFailure>,
+) -> DiscordGatewaySample {
     let (interval, failure) = match outcome {
         Ok(interval) => (Some(interval.get()), None),
         Err(failure) => (None, Some(failure)),
@@ -274,6 +287,23 @@ async fn exchange(
     })
     .await?;
     progress.phase = DiscordGatewayPhase::TlsHandshake;
+    let tls = connect_tls(setup, config, target).await?;
+    progress.phase = DiscordGatewayPhase::WebsocketHandshake;
+    let (mut socket, response) = upgrade(target, tls, progress).await?;
+    check_upgrade(&response)?;
+    progress.status = Some(response.status().as_u16());
+    progress.phase = DiscordGatewayPhase::GatewayHello;
+    receive_hello(&mut socket).await
+}
+type Tls = CryptoTlsStream<Box<dyn crate::async_stream::AsyncStream>>;
+type Socket = tokio_tungstenite::WebSocketStream<Tls>;
+type Response = tokio_tungstenite::tungstenite::handshake::client::Response;
+
+async fn connect_tls(
+    setup: super::TcpClientSetupResult,
+    config: &Arc<rustls::ClientConfig>,
+    target: &GatewayTarget,
+) -> io::Result<Tls> {
     let connection = rustls::ClientConnection::new(config.clone(), target.server_name.clone())
         .map_err(io::Error::other)?;
     let tls = CryptoTlsStream::handshake(
@@ -283,6 +313,10 @@ async fn exchange(
         setup.early_data.as_deref().unwrap_or_default(),
     )
     .await?;
+    check_alpn(&tls)?;
+    Ok(tls)
+}
+fn check_alpn(tls: &Tls) -> io::Result<()> {
     if tls
         .alpn_protocol()
         .is_some_and(|protocol| protocol != b"http/1.1")
@@ -292,22 +326,29 @@ async fn exchange(
             "unexpected TLS ALPN for WebSocket",
         ));
     }
-    progress.phase = DiscordGatewayPhase::WebsocketHandshake;
+    Ok(())
+}
+async fn upgrade(
+    target: &GatewayTarget,
+    tls: Tls,
+    progress: &mut GatewayProgress,
+) -> io::Result<(Socket, Response)> {
     let limits = WebSocketConfig::default()
         .read_buffer_size(HELLO_SIZE_LIMIT)
         .write_buffer_size(HELLO_SIZE_LIMIT)
         .max_write_buffer_size(2 * HELLO_SIZE_LIMIT)
         .max_frame_size(Some(HELLO_SIZE_LIMIT))
         .max_message_size(Some(HELLO_SIZE_LIMIT));
-    let (mut socket, response) =
-        tokio_tungstenite::client_async_with_config(target.uri.clone(), tls, Some(limits))
-            .await
-            .map_err(|error| {
-                if let WebSocketError::Http(response) = &error {
-                    progress.status = Some(response.status().as_u16());
-                }
-                websocket_error(error, "Discord Gateway WebSocket upgrade failed")
-            })?;
+    tokio_tungstenite::client_async_with_config(target.uri.clone(), tls, Some(limits))
+        .await
+        .map_err(|error| {
+            if let WebSocketError::Http(response) = &error {
+                progress.status = Some(response.status().as_u16());
+            }
+            websocket_error(error, "Discord Gateway WebSocket upgrade failed")
+        })
+}
+fn check_upgrade(response: &Response) -> io::Result<()> {
     if response.version() != http::Version::HTTP_11
         || response
             .headers()
@@ -318,10 +359,7 @@ async fn exchange(
             "invalid Discord Gateway WebSocket upgrade",
         ));
     }
-
-    progress.status = Some(response.status().as_u16());
-    progress.phase = DiscordGatewayPhase::GatewayHello;
-    receive_hello(&mut socket).await
+    Ok(())
 }
 
 async fn receive_hello(

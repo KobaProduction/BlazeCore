@@ -39,6 +39,23 @@ async fn receive_first_paced_copy(
 async fn exercise_paced_cancellation() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = origin.local_addr().unwrap();
+    let mut relay = start_paced().await;
+    let request = stun_packet();
+    early_reply(&mut relay, &origin, destination, &request).await;
+
+    let source = "192.0.2.2:41002".parse().unwrap();
+    let peer = receive_first_paced_copy(&relay, &origin, source, destination, &request).await;
+    let binding = SocketAddr::from(([0, 0, 0, 0], peer.port()));
+    assert_eq!(
+        std::net::UdpSocket::bind(binding).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    relay.stop().await;
+    let _rebound = std::net::UdpSocket::bind(binding).expect("UDP destination outlived relay stop");
+    advance(PAST_NEXT_COPY).await;
+    expect_no_copy(&origin, "after relay stop").await;
+}
+async fn start_paced() -> PacketRelay {
     let profiles = json!({
         "pace-stun": {
             "strategy": "stun_binding_repeat",
@@ -55,30 +72,24 @@ async fn exercise_paced_cancellation() {
         "client_group": "paced-stun", "client_chain": "direct",
         "anti_dpi": {"udp": {"stun": "pace-stun", "unmatched": "reject"}},
     });
-    let mut relay = PacketRelay::start_with_entries(profiles, rules, false, [map]).await;
-    let request = stun_packet();
+    PacketRelay::start_with_entries(profiles, rules, false, [map]).await
+}
+async fn early_reply(
+    relay: &mut PacketRelay,
+    origin: &UdpSocket,
+    destination: SocketAddr,
+    request: &[u8],
+) {
     let source = "192.0.2.2:41001".parse().unwrap();
-    let peer = receive_first_paced_copy(&relay, &origin, source, destination, &request).await;
-    reply(&origin, &mut relay, peer, source, destination).await;
+    let peer = receive_first_paced_copy(relay, origin, source, destination, request).await;
+    reply(origin, relay, peer, source, destination).await;
 
     advance(PAST_NEXT_COPY).await;
-    expect_no_copy(&origin, "after the early reply").await;
+    expect_no_copy(origin, "after the early reply").await;
     let follow_up = b"ordinary UDP after the early reply";
     relay.send(&build_udp_packet(follow_up, source, destination).unwrap());
-    assert_eq!(expect_datagram(&origin, follow_up).await, peer);
-    reply(&origin, &mut relay, peer, source, destination).await;
-
-    let source = "192.0.2.2:41002".parse().unwrap();
-    let peer = receive_first_paced_copy(&relay, &origin, source, destination, &request).await;
-    let binding = SocketAddr::from(([0, 0, 0, 0], peer.port()));
-    assert_eq!(
-        std::net::UdpSocket::bind(binding).unwrap_err().kind(),
-        ErrorKind::AddrInUse
-    );
-    relay.stop().await;
-    let _rebound = std::net::UdpSocket::bind(binding).expect("UDP destination outlived relay stop");
-    advance(PAST_NEXT_COPY).await;
-    expect_no_copy(&origin, "after relay stop").await;
+    assert_eq!(expect_datagram(origin, follow_up).await, peer);
+    reply(origin, relay, peer, source, destination).await;
 }
 
 #[tokio::test(start_paused = true)]

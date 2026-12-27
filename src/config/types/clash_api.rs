@@ -30,86 +30,43 @@ impl fmt::Debug for ClashApiConfig {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    clash_api_address: Option<OneOrSome<NetLocationPortRange>>,
+    clash_api_path: Option<PathBuf>,
+    secret: String,
+    #[serde(default)]
+    cors_origins: Vec<String>,
+    #[serde(default)]
+    allow_private_network: bool,
+    #[serde(default)]
+    connection_notes: bool,
+    #[serde(default)]
+    management_api: bool,
+}
+
 impl<'de> Deserialize<'de> for ClashApiConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            clash_api_address: Option<OneOrSome<NetLocationPortRange>>,
-            clash_api_path: Option<PathBuf>,
-            secret: String,
-            #[serde(default)]
-            cors_origins: Vec<String>,
-            #[serde(default)]
-            allow_private_network: bool,
-            #[serde(default)]
-            connection_notes: bool,
-            #[serde(default)]
-            management_api: bool,
-        }
-
         let value = serde_json::Value::deserialize(deserializer)?;
-        let map = value
-            .as_object()
-            .ok_or_else(|| Error::custom("Clash API config must be a mapping"))?;
-        if usize::from(map.contains_key("clash_api_address"))
-            + usize::from(map.contains_key("clash_api_path"))
-            != 1
-        {
-            return Err(Error::custom(
-                "specify exactly one of clash_api_address and clash_api_path",
-            ));
-        }
+        validate_mapping(&value).map_err(D::Error::custom)?;
         // Serde's value errors can contain the supplied secret.
         let fields: Fields =
             serde_json::from_value(value).map_err(|_| Error::custom("invalid Clash API fields"))?;
-        if fields.secret.is_empty() {
-            return Err(Error::custom("Clash API secret must be nonempty"));
-        }
-        for origin in &fields.cors_origins {
-            if origin == "*" {
-                continue;
-            }
-            let parsed = url::Url::parse(origin)
-                .map_err(|_| Error::custom("invalid Clash API CORS origin"))?;
-            if !matches!(parsed.scheme(), "http" | "https")
-                || parsed.host_str().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-                || parsed.origin().ascii_serialization() != *origin
-            {
-                return Err(Error::custom(
-                    "Clash API CORS origins must be '*' or exact HTTP(S) origins without paths or credentials",
-                ));
-            }
-        }
-        let bind = match (fields.clash_api_address, fields.clash_api_path) {
-            (Some(addresses), None) if addresses.iter().next().is_some() => {
-                BindLocation::Address(addresses)
-            }
-            (None, Some(path)) if path.is_absolute() && path.file_name().is_some() => {
-                if !cfg!(unix) {
-                    return Err(Error::custom("clash_api_path requires a Unix platform"));
-                }
-                BindLocation::Path(path)
-            }
-            _ => {
-                return Err(Error::custom(
-                    "Clash API requires nonempty addresses or an absolute Unix socket path",
-                ));
-            }
-        };
-        if fields.management_api
-            && (!matches!(bind, BindLocation::Path(_)) || !fields.cors_origins.is_empty())
-        {
-            return Err(Error::custom(
-                "management_api requires a Unix socket without CORS origins",
-            ));
-        }
+        Self::from_fields(fields).map_err(D::Error::custom)
+    }
+}
+impl ClashApiConfig {
+    fn from_fields(fields: Fields) -> Result<Self, &'static str> {
+        fields.validate()?;
+        let bind = fields_bind(
+            fields.clash_api_address,
+            fields.clash_api_path,
+            fields.management_api,
+            &fields.secret,
+        )?;
+        check_management(&bind, fields.management_api, &fields.cors_origins)?;
         Ok(Self {
             bind,
             secret: fields.secret,
@@ -121,19 +78,95 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
     }
 }
 
+fn check_management(
+    bind: &BindLocation,
+    management: bool,
+    origins: &[String],
+) -> Result<(), &'static str> {
+    if management && (!matches!(bind, BindLocation::Path(_)) || !origins.is_empty()) {
+        return Err("management_api requires a private local endpoint without CORS origins");
+    }
+    Ok(())
+}
+fn validate_mapping(value: &serde_json::Value) -> Result<(), &'static str> {
+    let map = value
+        .as_object()
+        .ok_or("Clash API config must be a mapping")?;
+    if map.contains_key("clash_api_address") == map.contains_key("clash_api_path") {
+        return Err("specify exactly one of clash_api_address and clash_api_path");
+    }
+    Ok(())
+}
+impl Fields {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.secret.is_empty() {
+            return Err("Clash API secret must be nonempty");
+        }
+        for origin in &self.cors_origins {
+            validate_origin(origin)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_origin(origin: &str) -> Result<(), &'static str> {
+    if origin == "*" {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(origin).map_err(|_| "invalid Clash API CORS origin")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.origin().ascii_serialization() != origin
+    {
+        return Err(
+            "Clash API CORS origins must be '*' or exact HTTP(S) origins without paths or credentials",
+        );
+    }
+    Ok(())
+}
+
+fn fields_bind(
+    address: Option<OneOrSome<NetLocationPortRange>>,
+    path: Option<PathBuf>,
+    management: bool,
+    secret: &str,
+) -> Result<BindLocation, &'static str> {
+    match (address, path) {
+        (Some(addresses), None) if addresses.iter().next().is_some() => {
+            Ok(BindLocation::Address(addresses))
+        }
+        (None, Some(path)) if path.is_absolute() && path.file_name().is_some() => {
+            if !private_endpoint(&path, management, secret) {
+                return Err("expected a private management endpoint");
+            }
+            Ok(BindLocation::Path(path))
+        }
+        _ => Err("Clash API requires nonempty addresses or an absolute local endpoint path"),
+    }
+}
+
+fn private_endpoint(path: &std::path::Path, management: bool, secret: &str) -> bool {
+    if cfg!(unix) {
+        return true;
+    }
+    cfg!(windows)
+        && management
+        && secret.len() >= 32
+        && path
+            .to_str()
+            .and_then(|name| name.strip_prefix(r"\\.\pipe\blazecore-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl Serialize for ClashApiConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
-        match &self.bind {
-            BindLocation::Address(addresses) => {
-                map.serialize_entry("clash_api_address", addresses)?
-            }
-            BindLocation::Path(path) => map.serialize_entry("clash_api_path", path)?,
-            BindLocation::Unspecified {} => {
-                return Err(serde::ser::Error::custom("Clash API listener has no bind"));
-            }
-        }
+        self.write_bind(&mut map)?;
         map.serialize_entry("secret", &self.secret)?;
         if !self.cors_origins.is_empty() {
             map.serialize_entry("cors_origins", &self.cors_origins)?;
@@ -148,6 +181,20 @@ impl Serialize for ClashApiConfig {
             map.serialize_entry("management_api", &true)?;
         }
         map.end()
+    }
+}
+impl ClashApiConfig {
+    fn write_bind<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        match &self.bind {
+            BindLocation::Address(addresses) => {
+                map.serialize_entry("clash_api_address", addresses)?
+            }
+            BindLocation::Path(path) => map.serialize_entry("clash_api_path", path)?,
+            BindLocation::Unspecified {} => {
+                return Err(serde::ser::Error::custom("Clash API listener has no bind"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -224,10 +271,7 @@ mod tests {
         assert_ne!(disabled, enabled);
     }
 
-    #[test]
-    fn flat_clash_api_entries_share_one_control_config() {
-        let configs = serde_json::from_str(
-            r#"
+    const LISTENERS: &str = r#"
 [
   {
     "clash_api_address": "0.0.0.0:9090",
@@ -244,9 +288,10 @@ mod tests {
     "cache_file_path": "./cache.db"
   }
 ]
-"#,
-        )
-        .unwrap();
+"#;
+    #[test]
+    fn flat_clash_api_entries_share_one_control_config() {
+        let configs = serde_json::from_str(LISTENERS).unwrap();
         let validated = create_server_configs(configs).unwrap();
         assert!(validated.configs.is_empty());
         assert_eq!(validated.control.listeners.len(), 2);
@@ -295,6 +340,9 @@ mod tests {
             r#"{"clash_api_address":"127.0.0.1:9","secret":"hidden","cors_origins":["https://dashboard.example.com"]}"#,
         ).unwrap();
         assert_eq!(config.cors_origins, ["https://dashboard.example.com"]);
+        assert_wildcard_origins();
+    }
+    fn assert_wildcard_origins() {
         for origins in [vec!["*"], vec!["https://dashboard.example.com", "*"]] {
             let input = serde_json::json!({
                 "clash_api_address":"127.0.0.1:9","secret":"hidden","cors_origins":origins
@@ -326,6 +374,40 @@ mod tests {
         assert!(create_server_configs(configs).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn management_pipe_requires_restricted_name_and_private_access() {
+        let config = serde_json::json!({
+            "clash_api_path": r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdef",
+            "management_api":true,
+            "secret":"x".repeat(32)
+        });
+        assert!(serde_json::from_value::<ClashApiConfig>(config.clone()).is_ok());
+        for (key, value) in invalid_pipe_settings() {
+            let mut invalid = config.clone();
+            invalid[key] = value;
+            assert!(
+                serde_json::from_value::<ClashApiConfig>(invalid).is_err(),
+                "{key}"
+            );
+        }
+    }
+    #[cfg(windows)]
+    fn invalid_pipe_settings() -> [(&'static str, serde_json::Value); 5] {
+        [
+            ("management_api", serde_json::json!(false)),
+            ("secret", serde_json::json!("x".repeat(31))),
+            ("cors_origins", serde_json::json!(["*"])),
+            (
+                "clash_api_path",
+                serde_json::json!(r"\\.\pipe\blazecore-short"),
+            ),
+            (
+                "clash_api_path",
+                serde_json::json!(r"\\.\pipe\blazecore-0123456789abcdef0123456789abcdeg"),
+            ),
+        ]
+    }
     #[cfg(unix)]
     #[test]
     fn clash_api_unix_socket_roundtrips() {

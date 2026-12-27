@@ -1,0 +1,13 @@
+{{
+  "log": {{ "level": "info" }},
+  "inbounds": [{{
+    "type": "shadowsocks",
+    "tag": "ss-in",
+    "listen": "{}",
+    "listen_port": {},
+    "method": "chacha20-ietf-poly1305",
+    "password": "{}"
+  }}],
+  "outbounds": [{{ "type": "direct", "tag": "direct" }}],
+  "route": {{ "final": "direct" }}
+}}

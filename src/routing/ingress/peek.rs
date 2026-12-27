@@ -189,25 +189,26 @@ mod tests {
             (b"unknown".to_vec(), None),
             (vec![42; 65535], None),
         ] {
-            let (mut peer, server) = tokio::io::duplex(131072);
-            let mut stream = PeekMessageStream::new(VlessMessageStream::new(server));
-            peer.write_all(&(packet.len() as u16).to_be_bytes())
-                .await
-                .unwrap();
-            peer.write_all(&packet).await.unwrap();
-            peer.write_all(&[0, 1, 42]).await.unwrap();
-            assert_eq!(stream.peek().await.unwrap(), protocol);
-            let mut tiny = [0; 1];
-            assert!(
-                poll_fn(
-                    |cx| Pin::new(&mut stream).poll_read_message(cx, &mut ReadBuf::new(&mut tiny))
-                )
+            assert_replay(packet, protocol).await;
+        }
+    }
+    async fn assert_replay(packet: Vec<u8>, protocol: Option<Protocol>) {
+        let (mut peer, server) = tokio::io::duplex(131072);
+        let mut stream = PeekMessageStream::new(VlessMessageStream::new(server));
+        peer.write_all(&(packet.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        peer.write_all(&packet).await.unwrap();
+        peer.write_all(&[0, 1, 42]).await.unwrap();
+        assert_eq!(stream.peek().await.unwrap(), protocol);
+        let mut tiny = [0; 1];
+        assert!(
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut ReadBuf::new(&mut tiny)))
                 .await
                 .is_err()
-            );
-            assert_eq!(read(&mut stream).await, packet);
-            assert_eq!(read(&mut stream).await, [42]);
-        }
+        );
+        assert_eq!(read(&mut stream).await, packet);
+        assert_eq!(read(&mut stream).await, [42]);
     }
 
     #[tokio::test]

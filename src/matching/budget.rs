@@ -110,20 +110,24 @@ mod tests {
         budget.charge(4_096, 7).unwrap();
         budget.charge_evaluation(11).unwrap();
         for _ in 0..8 {
-            let parent = budget.begin_source();
-            assert_eq!(
-                (budget.bytes, budget.entries, budget.evaluation_work),
-                (4_096, 0, 0)
-            );
-            budget.charge(400 * 1024 * 1024, MAX_ENTRIES).unwrap();
-            budget.charge_evaluation(13).unwrap();
-            budget.begin_source_compile();
-            assert_eq!((budget.entries, budget.evaluation_work), (0, 13));
-            budget.restore_source(parent);
+            compile_source(&mut budget);
         }
         assert_eq!(
             (budget.bytes, budget.entries, budget.evaluation_work),
             (4_096, 7, 11)
         );
+    }
+
+    fn compile_source(budget: &mut CompileBudget) {
+        let parent = budget.begin_source();
+        assert_eq!(
+            (budget.bytes, budget.entries, budget.evaluation_work),
+            (4_096, 0, 0)
+        );
+        budget.charge(400 * 1024 * 1024, MAX_ENTRIES).unwrap();
+        budget.charge_evaluation(13).unwrap();
+        budget.begin_source_compile();
+        assert_eq!((budget.entries, budget.evaluation_work), (0, 13));
+        budget.restore_source(parent);
     }
 }

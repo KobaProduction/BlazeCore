@@ -117,6 +117,7 @@ function Invoke-NativeVerification {
 }
 
 $repository = $script:RepositoryRoot
+$previousTargetDir = $env:CARGO_TARGET_DIR
 Push-Location $repository
 try {
     foreach ($variable in (Invoke-PushGit @('rev-parse', '--local-env-vars'))) {
@@ -140,7 +141,10 @@ try {
     if (Test-Path -LiteralPath $node -PathType Container) {
         $env:PATH = "$node$([IO.Path]::PathSeparator)$env:PATH"
     }
-    $env:CARGO_TARGET_DIR = Get-BlazeCoreCargoTargetRoot
+    # The disposable snapshot must not publish CLI or libraries into the
+    # developer workspace's Cargo directory.
+    $env:CARGO_TARGET_DIR = Get-BlazeCoreCargoCache -Flavor 'pre-push'
+    Assert-BlazeCoreCargoSpace $env:CARGO_TARGET_DIR
     $hostTarget = Get-HostTarget
     $wsl = Get-WslRunner
     if ($wsl -and !$env:CARGO_BUILD_JOBS) {
@@ -184,4 +188,7 @@ try {
         }
         if ($failed.Count -gt 0) { throw ($failed -join [Environment]::NewLine) }
     } finally { $lease.Dispose() }
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_TARGET_DIR = $previousTargetDir
+    Pop-Location
+}

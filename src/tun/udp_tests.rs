@@ -1,4 +1,5 @@
 use super::*;
+use crate::resources::ResourceScope;
 use crate::tcp::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
@@ -14,78 +15,101 @@ use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+use crate::rules::{Compiler, Expression};
+
+type Tasks = JoinSet<std::io::Result<()>>;
+type Outcome = std::thread::Result<Result<(), tokio::time::error::Elapsed>>;
 #[tokio::test]
 async fn raw_fd_udp_protocol_routes_and_media_stays_on_selected_outbound() {
-    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
-    use crate::rules::{Compiler, Expression};
-    timeout(TEST_TIMEOUT, async {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let (wire, tun) = UnixDatagram::pair().unwrap();
-        wire.set_nonblocking(true).unwrap();
-        let wire = AsyncDatagram::from_std(wire).unwrap();
-        let config = TunServerConfig::new()
-            .raw_fd(tun.as_raw_fd())
-            .close_fd_on_drop(false);
-        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let calls = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let ordinary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut compiler = Compiler::default();
-        let mut rules = Vec::new();
-        for (condition, socket) in [
-            (
-                serde_json::json!({"all": [{"network": "udp"}, {"protocol": ["stun", "dtls"]}]}),
-                &calls,
-            ),
-            (serde_json::json!({"network": "udp"}), &ordinary),
-        ] {
-            rules.push(ConnectRule::compiled(
-                compiler
-                    .compile(Expression::from_config(condition).unwrap())
-                    .unwrap(),
-                false,
-                ConnectAction::new_allow(
-                    Some(crate::address::NetLocation::from_ip_addr(
-                        "127.0.0.1".parse().unwrap(),
-                        socket.local_addr().unwrap().port(),
-                    )),
-                    crate::tcp::chain_builder::build_direct_chain_group(
-                        resolver.clone(),
-                        &resources,
-                    ),
-                ),
-            ));
-        }
-        let selector = Arc::new(ClientProxySelector::with_options(rules, true));
-        let (shutdown, shutdown_rx) = oneshot::channel();
-        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
-        }));
-        let target = "192.0.2.1:443".parse().unwrap();
-        for (port, initial, socket) in [
-            (12001, crate::sniff::udp::tests::stun_packet(), &calls),
-            (12002, crate::sniff::udp::tests::dtls_packet(), &calls),
-            (12003, b"unknown".to_vec(), &ordinary),
-        ] {
-            let source = SocketAddr::from(([10, 23, 0, 2], port));
-            let mut mapped = None;
-            for payload in [initial.as_slice(), b"media", b""] {
-                wire.send(&request(source, target, payload, false))
-                    .await
-                    .unwrap();
-                let mut received = [0; 4096];
-                let (n, peer) = socket.recv_from(&mut received).await.unwrap();
-                assert_eq!(&received[..n], payload);
-                assert_eq!(*mapped.get_or_insert(peer), peer);
-                socket.send_to(payload, peer).await.unwrap();
-                let n = wire.recv(&mut received).await.unwrap();
-                check_reply(&received[..n], target, source, payload, false);
-            }
-        }
-        shutdown.send(()).unwrap();
-        server.await.unwrap().unwrap();
-    })
-    .await
-    .unwrap();
+    timeout(TEST_TIMEOUT, route_media()).await.unwrap();
+}
+async fn route_media() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (wire, tun) = UnixDatagram::pair().unwrap();
+    wire.set_nonblocking(true).unwrap();
+    let wire = AsyncDatagram::from_std(wire).unwrap();
+    let config = TunServerConfig::new()
+        .raw_fd(tun.as_raw_fd())
+        .close_fd_on_drop(false);
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let calls = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ordinary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let selector = media_selector(&calls, &ordinary, &resolver, &resources);
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
+    }));
+    check_media(&wire, &calls, &ordinary).await;
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+fn media_selector(
+    calls: &UdpSocket,
+    ordinary: &UdpSocket,
+    resolver: &Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> Arc<ClientProxySelector> {
+    let mut compiler = Compiler::default();
+    let mut rules = Vec::new();
+    for (condition, socket) in [
+        (
+            serde_json::json!({"all": [{"network": "udp"}, {"protocol": ["stun", "dtls"]}]}),
+            calls,
+        ),
+        (serde_json::json!({"network": "udp"}), ordinary),
+    ] {
+        let expression = Expression::from_config(condition).unwrap();
+        let compiled = compiler.compile(expression).unwrap();
+        let action = allow_socket(socket, resolver, resources);
+        rules.push(ConnectRule::compiled(compiled, false, action));
+    }
+    Arc::new(ClientProxySelector::with_options(rules, true))
+}
+fn allow_socket(
+    socket: &UdpSocket,
+    resolver: &Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> ConnectAction {
+    ConnectAction::new_allow(
+        Some(crate::address::NetLocation::from_ip_addr(
+            "127.0.0.1".parse().unwrap(),
+            socket.local_addr().unwrap().port(),
+        )),
+        crate::tcp::chain_builder::build_direct_chain_group(resolver.clone(), resources),
+    )
+}
+async fn check_media(wire: &AsyncDatagram, calls: &UdpSocket, ordinary: &UdpSocket) {
+    let target = "192.0.2.1:443".parse().unwrap();
+    for (port, initial, socket) in [
+        (12001, crate::sniff::udp::tests::stun_packet(), calls),
+        (12002, crate::sniff::udp::tests::dtls_packet(), calls),
+        (12003, b"unknown".to_vec(), ordinary),
+    ] {
+        let source = SocketAddr::from(([10, 23, 0, 2], port));
+        check_flow(wire, source, target, initial, socket).await;
+    }
+}
+async fn check_flow(
+    wire: &AsyncDatagram,
+    source: SocketAddr,
+    target: SocketAddr,
+    initial: Vec<u8>,
+    socket: &UdpSocket,
+) {
+    let mut mapped = None;
+    for payload in [initial.as_slice(), b"media", b""] {
+        wire.send(&request(source, target, payload, false))
+            .await
+            .unwrap();
+        let mut received = [0; 4096];
+        let (n, peer) = socket.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..n], payload);
+        assert_eq!(*mapped.get_or_insert(peer), peer);
+        socket.send_to(payload, peer).await.unwrap();
+        let n = wire.recv(&mut received).await.unwrap();
+        check_reply(&received[..n], target, source, payload, false);
+    }
 }
 
 fn packet_information(ipv6: bool) -> [u8; 4] {
@@ -173,16 +197,11 @@ fn ipv4_reply_payload(
     )
 }
 
-async fn roundtrips(ipv6: bool, framed: bool) {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let (wire, tun) = UnixDatagram::pair().unwrap();
-    wire.set_nonblocking(true).unwrap();
-    let wire = AsyncDatagram::from_std(wire).unwrap();
-    let config = TunServerConfig::new()
-        .raw_fd(tun.as_raw_fd())
-        .close_fd_on_drop(false)
-        .packet_information(framed);
-    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+fn spawn_server(
+    config: TunServerConfig,
+    resolver: Arc<dyn Resolver>,
+    resources: Arc<ResourceScope>,
+) -> (oneshot::Sender<()>, Tasks) {
     let selector = Arc::new(
         create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
@@ -196,57 +215,96 @@ async fn roundtrips(ipv6: bool, framed: bool) {
     tasks.spawn(async move {
         run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
     });
-
-    let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
-        let bind = if ipv6 { "[::]:0" } else { "0.0.0.0:0" };
-        let destinations = [
-            UdpSocket::bind(bind).await.unwrap(),
-            UdpSocket::bind(bind).await.unwrap(),
-        ];
-        let source_ip: IpAddr = if ipv6 {
-            "fd12:3456::2".parse().unwrap()
-        } else {
-            "10.23.0.2".parse().unwrap()
-        };
+    (shutdown, tasks)
+}
+struct Network {
+    source_ip: IpAddr,
+    target_ip: IpAddr,
+    framed: bool,
+}
+impl Network {
+    fn new(source_ip: IpAddr, framed: bool) -> Self {
+        let ipv6 = source_ip.is_ipv6();
         let target_ip = if ipv6 {
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         } else {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
-        let mut packet = [0; 2048];
-        let mut received = [0; 2048];
+        Self {
+            source_ip,
+            target_ip,
+            framed,
+        }
+    }
+    async fn exercise(&self, wire: &AsyncDatagram) {
+        let ipv6 = self.target_ip.is_ipv6();
+        let bind = if ipv6 { "[::]:0" } else { "0.0.0.0:0" };
+        let destinations = [
+            UdpSocket::bind(bind).await.unwrap(),
+            UdpSocket::bind(bind).await.unwrap(),
+        ];
         for round in 0..3u8 {
             for port in [12001, 12002] {
-                let source = SocketAddr::new(source_ip, port);
+                let source = SocketAddr::new(self.source_ip, port);
                 for destination in &destinations {
-                    let target =
-                        SocketAddr::new(target_ip, destination.local_addr().unwrap().port());
-                    for size in [0, 1, 31, 256, 1200] {
-                        let payload: Vec<u8> = (0..size)
-                            .map(|index| (index as u8).wrapping_mul(37).wrapping_add(round))
-                            .collect();
-                        let input = request(source, target, &payload, framed);
-                        assert_eq!(wire.send(&input).await.unwrap(), input.len());
-                        let (length, sender) = destination.recv_from(&mut received).await.unwrap();
-                        assert_eq!(sender.is_ipv6(), ipv6);
-                        assert_eq!(&received[..length], payload);
-
-                        let reply: Vec<u8> = payload.iter().map(|byte| byte ^ 0x5a).collect();
-                        assert_eq!(
-                            destination.send_to(&reply, sender).await.unwrap(),
-                            reply.len()
-                        );
-                        let length = wire.recv(&mut packet).await.unwrap();
-                        check_reply(&packet[..length], target, source, &reply, framed);
-                    }
+                    self.exchange(wire, source, destination, round).await;
                 }
             }
         }
-    }))
-    .catch_unwind()
-    .await;
+    }
+    async fn exchange(
+        &self,
+        wire: &AsyncDatagram,
+        source: SocketAddr,
+        destination: &UdpSocket,
+        round: u8,
+    ) {
+        let target = SocketAddr::new(self.target_ip, destination.local_addr().unwrap().port());
+        for size in [0, 1, 31, 256, 1200] {
+            let payload: Vec<u8> = (0..size)
+                .map(|index| (index as u8).wrapping_mul(37).wrapping_add(round))
+                .collect();
+            let input = request(source, target, &payload, self.framed);
+            assert_eq!(wire.send(&input).await.unwrap(), input.len());
+            let reply = echo(destination, &payload, self.target_ip.is_ipv6()).await;
+            let mut packet = [0; 2048];
+            let length = wire.recv(&mut packet).await.unwrap();
+            check_reply(&packet[..length], target, source, &reply, self.framed);
+        }
+    }
+}
+async fn echo(destination: &UdpSocket, payload: &[u8], ipv6: bool) -> Vec<u8> {
+    let mut received = [0; 2048];
+    let (length, sender) = destination.recv_from(&mut received).await.unwrap();
+    assert_eq!(sender.is_ipv6(), ipv6);
+    assert_eq!(&received[..length], payload);
 
+    let reply: Vec<u8> = payload.iter().map(|byte| byte ^ 0x5a).collect();
+    assert_eq!(
+        destination.send_to(&reply, sender).await.unwrap(),
+        reply.len()
+    );
+    reply
+}
+
+async fn roundtrips(source: IpAddr, framed: bool) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (wire, tun) = UnixDatagram::pair().unwrap();
+    wire.set_nonblocking(true).unwrap();
+    let wire = AsyncDatagram::from_std(wire).unwrap();
+    let config = TunServerConfig::new()
+        .raw_fd(tun.as_raw_fd())
+        .close_fd_on_drop(false)
+        .packet_information(framed);
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let (shutdown, tasks) = spawn_server(config, resolver, resources);
+    let network = Network::new(source, framed);
+    let exchange = timeout(TEST_TIMEOUT, network.exercise(&wire));
+    let outcome = AssertUnwindSafe(exchange).catch_unwind().await;
     let _ = shutdown.send(());
+    finish(&wire, &tun, tasks, outcome).await;
+}
+async fn finish(wire: &AsyncDatagram, tun: &UnixDatagram, mut tasks: Tasks, outcome: Outcome) {
     let stopped = timeout(TEST_TIMEOUT, tasks.join_next()).await;
     // A rescue packet is allowed only after the liveness check has failed.
     if stopped.is_err() {
@@ -268,54 +326,27 @@ async fn roundtrips(ipv6: bool, framed: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_fd_ipv4_udp_roundtrips() {
-    roundtrips(false, false).await;
+    roundtrips("10.23.0.2".parse().unwrap(), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_fd_ipv6_udp_roundtrips() {
-    roundtrips(true, false).await;
+    roundtrips("fd12:3456::2".parse().unwrap(), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn framed_raw_fd_ipv4_udp_roundtrips() {
-    roundtrips(false, true).await;
+    roundtrips("10.23.0.2".parse().unwrap(), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn framed_raw_fd_ipv6_udp_roundtrips() {
-    roundtrips(true, true).await;
+    roundtrips("fd12:3456::2".parse().unwrap(), true).await;
 }
 
-#[derive(Debug)]
-struct FakeDnsTestResolver;
-
-impl Resolver for FakeDnsTestResolver {
-    fn resolve_location(
-        &self,
-        location: &crate::address::NetLocation,
-    ) -> crate::resolver::ResolveFuture {
-        assert_eq!(location.address().hostname(), Some("raw-fd.example"));
-        let port = location.port();
-        Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
-    }
-
-    fn exchange(&self, bytes: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let mut message = hickory_resolver::proto::op::Message::from_vec(&bytes)
-                .unwrap()
-                .into_response();
-            message.metadata.response_code = hickory_resolver::proto::op::ResponseCode::NXDomain;
-            Ok(message.to_vec().unwrap())
-        })
-    }
-}
-
+mod fake_dns;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
-    use crate::dns::{DnsContext, FakeDnsResolver};
-    use hickory_resolver::proto::op::{Message, Query, ResponseCode};
-    use hickory_resolver::proto::rr::{Name, RData, RecordType};
     let resources = crate::resources::test_support::new_scope(Default::default());
     let (wire, tun) = UnixDatagram::pair().unwrap();
     wire.set_nonblocking(true).unwrap();
@@ -323,79 +354,12 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
     let config = TunServerConfig::new()
         .raw_fd(tun.as_raw_fd())
         .close_fd_on_drop(false);
-    let real: Arc<dyn Resolver> = Arc::new(FakeDnsTestResolver);
-    let context = Arc::new(DnsContext::new(Default::default(), real.clone()).unwrap());
-    let resolver: Arc<dyn Resolver> = Arc::new(FakeDnsResolver::new(real, context));
-    let selector = Arc::new(
-        create_test_selector(
-            vec![crate::config::ResolvedRuleConfig::default()],
-            resolver.clone(),
-            &resources,
-        )
-        .unwrap(),
-    );
-    let (shutdown, shutdown_rx) = oneshot::channel();
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        run_tun_server(config, selector, resolver, shutdown_rx, &resources).await
-    });
-    let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
-        let source = "10.23.0.2:12001".parse().unwrap();
-        let dns_target = "198.18.0.1:53".parse().unwrap();
-        let mut packet = [0; 4096];
-        let mut synthetic = None;
-        for kind in [RecordType::TXT, RecordType::A] {
-            let mut query = Message::query();
-            query.metadata.id = 13;
-            query.add_query(Query::query(
-                Name::from_ascii("raw-fd.example.").unwrap(),
-                kind,
-            ));
-            wire.send(&request(
-                source,
-                dns_target,
-                &query.to_vec().unwrap(),
-                false,
-            ))
-            .await
-            .unwrap();
-        }
-        for kind in [RecordType::TXT, RecordType::A] {
-            let n = wire.recv(&mut packet).await.unwrap();
-            let answer_bytes = &packet[28..n];
-            check_reply(&packet[..n], dns_target, source, answer_bytes, false);
-            let answer = Message::from_vec(answer_bytes).unwrap();
-            assert_eq!(answer.metadata.id, 13);
-            if kind == RecordType::A {
-                let RData::A(address) = answer.answers[0].data else {
-                    panic!()
-                };
-                synthetic = Some(address.0);
-            } else {
-                assert_eq!(answer.metadata.response_code, ResponseCode::NXDomain);
-            }
-        }
-        let echo = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let target = SocketAddr::new(synthetic.unwrap().into(), echo.local_addr().unwrap().port());
-        wire.send(&request(source, target, b"request", false))
-            .await
-            .unwrap();
-        let mut payload = [0; 64];
-        let (n, peer) = echo.recv_from(&mut payload).await.unwrap();
-        assert_eq!(&payload[..n], b"request");
-        echo.send_to(b"response", peer).await.unwrap();
-        let n = wire.recv(&mut packet).await.unwrap();
-        check_reply(&packet[..n], target, source, b"response", false);
-    }))
-    .catch_unwind()
-    .await;
+    let (shutdown, mut tasks) = spawn_server(config, fake_dns::resolver(), resources);
+    let exchange = timeout(TEST_TIMEOUT, fake_dns::exchange(&wire));
+    let outcome = AssertUnwindSafe(exchange).catch_unwind().await;
     let _ = shutdown.send(());
-    timeout(TEST_TIMEOUT, tasks.join_next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let stopped = timeout(TEST_TIMEOUT, tasks.join_next()).await.unwrap();
+    stopped.unwrap().unwrap().unwrap();
     match outcome {
         Ok(result) => result.expect("Fake DNS raw-FD pipeline stalled"),
         Err(panic) => std::panic::resume_unwind(panic),

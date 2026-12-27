@@ -34,26 +34,9 @@ pub(super) fn tls_config(
         return Err(invalid("invalid ACME authorization digest"));
     }
     let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
-    let mut params =
-        rcgen::CertificateParams::new(vec![domain.to_owned()]).map_err(io::Error::other)?;
-    let now = std::time::SystemTime::now();
-    params.not_before = (now - Duration::from_secs(60)).into();
-    params.not_after = (now + Duration::from_secs(600)).into();
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params
-        .custom_extensions
-        .push(rcgen::CustomExtension::new_acme_identifier(digest));
-    let cert = params.self_signed(&key).map_err(io::Error::other)?;
+    let cert = issue(domain, digest, &key)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let private = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes())
-        .map_err(io::Error::other)?;
-    let signing_key = provider
-        .key_provider
-        .load_private_key(private)
-        .map_err(io::Error::other)?;
-    // The key and certificate were generated together. with_single_cert's generic
-    // WebPKI parsing rejects RFC 8737's intentionally critical acmeIdentifier.
-    let certified = rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signing_key);
+    let certified = certified_key(&provider, &key, &cert)?;
     let mut config = rustls::ServerConfig::builder_with_details(provider, time)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -65,6 +48,34 @@ pub(super) fn tls_config(
     Ok(Arc::new(config))
 }
 
+fn certified_key(
+    provider: &rustls::crypto::CryptoProvider,
+    key: &rcgen::KeyPair,
+    cert: &rcgen::Certificate,
+) -> io::Result<rustls::sign::CertifiedKey> {
+    let private = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes())
+        .map_err(io::Error::other)?;
+    let signing_key = provider
+        .key_provider
+        .load_private_key(private)
+        .map_err(io::Error::other)?;
+    // The key and certificate were generated together. with_single_cert's generic
+    // WebPKI parsing rejects RFC 8737's intentionally critical acmeIdentifier.
+    let certified = rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signing_key);
+    Ok(certified)
+}
+fn issue(domain: &str, digest: &[u8], key: &rcgen::KeyPair) -> io::Result<rcgen::Certificate> {
+    let mut params =
+        rcgen::CertificateParams::new(vec![domain.to_owned()]).map_err(io::Error::other)?;
+    let now = std::time::SystemTime::now();
+    params.not_before = (now - Duration::from_secs(60)).into();
+    params.not_after = (now + Duration::from_secs(600)).into();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .custom_extensions
+        .push(rcgen::CustomExtension::new_acme_identifier(digest));
+    params.self_signed(key).map_err(io::Error::other)
+}
 pub(super) async fn serve(listeners: Vec<Arc<TcpListener>>, source: Arc<Source>) -> io::Result<()> {
     // Own accept loops directly so cancellation releases listener sockets synchronously.
     let servers = listeners
@@ -78,83 +89,105 @@ async fn serve_listener(listener: Arc<TcpListener>, source: Arc<Source>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            _result = listener.accept() => {
-                let (stream, _) = match _result {
-                    Ok(accepted) => accepted,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                };
-                if connections.len() >= 64 {
-                    drop(stream);
-                    continue;
-                }
-                let source = source.clone();
-                connections.spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), respond(stream, &source)).await;
-                });
-            }
-            _ = connections.join_next(), if !connections.is_empty() => {}
-        }
+                            _result = listener.accept() => {
+        let Ok((stream, _)) = _result else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+                                if connections.len() >= 64 {
+                                    drop(stream);
+                                    continue;
+                                }
+                connections.spawn(handle(stream,source.clone()));
+                            }
+                            _ = connections.join_next(), if !connections.is_empty() => {}
+                        }
     }
 }
 
+async fn handle(stream: TcpStream, source: Arc<Source>) {
+    let _ = tokio::time::timeout(Duration::from_secs(10), respond(stream, &source)).await;
+}
 async fn respond(mut stream: TcpStream, source: &Source) -> io::Result<()> {
+    let Some((status, body)) = receive(&mut stream, source).await? else {
+        return Ok(());
+    };
+    send(&mut stream, status, body).await
+}
+type Reply = (u16, String);
+async fn receive(stream: &mut TcpStream, source: &Source) -> io::Result<Option<Reply>> {
     let mut buffer = [0; 8192];
     let mut used = 0;
-    let (status, body) = loop {
+    loop {
         if used == buffer.len() {
-            break (431, String::new());
+            return Ok(Some((431, String::new())));
         }
         let read = stream.read(&mut buffer[used..]).await?;
         if read == 0 {
-            return Ok(());
+            return Ok(None);
         }
         used += read;
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut request = httparse::Request::new(&mut headers);
-        match request.parse(&buffer[..used]) {
-            Ok(httparse::Status::Partial) => continue,
-            Err(_) => break (400, String::new()),
-            Ok(httparse::Status::Complete(_)) => {}
+        if let Some(reply) = parse(&buffer[..used], source) {
+            return Ok(Some(reply));
         }
-        if request.method != Some("GET")
-            || request.headers.iter().any(|header| {
-                header.name.eq_ignore_ascii_case("transfer-encoding")
-                    || (header.name.eq_ignore_ascii_case("content-length") && header.value != b"0")
-            })
-        {
-            break (400, String::new());
-        }
-        let hosts: Vec<_> = request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("host"))
-            .collect();
-        let host = if hosts.len() == 1 {
-            std::str::from_utf8(hosts[0].value)
-                .ok()
-                .and_then(|host| host.parse::<http::uri::Authority>().ok())
-        } else {
-            None
-        };
-        let token = request
-            .path
-            .and_then(|path| path.strip_prefix("/.well-known/acme-challenge/"));
-        let response = source.challenges.read().iter().find_map(|pending| {
-            (Some(pending.token.as_str()) == token
-                && host
-                    .as_ref()
-                    .is_some_and(|host| host.host().eq_ignore_ascii_case(&pending.domain))
-                && pending.expires > Instant::now())
-            .then(|| pending.authorization.clone())
-        });
-        break match response {
-            Some(body) => (200, body),
-            None => (404, String::new()),
-        };
-    };
+    }
+}
+fn parse(bytes: &[u8], source: &Source) -> Option<Reply> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    match request.parse(bytes) {
+        Ok(httparse::Status::Partial) => None,
+        Err(_) => Some((400, String::new())),
+        Ok(httparse::Status::Complete(_)) => Some(route(&request, source)),
+    }
+}
+fn route(request: &httparse::Request<'_, '_>, source: &Source) -> Reply {
+    if request.method != Some("GET")
+        || request.headers.iter().any(|header| {
+            header.name.eq_ignore_ascii_case("transfer-encoding")
+                || (header.name.eq_ignore_ascii_case("content-length") && header.value != b"0")
+        })
+    {
+        return (400, String::new());
+    }
+    let host = authority(request);
+    let token = request
+        .path
+        .and_then(|path| path.strip_prefix("/.well-known/acme-challenge/"));
+    match authorization(source, token, host) {
+        Some(body) => (200, body),
+        None => (404, String::new()),
+    }
+}
+fn authority(request: &httparse::Request<'_, '_>) -> Option<http::uri::Authority> {
+    let hosts: Vec<_> = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .collect();
+    if hosts.len() == 1 {
+        std::str::from_utf8(hosts[0].value)
+            .ok()
+            .and_then(|host| host.parse::<http::uri::Authority>().ok())
+    } else {
+        None
+    }
+}
+fn authorization(
+    source: &Source,
+    token: Option<&str>,
+    host: Option<http::uri::Authority>,
+) -> Option<String> {
+    source.challenges.read().iter().find_map(|pending| {
+        (Some(pending.token.as_str()) == token
+            && host
+                .as_ref()
+                .is_some_and(|host| host.host().eq_ignore_ascii_case(&pending.domain))
+            && pending.expires > Instant::now())
+        .then(|| pending.authorization.clone())
+    })
+}
+async fn send(stream: &mut TcpStream, status: u16, body: String) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
@@ -178,19 +211,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_releases_listener_without_yielding() {
-        let source = Source::new(
-            "test".into(),
-            super::super::Spec::Acme(super::super::AcmeConfig {
-                domains: vec!["proxy.test".into()],
-                directory_url: "http://127.0.0.1:9/directory".into(),
-                state_dir: "unused".into(),
-                terms_of_service: None,
-                contacts: vec![],
-                challenge: super::super::ChallengeConfig::Http01 { listen: vec![] },
-                ca_cert: None,
-            }),
-        )
-        .unwrap();
+        let source = fixture(None);
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let address = listener.local_addr().unwrap();
         let weak = Arc::downgrade(&listener);
@@ -206,21 +227,64 @@ mod tests {
         assert!(futures::poll!(&mut empty).is_pending());
     }
 
+    fn fixture(terms_of_service: Option<String>) -> Arc<Source> {
+        Source::new(
+            "test".into(),
+            super::super::Spec::Acme(super::super::AcmeConfig {
+                domains: vec!["proxy.test".into()],
+                directory_url: "http://127.0.0.1:9/directory".into(),
+                state_dir: "unused".into(),
+                terms_of_service,
+                contacts: vec![],
+                challenge: super::super::ChallengeConfig::Http01 { listen: vec![] },
+                ca_cert: None,
+            }),
+        )
+        .unwrap()
+    }
     #[tokio::test]
     async fn exact_http_routing_expiry_and_bounded_headers() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let source = Source::new("test".into(), super::super::Spec::Acme(super::super::AcmeConfig {
-                domains: vec!["proxy.test".into()], directory_url: "http://127.0.0.1:9/directory".into(),
-                state_dir: "unused".into(), terms_of_service: Some("https://ca.test/terms".into()), contacts: vec![],
-                challenge: super::super::ChallengeConfig::Http01 { listen: vec![] }, ca_cert: None,
-            })).unwrap();
-            source.challenges.write().push(Pending { domain: "proxy.test".into(), token: "known-token".into(), authorization: "known-token.authorization".into(), expires: Instant::now() + Duration::from_secs(60), tls: None });
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let mut serving = JoinSet::new();
-            let serving_source = source.clone();
-            serving.spawn(async move { serve(vec![Arc::new(listener)], serving_source).await });
-            for (request, status) in [
+        tokio::time::timeout(Duration::from_secs(5), check_routing())
+            .await
+            .unwrap();
+    }
+    async fn check_routing() {
+        let source = fixture(Some("https://ca.test/terms".into()));
+        set_challenge(&source);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut serving = JoinSet::new();
+        let serving_source = source.clone();
+        serving.spawn(async move { serve(vec![Arc::new(listener)], serving_source).await });
+        check_requests(address).await;
+        source.challenges.write()[0].expires = Instant::now();
+        assert_expired(address).await;
+        serving.shutdown().await;
+        assert!(TcpListener::bind(address).await.is_ok());
+    }
+    async fn assert_expired(address: std::net::SocketAddr) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                b"GET /.well-known/acme-challenge/known-token HTTP/1.1\r\nHost: proxy.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 "));
+    }
+    fn set_challenge(source: &Source) {
+        source.challenges.write().push(Pending {
+            domain: "proxy.test".into(),
+            token: "known-token".into(),
+            authorization: "known-token.authorization".into(),
+            expires: Instant::now() + Duration::from_secs(60),
+            tls: None,
+        });
+    }
+    async fn check_requests(address: std::net::SocketAddr) {
+        for (request, status) in [
                 ("GET /.well-known/acme-challenge/known-token HTTP/1.1\r\nHost: proxy.test\r\n\r\n".to_owned(), 200),
                 ("GET /.well-known/acme-challenge/unknown HTTP/1.1\r\nHost: proxy.test\r\n\r\n".to_owned(), 404),
                 ("GET /.well-known/acme-challenge/known-token?query HTTP/1.1\r\nHost: proxy.test\r\n\r\n".to_owned(), 404),
@@ -235,14 +299,5 @@ mod tests {
                 let _ = stream.read_to_end(&mut response).await;
                 assert!(String::from_utf8_lossy(&response).starts_with(&format!("HTTP/1.1 {status} ")));
             }
-            source.challenges.write()[0].expires = Instant::now();
-            let mut stream = TcpStream::connect(address).await.unwrap();
-            stream.write_all(b"GET /.well-known/acme-challenge/known-token HTTP/1.1\r\nHost: proxy.test\r\n\r\n").await.unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with("HTTP/1.1 404 "));
-            serving.shutdown().await;
-            assert!(TcpListener::bind(address).await.is_ok());
-        }).await.unwrap();
     }
 }

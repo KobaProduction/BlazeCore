@@ -27,8 +27,7 @@ const MAX_SOCKS_HEADER: usize = 262;
 
 pub(super) async fn sample(
     proxy: SocketAddr,
-    target: &NetLocation,
-    url: &url::Url,
+    request: &super::ValidatedHttpRequest,
     tls: &rustls::ClientConfig,
     sampling: BodySampling<'_>,
     progress: &mut ProbeProgress,
@@ -37,47 +36,67 @@ pub(super) async fn sample(
         progress.phase = Phase::SocksHandshake;
     })
     .await?;
-    // Quinn sends to one logical peer. Only the SOCKS header selects the real destination.
-    let socket = SocksSocket {
-        udp: Arc::new(udp),
-        header: packet_header(target)?,
-        peer: SocketAddr::new(bind_ip, target.port()),
-        traffic: progress.traffic.clone(),
-    };
+    let socket = SocksSocket::new(udp, bind_ip, &request.target, &progress.traffic)?;
     progress.phase = Phase::QuicHandshake;
     let peer = socket.peer;
     // Drop the driver scope before the control socket can release the SOCKS relay.
     let drivers = SocksDriverScope::default();
-    let endpoint = probe_endpoint(
-        Arc::new(socket),
-        QuicVersion::V1,
-        Arc::new(drivers.0.clone()),
-    )?;
+    let endpoint = drivers.endpoint(socket)?;
     let exchange = sample_with_endpoint(
-        endpoint,
-        peer,
-        url,
+        (endpoint, peer),
+        &request.url,
         tls,
         QuicVersion::V1,
         sampling,
-        |event| match event {
-            HttpSampleEvent::Request => progress.phase = Phase::HttpHeaders,
-            HttpSampleEvent::Response(status) => progress.status = Some(status),
-            HttpSampleEvent::Body => progress.phase = Phase::HttpBody,
-            HttpSampleEvent::TlsHandshake => unreachable!("HTTP/3 handles TLS within QUIC"),
-        },
+        |event| record(progress, event),
     );
+    with_control(&mut control, exchange).await
+}
+
+async fn with_control(
+    control: &mut super::MeasuredTcp,
+    exchange: impl Future<Output = io::Result<HttpSample>>,
+) -> io::Result<HttpSample> {
     tokio::select! {
         biased;
         // Prefer an already completed attempt when both futures are ready.
         _result = exchange => _result,
-        _error = control_failure(&mut control) => Err(_error),
+        _error = control_failure(control) => Err(_error),
+    }
+}
+fn record(progress: &mut ProbeProgress, event: HttpSampleEvent) {
+    match event {
+        HttpSampleEvent::Request => progress.phase = Phase::HttpHeaders,
+        HttpSampleEvent::Response(status) => progress.status = Some(status),
+        HttpSampleEvent::Body => progress.phase = Phase::HttpBody,
+        HttpSampleEvent::TlsHandshake => unreachable!("HTTP/3 handles TLS within QUIC"),
+    }
+}
+
+impl SocksSocket {
+    fn new(
+        udp: UdpSocket,
+        bind_ip: std::net::IpAddr,
+        target: &NetLocation,
+        traffic: &TrafficCounter,
+    ) -> io::Result<Self> {
+        // Quinn sends to one logical peer. Only the SOCKS header selects the real destination.
+        Ok(Self {
+            udp: Arc::new(udp),
+            header: packet_header(target)?,
+            peer: SocketAddr::new(bind_ip, target.port()),
+            traffic: traffic.clone(),
+        })
+    }
+}
+impl SocksDriverScope {
+    fn endpoint(&self, socket: SocksSocket) -> io::Result<ProbeEndpoint> {
+        probe_endpoint(Arc::new(socket), QuicVersion::V1, Arc::new(self.0.clone()))
     }
 }
 
 pub(crate) async fn sample_quic_socket(
-    socket: Arc<dyn AsyncUdpSocket>,
-    peer: SocketAddr,
+    (socket, peer): (Arc<dyn AsyncUdpSocket>, SocketAddr),
     url: &url::Url,
     tls: &rustls::ClientConfig,
     version: QuicVersion,
@@ -85,7 +104,7 @@ pub(crate) async fn sample_quic_socket(
     observe: impl FnMut(HttpSampleEvent),
 ) -> io::Result<HttpSample> {
     let endpoint = probe_endpoint(socket, version, Arc::new(quinn::TokioRuntime))?;
-    sample_with_endpoint(endpoint, peer, url, tls, version, sampling, observe).await
+    sample_with_endpoint((endpoint, peer), url, tls, version, sampling, observe).await
 }
 
 fn probe_endpoint(
@@ -104,23 +123,14 @@ fn probe_endpoint(
 }
 
 async fn sample_with_endpoint(
-    endpoint: ProbeEndpoint,
-    peer: SocketAddr,
+    (endpoint, peer): (ProbeEndpoint, SocketAddr),
     url: &url::Url,
     tls: &rustls::ClientConfig,
     version: QuicVersion,
     sampling: BodySampling<'_>,
     observe: impl FnMut(HttpSampleEvent),
 ) -> io::Result<HttpSample> {
-    let mut tls = tls.clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).map_err(io::Error::other)?,
-    ));
-    config.version(version.wire());
-    let mut transport = quinn::TransportConfig::default();
-    transport.mtu_discovery_config(None);
-    config.transport_config(Arc::new(transport));
+    let config = quic_config(tls, version)?;
     let host = url
         .host_str()
         .expect("validated HTTPS host")
@@ -133,6 +143,22 @@ async fn sample_with_endpoint(
         .await
         .map_err(io::Error::other)?;
     request_sample(connection, url, sampling, observe).await
+}
+
+fn quic_config(
+    tls: &rustls::ClientConfig,
+    version: QuicVersion,
+) -> io::Result<quinn::ClientConfig> {
+    let mut tls = tls.clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls).map_err(io::Error::other)?,
+    ));
+    config.version(version.wire());
+    let mut transport = quinn::TransportConfig::default();
+    transport.mtu_discovery_config(None);
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 struct ProbeEndpoint(quinn::Endpoint);
@@ -204,45 +230,8 @@ async fn request_sample(
     let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
         .await
         .map_err(io::Error::other)?;
-    let request = http::Request::builder()
-        .method(sampling.method())
-        .uri(url.as_str());
-    let request = sampling
-        .request_headers(request)
-        .body(())
-        .map_err(io::Error::other)?;
-    let response = async {
-        let mut stream = sender
-            .send_request(request)
-            .await
-            .map_err(io::Error::other)?;
-        stream.finish().await.map_err(io::Error::other)?;
-        let response = loop {
-            let response = stream.recv_response().await.map_err(io::Error::other)?;
-            if !response.status().is_informational() {
-                break response;
-            }
-            // Let the driver and attempt timeout run even when more headers are buffered.
-            tokio::task::yield_now().await;
-        };
-        let status = response.status().as_u16();
-        observe(HttpSampleEvent::Response(status));
-        sampling.validate_response(response.status(), response.headers())?;
-        let body_bytes = if let Some(mut sampler) = sampling.sampler() {
-            observe(HttpSampleEvent::Body);
-            Some(loop {
-                let Some(data) = stream.recv_data().await.map_err(io::Error::other)? else {
-                    break sampler.finish()?;
-                };
-                if let Some(count) = sampler.observe(data)? {
-                    break count;
-                }
-            })
-        } else {
-            None
-        };
-        Ok(HttpSample { status, body_bytes })
-    };
+    let request = build_request(url, sampling)?;
+    let response = read_response(&mut sender, request, sampling, observe);
     tokio::pin!(response);
     std::future::poll_fn(|cx| {
         if let Poll::Ready(result) = response.as_mut().poll(cx) {
@@ -253,6 +242,63 @@ async fn request_sample(
             .map(|error| Err(io::Error::other(error)))
     })
     .await
+}
+
+fn build_request(url: &url::Url, sampling: BodySampling<'_>) -> io::Result<http::Request<()>> {
+    let request = http::Request::builder()
+        .method(sampling.method())
+        .uri(url.as_str());
+    sampling
+        .request_headers(request)
+        .body(())
+        .map_err(io::Error::other)
+}
+
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
+async fn read_response(
+    sender: &mut H3Sender,
+    request: http::Request<()>,
+    sampling: BodySampling<'_>,
+    mut observe: impl FnMut(HttpSampleEvent),
+) -> io::Result<HttpSample> {
+    let mut stream = sender
+        .send_request(request)
+        .await
+        .map_err(io::Error::other)?;
+    stream.finish().await.map_err(io::Error::other)?;
+    let response = loop {
+        let response = stream.recv_response().await.map_err(io::Error::other)?;
+        if !response.status().is_informational() {
+            break response;
+        }
+        // Let the driver and attempt timeout run even when more headers are buffered.
+        tokio::task::yield_now().await;
+    };
+    let status = response.status().as_u16();
+    observe(HttpSampleEvent::Response(status));
+    sampling.validate_response(response.status(), response.headers())?;
+    let body_bytes = sample_body(&mut stream, sampling, observe).await?;
+    Ok(HttpSample { status, body_bytes })
+}
+
+async fn sample_body(
+    stream: &mut H3Stream,
+    sampling: BodySampling<'_>,
+    mut observe: impl FnMut(HttpSampleEvent),
+) -> io::Result<Option<usize>> {
+    let Some(mut sampler) = sampling.sampler() else {
+        return Ok(None);
+    };
+    observe(HttpSampleEvent::Body);
+    Ok(Some(loop {
+        let Some(data) = stream.recv_data().await.map_err(io::Error::other)? else {
+            break sampler.finish()?;
+        };
+        if let Some(count) = sampler.observe(data)? {
+            break count;
+        }
+    }))
 }
 
 #[derive(Debug)]
@@ -301,13 +347,8 @@ impl AsyncUdpSocket for SocksSocket {
                 continue;
             }
             bufs[0][..packet.len()].copy_from_slice(packet);
-            meta[0] = RecvMeta {
-                addr: self.peer,
-                len: packet.len(),
-                stride: packet.len(),
-                ecn: None,
-                dst_ip: Some(self.peer.ip()),
-            };
+            meta[0] = self.metadata(packet.len());
+
             return Poll::Ready(Ok(1));
         }
         cx.waker().wake_by_ref();
@@ -316,6 +357,17 @@ impl AsyncUdpSocket for SocksSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.udp.local_addr()
+    }
+}
+impl SocksSocket {
+    fn metadata(&self, len: usize) -> RecvMeta {
+        RecvMeta {
+            addr: self.peer,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: Some(self.peer.ip()),
+        }
     }
 }
 

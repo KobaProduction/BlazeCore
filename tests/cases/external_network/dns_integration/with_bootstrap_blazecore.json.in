@@ -1,0 +1,20 @@
+[
+  {{
+    "dns_group": "bootstrapped-dns",
+    "dns_servers": [
+      {{
+        "url": "tls://dns.google",
+        "bootstrap_url": "udp://1.1.1.1"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "bootstrapped-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

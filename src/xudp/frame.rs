@@ -124,44 +124,7 @@ impl FrameMetadata {
         buf.put_u8(self.status as u8);
         buf.put_u8(self.option.raw());
 
-        // For New status or Keep+UDP: write destination
-        if self.status == SessionStatus::New {
-            let network = self.network.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "network required for SessionStatusNew",
-                )
-            })?;
-            buf.put_u8(network as u8);
-
-            let target = self.target.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "target required for SessionStatusNew",
-                )
-            })?;
-
-            // Port
-            buf.put_u16(target.port());
-
-            // Address
-            encode_address(buf, target.address())?;
-        } else if matches!(self.status, SessionStatus::Keep)
-            && matches!(self.network, Some(TargetNetwork::Udp))
-        {
-            // For Keep frames with UDP, include destination
-            buf.put_u8(TargetNetwork::Udp as u8);
-
-            let target = self.target.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "target required for Keep+UDP",
-                )
-            })?;
-
-            buf.put_u16(target.port());
-            encode_address(buf, target.address())?;
-        }
+        self.encode_destination(buf)?;
 
         // Calculate and write length
         let metadata_len = buf.len() - metadata_start;
@@ -170,78 +133,115 @@ impl FrameMetadata {
 
         Ok(())
     }
+    fn encode_destination(&self, buf: &mut BytesMut) -> std::io::Result<()> {
+        let network = match (self.status, self.network) {
+            (SessionStatus::New, None) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "network required for SessionStatusNew",
+                ));
+            }
+            (SessionStatus::New, Some(network)) => network,
+            (SessionStatus::Keep, Some(TargetNetwork::Udp)) => TargetNetwork::Udp,
+            _ => return Ok(()),
+        };
+        buf.put_u8(network as u8);
+        let target = self.destination()?;
+        buf.put_u16(target.port());
+        encode_address(buf, target.address())
+    }
+    fn destination(&self) -> std::io::Result<&NetLocation> {
+        let message = if self.status == SessionStatus::New {
+            "target required for SessionStatusNew"
+        } else {
+            "target required for Keep+UDP"
+        };
+        self.target
+            .as_ref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))
+    }
 
     /// Decode frame metadata from bytes
     pub fn decode(buf: &mut BytesMut) -> std::io::Result<Option<Self>> {
-        let Some(metadata_len) = decode_metadata_len(buf)? else {
-            log::debug!(
-                "[XUDP DECODE] Buffer too short for length field: {} bytes",
-                buf.len()
-            );
+        let Some(mut metadata) = take_metadata(buf)? else {
             return Ok(None);
         };
-        log::debug!(
-            "[XUDP DECODE] metadata_len={}, buf.len()={}, need={}",
-            metadata_len,
-            buf.len(),
-            2 + metadata_len
-        );
-
-        // Need complete metadata
-        if buf.len() < 2 + metadata_len {
-            log::debug!("[XUDP DECODE] Incomplete metadata, need more data");
-            return Ok(None);
-        }
-
-        // Skip length field
-        buf.advance(2);
-
-        // Address parsing must not consume payload or a coalesced next frame.
-        let mut metadata = buf.split_to(metadata_len);
-
-        let session_id = metadata.get_u16();
-        let status = SessionStatus::try_from(metadata.get_u8())?;
-        let option = FrameOption::from(metadata.get_u8());
-
-        let mut network = None;
-        let mut target = None;
-
-        // Parse destination for New or Keep+UDP
+        let mut frame = Self::read_fields(&mut metadata)?;
+        let status = frame.status;
         if !metadata.is_empty()
             && (status == SessionStatus::New
                 || (status == SessionStatus::Keep && metadata[0] == 0x02))
         {
-            let net_byte = metadata.get_u8();
-            network = Some(TargetNetwork::try_from(net_byte)?);
-
-            if metadata.remaining() < 2 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "truncated XUDP destination port",
-                ));
-            }
-            let port = metadata.get_u16();
-            let address = decode_address(&mut metadata)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            target = Some(NetLocation::new(address, port));
+            frame.read_destination(&mut metadata)?;
         }
-
-        let unconsumed = metadata.len();
-        if unconsumed > 0 {
-            log::debug!(
-                "[XUDP DECODE] Skipping {} unconsumed metadata bytes (GlobalID or padding)",
-                unconsumed
-            );
-        }
-
-        Ok(Some(FrameMetadata {
+        log_remaining(metadata.len());
+        Ok(Some(frame))
+    }
+    fn read_fields(metadata: &mut BytesMut) -> std::io::Result<Self> {
+        let session_id = metadata.get_u16();
+        let status = SessionStatus::try_from(metadata.get_u8())?;
+        let option = FrameOption::from(metadata.get_u8());
+        Ok(FrameMetadata {
             session_id,
             status,
             option,
-            target,
-            network,
-        }))
+            target: None,
+            network: None,
+        })
     }
+    fn read_destination(&mut self, metadata: &mut BytesMut) -> std::io::Result<()> {
+        let net_byte = metadata.get_u8();
+        self.network = Some(TargetNetwork::try_from(net_byte)?);
+
+        if metadata.remaining() < 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated XUDP destination port",
+            ));
+        }
+        let port = metadata.get_u16();
+        let address = decode_address(metadata)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.target = Some(NetLocation::new(address, port));
+        Ok(())
+    }
+}
+fn log_remaining(unconsumed: usize) {
+    if unconsumed > 0 {
+        log::debug!(
+            "[XUDP DECODE] Skipping {} unconsumed metadata bytes (GlobalID or padding)",
+            unconsumed
+        );
+    }
+}
+fn take_metadata(buf: &mut BytesMut) -> std::io::Result<Option<BytesMut>> {
+    let Some(metadata_len) = decode_metadata_len(buf)? else {
+        log::debug!(
+            "[XUDP DECODE] Buffer too short for length field: {} bytes",
+            buf.len()
+        );
+        return Ok(None);
+    };
+    log_size(metadata_len, buf.len());
+    // Need complete metadata
+    if buf.len() < 2 + metadata_len {
+        log::debug!("[XUDP DECODE] Incomplete metadata, need more data");
+        return Ok(None);
+    }
+
+    // Skip length field
+    buf.advance(2);
+
+    // Address parsing must not consume payload or a coalesced next frame.
+    Ok(Some(buf.split_to(metadata_len)))
+}
+fn log_size(metadata_len: usize, available: usize) {
+    log::debug!(
+        "[XUDP DECODE] metadata_len={}, buf.len()={}, need={}",
+        metadata_len,
+        available,
+        2 + metadata_len
+    );
 }
 
 fn decode_metadata_len(buf: &[u8]) -> std::io::Result<Option<usize>> {
@@ -270,24 +270,29 @@ pub(crate) fn decode_frame(
     }
     // The option byte follows the length, session ID, and status fields.
     let has_data = buf[5] & FrameOption::DATA != 0;
-    let data_len = if has_data {
-        let payload_start = metadata_end + 2;
-        if buf.len() < payload_start {
-            return Ok(None);
-        }
-        let length = u16::from_be_bytes([buf[metadata_end], buf[metadata_end + 1]]) as usize;
-        if buf.len() < payload_start + length {
-            return Ok(None);
-        }
-        length
-    } else {
-        0
+    let Some(data_len) = payload_len(buf, metadata_end, has_data) else {
+        return Ok(None);
     };
     let metadata = FrameMetadata::decode(buf)?.expect("complete metadata");
     if has_data {
         buf.advance(2);
     }
     Ok(Some((metadata, buf.split_to(data_len))))
+}
+
+fn payload_len(buf: &[u8], metadata_end: usize, has_data: bool) -> Option<usize> {
+    if !has_data {
+        return Some(0);
+    }
+    let payload_start = metadata_end + 2;
+    if buf.len() < payload_start {
+        return None;
+    }
+    let length = u16::from_be_bytes([buf[metadata_end], buf[metadata_end + 1]]) as usize;
+    if buf.len() < payload_start + length {
+        return None;
+    }
+    Some(length)
 }
 
 /// Encode address to buffer (VLESS address format)
@@ -298,15 +303,7 @@ fn encode_address(buf: &mut BytesMut, address: &Address) -> std::io::Result<()> 
             buf.put_slice(&v4.octets());
         }
         Address::Hostname(hostname) => {
-            if hostname.len() > 255 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "hostname too long",
-                ));
-            }
-            buf.put_u8(0x02);
-            buf.put_u8(hostname.len() as u8);
-            buf.put_slice(hostname.as_bytes());
+            encode_hostname(buf, hostname)?;
         }
         Address::Ipv6(v6) => {
             buf.put_u8(0x03);
@@ -316,66 +313,67 @@ fn encode_address(buf: &mut BytesMut, address: &Address) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Decode address from buffer (VLESS address format)
-fn decode_address(buf: &mut BytesMut) -> std::io::Result<Address> {
-    if buf.remaining() < 1 {
+fn encode_hostname(buf: &mut BytesMut, hostname: &str) -> std::io::Result<()> {
+    if hostname.len() > 255 {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "incomplete address type",
+            std::io::ErrorKind::InvalidInput,
+            "hostname too long",
         ));
     }
+    buf.put_u8(0x02);
+    buf.put_u8(hostname.len() as u8);
+    buf.put_slice(hostname.as_bytes());
+    Ok(())
+}
 
-    let addr_type = buf.get_u8();
+/// Decode address from buffer (VLESS address format)
+fn decode_address(buf: &mut BytesMut) -> std::io::Result<Address> {
+    let [addr_type] = octets::<1>(buf, "incomplete address type")?;
     match addr_type {
-        0x01 => {
-            // IPv4
-            if buf.remaining() < 4 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete IPv4 address",
-                ));
-            }
-            let mut octets = [0u8; 4];
-            buf.copy_to_slice(&mut octets);
-            Ok(Address::Ipv4(Ipv4Addr::from(octets)))
-        }
-        0x02 => {
-            // Hostname
-            if buf.remaining() < 1 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete hostname length",
-                ));
-            }
-            let len = buf.get_u8() as usize;
-            if buf.remaining() < len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete hostname",
-                ));
-            }
-            let hostname_bytes = buf.copy_to_bytes(len);
-            let hostname = std::str::from_utf8(&hostname_bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            Ok(crate::address::parse_address(hostname)?)
-        }
-        0x03 => {
-            // IPv6
-            if buf.remaining() < 16 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete IPv6 address",
-                ));
-            }
-            let mut octets = [0u8; 16];
-            buf.copy_to_slice(&mut octets);
-            Ok(Address::Ipv6(Ipv6Addr::from(octets)))
-        }
+        0x01 => Ok(Address::Ipv4(Ipv4Addr::from(octets::<4>(
+            buf,
+            "incomplete IPv4 address",
+        )?))),
+        0x02 => hostname(buf),
+        0x03 => Ok(Address::Ipv6(Ipv6Addr::from(octets::<16>(
+            buf,
+            "incomplete IPv6 address",
+        )?))),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid address type: {}", other),
         )),
     }
+}
+fn octets<const N: usize>(buf: &mut BytesMut, error: &'static str) -> std::io::Result<[u8; N]> {
+    if buf.remaining() < N {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            error,
+        ));
+    }
+    let mut out = [0; N];
+    buf.copy_to_slice(&mut out);
+    Ok(out)
+}
+fn hostname(buf: &mut BytesMut) -> std::io::Result<Address> {
+    if buf.remaining() < 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "incomplete hostname length",
+        ));
+    }
+    let len = buf.get_u8() as usize;
+    if buf.remaining() < len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "incomplete hostname",
+        ));
+    }
+    let hostname_bytes = buf.copy_to_bytes(len);
+    let hostname = std::str::from_utf8(&hostname_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::address::parse_address(hostname)
 }
 
 #[cfg(test)]

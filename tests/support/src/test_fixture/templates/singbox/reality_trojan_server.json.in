@@ -1,0 +1,42 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "trojan",
+      "tag": "trojan-in",
+      "listen": "{}",
+      "listen_port": {},
+      "users": [
+        {{
+          "password": "{}"
+        }}
+      ],
+      "tls": {{
+        "enabled": true,
+        "server_name": "{}",
+        "reality": {{
+          "enabled": true,
+          "handshake": {{
+            "server": "{}",
+            "server_port": 443
+          }},
+          "private_key": "{}",
+          "short_id": [
+            "{}"
+          ]
+        }}
+      }}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "direct",
+      "tag": "direct"
+    }}
+  ],
+  "route": {{
+    "final": "direct"
+  }}
+}}

@@ -89,19 +89,23 @@ impl PacedRepeats {
             return None;
         }
         if ready_at >= deadline {
-            return Some(NoteEvent::RepeatExpired);
+            return Some(NoteEvent::Repeat(super::RepeatStatus::Expired));
         }
-        let wake = self.queue.is_empty();
-        self.queue.push_back(PendingCopies {
+        self.push(PendingCopies {
             payload: payload(),
             remaining: copies,
             ready_at,
             deadline,
         });
+        None
+    }
+
+    fn push(&mut self, job: PendingCopies) {
+        let wake = self.queue.is_empty();
+        self.queue.push_back(job);
         if wake && let Some(reader) = &self.reader {
             reader.wake_by_ref();
         }
-        None
     }
 
     pub(super) fn original_polled(&mut self, result: &Poll<io::Result<()>>) {
@@ -139,13 +143,31 @@ impl PacedRepeats {
         if self.closed {
             return;
         }
+        let Some((ready_at, deadline)) = self.schedule(cx) else {
+            return;
+        };
+        if Instant::now() < ready_at {
+            self.park(ready_at, cx);
+            return;
+        }
+        if Instant::now() >= deadline {
+            self.cancel_copies();
+            note_udp(
+                stream,
+                strategy,
+                NoteEvent::Repeat(super::RepeatStatus::Expired),
+            );
+            return;
+        }
+        self.attempt_one(stream, strategy, remaining_bytes, cx);
+    }
+
+    fn schedule(&mut self, cx: &Context<'_>) -> Option<(Instant, Instant)> {
         match &mut self.reader {
             Some(reader) => reader.clone_from(cx.waker()),
             None => self.reader = Some(cx.waker().clone()),
         }
-        let Some(front) = self.queue.front() else {
-            return;
-        };
+        let front = self.queue.front()?;
         let deadline = front.deadline;
         // A pending original owns the socket's write waker until it completes.
         // Wait on that original or expiry without polling the socket for a copy.
@@ -156,16 +178,7 @@ impl PacedRepeats {
                 .map_or(front.ready_at, |next| next.max(front.ready_at))
                 .min(deadline)
         };
-        if Instant::now() < ready_at {
-            self.park(ready_at, cx);
-            return;
-        }
-        if Instant::now() >= deadline {
-            self.cancel_copies();
-            note_udp(stream, strategy, NoteEvent::RepeatExpired);
-            return;
-        }
-        self.attempt_one(stream, strategy, remaining_bytes, cx);
+        Some((ready_at, deadline))
     }
 
     fn park(&mut self, at: Instant, cx: &mut Context<'_>) {
@@ -185,31 +198,43 @@ impl PacedRepeats {
         remaining_bytes: Option<&mut u32>,
         cx: &mut Context<'_>,
     ) {
-        let mut job = self.queue.pop_front().expect("a queued copy is due");
+        let job = self.queue.pop_front().expect("a queued copy is due");
         let bytes = job.payload.len() as u32;
         if remaining_bytes
             .as_deref()
             .is_some_and(|&remaining| bytes > remaining)
         {
-            note_udp(stream, strategy, NoteEvent::RepeatPayloadBudget);
+            note_udp(
+                stream,
+                strategy,
+                NoteEvent::Repeat(super::RepeatStatus::PayloadBudget),
+            );
         } else {
             let sent = send_udp_repeat(stream, strategy, cx, &job.payload);
             self.next_attempt = Some(Instant::now() + self.delay);
             if sent {
-                if let Some(remaining) = remaining_bytes {
-                    *remaining -= bytes;
-                }
-                job.remaining -= 1;
-                if job.remaining != 0 {
-                    self.queue.push_front(job);
-                }
+                self.accept(job, remaining_bytes, bytes);
             }
         }
+        self.rearm(cx);
+    }
+
+    fn rearm(&mut self, cx: &Context<'_>) {
         if self.queue.is_empty() {
             self.timer = None;
         } else {
             // Re-arm the next interval in a subsequent read poll.
             cx.waker().wake_by_ref();
+        }
+    }
+
+    fn accept(&mut self, mut job: PendingCopies, remaining_bytes: Option<&mut u32>, bytes: u32) {
+        if let Some(remaining) = remaining_bytes {
+            *remaining -= bytes;
+        }
+        job.remaining -= 1;
+        if job.remaining != 0 {
+            self.queue.push_front(job);
         }
     }
 }
@@ -230,7 +255,7 @@ mod tests {
         let ready_at = accepted_at + Duration::from_millis(20);
         assert!(matches!(
             paced.enqueue(b"original", 2, accepted_at, ready_at),
-            Some(NoteEvent::RepeatExpired)
+            Some(NoteEvent::Repeat(super::super::RepeatStatus::Expired))
         ));
         assert!(paced.queue.is_empty());
 
@@ -238,6 +263,10 @@ mod tests {
         assert!(paced.enqueue(b"original", 2, accepted_at, later).is_none());
         assert_eq!(paced.queue.len(), 1);
 
+        check_closed(&mut paced, accepted_at, ready_at);
+    }
+
+    fn check_closed(paced: &mut PacedRepeats, accepted_at: Instant, ready_at: Instant) {
         paced.close();
         assert!(
             paced

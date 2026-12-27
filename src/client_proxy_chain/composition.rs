@@ -130,26 +130,10 @@ impl Composition {
         factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
     ) -> io::Result<Arc<Self>> {
         crate::config::composition::validate(&hops)?;
-        let selection = hops
-            .iter()
-            .flat_map(crate::config::composition::clients)
-            .find_map(|client| {
-                client
-                    .control
-                    .as_ref()
-                    .map(|origin| origin.selection.clone())
-            });
+        let selection = selection_view(&hops);
         let mut draft = Draft::default();
         let root = draft.sequence(hops, true)?;
-        let layout = Layout::new(root).map_err(|error| match error {
-            GraphError::InitialOnly { leaf, offset } => {
-                crate::config::composition::position_error(&draft.clients[leaf.0].0, offset)
-            }
-            error => graph_error(error),
-        })?;
-        for (config, first) in &draft.clients {
-            crate::tcp::chain_builder::validate_client(config, *first)?;
-        }
+        let layout = draft.layout(root)?;
         let next = counters(layout.choice_count());
         let mut leaves = Vec::with_capacity(layout.leaf_count());
         let mut udp = Vec::with_capacity(layout.leaf_count());
@@ -240,12 +224,35 @@ impl Composition {
         }
     }
 }
+
+fn selection_view(hops: &OneOrSome<ResolvedClientHop>) -> Option<Arc<SelectionView>> {
+    hops.iter()
+        .flat_map(crate::config::composition::clients)
+        .find_map(|client| {
+            client
+                .control
+                .as_ref()
+                .map(|origin| origin.selection.clone())
+        })
+}
 #[derive(Default)]
 struct Draft {
     clients: Vec<(ResolvedClientConfig, bool)>,
     choices: usize,
 }
 impl Draft {
+    fn layout(&self, root: Node) -> io::Result<Layout> {
+        let layout = Layout::new(root).map_err(|error| match error {
+            GraphError::InitialOnly { leaf, offset } => {
+                crate::config::composition::position_error(&self.clients[leaf.0].0, offset)
+            }
+            error => graph_error(error),
+        })?;
+        for (config, first) in &self.clients {
+            crate::tcp::chain_builder::validate_client(config, *first)?;
+        }
+        Ok(layout)
+    }
     fn sequence(&mut self, hops: OneOrSome<ResolvedClientHop>, first: bool) -> io::Result<Node> {
         let mut nodes = Vec::new();
         for (index, hop) in hops.into_vec().into_iter().enumerate() {
@@ -261,28 +268,33 @@ impl Draft {
                 self.clients.push((config, first));
                 Ok(Node::leaf(key, restrictions))
             }
-            ResolvedClientHop::Choice(choice) => {
-                let key = ChoiceKey(self.choices);
-                self.choices += 1;
-                let mut members = Vec::new();
-                for member in choice.members {
-                    members.push(self.sequence(member.hops, first)?);
-                }
-                let kind = match choice.group_type {
-                    GroupType::RoundRobin => ChoiceKind::RoundRobin,
-                    GroupType::Selector => ChoiceKind::Manual,
-                    GroupType::UrlTest(_) => ChoiceKind::Automatic,
-                };
-                Ok(Node::Choice(Choice {
-                    key,
-                    name: choice.name,
-                    kind,
-                    labels: choice.labels,
-                    members,
-                    static_eligible: None,
-                }))
-            }
+            ResolvedClientHop::Choice(choice) => self.choice(*choice, first),
         }
+    }
+    fn choice(
+        &mut self,
+        choice: crate::config::ResolvedClientChoice,
+        first: bool,
+    ) -> io::Result<Node> {
+        let key = ChoiceKey(self.choices);
+        self.choices += 1;
+        let mut members = Vec::new();
+        for member in choice.members {
+            members.push(self.sequence(member.hops, first)?);
+        }
+        let kind = match choice.group_type {
+            GroupType::RoundRobin => ChoiceKind::RoundRobin,
+            GroupType::Selector => ChoiceKind::Manual,
+            GroupType::UrlTest(_) => ChoiceKind::Automatic,
+        };
+        Ok(Node::Choice(Choice {
+            key,
+            name: choice.name,
+            kind,
+            labels: choice.labels,
+            members,
+            static_eligible: None,
+        }))
     }
 }
 fn bind(
@@ -294,38 +306,40 @@ fn bind(
 ) -> io::Result<(Leaf, DatagramSupport)> {
     let origin = config.control.clone();
     let udp = config.protocol.datagram_support();
-    if first {
+    let leaf = if first {
         config.control = None;
-        let address = (!config.protocol.is_direct()).then_some(&config.address);
-        let entry = Arc::new(crate::tcp::chain_builder::build_initial_hop(
-            &config,
-            address,
-            resolver.clone(),
-            limits,
-            factory,
-        )?);
-        Ok((
-            Leaf {
-                origin,
-                initial: Some(entry),
-                proxy: None,
-            },
-            udp,
-        ))
+        let entry = initial(&config, resolver, limits, factory)?;
+        Leaf {
+            origin,
+            initial: Some(entry),
+            proxy: None,
+        }
     } else {
-        let proxy: Arc<dyn ProxyConnector> = Arc::new(
-            ProxyConnectorImpl::from_config_for_workers(config, resolver.clone(), factory)?
-                .ok_or_else(unsupported)?,
-        );
-        Ok((
-            Leaf {
-                origin,
-                initial: None,
-                proxy: Some(proxy),
-            },
-            udp,
-        ))
-    }
+        let proxy = ProxyConnectorImpl::from_config_for_workers(config, resolver.clone(), factory)?
+            .ok_or_else(unsupported)?;
+        Leaf {
+            origin,
+            initial: None,
+            proxy: Some(Arc::new(proxy)),
+        }
+    };
+    Ok((leaf, udp))
+}
+fn initial(
+    config: &ResolvedClientConfig,
+    resolver: &Arc<dyn Resolver>,
+    limits: GlobalLimits,
+    factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+) -> io::Result<Arc<InitialHopEntry>> {
+    let address = (!config.protocol.is_direct()).then_some(&config.address);
+    let entry = Arc::new(crate::tcp::chain_builder::build_initial_hop(
+        config,
+        address,
+        resolver.clone(),
+        limits,
+        factory,
+    )?);
+    Ok(entry)
 }
 fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
     let (origins, shared_groups) = leaves
@@ -346,1023 +360,6 @@ fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
     }
 }
 #[cfg(test)]
-impl Composition {
-    pub(super) fn from_connectors(
-        initial: Vec<InitialHopEntry>,
-        subsequent: Vec<Vec<Box<dyn ProxyConnector>>>,
-    ) -> Arc<Self> {
-        let mut leaves = Vec::new();
-        let mut udp = Vec::new();
-        let mut choices = 0;
-        let mut pools = Vec::new();
-        let initial = initial
-            .into_iter()
-            .map(|entry| {
-                let direct = matches!(entry, InitialHopEntry::Direct(_));
-                let key = LeafKey(leaves.len());
-                udp.push(entry.supports_udp());
-                leaves.push(Leaf {
-                    origin: None,
-                    initial: Some(Arc::new(entry)),
-                    proxy: None,
-                });
-                Node::leaf(
-                    key,
-                    LeafRestrictions {
-                        direct,
-                        initial_only: direct,
-                    },
-                )
-            })
-            .collect();
-        pools.push(test_pool(initial, &mut choices));
-        for pool in subsequent {
-            let members = pool
-                .into_iter()
-                .map(|proxy| {
-                    let key = LeafKey(leaves.len());
-                    udp.push(proxy.supports_udp());
-                    leaves.push(Leaf {
-                        origin: None,
-                        initial: None,
-                        proxy: Some(Arc::from(proxy)),
-                    });
-                    Node::leaf(
-                        key,
-                        LeafRestrictions {
-                            direct: false,
-                            initial_only: false,
-                        },
-                    )
-                })
-                .collect();
-            pools.push(test_pool(members, &mut choices));
-        }
-        // Pools have no nested choices; keys are assigned in traversal order.
-        let layout = Layout::new(Node::sequence(pools)).unwrap();
-        let next = counters(layout.choice_count());
-        let graph = layout.finalize(&udp).unwrap();
-        Arc::new(Self {
-            graph,
-            leaves,
-            next,
-            selection: None,
-        })
-    }
-    fn test_pools(&self) -> Vec<Vec<&Leaf>> {
-        fn collect<'a>(
-            node: &Node,
-            bindings: &'a [Leaf],
-            start: usize,
-            pools: &mut Vec<Vec<&'a Leaf>>,
-        ) -> usize {
-            match node {
-                Node::Leaf(leaf) => {
-                    pools.resize_with(pools.len().max(start + 1), Vec::new);
-                    pools[start].push(&bindings[leaf.key.0]);
-                    start + 1
-                }
-                Node::Sequence(nodes) => nodes
-                    .iter()
-                    .fold(start, |offset, node| collect(node, bindings, offset, pools)),
-                Node::Choice(choice) => choice
-                    .members
-                    .iter()
-                    .map(|node| collect(node, bindings, start, pools))
-                    .max()
-                    .unwrap(),
-            }
-        }
-        let mut pools = Vec::new();
-        collect(self.graph.root(), &self.leaves, 0, &mut pools);
-        pools
-    }
-    pub(super) fn test_select_indices(&self, udp: bool) -> io::Result<Vec<usize>> {
-        let selected = self.select(udp)?;
-        let pools = self.test_pools();
-        let mut indices = vec![
-            pools[0]
-                .iter()
-                .position(|leaf| Arc::ptr_eq(leaf.initial.as_ref().unwrap(), &selected.initial))
-                .unwrap(),
-        ];
-        for (index, hop) in selected.subsequent.iter().enumerate() {
-            indices.push(
-                pools[index + 1]
-                    .iter()
-                    .position(|leaf| {
-                        leaf.proxy
-                            .as_ref()
-                            .is_some_and(|proxy| Arc::ptr_eq(proxy, hop))
-                    })
-                    .unwrap(),
-            );
-        }
-        Ok(indices)
-    }
-}
+mod fixtures;
 #[cfg(test)]
-fn test_pool(mut members: Vec<Node>, choices: &mut usize) -> Node {
-    if members.len() == 1 {
-        return members.pop().unwrap();
-    }
-    let key = ChoiceKey(*choices);
-    *choices += 1;
-    Node::Choice(Choice {
-        key,
-        name: String::new(),
-        kind: ChoiceKind::RoundRobin,
-        labels: (0..members.len()).map(|index| index.to_string()).collect(),
-        members,
-        static_eligible: None,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn build(
-        mut config: serde_json::Value,
-        chain: serde_json::Value,
-    ) -> (ClientProxyChain, crate::control::catalog::Catalog) {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        use crate::config::{ResolvedConfig, ResolvedRuleActionConfig};
-        config.as_array_mut().unwrap().push(json!({
-            "address":"127.0.0.1:0", "protocol":{"type":"socks"},
-            "rules":[{"mask":"0.0.0.0/0", "action":"allow", "client_chain":chain}]
-        }));
-        let mut validated =
-            crate::config::create_server_configs(serde_json::from_value(config).unwrap()).unwrap();
-        let ResolvedConfig::Server(server) = &validated.configs[0] else {
-            panic!()
-        };
-        let ResolvedRuleActionConfig::Allow { client_chains, .. } =
-            &server.rules.iter().next().unwrap().action
-        else {
-            panic!()
-        };
-        let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            client_chains.iter().next().unwrap().hops.clone(),
-            Arc::new(crate::resolver::NativeResolver::new()),
-            &resources,
-        )
-        .unwrap();
-        (chain, validated.catalog.take().unwrap())
-    }
-
-    fn fixture() -> (ClientProxyChain, crate::control::catalog::Catalog) {
-        build(
-            json!([
-                {"client_group":"entry","client_chains":[{"name":"entrance","address":"192.0.2.1:80","protocol":{"type":"http"}}]},
-                {"client_group":"exit","client_chains":[{"name":"exit-leaf","address":"192.0.2.2:80","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}]},
-                {"client_group":"out","type":"selector","client_chains":[{"chain": ["entry"]},{"name":"via-exit","chain":["entry","exit"]},{"chain": ["direct"]}]}
-            ]),
-            json!("out"),
-        )
-    }
-
-    #[test]
-    fn forwarding_and_probe_routes_select_the_same_paths() {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let (forwarding, catalog) = build(
-            json!([
-                {"client_group":"left","client_chain":{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}},
-                {"client_group":"right","client_chain":{"name":"b","address":"192.0.2.2:80","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}},
-                {"client_group":"alias","client_chain":"left"},
-                {"client_group":"manual","type":"selector","client_chains":[{"chain":["alias"]},{"chain":["right"]}]},
-                {"client_group":"auto","type":"url-test","url":"http://probe.invalid/","client_chains":[{"chain":["left"]},{"chain":["right"]}]},
-                {"client_group":"out","client_chains":[
-                    {"name":"via","chain":["manual","right"]},
-                    {"chain":["right"]},
-                    {"name":"pooled","chain":[{"pool":["manual","auto"]}]}
-                ]}
-            ]),
-            json!(["out", "out"]),
-        );
-        let hops = catalog.route("out").unwrap().hops.into_vec();
-        let probe = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            OneOrSome::Some(hops.iter().chain(&hops).cloned().collect()),
-            Arc::new(crate::resolver::NativeResolver::new()),
-            &resources,
-        )
-        .unwrap();
-        let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-        owner.activate(catalog.selection.clone()).unwrap();
-        let selected = |chain: &ClientProxyChain, udp| {
-            chain
-                .select(udp)
-                .map(|path| {
-                    let initial = match path.initial.as_ref() {
-                        InitialHopEntry::Proxy { proxy, .. } => proxy.proxy_location().clone(),
-                        _ => panic!("fixture contains only proxy clients"),
-                    };
-                    let endpoints = std::iter::once(initial)
-                        .chain(
-                            path.subsequent
-                                .iter()
-                                .map(|proxy| proxy.proxy_location().clone()),
-                        )
-                        .collect::<Vec<_>>();
-                    let origins = path
-                        .origins
-                        .iter()
-                        .map(|origin| {
-                            let origin = origin.as_ref().unwrap();
-                            (origin.name.clone(), origin.path.clone())
-                        })
-                        .collect::<Vec<_>>();
-                    (endpoints, origins, path.route_names())
-                })
-                .unwrap()
-        };
-        for member in ["alias", "right", "alias"] {
-            owner.select("manual", member).unwrap();
-            catalog
-                .selection
-                .automatic
-                .record("left", "http://probe.invalid/", Some(10));
-            catalog
-                .selection
-                .automatic
-                .record("right", "http://probe.invalid/", Some(100));
-            for _ in 0..12 {
-                for udp in [false, true] {
-                    assert_eq!(selected(&forwarding, udp), selected(&probe, udp));
-                }
-            }
-        }
-    }
-
-    fn assert_two_hop_origin(path: &SelectedPath, catalog: &crate::control::catalog::Catalog) {
-        assert_eq!(path.num_hops(), 2);
-        assert!(path.supports_udp());
-        assert_eq!(path.origin(0).unwrap().name.as_ref(), "entrance");
-        assert_eq!(path.origin(1).unwrap().name.as_ref(), "exit-leaf");
-        assert_eq!(
-            path.route_names(),
-            ["exit-leaf", "exit", "entrance", "entry", "out"]
-        );
-        for hop in 0..2 {
-            let origin = path.origin(hop).unwrap();
-            assert_eq!(origin.path[0], ("out".into(), "via-exit".into()));
-            assert!(Arc::ptr_eq(&origin.selection, &catalog.selection));
-        }
-    }
-
-    #[test]
-    fn socks_associate_excludes_a_tcp_only_previous_pool_member() {
-        let (chain, _) = build(
-            json!([
-                {"clash_api_address":"127.0.0.1:0","secret":"test"},
-                {"client_group":"entry","type":"round-robin","client_chains":[
-                    {"name":"stream-path","chain":[{"name":"tcp-only","address":"192.0.2.1:8080","protocol":{"type":"http"}}]},
-                    {"name":"datagram-path","chain":[{"name":"datagrams","address":"192.0.2.2:1080","protocol":{"type":"socks","udp_mode":"uot_v2"}}]}
-                ]},
-                {"client_group":"relay","client_chains":[
-                    {"name":"associate","address":"192.0.2.3:1080","protocol":{"type":"socks","udp_mode":"associate"}}
-                ]}
-            ]),
-            json!(["entry", "relay"]),
-        );
-        assert!(chain.supports_udp());
-        for _ in 0..2 {
-            let path = chain.select(true).unwrap();
-            assert_eq!(path.num_hops(), 2);
-            assert_eq!(path.origin(0).unwrap().name.as_ref(), "datagrams");
-            assert!(path.supports_udp());
-        }
-        let tcp = chain.select(false).unwrap();
-        assert_eq!(tcp.origin(0).unwrap().name.as_ref(), "tcp-only");
-        assert!(!tcp.supports_udp());
-    }
-
-    #[test]
-    fn mixed_length_selection_pins_the_whole_path_and_fails_udp_closed() {
-        let (chain, catalog) = fixture();
-        assert!(chain.may_connect_directly());
-        assert!(!chain.is_direct_only());
-        let tree = chain.composition().unwrap();
-        let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-        owner.activate(catalog.selection.clone()).unwrap();
-        let single = tree.select(false).unwrap();
-        assert_eq!(single.num_hops(), 1);
-        assert_eq!(
-            tree.select(true).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        owner.select("out", "via-exit").unwrap();
-        let two = tree.select(true).unwrap();
-        assert_two_hop_origin(&two, &catalog);
-        owner.select("out", "DIRECT").unwrap();
-        let direct = tree.select(true).unwrap();
-        assert!(direct.is_direct_only());
-        assert_eq!(direct.origin(0).unwrap().name.as_ref(), "DIRECT");
-        assert_eq!(two.num_hops(), 2);
-        assert!(!single.is_direct_only());
-        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let target: ResolvedLocation = crate::address::NetLocation::from_str("192.0.2.2:80", None)
-            .unwrap()
-            .into();
-        let before = two.selected_route(&resolver).prefix(target.clone());
-        owner.select("out", "via-exit").unwrap();
-        let again = tree.select(false).unwrap();
-        let after = again.selected_route(&resolver).prefix(target);
-        assert_eq!(
-            before.route_key(),
-            after.route_key(),
-            "reselecting a path must retain its carrier identities"
-        );
-    }
-
-    #[test]
-    fn route_names_preserve_nested_aliases_and_repeated_group_occurrences() {
-        for kind in ["round-robin", "selector", "url-test"] {
-            let leaf = |name| {
-                json!({
-                    "name":name, "address":"192.0.2.1:443",
-                    "protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}
-                })
-            };
-            let mut config = json!([
-                {"clash_api_address":"127.0.0.1:0","secret":"test"},
-                {"client_group":"a","client_chain":leaf("first")},
-                {"client_group":"b","client_chain":leaf("second")},
-                {"client_group":"inner","type":kind,"client_chains":[{"name":"via","chain":["a","b"]}]},
-                {"client_group":"alias","client_chain":"inner"},
-                {"client_group":"outer","type":kind,"client_chains":[{"name":"twice","chain":["alias","alias"]}]},
-                {"client_group":"pooled","client_chain":{"chain":[{"pool":["alias"]}]}},
-                {"client_group":"mixed","type":kind,"client_chains":[{"name":"pool-and-leaf","chain":["pooled","a"]}]},
-                {"client_group":"fixed-alias","client_chain":"a"}
-            ]);
-            if kind == "url-test" {
-                for group in config.as_array_mut().unwrap() {
-                    if group["type"] == kind {
-                        group["url"] = json!("http://192.0.2.9/");
-                    }
-                }
-            }
-            for (route, expected) in [
-                (
-                    json!("alias"),
-                    vec!["second", "b", "first", "a", "inner", "alias"],
-                ),
-                (
-                    json!(["alias", "alias"]),
-                    vec![
-                        "second", "b", "first", "a", "inner", "alias", "second", "b", "first", "a",
-                        "inner", "alias",
-                    ],
-                ),
-                (
-                    json!("outer"),
-                    vec![
-                        "second", "b", "first", "a", "inner", "alias", "second", "b", "first", "a",
-                        "inner", "alias", "outer",
-                    ],
-                ),
-                (
-                    json!("mixed"),
-                    vec![
-                        "first", "a", "second", "b", "first", "a", "inner", "alias", "pooled",
-                        "mixed",
-                    ],
-                ),
-                (
-                    json!(["fixed-alias", "fixed-alias"]),
-                    vec!["first", "a", "fixed-alias", "first", "a", "fixed-alias"],
-                ),
-            ] {
-                let (chain, _) = build(config.clone(), route.clone());
-                for udp in [false, true] {
-                    let path = chain.select(udp).unwrap();
-                    assert_eq!(path.route_names(), expected, "{kind}, {route}, UDP={udp}");
-                    assert_eq!(path.origins.len(), path.num_hops());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn route_names_keep_direct_stage_and_anonymous_catalog_identity() {
-        let (chain, catalog) = build(
-            json!([
-                {"client_group":"a1-entrypoint","client_chain":"direct"},
-                {"client_group":"a1-reality-vision-vless","client_chain":["a1-entrypoint",
-                    {"address":"192.0.2.1:443","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}
-                ]},
-                {"client_group":"a1-selected","type":"selector","client_chain":"a1-reality-vision-vless"}
-            ]),
-            json!("a1-selected"),
-        );
-        for udp in [false, true] {
-            let path = chain.select(udp).unwrap();
-            assert_eq!(path.num_hops(), 2);
-            assert!(matches!(path.initial.as_ref(), InitialHopEntry::Direct(_)));
-            assert_eq!(
-                path.subsequent[0].proxy_location().to_string(),
-                "192.0.2.1:443"
-            );
-            let names = path.route_names();
-            assert_eq!(
-                names,
-                [
-                    "client-2-1",
-                    "DIRECT",
-                    "a1-entrypoint",
-                    "a1-reality-vision-vless",
-                    "a1-selected"
-                ]
-            );
-            for name in &names {
-                assert!(catalog.nodes.contains_key(name), "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn route_names_ignore_untracked_leaves_without_losing_shared_ancestry() {
-        fn clear_origins(leaves: &mut [Leaf], names: &[&str]) {
-            for leaf in leaves {
-                if leaf
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| names.contains(&origin.name.as_ref()))
-                {
-                    leaf.origin = None;
-                }
-            }
-        }
-        for (untracked, expected) in [
-            (vec!["entrance"], vec!["exit-leaf", "exit", "out"]),
-            (vec!["exit-leaf"], vec!["entrance", "entry", "out"]),
-            (vec!["entrance", "exit-leaf"], vec![]),
-        ] {
-            let (mut chain, catalog) = fixture();
-            let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-            owner.activate(catalog.selection.clone()).unwrap();
-            owner.select("out", "via-exit").unwrap();
-            let ChainPlan::Composed(tree) = &mut chain.plan else {
-                panic!()
-            };
-            clear_origins(&mut Arc::get_mut(tree).unwrap().leaves, &untracked);
-            for udp in [false, true] {
-                let path = chain.select(udp).unwrap();
-                assert_eq!(path.num_hops(), 2);
-                assert_eq!(path.origins.len(), 2);
-                assert_eq!(path.route_names(), expected);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn forwarding_failure_rechecks_only_the_selected_automatic_group() {
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::time::{Instant, timeout};
-
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let member =
-            |name| json!({"name":name,"chain":[{"address":address,"protocol":{"type":"socks"}}]});
-        let (chain, catalog) = build(
-            json!([
-                {"client_group":"auto","type":"url-test","url":"http://probe.invalid/",
-                 "client_chains":[member("a"),member("b")]},
-                {"client_group":"other","type":"url-test","url":"http://probe.invalid/",
-                 "client_chains":[member("c"),member("d")]},
-                {"client_group":"out","type":"selector","default":"auto",
-                 "client_chains":[{"chain":["auto"]},{"chain":["other"]}]}
-            ]),
-            json!("out"),
-        );
-        let automatic = &catalog.selection.automatic;
-        for (member, delay) in [("a", 1), ("b", 100), ("c", 1), ("d", 100)] {
-            automatic.record(member, "http://probe.invalid/", Some(delay));
-        }
-        let now = Instant::now();
-        for group in automatic.0.values() {
-            assert_eq!(group.due_members(now), Some(0..2));
-            assert!(group.due_members(now + Duration::from_secs(1)).is_none());
-        }
-        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let target = NetLocation::from_str("192.0.2.1:80", None).unwrap();
-        let peer = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut greeting = [0; 3];
-            stream.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(greeting, [5, 1, 0]);
-            stream.shutdown().await.unwrap();
-        };
-        let (_, result) = timeout(Duration::from_secs(5), async {
-            tokio::join!(peer, chain.connect_tcp(target.into(), &resolver))
-        })
-        .await
-        .unwrap();
-        let error = result
-            .err()
-            .expect("peer must close during SOCKS negotiation");
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        assert_eq!(
-            automatic.0["auto"].due_members(now + Duration::from_secs(1)),
-            Some(0..2)
-        );
-        assert!(
-            automatic.0["other"]
-                .due_members(now + Duration::from_secs(1))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn same_length_alternatives_never_mix_their_hops() {
-        for kind in ["selector", "round-robin"] {
-            let (chain, catalog) = build(
-                json!([
-                    {"clash_api_address":"127.0.0.1:0","secret":"test"},
-                    {"client_group":"out","type":kind,"client_chains":[
-                        {"name":"left","chain":[{"address":"192.0.2.1:80","protocol":{"type":"http"}},{"address":"192.0.2.2:80","protocol":{"type":"http"}}]},
-                        {"name":"right","chain":[{"address":"192.0.2.3:80","protocol":{"type":"http"}},{"address":"192.0.2.4:80","protocol":{"type":"http"}}]}
-                    ]}
-                ]),
-                json!("out"),
-            );
-            let tree = chain.composition().unwrap();
-            let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-            owner.activate(catalog.selection.clone()).unwrap();
-            for index in 0..20 {
-                let left = index % 2 == 0;
-                if kind == "selector" {
-                    owner
-                        .select("out", if left { "left" } else { "right" })
-                        .unwrap();
-                }
-                let pinned = tree.select(false).unwrap();
-                let InitialHopEntry::Proxy { proxy, .. } = pinned.initial.as_ref() else {
-                    panic!()
-                };
-                assert_eq!(
-                    proxy.proxy_location().to_string(),
-                    if left { "192.0.2.1:80" } else { "192.0.2.3:80" }
-                );
-                assert_eq!(
-                    pinned.subsequent[0].proxy_location().to_string(),
-                    if left { "192.0.2.2:80" } else { "192.0.2.4:80" }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn url_test_selects_complete_mixed_length_members_by_chain_label() {
-        let (chain, catalog) = build(
-            json!([{"client_group":"out", "type":"url-test", "url":"http://probe.invalid/", "tolerance":10,
-            "client_chains":[
-                {"name":"short", "chain":[{"name":"a", "address":"192.0.2.1:80", "protocol":{"type":"http"}}]},
-                {"name":"long", "chain":[
-                    {"name":"b", "address":"192.0.2.2:80", "protocol":{"type":"http"}},
-                    {"name":"c", "address":"192.0.2.3:80", "protocol":{"type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000"}}
-                ]}
-            ]}]),
-            json!("out"),
-        );
-        let automatic = &catalog.selection.automatic;
-        automatic.record("short", "http://probe.invalid/", Some(10));
-        automatic.record("long", "http://probe.invalid/", Some(100));
-        let short = chain.select(false).unwrap().into_owned();
-        assert_eq!(short.num_hops(), 1);
-        assert_eq!(short.origin(0).unwrap().name.as_ref(), "a");
-        automatic.record("short", "http://probe.invalid/", Some(100));
-        automatic.record("long", "http://probe.invalid/", Some(10));
-        let long = chain.select(false).unwrap().into_owned();
-        assert_eq!(long.num_hops(), 2);
-        for (hop, name) in ["b", "c"].into_iter().enumerate() {
-            let origin = long.origin(hop).unwrap();
-            assert_eq!(origin.name.as_ref(), name);
-            assert_eq!(origin.path[0], ("out".into(), "long".into()));
-        }
-        automatic.record("short", "http://probe.invalid/", Some(1));
-        automatic.record("long", "http://probe.invalid/", Some(100));
-        assert_eq!(
-            chain
-                .select(false)
-                .unwrap()
-                .origin(0)
-                .unwrap()
-                .name
-                .as_ref(),
-            "a"
-        );
-        assert_eq!(chain.select(true).unwrap().num_hops(), 2);
-    }
-
-    #[tokio::test]
-    async fn forwarding_and_carrier_demand_wake_nested_lazy_groups() {
-        use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
-        use std::time::Duration;
-        use tokio::time::Instant;
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for activity in ["tcp", "udp", "carrier"] {
-                let (chain, catalog) = build(json!([
-                    {"client_group":"inner", "type":"url-test", "url":"http://probe.invalid/", "interval":10,
-                     "client_chain":{"name":"local", "protocol":{"type":"direct"}}},
-                    {"client_group":"outer", "type":"url-test", "url":"http://probe.invalid/", "interval":10,
-                     "client_chain":"inner"}
-                ]), json!("outer"));
-                let groups = &catalog.selection.automatic.0;
-                let start = Instant::now();
-                let due = start + Duration::from_secs(10);
-                for group in groups.values() {
-                    assert!(group.due_members(start).is_some());
-                    assert!(group.due_members(due).is_none());
-                }
-                let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-                let target: ResolvedLocation = crate::address::NetLocation::from_ip_addr(
-                    "127.0.0.1".parse().unwrap(), listener.local_addr().unwrap().port(),
-                ).into();
-                let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-                if activity == "carrier" {
-                    chain.record_carrier_demand();
-                } else if activity == "udp" {
-                    let peer = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-                    let udp_target = crate::address::NetLocation::from_ip_addr(
-                        "127.0.0.1".parse().unwrap(), peer.local_addr().unwrap().port(),
-                    ).into();
-                    let mut stream = chain.connect_udp_bidirectional(&resolver, udp_target).await.unwrap();
-                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_write_message(cx, b"demand"))
-                        .await.unwrap();
-                    let mut bytes = [0; 32];
-                    let (size, source) = peer.recv_from(&mut bytes).await.unwrap();
-                    assert_eq!(&bytes[..size], b"demand");
-                    peer.send_to(b"reply", source).await.unwrap();
-                    let mut buf = tokio::io::ReadBuf::new(&mut bytes);
-                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_read_message(cx, &mut buf))
-                        .await.unwrap();
-                    assert_eq!(buf.filled(), b"reply");
-                } else {
-                    drop(chain.connect_tcp(target.clone(), &resolver).await.unwrap());
-                    drop(listener.accept().await.unwrap());
-                }
-                for group in groups.values() {
-                    assert!(group.due_members(due).is_some());
-                    assert!(group.due_members(due + Duration::from_secs(1)).is_none());
-                }
-                drop(listener);
-                if activity == "tcp" {
-                    let error = chain.connect_tcp(target.clone(), &resolver).await.err().unwrap();
-                    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-                    for group in groups.values() {
-                        assert!(group.due_members(due + Duration::from_secs(1)).is_some());
-                    }
-                    let background = crate::control::url_test::BACKGROUND.scope((), async {
-                        chain.connect_tcp(target, &resolver).await
-                    }).await;
-                    assert!(background.is_err());
-                    for group in groups.values() {
-                        assert!(group.due_members(due + Duration::from_secs(2)).is_none());
-                    }
-                }
-            }
-        }).await.unwrap();
-    }
-
-    #[test]
-    fn config_round_robin_precomputes_transport_indices() {
-        const MEMBERS: usize = 2048;
-        let members: Vec<_> = (0..MEMBERS)
-            .map(|index| {
-                json!({"chain":[{
-                    "name":format!("member-{index}"),"address":"192.0.2.1:80",
-                    "protocol":{"type":if index % 2 == 0 { "http" } else { "direct" }}
-                }]})
-            })
-            .collect();
-        let (chain, _) = build(
-            json!([
-                {"clash_api_address":"127.0.0.1:0","secret":"test"},
-                {"client_group":"out","client_chains":members}
-            ]),
-            json!("out"),
-        );
-        let tree = chain.composition().unwrap();
-        let Node::Choice(choice) = tree.graph.root() else {
-            panic!()
-        };
-        let indices = choice
-            .static_eligible
-            .as_ref()
-            .expect("policy-free round-robin must use precomputed indices");
-        assert_eq!(indices[0], (0..MEMBERS).collect::<Vec<_>>());
-        assert_eq!(indices[1], (1..MEMBERS).step_by(2).collect::<Vec<_>>());
-        for index in 0..MEMBERS + 2 {
-            for (udp, expected) in [(false, index % MEMBERS), (true, (2 * index + 1) % MEMBERS)] {
-                let pinned = tree.select(udp).unwrap();
-                assert_eq!(
-                    pinned.origin(0).unwrap().name.as_ref(),
-                    format!("member-{expected}")
-                );
-            }
-        }
-
-        for kind in ["selector", "url-test"] {
-            let mut dynamic = json!({"client_group":"dynamic","type":kind,"client_chain":"direct"});
-            if kind == "url-test" {
-                dynamic["url"] = json!("http://192.0.2.1/");
-            }
-            let (chain, _) = build(
-                json!([dynamic, {"client_group":"out","client_chains":[{"chain":["dynamic"]},{"chain":["direct"]}]}]),
-                json!("out"),
-            );
-            let Node::Choice(choice) = chain.composition().unwrap().graph.root() else {
-                panic!()
-            };
-            let static_eligible_indices = &choice.static_eligible;
-            assert_eq!(
-                static_eligible_indices.is_some(),
-                kind == "url-test",
-                "{kind}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn download_rotation_resumes_nested_and_repeated_choices() {
-        let config = json!([
-            {"clash_api_address":"127.0.0.1:0","secret":"test"},
-            {"client_group":"inner","client_chains":[
-                {"chain":[{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}]},
-                {"chain":[{"name":"b","address":"192.0.2.2:80","protocol":{"type":"http"}}]}
-            ]},
-            {"client_group":"out","client_chains":[
-                {"name":"short","chain":["inner"]},
-                {"name":"long","chain":["inner","inner"]}
-            ]}
-        ]);
-        let route = json!(["out", "out"]);
-        let select = |chain: &ClientProxyChain| {
-            chain
-                .composition()
-                .unwrap()
-                .select(false)
-                .unwrap()
-                .origins
-                .into_iter()
-                .map(|pool| {
-                    let origin = pool.unwrap();
-                    (origin.name, origin.path)
-                })
-                .collect::<Vec<_>>()
-        };
-        let (original, _) = build(config.clone(), route.clone());
-        for _ in 0..7 {
-            select(&original);
-        }
-        let state = original.tcp_selection_indices();
-        assert_eq!(state.len(), 8);
-        let (mut resumed, _) = build(config, route);
-        resumed.restore_tcp_selection_indices(&state);
-        for _ in 0..32 {
-            assert_eq!(select(&original), select(&resumed));
-            assert_eq!(
-                original.tcp_selection_indices(),
-                resumed.tcp_selection_indices()
-            );
-        }
-    }
-
-    #[test]
-    fn nonterminal_choices_rotate_tcp_and_udp_independently() {
-        for nested_selector in [false, true] {
-            let (chain, _) = build(
-                json!([
-                    {"client_group":"entry","client_chain":{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}},
-                    {"client_group":"inner","type":"selector","client_chain":"entry"},
-                    {"client_group":"out","client_chains":[
-                        {"chain":[if nested_selector { "inner" } else { "entry" }]},
-                        {"chain":[{"name":"b","address":"192.0.2.2:80","protocol":{"type":"http"}}]}
-                    ]}
-                ]),
-                json!(["out", {"pool":[
-                    {"name":"c","address":"192.0.2.3:80","protocol":{"type":"http"}},
-                    {"name":"d","address":"192.0.2.4:80","protocol":{"type":"http"}}
-                ]}, {"address":"192.0.2.5:80","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}]),
-            );
-            let tree = chain.composition().unwrap();
-            for index in 0..8 {
-                let expected = if index % 2 == 0 {
-                    ["a", "c"]
-                } else {
-                    ["b", "d"]
-                };
-                for udp in [false, true] {
-                    #[cfg(unix)]
-                    let before = tree.tcp_selection_indices();
-                    let pinned = tree.select(udp).unwrap();
-                    for (hop, name) in expected.into_iter().enumerate() {
-                        assert_eq!(pinned.origin(hop).unwrap().name.as_ref(), name);
-                    }
-                    #[cfg(unix)]
-                    if udp {
-                        assert_eq!(tree.tcp_selection_indices(), before);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rejected_udp_paths_do_not_advance_earlier_round_robin_choices() {
-        let (chain, catalog) = build(
-            json!([
-                {"client_group":"prefix","client_chains":[
-                    {"name":"short","chain":[{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}]},
-                    {"name":"long","chain":[
-                        {"name":"b","address":"192.0.2.2:80","protocol":{"type":"http"}},
-                        {"name":"c","address":"192.0.2.3:80","protocol":{"type":"http"}}
-                    ]}
-                ]},
-                {"client_group":"exit","type":"selector","default":"tcp","client_chains":[
-                    {"chain":[{"name":"tcp","address":"192.0.2.4:80","protocol":{"type":"http"}}]},
-                    {"chain":[{"name":"udp","address":"192.0.2.5:80","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}]}
-                ]}
-            ]),
-            json!(["prefix", "exit"]),
-        );
-        let tree = chain.composition().unwrap();
-        let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-        owner.activate(catalog.selection.clone()).unwrap();
-        let names = |udp| {
-            tree.select(udp)
-                .unwrap()
-                .origins
-                .iter()
-                .map(|origin| origin.as_ref().unwrap().name.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(false), ["a", "tcp"]);
-        for _ in 0..3 {
-            assert_eq!(
-                tree.select(true).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
-        }
-        owner.select("exit", "udp").unwrap();
-        assert_eq!(names(true), ["a", "udp"]);
-        assert_eq!(names(false), ["b", "c", "udp"]);
-        owner.select("exit", "tcp").unwrap();
-        assert_eq!(
-            tree.select(true).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        owner.select("exit", "udp").unwrap();
-        assert_eq!(names(true), ["b", "c", "udp"]);
-        assert_eq!(names(false), ["a", "udp"]);
-    }
-
-    #[test]
-    fn nonterminal_url_test_keeps_tcp_and_udp_incumbents_separate() {
-        let (chain, catalog) = build(
-            json!([{"client_group":"out","type":"url-test","url":"http://192.0.2.1/","tolerance":50,"client_chains":[
-                {"chain":[{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}]},
-                {"chain":[{"name":"b","address":"192.0.2.2:80","protocol":{"type":"http"}}]}
-            ]}]),
-            json!(["out", {"address":"192.0.2.3:80","protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}}]),
-        );
-        let tree = chain.composition().unwrap();
-        let automatic = &catalog.selection.automatic;
-        automatic.record("a", "http://192.0.2.1/", Some(100));
-        automatic.record("b", "http://192.0.2.1/", Some(120));
-        assert_eq!(
-            tree.select(false).unwrap().origin(0).unwrap().name.as_ref(),
-            "a"
-        );
-        automatic.record("a", "http://192.0.2.1/", Some(120));
-        automatic.record("b", "http://192.0.2.1/", Some(100));
-        assert_eq!(
-            tree.select(true).unwrap().origin(0).unwrap().name.as_ref(),
-            "b"
-        );
-        assert_eq!(
-            tree.select(false).unwrap().origin(0).unwrap().name.as_ref(),
-            "a"
-        );
-    }
-
-    #[test]
-    fn url_test_uses_group_samples_across_callers_without_overriding_round_robin() {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let (chain, catalog) = build(
-            json!([{"client_group":"out","type":"url-test","url":"http://192.0.2.1/","client_chains":[
-                {"chain":[{"name":"primary","address":"192.0.2.10:80","protocol":{"type":"http"}}]},
-                {"chain":[{"name":"backup","address":"192.0.2.11:80","protocol":{"type":"http"}}]}
-            ]}]),
-            json!([{"pool":[
-                {"address":"192.0.2.50:80","protocol":{"type":"http"}},
-                {"address":"192.0.2.51:80","protocol":{"type":"http"}}
-            ]}, "out", "out"]),
-        );
-        let other = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            catalog.route("out").unwrap().hops,
-            Arc::new(crate::resolver::NativeResolver::new()),
-            &resources,
-        )
-        .unwrap();
-        catalog
-            .selection
-            .automatic
-            .record("primary", "http://192.0.2.1/", Some(100));
-        catalog
-            .selection
-            .automatic
-            .record("backup", "http://192.0.2.1/", Some(1));
-        assert_eq!(chain.select_indices(false).unwrap(), [0, 1, 1]);
-        assert_eq!(chain.select_indices(false).unwrap(), [1, 1, 1]);
-        assert_eq!(other.select_indices(false).unwrap(), [1]);
-        assert_eq!(catalog.selection.automatic.0.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn pinned_chain_keeps_connectors_after_composition_is_dropped() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-            let (chain, _) = build(
-                json!([{"client_group":"out", "type":"selector", "client_chains":[
-                    {"chain":[{"name":"local", "protocol":{"type":"direct"}}]},
-                    {"chain":["direct"]}
-                ]}]),
-                json!("out"),
-            );
-            let composition = chain.composition().unwrap();
-            let weak = Arc::downgrade(composition);
-            let pinned = composition.select(false).unwrap();
-            drop(chain);
-            assert!(weak.upgrade().is_none());
-            assert_eq!(pinned.origin(0).unwrap().name.as_ref(), "local");
-
-            let target = crate::address::NetLocation::from_str(
-                &format!("127.0.0.1:{}", listener.local_addr().unwrap().port()),
-                None,
-            )
-            .unwrap();
-            let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-            let mut connection = pinned.connect_tcp(target.into(), &resolver).await.unwrap();
-            connection.client_stream.write_all(b"pinned").await.unwrap();
-            let (mut peer, _) = listener.accept().await.unwrap();
-            let mut received = [0; 6];
-            peer.read_exact(&mut received).await.unwrap();
-            assert_eq!(&received, b"pinned");
-        })
-        .await
-        .unwrap();
-    }
-
-    #[test]
-    fn probe_connectors_do_not_advance_forwarding_counters_or_reselect_pinned_flows() {
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let (chain, catalog) = build(
-            json!([
-                {"client_group":"pool","client_chains":[
-                    {"chain": [{"name":"a","address":"192.0.2.1:80","protocol":{"type":"http"}}]},
-                    {"chain": [{"name":"b","address":"192.0.2.2:80","protocol":{"type":"http"}}]}
-                ]},
-                {"client_group":"auto","type":"url-test","url":"http://192.0.2.3/",
-                 "client_chains":[{"chain": ["pool"]},{"chain": ["direct"]}]}
-            ]),
-            json!("auto"),
-        );
-        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let probe = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            catalog.route("pool").unwrap().hops,
-            resolver,
-            &resources,
-        )
-        .unwrap();
-        for _ in 0..3 {
-            probe.composition().unwrap().select(false).unwrap();
-        }
-        let pinned = chain.composition().unwrap().select(false).unwrap();
-        let InitialHopEntry::Proxy { proxy, .. } = pinned.initial.as_ref() else {
-            panic!()
-        };
-        assert_eq!(proxy.proxy_location().to_string(), "192.0.2.1:80");
-        catalog
-            .selection
-            .automatic
-            .record("DIRECT", "http://192.0.2.3/", Some(1));
-        assert!(
-            chain
-                .composition()
-                .unwrap()
-                .select(false)
-                .unwrap()
-                .is_direct_only()
-        );
-        assert!(!pinned.is_direct_only());
-        assert_eq!(proxy.proxy_location().to_string(), "192.0.2.1:80");
-    }
-}
+mod tests;

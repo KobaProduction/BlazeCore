@@ -67,76 +67,18 @@ async fn start_uot_fixture(
     connect_mode: bool,
 ) -> TestResult<UotFixture> {
     let mut ports = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
-    let (singbox_ip, singbox_port) = ports.get_listener_port();
+    let core_addr = ports.get_listener_port();
+    let peer_addr = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let destination = echo.local_addr();
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{blazecore_ip}:{blazecore_port}",
-    "protocol": {{
-      "type": "shadowsocks",
-      "cipher": "{method}",
-      "password": "{TEST_PASSWORD}"
-    }}
-  }}
-]"#
-    );
-    let route = if connect_mode {
-        r#""route": {
-    "rules": [{
-      "network": "udp",
-      "action": "route",
-      "outbound": "ss-out",
-      "udp_connect": true
-    }],
-    "final": "ss-out"
-  }"#
-    } else {
-        r#""route": { "final": "ss-out" }"#
-    };
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "info" }},
-  "inbounds": [{{
-    "type": "socks",
-    "tag": "socks-in",
-    "listen": "{singbox_ip}",
-    "listen_port": {singbox_port}
-  }}],
-  "outbounds": [{{
-    "type": "shadowsocks",
-    "tag": "ss-out",
-    "server": "{blazecore_ip}",
-    "server_port": {blazecore_port},
-    "method": "{method}",
-    "password": "{TEST_PASSWORD}",
-    "udp_over_tcp": {{ "enabled": true, "version": {version} }}
-  }}],
-  {route}
-}}"#
-    );
-
-    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
-    let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
+    let core = start_core(&core_addr, method)?;
+    let peer = start_peer(&peer_addr, &core_addr, method, version, connect_mode)?;
     ports.wait_for_all_ports().await?;
     let association = with_deadline(
         IO_TIMEOUT,
-        Socks5UdpAssociation::connect(&singbox_ip, singbox_port),
+        Socks5UdpAssociation::connect(&peer_addr.0, peer_addr.1),
     )
     .await?;
-
-    Ok(UotFixture {
-        association,
-        destination,
-        _echo: echo,
-        _blazecore: blazecore,
-        _blazecore_config: blazecore_config,
-        _singbox: singbox,
-        _singbox_config: singbox_config,
-    })
+    Ok(running(core, peer, echo, association))
 }
 
 fn echoed(payload: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -203,35 +145,8 @@ async fn assert_complete_burst(fixture: &UotFixture) -> io::Result<()> {
         .map(|index| format!("Burst packet #{index:03} [ECHO]").into_bytes())
         .collect();
     with_deadline(Duration::from_secs(10), async {
-        for index in 0..20 {
-            let payload = format!("Burst packet #{index:03}");
-            let request = encode_udp_datagram(
-                &SocksDestination::Ip(fixture.destination),
-                payload.as_bytes(),
-            )?;
-            let sent = fixture
-                .association
-                .socket()
-                .send_to(&request, fixture.association.relay_addr())
-                .await?;
-            assert_eq!(sent, request.len());
-        }
-
-        let mut response = vec![0; 65_536];
-        while !pending.is_empty() {
-            let (length, source) = fixture
-                .association
-                .socket()
-                .recv_from(&mut response)
-                .await?;
-            assert_eq!(source, fixture.association.relay_addr());
-            let payload = decode_udp_datagram(&response[..length])?;
-            assert!(
-                pending.remove(payload),
-                "unexpected, corrupted, or duplicate burst response: {payload:?}"
-            );
-        }
-        Ok(())
+        send_burst(fixture).await?;
+        receive_burst(fixture, &mut pending).await
     })
     .await?;
     assert!(pending.is_empty());
@@ -314,19 +229,7 @@ async fn test_shadowsocks_uot_v1_multi_destination_sequence() -> TestResult {
         (third.local_addr(), b" [THIRD]".as_slice()),
     ];
 
-    with_deadline(Duration::from_secs(10), async {
-        for round in 0..3 {
-            for (destination, suffix) in targets {
-                let payload = format!("Round {round}");
-                assert_eq!(
-                    fixture.send_to(destination, payload.as_bytes()).await?,
-                    echoed(payload.as_bytes(), suffix)
-                );
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    with_deadline(Duration::from_secs(10), exchange_rounds(&fixture, targets)).await?;
     Ok(())
 }
 
@@ -343,5 +246,124 @@ async fn test_shadowsocks_uot_connection_persistence() -> TestResult {
         Ok(())
     })
     .await?;
+    Ok(())
+}
+
+type Address = (String, u16);
+type Service = (ProcessGuard, NamedTempFile);
+fn start_core((blazecore_ip, blazecore_port): &Address, method: &str) -> TestResult<Service> {
+    let blazecore_config = format!(
+        include_str!("shadowsocks_uot_edge_cases/start_uot_fixture_blazecore.json.in"),
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        method = method,
+        TEST_PASSWORD = TEST_PASSWORD
+    );
+    Ok(start_blazecore_server(&blazecore_config)?)
+}
+
+fn start_peer(
+    (singbox_ip, singbox_port): &Address,
+    (blazecore_ip, blazecore_port): &Address,
+    method: &str,
+    version: u8,
+    connect_mode: bool,
+) -> TestResult<Service> {
+    let route = uot_route(connect_mode);
+    let singbox_config = format!(
+        include_str!("shadowsocks_uot_edge_cases/start_uot_fixture_singbox.json.in"),
+        singbox_ip = singbox_ip,
+        singbox_port = singbox_port,
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        method = method,
+        TEST_PASSWORD = TEST_PASSWORD,
+        version = version,
+        route = route
+    );
+    Ok(start_singbox_server(&singbox_config)?)
+}
+
+fn uot_route(connect_mode: bool) -> &'static str {
+    if connect_mode {
+        r#""route": {
+    "rules": [{
+      "network": "udp",
+      "action": "route",
+      "outbound": "ss-out",
+      "udp_connect": true
+    }],
+    "final": "ss-out"
+  }"#
+    } else {
+        r#""route": { "final": "ss-out" }"#
+    }
+}
+
+fn running(
+    core: Service,
+    peer: Service,
+    echo: TestServer,
+    association: Socks5UdpAssociation,
+) -> UotFixture {
+    let destination = echo.local_addr();
+    UotFixture {
+        association,
+        destination,
+        _echo: echo,
+        _blazecore: core.0,
+        _blazecore_config: core.1,
+        _singbox: peer.0,
+        _singbox_config: peer.1,
+    }
+}
+
+async fn send_burst(fixture: &UotFixture) -> io::Result<()> {
+    for index in 0..20 {
+        let payload = format!("Burst packet #{index:03}");
+        let request = encode_udp_datagram(
+            &SocksDestination::Ip(fixture.destination),
+            payload.as_bytes(),
+        )?;
+        let sent = fixture
+            .association
+            .socket()
+            .send_to(&request, fixture.association.relay_addr())
+            .await?;
+        assert_eq!(sent, request.len());
+    }
+    Ok(())
+}
+async fn receive_burst(fixture: &UotFixture, pending: &mut HashSet<Vec<u8>>) -> io::Result<()> {
+    let mut response = vec![0; 65_536];
+    while !pending.is_empty() {
+        let (length, source) = fixture
+            .association
+            .socket()
+            .recv_from(&mut response)
+            .await?;
+        assert_eq!(source, fixture.association.relay_addr());
+        let payload = decode_udp_datagram(&response[..length])?;
+        assert!(
+            pending.remove(payload),
+            "unexpected, corrupted, or duplicate burst response: {payload:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn exchange_rounds(
+    fixture: &UotFixture,
+    targets: [(SocketAddr, &[u8]); 3],
+) -> io::Result<()> {
+    for round in 0..3 {
+        for (destination, suffix) in targets {
+            let payload = format!("Round {round}");
+            assert_eq!(
+                fixture.send_to(destination, payload.as_bytes()).await?,
+                echoed(payload.as_bytes(), suffix)
+            );
+        }
+    }
     Ok(())
 }

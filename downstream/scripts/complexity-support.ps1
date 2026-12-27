@@ -1,15 +1,30 @@
 #requires -Version 7.0
 Set-StrictMode -Version Latest
 
+function Get-WorkspaceWarningFlags {
+    # Keep unused_variables under -D warnings. Forcing it also reports
+    # temporary pattern bindings in the expansion of tokio::select!.
+    @('-D', 'warnings', '--force-warn=dead_code', '--force-warn=unused_imports',
+        '--force-warn=unused_mut', '--force-warn=clippy::io_other_error', '--force-warn=clippy::needless_update')
+}
+
 function Read-ComplexityDiagnostics {
     param([string]$LogPath, [switch]$AllowFailedObservation, [string]$Root = $script:RepositoryRoot)
     $finished = $false
     $buildRecordSeen = $false
     $diagnostics = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($line in Get-Content -LiteralPath $LogPath) {
-        if (-not $line.StartsWith('{')) { continue }
-        $entry = $line | ConvertFrom-Json -Depth 100
-        if ($entry.reason -eq 'build-finished') { $finished = $entry.success; $buildRecordSeen = $true; continue }
+        $record = $line.TrimStart()
+        if (-not $record.StartsWith('{')) { continue }
+        $entry = $record | ConvertFrom-Json -Depth 100
+        if ($entry.reason -eq 'build-finished') {
+            if ($buildRecordSeen -or $entry.success -isnot [bool]) {
+                throw 'Expected a single build-finished record with a boolean success field.'
+            }
+            $finished = $entry.success
+            $buildRecordSeen = $true
+            continue
+        }
         if ($entry.reason -ne 'compiler-message') { continue }
         $message = $entry.message
         if ($message.level -notin @('warning', 'error')) { continue }
@@ -58,17 +73,43 @@ function Get-SourceFingerprint {
     return [Convert]::ToHexString($hash).ToLowerInvariant()
 }
 
-function Assert-ComplexityBaseline {
-    param([object[]]$Diagnostics, [object]$Baseline, [string]$Root)
+function Get-UpstreamFingerprints {
+    param([object]$Baseline)
     if ($Baseline.schemaVersion -ne 2 -or $Baseline.threshold -ne 15 -or $Baseline.toolchain -ne '1.99.1' -or $Baseline.fingerprint -ne 'sha256-utf8-lf') {
         throw 'The complexity baseline metadata is incompatible.'
     }
+    $hashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($file in $Baseline.files) { $hashes.Add($file.path, $file.sha256) }
+    return $hashes
+}
+
+function Test-UnchangedUpstream {
+    param([string]$Root, [string]$Path, [object]$Hashes)
+    if (!$Hashes.ContainsKey($Path)) { return $false }
+    $actual = Get-SourceFingerprint -Root $Root -RelativePath $Path
+    return $actual -ceq $Hashes[$Path]
+}
+
+function Get-OwnedDiagnostics {
+    param([object[]]$Diagnostics, [object]$Baseline, [string]$Root)
+    $hashes = Get-UpstreamFingerprints -Baseline $Baseline
+    $exempt = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
     foreach ($diagnostic in $Diagnostics) {
-        $matching = @($Baseline.files | Where-Object {
-            $_.path -ceq $diagnostic.path
-        })
-        if ($matching.Count -ne 1) { throw "Cognitive complexity exceeds 15: $($diagnostic.path):$($diagnostic.line) $($diagnostic.message)" }
-        $hash = Get-SourceFingerprint -Root $Root -RelativePath $diagnostic.path
-        if ($hash -ne $matching[0].sha256) { throw "An edited upstream file cannot reuse its complexity exception: $($diagnostic.path)" }
+        $path = $diagnostic.path
+        if (!$exempt.ContainsKey($path)) {
+            $exempt[$path] = Test-UnchangedUpstream -Root $Root -Path $path -Hashes $hashes
+        }
+        if (!$exempt[$path]) { $diagnostic }
     }
+}
+
+function Assert-ComplexityBaseline {
+    param([object[]]$Diagnostics, [object]$Baseline, [string]$Root, [string]$Report)
+    $violations = @(Get-OwnedDiagnostics -Diagnostics $Diagnostics -Baseline $Baseline -Root $Root)
+    if ($Report) {
+        ConvertTo-Json -InputObject $violations -Depth 10 | Set-Content -LiteralPath $Report -Encoding utf8NoBOM
+    }
+    if (!$violations.Count) { return }
+    $first = $violations[0]
+    throw "$($violations.Count) Clippy complexity violations. First: $($first.path):$($first.line) $($first.code) $($first.message)"
 }

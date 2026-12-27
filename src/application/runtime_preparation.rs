@@ -8,6 +8,14 @@ pub enum CandidateMode {
     Runtime,
 }
 
+pub type BootstrapResult<S> = Result<
+    (
+        <S as CandidateSources>::Configs,
+        <S as CandidateSources>::Memory,
+    ),
+    <S as CandidateSources>::Error,
+>;
+
 pub trait CandidateSources: Send {
     type Configs: Clone + Send;
     type Memory: Clone + Default + Send;
@@ -29,7 +37,7 @@ pub trait CandidateSources: Send {
     fn bootstrap_rules(
         &mut self,
         configs: Self::Configs,
-    ) -> impl Future<Output = Result<(Self::Configs, Self::Memory), Self::Error>> + Send;
+    ) -> impl Future<Output = BootstrapResult<Self>> + Send;
 
     fn has_memory_sources(&self, memory: &Self::Memory) -> bool;
 }
@@ -41,18 +49,27 @@ pub struct CandidateInputs<C, M> {
     pub compiler_memory: Option<M>,
 }
 
-pub async fn prepare_candidate_sources<E: CandidateSources>(
+async fn ensure_lease<E: CandidateSources>(
     effects: &mut E,
     mode: CandidateMode,
-    configs: E::Configs,
     directory: Option<E::CacheDirectory>,
-) -> Result<CandidateInputs<E::Configs, E::Memory>, E::Error> {
+) -> Result<(), E::Error> {
     if mode == CandidateMode::Runtime
         && !effects.has_cache_lease()
         && let Some(directory) = directory
     {
         effects.acquire_cache_lease(directory).await?;
     }
+    Ok(())
+}
+
+pub async fn prepare_candidate_sources<E: CandidateSources>(
+    effects: &mut E,
+    mode: CandidateMode,
+    configs: E::Configs,
+    directory: Option<E::CacheDirectory>,
+) -> Result<CandidateInputs<E::Configs, E::Memory>, E::Error> {
+    ensure_lease(effects, mode, directory).await?;
     let configs = effects.convert_certificate_paths(configs).await?;
     let (configs, memory) = match mode {
         CandidateMode::Runtime => effects.bootstrap_rules(configs).await?,
@@ -131,6 +148,19 @@ pub trait ProcessCandidate: Resources {
     ) -> Self::Error;
 }
 
+fn dns_failure<E: ProcessCandidate>(
+    effects: &mut E,
+    config: &E::Config,
+    error: E::Error,
+) -> E::Error {
+    let limits = effects.dns_memory_limits(config);
+    if limits.live == limits.candidate {
+        error
+    } else {
+        effects.with_dns_limit_advisory(error, limits)
+    }
+}
+
 /// Begins after early validation and leaves generation creation to the caller.
 pub async fn prepare_process<E: ProcessCandidate>(
     effects: &mut E,
@@ -141,17 +171,10 @@ pub async fn prepare_process<E: ProcessCandidate>(
     let endpoints = effects.collect_tun_endpoints(config);
     effects.refresh_catalog(config)?;
     effects.check_interception(config).await?;
-    let dns = match effects.prepare_candidate_dns(config, endpoints).await {
-        Ok(dns) => dns,
-        Err(error) => {
-            let limits = effects.dns_memory_limits(config);
-            return Err(if limits.live == limits.candidate {
-                error
-            } else {
-                effects.with_dns_limit_advisory(error, limits)
-            });
-        }
-    };
+    let dns = effects
+        .prepare_candidate_dns(config, endpoints)
+        .await
+        .map_err(|error| dns_failure(effects, config, error))?;
     let certificates = effects.prepare_certificates(config).await?;
     Ok(Prepared {
         wireguard,

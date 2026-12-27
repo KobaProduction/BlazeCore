@@ -68,6 +68,46 @@ impl Spec {
 
     #[cfg(feature = "flow-stack")]
     fn new<R, D>(tun: &TunRecord<R, D>) -> io::Result<Self> {
+        Self::validate_device(tun)?;
+        Self::validate_name(tun)?;
+        Self::validate_families(tun)?;
+        Self::validate_networks(tun)?;
+        let routes = Self::capture_routes(tun)?;
+        Self::check_bootstrap(tun)?;
+        let linux = Self::linux_options(tun)?;
+        let spec = Self::from_record(tun, routes, linux);
+        if spec.auto_dns && !spec.dns_hijack {
+            return Err(invalid("auto_dns requires dns_hijack"));
+        }
+        if spec.auto_dns || spec.redirect {
+            spec.dns_addresses()?;
+        }
+        Ok(spec)
+    }
+
+    #[cfg(feature = "flow-stack")]
+    fn from_record<R, D>(
+        tun: &TunRecord<R, D>,
+        routes: Vec<IpNetwork>,
+        linux: LinuxTunOptions,
+    ) -> Self {
+        Self {
+            name: tun.device_name.clone().unwrap_or_default(),
+            addresses: tun.addresses.clone(),
+            mtu: tun.mtu,
+            offload: tun.segmentation_offload,
+            routes,
+            excludes: tun.route_exclude_address.clone(),
+            bootstrap_dns: tun.bootstrap_dns.clone(),
+            redirect: tun.auto_redirect,
+            auto_dns: tun.auto_dns_enabled(),
+            dns_hijack: tun.dns_hijack.unwrap_or(tun.stack.uses_flow()),
+            icmp: tun.icmp_enabled,
+            linux,
+        }
+    }
+    #[cfg(feature = "flow-stack")]
+    fn validate_device<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         if tun.address.is_some() || tun.netmask.is_some() || tun.destination.is_some() {
             return Err(invalid(
                 "managed TUN uses addresses CIDRs, not manual address/netmask/destination settings",
@@ -78,6 +118,10 @@ impl Spec {
                 "auto_route requires a BlazeCore-created Linux TUN without packet information",
             ));
         }
+        Ok(())
+    }
+    #[cfg(feature = "flow-stack")]
+    fn validate_name<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         let name = tun.device_name.as_deref().unwrap_or_default();
         if name.is_empty()
             || name.len() >= libc::IFNAMSIZ
@@ -91,6 +135,10 @@ impl Spec {
                 "managed TUN device_name must be 1-15 ASCII letters, digits, '.', '_' or '-'",
             ));
         }
+        Ok(())
+    }
+    #[cfg(feature = "flow-stack")]
+    fn validate_families<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         if !tun.tcp_enabled || !tun.udp_enabled {
             return Err(invalid("managed TUN requires both TCP and UDP handling"));
         }
@@ -106,6 +154,10 @@ impl Spec {
                 "managed TUN permits at most one address per IP family",
             ));
         }
+        Ok(())
+    }
+    #[cfg(feature = "flow-stack")]
+    fn validate_networks<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         for network in &tun.addresses {
             let ip = network.ip();
             if ip.is_unspecified()
@@ -121,6 +173,10 @@ impl Spec {
                 "managed TUN MTU must be at least 576 (1280 with IPv6)",
             ));
         }
+        Ok(())
+    }
+    #[cfg(feature = "flow-stack")]
+    fn capture_routes<R, D>(tun: &TunRecord<R, D>) -> io::Result<Vec<IpNetwork>> {
         let routes = if tun.route_address.is_empty() {
             vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]
         } else {
@@ -137,11 +193,19 @@ impl Spec {
                 ));
             }
         }
+        Ok(routes)
+    }
+    #[cfg(feature = "flow-stack")]
+    fn check_bootstrap<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         if tun.bootstrap_dns.is_empty() || tun.bootstrap_dns.len() > 8 {
             return Err(invalid(
                 "auto_route requires 1-8 literal bootstrap_dns socket addresses",
             ));
         }
+        Self::validate_upstreams(tun)
+    }
+    #[cfg(feature = "flow-stack")]
+    fn validate_upstreams<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
         for endpoint in &tun.bootstrap_dns {
             let ip = endpoint.ip();
             if endpoint.port() == 0
@@ -157,6 +221,10 @@ impl Spec {
                 ));
             }
         }
+        Ok(())
+    }
+    #[cfg(feature = "flow-stack")]
+    fn linux_options<R, D>(tun: &TunRecord<R, D>) -> io::Result<LinuxTunOptions> {
         let linux = tun.linux.clone().unwrap_or_default();
         if linux.table <= 255
             || linux.rule_priority == 0
@@ -170,27 +238,7 @@ impl Spec {
                 "invalid managed Linux table, priority, or mark reservation",
             ));
         }
-        let spec = Self {
-            name: name.to_owned(),
-            addresses: tun.addresses.clone(),
-            mtu: tun.mtu,
-            offload: tun.segmentation_offload,
-            routes,
-            excludes: tun.route_exclude_address.clone(),
-            bootstrap_dns: tun.bootstrap_dns.clone(),
-            redirect: tun.auto_redirect,
-            auto_dns: tun.auto_dns_enabled(),
-            dns_hijack: tun.dns_hijack.unwrap_or(tun.stack.uses_flow()),
-            icmp: tun.icmp_enabled,
-            linux,
-        };
-        if spec.auto_dns && !spec.dns_hijack {
-            return Err(invalid("auto_dns requires dns_hijack"));
-        }
-        if spec.auto_dns || spec.redirect {
-            spec.dns_addresses()?;
-        }
-        Ok(spec)
+        Ok(linux)
     }
 
     pub(super) fn redirect_gateway(&self, ipv6: bool) -> Option<IpAddr> {

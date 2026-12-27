@@ -1,0 +1,28 @@
+[
+  {{
+    "dns_group": "timeout-test-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://10.255.255.1",
+        "timeout_secs": 2,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "udp://8.8.8.8",
+        "timeout_secs": 5,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "timeout-test-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

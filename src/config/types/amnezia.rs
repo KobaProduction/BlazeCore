@@ -9,7 +9,7 @@ mod native_awg;
 #[cfg(all(target_os = "linux", feature = "amneziawg"))]
 pub(crate) use native_awg::NativeAwgProfile;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct AmneziaConfig(AmneziaFields);
 
@@ -47,7 +47,7 @@ pub(in crate::config) fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
     AmneziaConfig::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AmneziaFields {
     version: String,
@@ -105,7 +105,7 @@ struct AmneziaFields {
     disable_cookies: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 enum ProfileRange {
     Single(u32),
@@ -149,7 +149,7 @@ impl ProfileRange {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SecretHex32([u8; 32]);
 
 impl Serialize for SecretHex32 {
@@ -253,27 +253,8 @@ impl AmneziaConfig {
 
     #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     pub(crate) fn provider_config(&self, mtu: u16) -> io::Result<awgtun::amnezia::Amnezia3Config> {
-        use awgtun::amnezia::{Amnezia3Config, HeaderConfig, JunkConfig, PaddingConfig};
         self.validate_shape()?;
-        let mut config = Amnezia3Config::default();
-        config.headers = HeaderConfig::new(
-            self.0.h1.header()?,
-            self.0.h2.header()?,
-            self.0.h3.header()?,
-            self.0.h4.header()?,
-        )
-        .map_err(|_| invalid("invalid Amnezia headers"))?;
-        config.junk = JunkConfig::new(self.0.jc, self.0.jmin, self.0.jmax)
-            .map_err(|_| invalid("invalid Amnezia junk settings"))?;
-        config.paddings = PaddingConfig::new(self.0.s1, self.0.s2, self.0.s3, self.0.s4)
-            .map_err(|_| invalid("invalid Amnezia padding settings"))?;
-        config.init_packets = self.init_packets()?;
-        config.header_protection_key = self
-            .0
-            .header_protection_key
-            .as_ref()
-            .map(|key| key.0)
-            .filter(|key| *key != [0; 32]);
+        let mut config = self.packet_config()?;
         let content_padding = self.0.content_padding_addition.timing()?;
         config.content_padding_addition = (!content_padding.is_zero()).then_some(content_padding);
         config.timing_ranges = self.timing_ranges()?;
@@ -286,6 +267,35 @@ impl AmneziaConfig {
         validate_datagram_sizes(&config, mtu)?;
         Ok(config)
     }
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
+    fn packet_config(&self) -> io::Result<awgtun::amnezia::Amnezia3Config> {
+        use awgtun::amnezia::{Amnezia3Config, JunkConfig, PaddingConfig};
+        let mut config = Amnezia3Config::default();
+        config.headers = self.provider_headers()?;
+        config.junk = JunkConfig::new(self.0.jc, self.0.jmin, self.0.jmax)
+            .map_err(|_| invalid("invalid Amnezia junk settings"))?;
+        config.paddings = PaddingConfig::new(self.0.s1, self.0.s2, self.0.s3, self.0.s4)
+            .map_err(|_| invalid("invalid Amnezia padding settings"))?;
+        config.init_packets = self.init_packets()?;
+        config.header_protection_key = self
+            .0
+            .header_protection_key
+            .as_ref()
+            .map(|key| key.0)
+            .filter(|key| *key != [0; 32]);
+        Ok(config)
+    }
+
+    #[cfg(all(any(unix, windows), feature = "amneziawg"))]
+    fn provider_headers(&self) -> io::Result<awgtun::amnezia::HeaderConfig> {
+        awgtun::amnezia::HeaderConfig::new(
+            self.0.h1.header()?,
+            self.0.h2.header()?,
+            self.0.h3.header()?,
+            self.0.h4.header()?,
+        )
+        .map_err(|_| invalid("invalid Amnezia headers"))
+    }
 
     /// Largest fixed-size or explicitly configured UDP payload.
     ///
@@ -294,14 +304,7 @@ impl AmneziaConfig {
     #[cfg(all(any(unix, windows), feature = "amneziawg"))]
     pub(crate) fn required_datagram_size(&self, mtu: u16) -> io::Result<usize> {
         let config = self.provider_config(mtu)?;
-        let junk_size = if config.junk.count == 0 {
-            0
-        } else if config.junk.min_size == config.junk.max_size {
-            usize::from(config.junk.max_size)
-        } else {
-            // The provider generates sizes in [min, max) when the bounds differ.
-            usize::from(config.junk.max_size - 1)
-        };
+        let junk_size = largest_junk_packet(&config);
         let [init, response, cookie, transport] = required_protocol_datagram_sizes(&config, mtu);
         Ok([init, response, transport]
             .into_iter()
@@ -347,18 +350,20 @@ impl AmneziaConfig {
 }
 
 #[cfg(all(any(unix, windows), feature = "amneziawg"))]
+fn largest_junk_packet(config: &awgtun::amnezia::Amnezia3Config) -> usize {
+    if config.junk.count == 0 {
+        0
+    } else if config.junk.min_size == config.junk.max_size {
+        usize::from(config.junk.max_size)
+    } else {
+        // The provider generates sizes in [min, max) when the bounds differ.
+        usize::from(config.junk.max_size - 1)
+    }
+}
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
 fn validate_datagram_sizes(config: &awgtun::amnezia::Amnezia3Config, mtu: u16) -> io::Result<()> {
     use crate::wireguard::MAX_DATAGRAM;
-
-    config
-        .junk
-        .validate_for_mtu(MAX_DATAGRAM)
-        .map_err(|_| invalid("Amnezia junk exceeds the datagram limit"))?;
-    // The provider materializes the entire junk batch before sending.
-    let junk_packet_bytes = usize::from(config.junk.max_size) + size_of::<Vec<u8>>();
-    if usize::from(config.junk.count) > MAX_JUNK_BATCH_BYTES / junk_packet_bytes {
-        return Err(invalid("Amnezia junk exceeds the handshake batch limit"));
-    }
+    validate_junk(config)?;
     if required_protocol_datagram_sizes(config, mtu)
         .into_iter()
         .any(|size| size > MAX_DATAGRAM)
@@ -374,6 +379,21 @@ fn validate_datagram_sizes(config: &awgtun::amnezia::Amnezia3Config, mtu: u16) -
     Ok(())
 }
 
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
+fn validate_junk(config: &awgtun::amnezia::Amnezia3Config) -> io::Result<()> {
+    use crate::wireguard::MAX_DATAGRAM;
+
+    config
+        .junk
+        .validate_for_mtu(MAX_DATAGRAM)
+        .map_err(|_| invalid("Amnezia junk exceeds the datagram limit"))?;
+    // The provider materializes the entire junk batch before sending.
+    let junk_packet_bytes = usize::from(config.junk.max_size) + size_of::<Vec<u8>>();
+    if usize::from(config.junk.count) > MAX_JUNK_BATCH_BYTES / junk_packet_bytes {
+        return Err(invalid("Amnezia junk exceeds the handshake batch limit"));
+    }
+    Ok(())
+}
 #[cfg(all(any(unix, windows), feature = "amneziawg"))]
 fn required_protocol_datagram_sizes(
     config: &awgtun::amnezia::Amnezia3Config,

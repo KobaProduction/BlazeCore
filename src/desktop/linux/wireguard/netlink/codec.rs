@@ -134,7 +134,8 @@ fn decode_attribute(bytes: &[u8]) -> io::Result<(Attribute<'_>, &[u8])> {
     ))
 }
 
-fn split_record(bytes: &[u8], size: usize, minimum: usize) -> io::Result<(&[u8], &[u8])> {
+type RecordParts<'a> = (&'a [u8], &'a [u8]);
+fn split_record(bytes: &[u8], size: usize, minimum: usize) -> io::Result<RecordParts<'_>> {
     if size < minimum || size > bytes.len() {
         return Err(invalid("invalid netlink record length"));
     }
@@ -257,34 +258,30 @@ pub(super) fn tunnel_family(message: &Message<'_>, protocol: Protocol) -> io::Re
     if message.kind != CONTROL {
         return Err(invalid("unexpected Generic Netlink controller reply type"));
     }
-    let mut name = None;
-    let mut id = None;
-    let mut version = None;
-    let mut header_size = None;
-    let mut max_attribute = None;
-    for attribute in message.generic(NEW_FAMILY, 2)? {
-        let attribute = attribute?;
-        match attribute.kind {
-            FAMILY_NAME if attribute.flags == 0 => unique(&mut name, attribute.data)?,
-            FAMILY_ID => unique(&mut id, u16::from_ne_bytes(attribute.scalar()?))?,
-            FAMILY_VERSION => unique(&mut version, u32::from_ne_bytes(attribute.scalar()?))?,
-            FAMILY_HEADER_SIZE => {
-                unique(&mut header_size, u32::from_ne_bytes(attribute.scalar()?))?
-            }
-            FAMILY_MAX_ATTRIBUTE => {
-                unique(&mut max_attribute, u32::from_ne_bytes(attribute.scalar()?))?
-            }
-            _ => {}
-        }
-    }
+    let family = Family::read(message)?;
     let name_matches =
-        name.and_then(|name| name.strip_suffix(&[0])) == Some(protocol.family().as_bytes());
+        family.name.and_then(|name| name.strip_suffix(&[0])) == Some(protocol.family().as_bytes());
     if !name_matches {
         return Ok(None);
     }
-    let id = id
+    let id = family
+        .id
         .filter(|id| (0x13..=1023).contains(id))
         .ok_or_else(|| invalid("invalid WireGuard family identifier"))?;
+    validate_abi(
+        protocol,
+        family.version,
+        family.header_size,
+        family.max_attribute,
+    )?;
+    Ok(Some(id))
+}
+fn validate_abi(
+    protocol: Protocol,
+    version: Option<u32>,
+    header_size: Option<u32>,
+    max_attribute: Option<u32>,
+) -> io::Result<()> {
     let expected_version = match protocol {
         Protocol::Wireguard => wg::VERSION,
         Protocol::Amneziawg => awg::VERSION,
@@ -298,7 +295,41 @@ pub(super) fn tunnel_family(message: &Message<'_>, protocol: Protocol) -> io::Re
             format!("unsupported {} netlink ABI", protocol.label()),
         ));
     }
-    Ok(Some(id))
+    Ok(())
+}
+#[derive(Default)]
+struct Family<'a> {
+    name: Option<&'a [u8]>,
+    id: Option<u16>,
+    version: Option<u32>,
+    header_size: Option<u32>,
+    max_attribute: Option<u32>,
+}
+impl<'a> Family<'a> {
+    fn read(message: &Message<'a>) -> io::Result<Self> {
+        let mut family = Self::default();
+        for attribute in message.generic(NEW_FAMILY, 2)? {
+            family.record(attribute?)?;
+        }
+        Ok(family)
+    }
+    fn record(&mut self, attribute: Attribute<'a>) -> io::Result<()> {
+        match attribute.kind {
+            FAMILY_NAME if attribute.flags == 0 => unique(&mut self.name, attribute.data)?,
+            FAMILY_ID => unique(&mut self.id, u16::from_ne_bytes(attribute.scalar()?))?,
+            FAMILY_VERSION => unique(&mut self.version, u32::from_ne_bytes(attribute.scalar()?))?,
+            FAMILY_HEADER_SIZE => unique(
+                &mut self.header_size,
+                u32::from_ne_bytes(attribute.scalar()?),
+            )?,
+            FAMILY_MAX_ATTRIBUTE => unique(
+                &mut self.max_attribute,
+                u32::from_ne_bytes(attribute.scalar()?),
+            )?,
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn unique<T>(field: &mut Option<T>, value: T) -> io::Result<()> {

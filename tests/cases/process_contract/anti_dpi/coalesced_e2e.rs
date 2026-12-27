@@ -35,6 +35,21 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint, quinn::ClientConfig) {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate).unwrap();
+    let mut client = early_client(roots);
+
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .datagram_receive_buffer_size(Some(4096))
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+    client.transport_config(Arc::clone(&transport));
+    server.transport_config(transport);
+    (endpoint(None), endpoint(Some(server)), client)
+}
+
+fn early_client(roots: rustls::RootCertStore) -> quinn::ClientConfig {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider
         .kx_groups
@@ -49,17 +64,7 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint, quinn::ClientConfig) {
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     client.version(1);
     client.token_store(Arc::new(quinn_proto::NoneTokenStore));
-
-    let mut transport = quinn::TransportConfig::default();
-    transport
-        .datagram_receive_buffer_size(Some(4096))
-        .initial_mtu(1200)
-        .min_mtu(1200)
-        .mtu_discovery_config(None);
-    let transport = Arc::new(transport);
-    client.transport_config(Arc::clone(&transport));
-    server.transport_config(transport);
-    (endpoint(None), endpoint(Some(server)), client)
+    client
 }
 
 async fn warm_ticket(
@@ -67,18 +72,7 @@ async fn warm_ticket(
     origin: &quinn::Endpoint,
     config: quinn::ClientConfig,
 ) {
-    let receive = async {
-        let connection = client
-            .connect_with(config, origin.local_addr().unwrap(), PROTECTED)
-            .unwrap()
-            .await
-            .unwrap();
-        let mut stream = connection.accept_uni().await.unwrap();
-        assert_eq!(
-            stream.read_to_end(TICKET_READY.len()).await.unwrap(),
-            TICKET_READY
-        );
-    };
+    let receive = receive_ticket(client, origin, config);
     let serve = async {
         let connection = origin.accept().await.unwrap().await.unwrap();
         // The post-handshake stream follows issuance of the TLS session ticket.
@@ -132,19 +126,14 @@ async fn observe_native(
     let mut first_arrivals = 0;
     let mut datagram = [0; 4096];
     loop {
-        let (length, source) = tokio::select! {
-            biased;
-            _ = done.cancelled() => return (first.unwrap(), first_arrivals),
-            _result = socket.recv_from(&mut datagram) => _result.unwrap(),
+        let Some((length, source)) = next_datagram(socket, done, &mut datagram).await else {
+            return (first.unwrap(), first_arrivals);
         };
         let packet = &datagram[..length];
         let destination = if source == origin {
             native_peer.expect("expected outbound traffic before the origin reply")
         } else {
-            assert!(source.ip().is_loopback());
-            assert_eq!(*native_peer.get_or_insert(source), source);
-            let first_packet = first.get_or_insert_with(|| packet.to_vec());
-            first_arrivals += usize::from(first_packet.as_slice() == packet);
+            first_arrivals += record_packet(source, packet, &mut native_peer, &mut first);
             origin
         };
         assert_eq!(socket.send_to(packet, destination).await.unwrap(), length);
@@ -170,9 +159,56 @@ async fn anti_dpi_coalesced_v1_initial_delivers_accepted_early_data_once_over_so
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = relay.local_addr().unwrap();
     let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_addr = reservation.local_addr().unwrap();
-    let stand = json!([
+    let (proxy_addr, _proxy, _dir) = proxy_for_relay(relay_addr).await;
+    let mut source_packet = None;
+    let done = CancellationToken::new();
+    let path = Relay::new(&bridge, &relay, &done, &mut source_packet);
+    let (native_packet, native_arrivals) = timeout(
+        TIMEOUT,
+        exchange(&client, &origin, config, proxy_addr, path),
+    )
+    .await
+    .expect("the local 0-RTT exchange through SOCKS did not complete");
+    let source_packet = source_packet.expect("the SOCKS bridge did not observe a client datagram");
+    assert_coalesced_v1_initial(&source_packet);
+    assert_eq!(native_packet, source_packet);
+    assert_eq!(native_arrivals, 1);
+}
+
+async fn receive_ticket(
+    client: &quinn::Endpoint,
+    origin: &quinn::Endpoint,
+    config: quinn::ClientConfig,
+) {
+    let connection = client
+        .connect_with(config, origin.local_addr().unwrap(), PROTECTED)
+        .unwrap()
+        .await
+        .unwrap();
+    let mut stream = connection.accept_uni().await.unwrap();
+    assert_eq!(
+        stream.read_to_end(TICKET_READY.len()).await.unwrap(),
+        TICKET_READY
+    );
+}
+
+fn record_packet(
+    source: std::net::SocketAddr,
+    packet: &[u8],
+    native_peer: &mut Option<SocketAddr>,
+    first: &mut Option<Vec<u8>>,
+) -> usize {
+    assert!(source.ip().is_loopback());
+    assert_eq!(*native_peer.get_or_insert(source), source);
+    let first_packet = first.get_or_insert_with(|| packet.to_vec());
+    usize::from(first_packet.as_slice() == packet)
+}
+
+fn relay_config(
+    proxy_addr: std::net::SocketAddr,
+    relay_addr: std::net::SocketAddr,
+) -> serde_json::Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {
             "repeat": {"strategy": "quic_initial_repeat", "repeat_copies": 2},
         }}},
@@ -184,46 +220,101 @@ async fn anti_dpi_coalesced_v1_initial_delivers_accepted_early_data_once_over_so
                 {"conditions": {"any_destination": true}, "action": "block"},
             ],
         },
-    ]);
+    ])
+}
+
+async fn proxy_for_relay(
+    relay_addr: std::net::SocketAddr,
+) -> (SocketAddr, Process, tempfile::TempDir) {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = reservation.local_addr().unwrap();
+    let stand = relay_config(proxy_addr, relay_addr);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("stand.json");
     replace_config(&path, &stand);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
+    (proxy_addr, proxy, directory)
+}
 
-    let done = CancellationToken::new();
-    let mut source_packet = None;
-    let ((), (), (native_packet, native_arrivals)) = timeout(TIMEOUT, async {
-        let socks = Socks5UdpAssociation::connect("127.0.0.1", proxy_addr.port())
-            .await
-            .unwrap();
-        tokio::join!(
-            async {
-                // Keep the client connection alive while the origin waits for any extra data.
-                let (_client_connection, ()) = tokio::join!(
-                    resume(&client, config, bridge.local_addr().unwrap()),
-                    serve_early_data(&origin, relay_addr),
-                );
-                done.cancel();
-            },
-            bridge_socks_observed(
-                &bridge,
-                client.local_addr().unwrap(),
-                &socks,
-                relay_addr,
-                &done,
-                |packet| {
-                    source_packet.get_or_insert_with(|| packet.to_vec());
-                },
-            ),
-            observe_native(&relay, origin.local_addr().unwrap(), &done),
-        )
-    })
-    .await
-    .expect("the local 0-RTT exchange through SOCKS did not complete");
-    let source_packet = source_packet.expect("the SOCKS bridge did not observe a client datagram");
-    assert_coalesced_v1_initial(&source_packet);
-    assert_eq!(native_packet, source_packet);
-    assert_eq!(native_arrivals, 1);
+async fn exchange(
+    client: &quinn::Endpoint,
+    origin: &quinn::Endpoint,
+    config: quinn::ClientConfig,
+    proxy_addr: std::net::SocketAddr,
+    path: Relay<'_>,
+) -> (Vec<u8>, usize) {
+    let bridge = path.bridge;
+    let socks = Socks5UdpAssociation::connect("127.0.0.1", proxy_addr.port())
+        .await
+        .unwrap();
+    tokio::join!(
+        resume_exchange(client, origin, config, bridge, (path.done, path.relay_addr)),
+        bridge_socks_observed(
+            (bridge, client.local_addr().unwrap()),
+            &socks,
+            path.relay_addr,
+            path.done,
+            |packet| {
+                path.source_packet.get_or_insert_with(|| packet.to_vec());
+            }
+        ),
+        observe_native(path.relay, origin.local_addr().unwrap(), path.done),
+    )
+    .2
+}
+
+struct Relay<'a> {
+    bridge: &'a UdpSocket,
+    relay: &'a UdpSocket,
+    relay_addr: SocketAddr,
+    done: &'a CancellationToken,
+    source_packet: &'a mut Option<Vec<u8>>,
+}
+
+async fn resume_exchange(
+    client: &quinn::Endpoint,
+    origin: &quinn::Endpoint,
+    config: quinn::ClientConfig,
+    bridge: &UdpSocket,
+    path: (&CancellationToken, SocketAddr),
+) {
+    let (done, relay_addr) = path;
+    // Keep the client connection alive while the origin waits for any extra data.
+    let (_client_connection, ()) = tokio::join!(
+        resume(client, config, bridge.local_addr().unwrap()),
+        serve_early_data(origin, relay_addr),
+    );
+    done.cancel();
+}
+
+impl<'a> Relay<'a> {
+    fn new(
+        bridge: &'a UdpSocket,
+        relay: &'a UdpSocket,
+        done: &'a CancellationToken,
+        source_packet: &'a mut Option<Vec<u8>>,
+    ) -> Self {
+        let relay_addr = relay.local_addr().unwrap();
+        Self {
+            bridge,
+            relay,
+            relay_addr,
+            done,
+            source_packet,
+        }
+    }
+}
+
+async fn next_datagram(
+    socket: &UdpSocket,
+    done: &CancellationToken,
+    datagram: &mut [u8],
+) -> Option<(usize, SocketAddr)> {
+    tokio::select! {
+        biased;
+        _ = done.cancelled() => None,
+        received = socket.recv_from(datagram) => Some(received.unwrap()),
+    }
 }

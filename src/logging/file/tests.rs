@@ -78,42 +78,7 @@ fn stalled_storage_does_not_block_current_thread_relay_and_drops_newest_in_order
     let (writer, entered, release, output) = stalled(false);
     emit(&writer, "first");
     entered.recv_timeout(Duration::from_secs(2)).unwrap();
-    let producer = writer.clone();
-    let (done_tx, done_rx) = mpsc::channel();
-    let relay = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let (mut left, mut right) = tokio::io::duplex(16);
-                tokio::join!(
-                    async {
-                        for n in 0..1000 {
-                            emit(&producer, &n.to_string());
-                        }
-                        left.write_all(b"relay").await.unwrap();
-                    },
-                    async {
-                        let mut bytes = [0; 5];
-                        right.read_exact(&mut bytes).await.unwrap();
-                        assert_eq!(&bytes, b"relay");
-                    }
-                );
-            });
-        done_tx.send(()).unwrap();
-    });
-    let completed = done_rx.recv_timeout(Duration::from_secs(2));
-    if completed.is_err() {
-        drop(release);
-        relay.join().unwrap();
-        panic!("logging blocked relay progress: {completed:?}");
-    }
-    let stats = writer.stats();
-    drop(release);
-    relay.join().unwrap();
-    completed.unwrap();
+    let stats = relay::exercise(&writer, release);
     assert_eq!(stats.pending_records, MAX_RECORDS);
     assert!(stats.pending_bytes <= MAX_BYTES);
     assert_eq!(stats.dropped_records, 1001 - MAX_RECORDS as u64);
@@ -138,7 +103,12 @@ fn byte_limit_includes_inflight_record_and_escaping_expansion() {
     for _ in 0..MAX_RECORDS {
         emit(&writer, &large);
     }
-    let stats = writer.stats();
+    check_byte_limit(writer.stats(), escaped_len);
+    drop(release);
+    writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
+}
+
+fn check_byte_limit(stats: FileLogStats, escaped_len: usize) {
     assert!(stats.pending_records < MAX_RECORDS);
     assert!(stats.pending_bytes <= MAX_BYTES);
     assert!(stats.pending_bytes > MAX_BYTES - MAX_RECORD_BYTES);
@@ -147,8 +117,6 @@ fn byte_limit_includes_inflight_record_and_escaping_expansion() {
     assert_eq!(stats.pending_records as u64, stats.accepted_records);
     assert_eq!(stats.pending_bytes, stats.pending_records * escaped_len);
     assert_eq!(stats.truncated_records, stats.accepted_records);
-    drop(release);
-    writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
 }
 
 #[test]
@@ -169,17 +137,7 @@ fn shutdown_deadline_discards_backlog_and_does_not_wait_again_on_drop() {
     emit(&writer, "blocked");
     entered.recv_timeout(Duration::from_secs(2)).unwrap();
     emit(&writer, "queued");
-    let started = Instant::now();
-    assert_eq!(
-        writer
-            .shutdown_timeout(Duration::from_millis(30))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::TimedOut
-    );
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(!writer.is_finished());
-    assert!(writer.worker.lock().is_some());
+    check_deadline(&writer);
     let stats = writer.stats();
     assert_eq!(stats.pending_records, 1);
     assert_eq!(stats.dropped_records, 1);
@@ -191,6 +149,20 @@ fn shutdown_deadline_discards_backlog_and_does_not_wait_again_on_drop() {
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(release);
     worker.join().unwrap();
+}
+
+fn check_deadline(writer: &FileLogWriter) {
+    let started = Instant::now();
+    assert_eq!(
+        writer
+            .shutdown_timeout(Duration::from_millis(30))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!writer.is_finished());
+    assert!(writer.worker.lock().is_some());
 }
 
 #[test]
@@ -238,12 +210,7 @@ fn write_and_flush_errors_close_sink_without_recursive_logging() {
         let writer = FileLogWriter::with_writer(FailingWriter { fail_on_flush }).unwrap();
         emit(&writer, "test");
         if fail_on_flush {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut state = writer.shared.state.lock();
-            while state.stats.written_records != 1 {
-                assert!(Instant::now() < deadline);
-                writer.shared.changed.wait_until(&mut state, deadline);
-            }
+            wait_for_write(&writer);
         }
         assert!(writer.shutdown_timeout(Duration::from_secs(2)).is_err());
         let failed = writer.stats();
@@ -257,6 +224,15 @@ fn write_and_flush_errors_close_sink_without_recursive_logging() {
         assert_eq!(stats.pending_bytes, 0);
         assert_eq!(stats.dropped_records, failed.dropped_records + 1);
         assert!(writer.is_finished());
+    }
+}
+
+fn wait_for_write(writer: &FileLogWriter) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut state = writer.shared.state.lock();
+    while state.stats.written_records != 1 {
+        assert!(Instant::now() < deadline);
+        writer.shared.changed.wait_until(&mut state, deadline);
     }
 }
 
@@ -327,109 +303,12 @@ fn log_file_open_rejects_an_open_fifo_target() {
     assert_eq!(error.to_string(), "log target must be a regular file");
 }
 
-struct GatedBufferedWriter {
-    entered: mpsc::Sender<()>,
-    release: mpsc::Receiver<()>,
-    buffered: Vec<u8>,
-    output: Output,
-}
-
-impl Write for GatedBufferedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let _ = self.entered.send(());
-        // Disconnection releases every gate during failed-test cleanup.
-        let _ = self.release.recv_timeout(Duration::from_secs(5));
-        self.buffered.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.write_all(&self.buffered)?;
-        self.buffered.clear();
-        Ok(())
-    }
-}
-
+mod flush;
+mod relay;
 #[test]
 fn earlier_flush_completes_before_later_flush_or_shutdown_target() {
     for shutdown in [false, true] {
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let output = Output::default();
-        let writer = Arc::new(
-            FileLogWriter::with_writer(GatedBufferedWriter {
-                entered: entered_tx,
-                release: release_rx,
-                buffered: Vec::new(),
-                output: output.clone(),
-            })
-            .unwrap(),
-        );
-        emit(&writer, "A");
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let first_writer = writer.clone();
-        let (first_tx, first_rx) = mpsc::channel();
-        let first = std::thread::spawn(move || {
-            let result = first_writer.flush_timeout(Duration::from_secs(2));
-            let _ = first_tx.send(result);
-        });
-        let request_deadline = Instant::now() + Duration::from_secs(1);
-        let mut state = writer.shared.state.lock();
-        while state.flush_target != Some(1) {
-            assert!(Instant::now() < request_deadline);
-            writer
-                .shared
-                .changed
-                .wait_until(&mut state, request_deadline);
-        }
-        drop(state);
-        emit(&writer, "B");
-
-        // Hold the state lock until parked: only the second lifecycle request
-        // can notify us while A is gated and the first flusher is waiting.
-        let mut state = writer.shared.state.lock();
-        let second_writer = writer.clone();
-        let (second_tx, second_rx) = mpsc::channel();
-        let second = std::thread::spawn(move || {
-            let result = if shutdown {
-                second_writer.shutdown_timeout(Duration::from_secs(2))
-            } else {
-                second_writer.flush_timeout(Duration::from_secs(2))
-            };
-            let _ = second_tx.send(result);
-        });
-        let notified = writer
-            .shared
-            .changed
-            .wait_for(&mut state, Duration::from_secs(1));
-        assert!(!notified.timed_out());
-        assert_eq!(state.flush_target, Some(2));
-        drop(state);
-        assert!(matches!(
-            first_rx.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        release_tx.send(()).unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let first_result = first_rx.recv_timeout(Duration::from_secs(1));
-        let first_output = output.0.lock().clone();
-        let second_pending = matches!(second_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        // Release before inspecting results so assertion failures cannot strand B.
-        drop(release_tx);
-        first.join().unwrap();
-        let second_result = second_rx.recv_timeout(Duration::from_secs(2));
-        second.join().unwrap();
-        writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
-        if let Some(worker) = writer.worker.lock().take() {
-            worker.join().unwrap();
-        }
-
-        first_result.unwrap().unwrap();
-        assert_eq!(first_output, b"A\n");
-        assert!(second_pending);
-        second_result.unwrap().unwrap();
-        assert_eq!(*output.0.lock(), b"A\nB\n");
+        flush::exercise(shutdown);
     }
 }
 
@@ -446,10 +325,11 @@ fn finished_sink_flush_returns_immediately_after_timeout_discards_records() {
     drop(release);
     writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
     assert!(writer.is_finished());
-    let stats = writer.stats();
-    assert_eq!(stats.accepted_records, 2);
-    assert_eq!(stats.written_records, 1);
-    assert_eq!(stats.dropped_records, 1);
+    check_discard(&writer);
+    check_broken(&writer);
+}
+
+fn check_broken(writer: &FileLogWriter) {
     let began = Instant::now();
     assert_eq!(
         writer
@@ -459,6 +339,13 @@ fn finished_sink_flush_returns_immediately_after_timeout_discards_records() {
         io::ErrorKind::BrokenPipe
     );
     assert!(began.elapsed() < Duration::from_secs(1));
+}
+
+fn check_discard(writer: &FileLogWriter) {
+    let stats = writer.stats();
+    assert_eq!(stats.accepted_records, 2);
+    assert_eq!(stats.written_records, 1);
+    assert_eq!(stats.dropped_records, 1);
 }
 
 #[test]
@@ -485,43 +372,7 @@ fn finished_sink_flush_succeeds_after_clean_shutdown() {
     assert_eq!(writer.shared.state.lock().flushed_through, Some(1));
 }
 
-fn emit_concurrent_producers(writer: &Arc<FileLogWriter>, large: bool) {
-    let start = Arc::new(std::sync::Barrier::new(4));
-    let mut producers = Vec::new();
-    for producer in 0..4 {
-        let writer = writer.clone();
-        let start = start.clone();
-        producers.push(std::thread::spawn(move || {
-            let payload = if large {
-                "peer\u{1b}\n".repeat(1300)
-            } else {
-                String::new()
-            };
-            start.wait();
-            for sequence in 0..128 {
-                emit(&writer, &format!("{producer}:{sequence}:{payload}"));
-            }
-        }));
-    }
-    for producer in producers {
-        producer.join().unwrap();
-    }
-}
-
-fn assert_output_matches_admissions(output: &Output, pending: FileLogStats) {
-    let contents = String::from_utf8(output.0.lock().clone()).unwrap();
-    assert_eq!(contents.len(), pending.pending_bytes);
-    assert_eq!(contents.lines().count() as u64, pending.accepted_records);
-    let mut previous = [None; 4];
-    for line in contents.lines().skip(1) {
-        let mut fields = line.splitn(3, ':');
-        let producer: usize = fields.next().unwrap().parse().unwrap();
-        let sequence: usize = fields.next().unwrap().parse().unwrap();
-        assert!(sequence < 128);
-        assert!(previous[producer].is_none_or(|last| last < sequence));
-        previous[producer] = Some(sequence);
-    }
-}
+use relay::{assert_output_matches_admissions, emit_concurrent_producers};
 
 #[test]
 fn concurrent_producers_preserve_bounds_and_each_producers_order() {
@@ -533,12 +384,7 @@ fn concurrent_producers_preserve_bounds_and_each_producers_order() {
         let pending = writer.stats();
         drop(release);
         writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(pending.accepted_records + pending.dropped_records, 513);
-        assert_eq!(pending.pending_records as u64, pending.accepted_records);
-        assert_eq!(pending.written_records, 0);
-        assert!(pending.pending_records <= MAX_RECORDS);
-        assert!(pending.pending_bytes <= MAX_BYTES);
-        assert!(pending.dropped_records > 0);
+        check_pending(pending);
 
         assert_output_matches_admissions(&output, pending);
         let finished = writer.stats();
@@ -548,23 +394,21 @@ fn concurrent_producers_preserve_bounds_and_each_producers_order() {
     }
 }
 
+fn check_pending(pending: FileLogStats) {
+    assert_eq!(pending.accepted_records + pending.dropped_records, 513);
+    assert_eq!(pending.pending_records as u64, pending.accepted_records);
+    assert_eq!(pending.written_records, 0);
+    assert!(pending.pending_records <= MAX_RECORDS);
+    assert!(pending.pending_bytes <= MAX_BYTES);
+    assert!(pending.dropped_records > 0);
+}
+
 #[test]
 fn concurrent_producers_racing_shutdown_leave_no_pending_records() {
     let writer = Arc::new(FileLogWriter::with_writer(Output::default()).unwrap());
     let start = Arc::new(std::sync::Barrier::new(5));
-    let mut producers = Vec::new();
     emit(&writer, "prime");
-    for _ in 0..4 {
-        let writer = writer.clone();
-        let start = start.clone();
-        producers.push(std::thread::spawn(move || {
-            let text = "peer\u{1b}\n".repeat(1300);
-            start.wait();
-            for _ in 0..128 {
-                emit(&writer, &text);
-            }
-        }));
-    }
+    let producers = relay::producers(&writer, &start);
     start.wait();
     writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
     for producer in producers {

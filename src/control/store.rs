@@ -159,7 +159,19 @@ impl SelectionPersistence for SelectionStore {
 impl SelectionStore {
     pub fn open(path: &Path) -> io::Result<(Self, ExplicitSelections)> {
         let path = absolute_path(path)?;
-        for target in [&path, &lock_path(&path)] {
+        Self::check_targets(&path)?;
+        let lock = Self::lock_file(&path)?;
+        let store = Self {
+            path,
+            lock,
+            #[cfg(test)]
+            fail_at: None,
+        };
+        let selected = store.read_selected()?;
+        Ok((store, selected))
+    }
+    fn check_targets(path: &Path) -> io::Result<()> {
+        for target in [path, &lock_path(path)] {
             match std::fs::symlink_metadata(target) {
                 Ok(metadata) if !metadata.file_type().is_file() => {
                     return Err(invalid("selection cache and lock must be regular files"));
@@ -169,11 +181,14 @@ impl SelectionStore {
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+    fn lock_file(path: &Path) -> io::Result<File> {
         let lock = private_options()
             .read(true)
             .write(true)
             .create(true)
-            .open(lock_path(&path))?;
+            .open(lock_path(path))?;
         private_file(&lock)?;
         lock.try_lock().map_err(|error| {
             io::Error::new(
@@ -181,33 +196,31 @@ impl SelectionStore {
                 format!("selection cache already owned: {error}"),
             )
         })?;
-        let store = Self {
-            path,
-            lock,
-            #[cfg(test)]
-            fail_at: None,
-        };
-        let selected = match private_options().read(true).open(&store.path) {
-            Ok(file) => {
-                private_file(&file)?;
-                let mut bytes = Vec::new();
-                file.take((MAX_CACHE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_CACHE_BYTES {
-                    return Err(invalid("selection cache exceeds 1 MiB"));
-                }
-                let snapshot: Snapshot = serde_json::from_slice(&bytes)
-                    .map_err(|_| invalid("invalid selection cache JSON"))?;
-                if snapshot.version != 1 {
-                    return Err(invalid("unsupported selection cache version"));
-                }
-                encoded(&snapshot.selected)?;
-                snapshot.selected
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Ok(lock)
+    }
+    fn read_selected(&self) -> io::Result<ExplicitSelections> {
+        let file = match private_options().read(true).open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error),
         };
-        Ok((store, selected))
+        Self::decode(file)
+    }
+    fn decode(file: File) -> io::Result<ExplicitSelections> {
+        private_file(&file)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_CACHE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_CACHE_BYTES {
+            return Err(invalid("selection cache exceeds 1 MiB"));
+        }
+        let snapshot: Snapshot =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid selection cache JSON"))?;
+        if snapshot.version != 1 {
+            return Err(invalid("unsupported selection cache version"));
+        }
+        encoded(&snapshot.selected)?;
+        Ok(snapshot.selected)
     }
 
     #[cfg(test)]
@@ -220,28 +233,9 @@ impl SelectionStore {
         let mut temporary = None;
         let result = (|| {
             let bytes = encoded(selected)?;
-            match std::fs::symlink_metadata(&self.path) {
-                Ok(metadata) if !metadata.file_type().is_file() => {
-                    return Err(invalid("selection cache target is not a regular file"));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            let temp = self.path.with_file_name(format!(
-                ".{}.{}",
-                self.path.file_name().unwrap().to_string_lossy(),
-                rand::random::<u64>(),
-            ));
-            let mut file = private_options().write(true).create_new(true).open(&temp)?;
+            let (temp, mut file) = self.create_temporary()?;
             temporary = Some(temp.clone());
-            #[cfg(test)]
-            self.fail(FailPoint::Write)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            #[cfg(test)]
-            self.fail(FailPoint::Rename)?;
-            std::fs::rename(&temp, &self.path)?;
+            self.write_cache(&mut file, &temp, &bytes)?;
             replaced = true;
             #[cfg(test)]
             self.fail(FailPoint::DirectorySync)?;
@@ -253,6 +247,34 @@ impl SelectionStore {
             let _ = std::fs::remove_file(path);
         }
         result.map_err(|source| SaveError { source, replaced })
+    }
+
+    fn write_cache(&mut self, file: &mut File, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        self.fail(FailPoint::Write)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(test)]
+        self.fail(FailPoint::Rename)?;
+        std::fs::rename(temp, &self.path)?;
+        Ok(())
+    }
+    fn create_temporary(&self) -> io::Result<(PathBuf, File)> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(invalid("selection cache target is not a regular file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let temp = self.path.with_file_name(format!(
+            ".{}.{}",
+            self.path.file_name().unwrap().to_string_lossy(),
+            rand::random::<u64>(),
+        ));
+        let file = private_options().write(true).create_new(true).open(&temp)?;
+        Ok((temp, file))
     }
 
     #[cfg(test)]
@@ -327,24 +349,28 @@ mod tests {
             FailPoint::Rename,
             FailPoint::DirectorySync,
         ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("cache.db");
-            let (mut store, _) = SelectionStore::open(&path).unwrap();
-            store.save(&choices("east")).unwrap();
-            store.fail_at = Some(fault);
-            let error = store.save(&choices("west")).unwrap_err();
-            assert_eq!(error.replaced, fault == FailPoint::DirectorySync);
-            assert_eq!(error.to_string().contains("uncertain"), error.replaced);
-            let disk: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(
-                disk.selected,
-                choices(if error.replaced { "west" } else { "east" })
-            );
-            store.save(&choices("east")).unwrap();
-            drop(store);
-            let (_, selected) = SelectionStore::open(&path).unwrap();
-            assert_eq!(selected, choices("east"));
+            check_save_failure(fault);
         }
+    }
+
+    fn check_save_failure(fault: FailPoint) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.db");
+        let (mut store, _) = SelectionStore::open(&path).unwrap();
+        store.save(&choices("east")).unwrap();
+        store.fail_at = Some(fault);
+        let error = store.save(&choices("west")).unwrap_err();
+        assert_eq!(error.replaced, fault == FailPoint::DirectorySync);
+        assert_eq!(error.to_string().contains("uncertain"), error.replaced);
+        let disk: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk.selected,
+            choices(if error.replaced { "west" } else { "east" })
+        );
+        store.save(&choices("east")).unwrap();
+        drop(store);
+        let (_, selected) = SelectionStore::open(&path).unwrap();
+        assert_eq!(selected, choices("east"));
     }
 
     #[test]

@@ -35,6 +35,9 @@ try {
     & (Join-Path $PSScriptRoot 'architecture.ps1')
     Invoke-CargoChecked @('fmt', '--all', '--', '--check')
     Invoke-CargoChecked @('check', '--workspace', '--all-targets', '--all-features', '--locked', '--target', $hostTarget)
+    $metrics = 'downstream/quality/metrics/Cargo.toml'
+    Invoke-CargoChecked @('fmt', '--manifest-path', $metrics, '--', '--check')
+    Invoke-CargoChecked @('test', '--locked', '--manifest-path', $metrics)
     & (Join-Path $PSScriptRoot 'complexity.ps1')
     if ($IsWindows) {
         Restore-BlazeCoreWintun -Target $hostTarget -CargoTargetRoot (Get-BlazeCoreCargoTargetRoot)

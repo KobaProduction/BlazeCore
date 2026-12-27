@@ -54,6 +54,10 @@ fn mask_prefix_validation_and_zero_semantics_are_preserved() {
         AddressMask::new(v4, Some(33)),
         Err(MaskError::Ipv4Prefix(33))
     ));
+}
+
+#[test]
+fn ipv6_prefix_lengths_and_hostname_masks_are_checked() {
     let v6 = Address::Ipv6(Ipv6Addr::LOCALHOST);
     assert_eq!(
         AddressMask::new(v6.clone(), Some(64)).unwrap().to_string(),

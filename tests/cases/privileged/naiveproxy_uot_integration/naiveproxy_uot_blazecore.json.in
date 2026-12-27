@@ -1,0 +1,28 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "naive.test": {{
+          "cert": {},
+          "key": {},
+          "alpn_protocols": [
+            "h2"
+          ],
+          "protocol": {{
+            "type": "naiveproxy",
+            "udp_enabled": true,
+            "users": [
+              {{
+                "name": "testuser",
+                "username": "testuser",
+                "password": "testpassword123"
+              }}
+            ]
+          }}
+        }}
+      }}
+    }}
+  }}
+]

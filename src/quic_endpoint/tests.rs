@@ -6,139 +6,12 @@ use crate::resources::Budget;
 use bytes::Bytes;
 use tokio::time::timeout;
 
-#[tokio::test(start_paused = true)]
-async fn listener_runtime_cancels_only_the_endpoint_driver_after_grace() {
-    let retired = CancellationToken::new();
-    let runtime = ListenerRuntime {
-        endpoint_started: AtomicBool::new(false),
-        retired: retired.clone(),
-    };
-    let endpoint = Arc::new(());
-    let owned_endpoint = endpoint.clone();
-    runtime.spawn(Box::pin(async move {
-        let _owned = owned_endpoint;
-        std::future::pending::<()>().await;
-    }));
-    let connection = Arc::new(());
-    let owned_connection = connection.clone();
-    let (finish, finished) = oneshot::channel();
-    runtime.spawn(Box::pin(async move {
-        let _owned = owned_connection;
-        let _ = finished.await;
-    }));
-    tokio::task::yield_now().await;
-    retired.cancel();
-    tokio::task::yield_now().await;
-    tokio::time::advance(LISTENER_CLOSE_GRACE - Duration::from_millis(1)).await;
-    assert_eq!(Arc::strong_count(&endpoint), 2);
-    tokio::time::advance(Duration::from_millis(2)).await;
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(Arc::strong_count(&endpoint), 1);
-    assert_eq!(Arc::strong_count(&connection), 2);
-    finish.send(()).unwrap();
-    tokio::task::yield_now().await;
-    assert_eq!(Arc::strong_count(&connection), 1);
-}
-
-#[tokio::test]
-async fn listener_runtime_reaps_a_completed_driver_and_its_watcher() {
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let baseline = metrics.num_alive_tasks();
-    let runtime = ListenerRuntime {
-        endpoint_started: AtomicBool::new(false),
-        retired: CancellationToken::new(),
-    };
-    runtime.spawn(Box::pin(async {}));
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(metrics.num_alive_tasks(), baseline);
-}
-
-#[tokio::test]
-async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let (client_config, server_config) = configs();
-    let (server, mut released) = QuicEndpoint::listen(
-        quinn::EndpointConfig::default(),
-        server_config,
-        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
-        1,
-        resources.clone(),
-    )
-    .unwrap();
-    let address = server.local_addr().unwrap();
-    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(client_config);
-    let budget = Arc::new(Budget::new(Some(1)));
-    let (client_conn, server_conn) = tokio::join!(
-        async { client.connect(address, "localhost").unwrap().await.unwrap() },
-        async {
-            server
-                .accept()
-                .await
-                .unwrap()
-                .accept_with_memory(budget.acquire(1).unwrap())
-                .unwrap()
-                .await
-                .unwrap()
-        },
-    );
-    let (mut client_send, _client_recv) = client_conn.open_bi().await.unwrap();
-    client_send.write_all(b"x").await.unwrap();
-    let (mut server_send, mut server_recv) = server_conn.accept_bi().await.unwrap();
-    server_recv.read_exact(&mut [0]).await.unwrap();
-    // No close() here: channel termination must wake handles on its own.
-    drop(server);
-    timeout(Duration::from_secs(3), server_conn.closed())
-        .await
-        .unwrap();
-    assert!(server_send.write_all(b"x").await.is_err());
-    assert!(server_recv.read(&mut [0]).await.is_err());
-    assert_eq!(
-        released.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    );
-    assert_eq!(budget.snapshot().active, 1);
-    drop((server_conn, server_send, server_recv));
-    assert!(
-        timeout(Duration::from_secs(1), released)
-            .await
-            .unwrap()
-            .is_err()
-    );
-    assert_eq!(budget.snapshot().active, 0);
-    drop(std::net::UdpSocket::bind(address).unwrap());
-    client.close(0u32.into(), b"done");
-}
-
-#[tokio::test]
-async fn socket_release_waits_for_delegated_poller() {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    let (release, mut released) = oneshot::channel();
-    let socket = Arc::new(MemorySocket {
-        inner: quinn::TokioRuntime.wrap_udp_socket(socket).unwrap(),
-        endpoint_memory: None,
-        _release: Some(release),
-    });
-    let budget = Arc::new(Budget::new(Some(1)));
-    let poller = CONNECTION_MEMORY.sync_scope(RefCell::new(budget.acquire(1)), || {
-        socket.clone().create_io_poller()
-    });
-    drop(socket);
-    assert_eq!(
-        released.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    );
-    assert!(std::net::UdpSocket::bind(address).is_err());
-    drop(poller);
-    assert!(released.await.is_err());
-    assert_eq!(budget.available_permits(), 1);
-    drop(std::net::UdpSocket::bind(address).unwrap());
-}
+use crate::config::GlobalLimits;
+use crate::resources::ResourceScope;
+type Connections = (quinn::Connection, quinn::Connection);
+type Endpoints = (QuicEndpoint, QuicEndpoint);
+mod reservations;
+mod runtime;
 
 async fn wait_for_slot(budget: &Arc<Budget>) -> BudgetPermit {
     loop {
@@ -209,8 +82,50 @@ fn endpoints_with_configs(
     (client, server)
 }
 
+fn loopback(server: &QuicEndpoint) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()))
+}
+async fn with_reservation(
+    client: &quinn::Endpoint,
+    server: &QuicEndpoint,
+    budget: &Arc<Budget>,
+) -> Connections {
+    let address = loopback(server);
+    let (client_conn, server_conn) = tokio::join!(
+        async { client.connect(address, "localhost").unwrap().await.unwrap() },
+        async {
+            server
+                .accept()
+                .await
+                .unwrap()
+                .accept_with_memory(budget.acquire(1).unwrap())
+                .unwrap()
+                .await
+                .unwrap()
+        },
+    );
+    (client_conn, server_conn)
+}
 #[tokio::test]
 async fn pending_handshake_backlog_does_not_limit_active_connections() {
+    let (client, server) = backlog_endpoints();
+    let pending = fill_queue(&client, &server).await;
+    let extra = client.connect(loopback(&server), "localhost").unwrap();
+    assert!(
+        timeout(Duration::from_secs(1), server.accept())
+            .await
+            .is_err(),
+        "pending handshakes exceeded the transport backlog",
+    );
+
+    let active = accept_all(&server, pending, extra).await;
+    assert_active(&active).await;
+    client.close(0u32.into(), b"done");
+    server.close(0u32.into(), b"done");
+    drop(active);
+}
+
+fn backlog_endpoints() -> (quinn::Endpoint, QuicEndpoint) {
     let resources = crate::resources::test_support::new_scope(Default::default());
     let (client_config, mut server_config) = configs();
     let memory_bytes = crate::resources::configure_quic_with_limits(
@@ -228,6 +143,10 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     .unwrap();
     let mut client = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
     client.set_default_client_config(client_config);
+    (client, server)
+}
+type Handshakes = Vec<(quinn::Connecting, Incoming)>;
+async fn fill_queue(client: &quinn::Endpoint, server: &QuicEndpoint) -> Handshakes {
     let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
     let mut pending = Vec::new();
     timeout(Duration::from_secs(5), async {
@@ -240,15 +159,13 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     })
     .await
     .unwrap();
-
-    let extra = client.connect(address, "localhost").unwrap();
-    assert!(
-        timeout(Duration::from_secs(1), server.accept())
-            .await
-            .is_err(),
-        "pending handshakes exceeded the transport backlog",
-    );
-
+    pending
+}
+async fn accept_all(
+    server: &QuicEndpoint,
+    pending: Handshakes,
+    extra: quinn::Connecting,
+) -> Vec<Connections> {
     let mut active = Vec::new();
     timeout(Duration::from_secs(10), async {
         for (connecting, incoming) in pending {
@@ -261,6 +178,9 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     })
     .await
     .unwrap();
+    active
+}
+async fn assert_active(active: &[Connections]) {
     assert_eq!(active.len(), 129);
     for (connected, accepted) in [&active[0], active.last().unwrap()] {
         connected
@@ -274,15 +194,9 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
             b"active"[..],
         );
     }
-    client.close(0u32.into(), b"done");
-    server.close(0u32.into(), b"done");
-    drop(active);
 }
-
 #[tokio::test]
 async fn endpoint_reservations_survive_window_reload() {
-    use crate::config::GlobalLimits;
-
     if std::env::var_os("BLAZECORE_QUIC_RELOAD_TEST_CHILD").is_none() {
         blazecore_test_support::isolated::run_isolated(
             "quic_endpoint::tests::endpoint_reservations_survive_window_reload",
@@ -293,27 +207,32 @@ async fn endpoint_reservations_survive_window_reload() {
     }
 
     let resources = crate::resources::test_support::new_scope(GlobalLimits::default());
-    let configured_endpoints = || {
-        let (mut client_config, mut server_config) = configs();
-        let memory_bytes = crate::resources::configure_quic_with_limits(
-            &mut server_config,
-            100,
-            0,
-            resources.limits(),
-        );
-        let mut transport = quinn::TransportConfig::default();
-        assert_eq!(
-            crate::resources::configure_quic_transport_with_limits(
-                &mut transport,
-                resources.limits()
-            ),
-            memory_bytes,
-        );
-        client_config.transport_config(Arc::new(transport));
-        endpoints_with_configs(client_config, server_config, memory_bytes, &resources)
-    };
     resources.configure(GlobalLimits::default()).unwrap();
-    let (large_client, large_server) = configured_endpoints();
+    let large = configured(&resources);
+    shrink(&resources);
+    let small = configured(&resources);
+    assert_refused(&large.0, &small.1);
+    refuse_incoming(&small.0, &large.1).await;
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+    check_reload(&resources, &small.0, &small.1).await;
+}
+fn configured(resources: &Arc<ResourceScope>) -> Endpoints {
+    let (mut client_config, mut server_config) = configs();
+    let memory_bytes = crate::resources::configure_quic_with_limits(
+        &mut server_config,
+        100,
+        0,
+        resources.limits(),
+    );
+    let mut transport = quinn::TransportConfig::default();
+    assert_eq!(
+        crate::resources::configure_quic_transport_with_limits(&mut transport, resources.limits()),
+        memory_bytes,
+    );
+    client_config.transport_config(Arc::new(transport));
+    endpoints_with_configs(client_config, server_config, memory_bytes, resources)
+}
+fn shrink(resources: &Arc<ResourceScope>) {
     resources
         .configure(GlobalLimits {
             quic_memory_bytes: Some(1 << 20),
@@ -323,11 +242,9 @@ async fn endpoint_reservations_survive_window_reload() {
             ..Default::default()
         })
         .unwrap();
-    let (small_client, small_server) = configured_endpoints();
-    let large_address =
-        SocketAddr::from(([127, 0, 0, 1], large_server.local_addr().unwrap().port()));
-    let small_address =
-        SocketAddr::from(([127, 0, 0, 1], small_server.local_addr().unwrap().port()));
+}
+fn assert_refused(large_client: &QuicEndpoint, small_server: &QuicEndpoint) {
+    let small_address = loopback(small_server);
     assert_eq!(
         large_client
             .connect(small_address, "localhost")
@@ -336,6 +253,9 @@ async fn endpoint_reservations_survive_window_reload() {
             .kind(),
         io::ErrorKind::ConnectionRefused,
     );
+}
+async fn refuse_incoming(small_client: &QuicEndpoint, large_server: &QuicEndpoint) {
+    let large_address = loopback(large_server);
     let connecting = small_client.connect(large_address, "localhost").unwrap();
     let incoming = timeout(Duration::from_secs(5), large_server.accept())
         .await
@@ -345,17 +265,17 @@ async fn endpoint_reservations_survive_window_reload() {
         incoming.accept().err().unwrap().kind(),
         io::ErrorKind::ConnectionRefused,
     );
-    assert!(
-        timeout(Duration::from_secs(5), connecting)
-            .await
-            .unwrap()
-            .is_err()
-    );
+    let client_result = timeout(Duration::from_secs(5), connecting).await.unwrap();
+    assert!(client_result.is_err());
     timeout(Duration::from_secs(5), small_client.wait_idle())
         .await
         .unwrap();
-    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
-
+}
+async fn check_reload(
+    resources: &Arc<ResourceScope>,
+    small_client: &QuicEndpoint,
+    small_server: &QuicEndpoint,
+) {
     let small_reservation = 2 * 65536 + (512 << 10);
     resources
         .configure(GlobalLimits {
@@ -363,280 +283,34 @@ async fn endpoint_reservations_survive_window_reload() {
             ..Default::default()
         })
         .unwrap();
-    let (client, server) = timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            async {
-                small_client
-                    .connect(small_address, "localhost")
-                    .unwrap()
-                    .await
-                    .unwrap()
-            },
-            async {
-                small_server
-                    .accept()
-                    .await
-                    .unwrap()
-                    .accept()
-                    .unwrap()
-                    .await
-                    .unwrap()
-            },
-        )
-    })
-    .await
-    .unwrap();
+    let (client, server) = connect_small(small_client, small_server).await;
     assert_eq!(
         resources.snapshot().quic_buffer_bytes.active,
         2 * small_reservation,
     );
     client.close(0u32.into(), b"done");
     drop((client, server));
+    wait_idle(small_client, small_server).await;
+    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
+}
+async fn wait_idle(small_client: &QuicEndpoint, small_server: &QuicEndpoint) {
     timeout(Duration::from_secs(5), async {
         tokio::join!(small_client.wait_idle(), small_server.wait_idle());
     })
     .await
     .unwrap();
-    assert_eq!(resources.snapshot().quic_buffer_bytes.active, 0);
 }
-
-async fn connect(
-    client: &QuicEndpoint,
-    server: &QuicEndpoint,
-    client_budget: &Arc<Budget>,
-    server_budget: &Arc<Budget>,
-) -> (quinn::Connection, quinn::Connection) {
-    let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
+async fn connect_small(small_client: &QuicEndpoint, small_server: &QuicEndpoint) -> Connections {
+    let small_address = loopback(small_server);
     timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            async {
-                client
-                    .connect_with_memory(address, "localhost", client_budget.acquire(1).unwrap())
-                    .unwrap()
-                    .await
-                    .unwrap()
-            },
-            async {
-                let incoming = server.accept().await.unwrap();
-                let connecting = incoming
-                    .accept_with_memory(server_budget.acquire(1).unwrap())
-                    .unwrap();
-                // Exercise TUIC's incoming 0.5-RTT path as well as ordinary clients.
-                connecting.into_0rtt().unwrap().0
-            },
-        )
+        let dial = small_client.connect(small_address, "localhost").unwrap();
+        let accept = async {
+            let incoming = small_server.accept().await.unwrap();
+            incoming.accept().unwrap().await.unwrap()
+        };
+        let (client, server) = tokio::join!(dial, accept);
+        (client.unwrap(), server)
     })
     .await
     .unwrap()
-}
-
-struct Payload {
-    bytes: Vec<u8>,
-    live: Arc<AtomicUsize>,
-    budget: Arc<Budget>,
-}
-
-impl AsRef<[u8]> for Payload {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl Drop for Payload {
-    fn drop(&mut self) {
-        assert_eq!(
-            self.budget.available_permits(),
-            0,
-            "payload outlived reservation"
-        );
-        self.live.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn payload(live: &Arc<AtomicUsize>, budget: &Arc<Budget>) -> Bytes {
-    live.fetch_add(1, Ordering::SeqCst);
-    Bytes::from_owner(Payload {
-        bytes: vec![0; 1 << 20],
-        live: live.clone(),
-        budget: budget.clone(),
-    })
-}
-
-#[tokio::test]
-async fn churn_reservations_cover_draining_without_waiting_for_other_connections() {
-    let (client, server) = endpoints();
-    let client_budget = Arc::new(Budget::new(Some(2)));
-    let server_budget = Arc::new(Budget::new(Some(2)));
-    let live = Arc::new(AtomicUsize::new(0));
-    let (keeper, keeper_peer) = connect(&client, &server, &client_budget, &server_budget).await;
-    for _ in 0..4 {
-        let (connection, peer) = connect(&client, &server, &client_budget, &server_budget).await;
-        let (mut send, recv) = connection.open_bi().await.unwrap();
-        send.write_all(b"open").await.unwrap();
-        let (mut peer_send, peer_recv) = peer.accept_bi().await.unwrap();
-        send.write_chunk(payload(&live, &client_budget))
-            .await
-            .unwrap();
-        peer_send
-            .write_chunk(payload(&live, &server_budget))
-            .await
-            .unwrap();
-        drop((connection, peer, send, recv, peer_send, peer_recv));
-        assert_eq!(live.load(Ordering::SeqCst), 2);
-        assert!(client_budget.acquire(1).is_none());
-        assert!(server_budget.acquire(1).is_none());
-
-        let client_slot = timeout(Duration::from_secs(5), wait_for_slot(&client_budget))
-            .await
-            .unwrap();
-        let server_slot = timeout(Duration::from_secs(5), wait_for_slot(&server_budget))
-            .await
-            .unwrap();
-        assert_eq!(live.load(Ordering::SeqCst), 0);
-        drop((client_slot, server_slot));
-        keeper
-            .send_datagram(Bytes::from_static(b"still active"))
-            .unwrap();
-        assert_eq!(
-            timeout(Duration::from_secs(1), keeper_peer.read_datagram())
-                .await
-                .unwrap()
-                .unwrap(),
-            b"still active"[..],
-        );
-    }
-    drop((keeper, keeper_peer));
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
-    assert_eq!(client_budget.available_permits(), 2);
-    assert_eq!(server_budget.available_permits(), 2);
-}
-
-#[tokio::test]
-async fn reservations_survive_driver_completion_until_last_stream_handle_drops() {
-    let (client, server) = endpoints();
-    let client_budget = Arc::new(Budget::new(Some(1)));
-    let server_budget = Arc::new(Budget::new(Some(1)));
-    let live = Arc::new(AtomicUsize::new(0));
-    let (connection, peer) = connect(&client, &server, &client_budget, &server_budget).await;
-    let (mut send, recv) = connection.open_bi().await.unwrap();
-    send.write_chunk(payload(&live, &client_budget))
-        .await
-        .unwrap();
-    connection.close(0u32.into(), b"closed with handles alive");
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
-    assert_eq!(client_budget.available_permits(), 0);
-    assert_eq!(server_budget.available_permits(), 0);
-    assert_eq!(live.load(Ordering::SeqCst), 1);
-    drop((connection, send));
-    assert_eq!(client_budget.available_permits(), 0);
-    drop(recv);
-    assert_eq!(live.load(Ordering::SeqCst), 0);
-    assert_eq!(client_budget.available_permits(), 1);
-    drop(peer);
-    assert_eq!(server_budget.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn socket_reservation_survives_draining_and_retained_streams() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let (client_config, server_config) = configs();
-    let budget = Arc::new(Budget::new(Some(1)));
-    let socket = socket_with_memory(
-        std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
-        budget.acquire(1).unwrap(),
-    )
-    .unwrap();
-    let mut client = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .unwrap();
-    client.set_default_client_config(client_config);
-    let server = QuicEndpoint::new(
-        Some(server_config),
-        std::net::UdpSocket::bind("0.0.0.0:0").unwrap(),
-        1,
-        resources.clone(),
-    )
-    .unwrap();
-    let server_budget = Arc::new(Budget::new(Some(1)));
-    let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
-    let (connection, peer) = timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            async { client.connect(address, "localhost").unwrap().await.unwrap() },
-            async {
-                server
-                    .accept()
-                    .await
-                    .unwrap()
-                    .accept_with_memory(server_budget.acquire(1).unwrap())
-                    .unwrap()
-                    .await
-                    .unwrap()
-            },
-        )
-    })
-    .await
-    .unwrap();
-    let live = Arc::new(AtomicUsize::new(0));
-    let (mut send, recv) = connection.open_bi().await.unwrap();
-    send.write_chunk(payload(&live, &budget)).await.unwrap();
-    connection.close(0u32.into(), b"closed with handles alive");
-    assert_eq!(budget.available_permits(), 0);
-    assert_eq!(live.load(Ordering::SeqCst), 1);
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    drop((client, connection, send));
-    assert_eq!(budget.available_permits(), 0);
-    assert_eq!(live.load(Ordering::SeqCst), 1);
-    drop(recv);
-    let _returned = timeout(Duration::from_secs(5), wait_for_slot(&budget))
-        .await
-        .unwrap();
-    assert_eq!(live.load(Ordering::SeqCst), 0);
-    drop(peer);
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
-    assert_eq!(server_budget.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn failed_and_cancelled_handshakes_return_reservations() {
-    let (client, _server) = endpoints();
-    let budget = Arc::new(Budget::new(Some(1)));
-    assert!(
-        client
-            .connect_with_memory(
-                "127.0.0.1:0".parse().unwrap(),
-                "localhost",
-                budget.acquire(1).unwrap(),
-            )
-            .is_err()
-    );
-    assert_eq!(budget.available_permits(), 1);
-    let unreachable = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], unreachable.local_addr().unwrap().port()));
-    let connecting = client
-        .connect_with_memory(address, "localhost", budget.acquire(1).unwrap())
-        .unwrap();
-    drop(connecting);
-    assert_eq!(budget.available_permits(), 0);
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    assert_eq!(budget.available_permits(), 1);
 }

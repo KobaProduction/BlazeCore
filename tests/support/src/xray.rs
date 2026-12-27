@@ -24,26 +24,28 @@ impl Peer {
     }
 
     pub async fn wait_tcp_listener(&mut self, address: SocketAddr) -> io::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(status) = self._process.try_wait()? {
-                    return Err(io::Error::other(format!(
-                        "Xray exited before listening on {address}: {status}"
-                    )));
-                }
-                if tokio::net::TcpStream::connect(address).await.is_ok() {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(10), self.poll_tcp_listener(address))
+            .await
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Xray TCP readiness at {address}: {error}"),
+                )
+            })?
+    }
+
+    async fn poll_tcp_listener(&mut self, address: SocketAddr) -> io::Result<()> {
+        loop {
+            if let Some(status) = self._process.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "Xray exited before listening on {address}: {status}"
+                )));
             }
-        })
-        .await
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Xray TCP readiness at {address}: {error}"),
-            )
-        })?
+            if tokio::net::TcpStream::connect(address).await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -81,6 +83,23 @@ pub async fn wait_socks(address: SocketAddr) -> io::Result<()> {
 }
 
 pub async fn start(mut config: Value) -> io::Result<Peer> {
+    let reservation = reserve_port(&config)?;
+    let port = reservation.local_addr()?.port();
+    config["inbounds"].as_array_mut().ok_or_else(|| io::Error::other("missing Xray inbounds"))?.push(json!({"listen":"0.0.0.0", "port":port,"protocol":"socks","settings":{"auth":"noauth"},"tag":"readiness"}));
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("xray.json");
+    std::fs::write(&path, serde_json::to_vec(&config)?)?;
+    drop(reservation);
+    let child = launch(path)?;
+    let mut peer = Peer {
+        _process: ProcessGuard::new(child, "xray"),
+        _files: files,
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait_for_startup(&mut peer, port)).await??;
+    Ok(peer)
+}
+
+fn reserve_port(config: &Value) -> io::Result<std::net::TcpListener> {
     let reservation = loop {
         let socket = std::net::TcpListener::bind("0.0.0.0:0")?;
         let port = socket.local_addr()?.port();
@@ -92,12 +111,10 @@ pub async fn start(mut config: Value) -> io::Result<Peer> {
             break socket;
         }
     };
-    let port = reservation.local_addr()?.port();
-    config["inbounds"].as_array_mut().ok_or_else(|| io::Error::other("missing Xray inbounds"))?.push(json!({"listen":"0.0.0.0", "port":port,"protocol":"socks","settings":{"auth":"noauth"},"tag":"readiness"}));
-    let files = tempfile::tempdir()?;
-    let path = files.path().join("xray.json");
-    std::fs::write(&path, serde_json::to_vec(&config)?)?;
-    drop(reservation);
+    Ok(reservation)
+}
+
+fn launch(path: std::path::PathBuf) -> io::Result<std::process::Child> {
     let child = Command::new(binary()?)
         .args(["run", "-config"])
         .arg(path)
@@ -105,30 +122,7 @@ pub async fn start(mut config: Value) -> io::Result<Peer> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let mut peer = Peer {
-        _process: ProcessGuard::new(child, "xray"),
-        _files: files,
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(status) = peer._process.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "Xray exited before readiness: {status}"
-                )));
-            }
-            if tokio::time::timeout(
-                Duration::from_millis(100),
-                wait_socks(([127, 0, 0, 1], port).into()),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok())
-            {
-                return Ok(());
-            }
-        }
-    })
-    .await??;
-    Ok(peer)
+    Ok(child)
 }
 
 pub async fn connect(socks: SocketAddr, target: SocketAddr) -> io::Result<tokio::net::TcpStream> {
@@ -146,6 +140,11 @@ pub async fn connect(socks: SocketAddr, target: SocketAddr) -> io::Result<tokio:
     request.extend(ip.octets());
     request.extend(target.port().to_be_bytes());
     stream.write_all(&request).await?;
+    read_connect_reply(&mut stream).await?;
+    Ok(stream)
+}
+
+async fn read_connect_reply(stream: &mut tokio::net::TcpStream) -> io::Result<()> {
     let mut response = [0; 4];
     stream.read_exact(&mut response).await?;
     if response[..3] != [5, 0, 0] {
@@ -160,5 +159,24 @@ pub async fn connect(socks: SocketAddr, target: SocketAddr) -> io::Result<tokio:
         _ => return Err(io::Error::other("invalid SOCKS address")),
     };
     stream.read_exact(&mut vec![0; length + 2]).await?;
-    Ok(stream)
+    Ok(())
+}
+
+async fn wait_for_startup(peer: &mut Peer, port: u16) -> io::Result<()> {
+    loop {
+        if let Some(status) = peer._process.try_wait()? {
+            return Err(io::Error::other(format!(
+                "Xray exited before readiness: {status}"
+            )));
+        }
+        if tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_socks(([127, 0, 0, 1], port).into()),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+        {
+            return Ok(());
+        }
+    }
 }

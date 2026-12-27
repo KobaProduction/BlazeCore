@@ -1,4 +1,4 @@
-use blazecore_domain::{Health, Policy, SelectionState};
+use blazecore_domain::{Candidates, Health, Policy, SelectionState};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::time::Duration;
@@ -133,8 +133,10 @@ impl AutomaticGroup {
     pub fn choose(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
         self.state.lock().choose(
             self.policy(),
-            &self.members,
-            eligible,
+            Candidates {
+                members: &self.members,
+                eligible,
+            },
             udp,
             Instant::now().into_std(),
         )
@@ -143,8 +145,10 @@ impl AutomaticGroup {
     pub(crate) fn peek(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
         self.state.lock().peek(
             self.policy(),
-            &self.members,
-            eligible,
+            Candidates {
+                members: &self.members,
+                eligible,
+            },
             udp,
             Instant::now().into_std(),
         )
@@ -211,11 +215,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_selector_change_invalidates_all_groups_but_noops_preserve_samples() {
-        use crate::control::selection::{SelectionOwner, SelectorDefinition};
-        use std::sync::Arc;
-
+    use crate::control::selection::{SelectionOwner, SelectionView, SelectorDefinition};
+    use std::sync::Arc;
+    fn activated_groups() -> (SelectionOwner, Arc<SelectionView>) {
         let mut owner = SelectionOwner::new(None).unwrap();
         let mut view = owner
             .prepare(BTreeMap::from([(
@@ -228,31 +230,69 @@ mod tests {
             .unwrap();
         Arc::get_mut(&mut view).unwrap().automatic = groups();
         owner.activate(view.clone()).unwrap();
+
+        (owner, view)
+    }
+
+    fn assert_healthy(groups: &AutomaticGroups) {
+        for group in groups.0.values() {
+            assert_eq!(group.health("b"), "healthy");
+            assert!(group.due_members(Instant::now()).is_none());
+        }
+    }
+
+    fn assert_invalidated(groups: &AutomaticGroups, eligible: &HashSet<&str>) {
+        for group in groups.0.values() {
+            assert_eq!(group.health("b"), "unprobed");
+            assert_eq!(group.choose(eligible, false).as_deref(), Some("a"));
+            assert_eq!(group.choose(eligible, true).as_deref(), Some("a"));
+            assert!(group.due_members(Instant::now()).is_some());
+        }
+    }
+
+    #[test]
+    fn every_selector_change_invalidates_all_groups_but_noops_preserve_samples() {
+        let (mut owner, view) = activated_groups();
         let groups = &view.automatic;
+
         let group = &groups.0["one"];
         let eligible = HashSet::from(["a", "b"]);
         start_checks_with_healthy_member(groups, &eligible);
         let (_, revision) = groups.tickets("b", &group.config.url)[0];
         owner.select("unrelated", "a").unwrap();
         assert_eq!(group.revision(), revision);
-        for group in groups.0.values() {
-            assert_eq!(group.health("b"), "healthy");
-            assert!(group.due_members(Instant::now()).is_none());
-        }
-
+        assert_healthy(groups);
         owner.select("unrelated", "b").unwrap();
         owner.select("unrelated", "a").unwrap();
         group.record_if_current("b", revision, Some(1));
-        for group in groups.0.values() {
-            assert_eq!(group.health("b"), "unprobed");
-            assert_eq!(group.choose(&eligible, false).as_deref(), Some("a"));
-            assert_eq!(group.choose(&eligible, true).as_deref(), Some("a"));
-            assert!(group.due_members(Instant::now()).is_some());
-        }
+        assert_invalidated(groups, &eligible);
         let (_, revision) = groups.tickets("a", &group.config.url)[0];
         group.record_if_current("a", revision, Some(3));
         assert_eq!(group.health("a"), "healthy");
         assert_eq!(groups.0["two"].health("a"), "unprobed");
+    }
+
+    fn check_tolerance(groups: &AutomaticGroups, both: &HashSet<&str>) {
+        let group = &groups.0["one"];
+        assert_eq!(group.choose(both, false).as_deref(), Some("a"));
+        assert_eq!(group.health("a"), "unprobed");
+        groups.record("b", "http://two.invalid/", Some(1));
+        assert_eq!(group.choose(both, false).as_deref(), Some("a"));
+        assert_eq!(groups.0["two"].choose(both, false).as_deref(), Some("b"));
+        groups.record("a", &group.config.url, Some(100));
+        groups.record("b", &group.config.url, Some(50));
+        assert_eq!(group.choose(both, false).as_deref(), Some("a"));
+        groups.record("b", &group.config.url, Some(49));
+        assert_eq!(group.choose(both, false).as_deref(), Some("b"));
+        groups.record("b", &group.config.url, None);
+        assert_eq!(group.choose(both, false).as_deref(), Some("a"));
+        groups.record("b", &group.config.url, Some(1));
+        assert_eq!(group.choose(both, false).as_deref(), Some("b"));
+        assert_eq!(
+            group.choose(&HashSet::from(["a"]), true).as_deref(),
+            Some("a")
+        );
+        assert_eq!(group.choose(both, false).as_deref(), Some("b"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -260,25 +300,7 @@ mod tests {
         let groups = groups();
         let group = &groups.0["one"];
         let both = HashSet::from(["a", "b"]);
-        assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
-        assert_eq!(group.health("a"), "unprobed");
-        groups.record("b", "http://two.invalid/", Some(1));
-        assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
-        assert_eq!(groups.0["two"].choose(&both, false).as_deref(), Some("b"));
-        groups.record("a", &group.config.url, Some(100));
-        groups.record("b", &group.config.url, Some(50));
-        assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
-        groups.record("b", &group.config.url, Some(49));
-        assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
-        groups.record("b", &group.config.url, None);
-        assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
-        groups.record("b", &group.config.url, Some(1));
-        assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
-        assert_eq!(
-            group.choose(&HashSet::from(["a"]), true).as_deref(),
-            Some("a")
-        );
-        assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
+        check_tolerance(&groups, &both);
         groups.record("a", &group.config.url, None);
         groups.record("b", &group.config.url, None);
         assert_eq!(group.health("b"), "dead");

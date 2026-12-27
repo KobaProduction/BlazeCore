@@ -105,6 +105,13 @@ pub struct InspectedSource<K, F, I> {
 }
 
 pub type SourceInspection<K, F, I, E> = Result<InspectedSource<K, F, I>, E>;
+pub type ReaderInput<E, T, R> = InspectedSource<
+    <T as SourceCacheOwner<E>>::SourceKey,
+    <R as ReadSource<E, T>>::Format,
+    <R as ReadSource<E, T>>::Input,
+>;
+pub type ReaderInspection<E, T, R> = Result<ReaderInput<E, T, R>, <T as Effects<E>>::Error>;
+pub type LoadedSource<F, E> = Result<(F, Arc<Predicate>), E>;
 
 /// Adapter for identity, input inspection, formats, and source diagnostics.
 /// Peeking may open a file and read its format prefix. Full read and decoding
@@ -115,10 +122,7 @@ pub trait ReadSource<E: Project, T: SourceCacheOwner<E>> {
 
     fn memory(&mut self, owner: &T) -> MemoryLookup<T::SourceKey, Self::Format>;
 
-    fn inspect(
-        &mut self,
-        owner: &T,
-    ) -> SourceInspection<T::SourceKey, Self::Format, Self::Input, T::Error>;
+    fn inspect(&mut self, owner: &T) -> ReaderInspection<E, T, Self>;
 
     fn decode(
         &mut self,
@@ -137,83 +141,95 @@ pub fn load<E, T, R>(
     owner: &mut T,
     budget: &mut CompileBudget,
     reader: &mut R,
-) -> Result<(R::Format, Arc<Predicate>), T::Error>
+) -> LoadedSource<R::Format, T::Error>
 where
     E: Project,
     T: SourceCacheOwner<E>,
     R: ReadSource<E, T>,
 {
     match reader.memory(owner) {
-        MemoryLookup::Fallback => {}
-        MemoryLookup::AuthoritativeMiss => return Err(SourceError::UnavailableInMemory.into()),
+        MemoryLookup::Fallback => load_inspected(owner, budget, reader),
+        MemoryLookup::AuthoritativeMiss => Err(SourceError::UnavailableInMemory.into()),
         MemoryLookup::Present {
             key,
             format,
             predicate,
             retained_bytes,
         } => {
-            let cache = owner.source_cache();
-            if let Some(cached) = cache.predicates.get(&key) {
-                return Ok((format, cached.clone()));
-            }
-            cache.admit()?;
-            budget
-                .charge(retained_bytes, 0)
-                .map_err(CompileError::from)?;
-            cache.predicates.insert(key, predicate.clone());
-            return Ok((format, predicate));
+            let value = retain(owner, budget, key, predicate, retained_bytes)?;
+            Ok((format, value))
         }
     }
+}
 
-    load_inspected(owner, budget, reader)
+fn retain<E: Project, T: SourceCacheOwner<E>>(
+    owner: &mut T,
+    budget: &mut CompileBudget,
+    key: T::SourceKey,
+    predicate: Arc<Predicate>,
+    retained_bytes: usize,
+) -> Result<Arc<Predicate>, T::Error> {
+    let cache = owner.source_cache();
+    if let Some(cached) = cache.predicates.get(&key) {
+        return Ok(cached.clone());
+    }
+    cache.admit()?;
+    budget
+        .charge(retained_bytes, 0)
+        .map_err(CompileError::from)?;
+    cache.predicates.insert(key, predicate.clone());
+    Ok(predicate)
 }
 
 fn load_inspected<E, T, R>(
     owner: &mut T,
     budget: &mut CompileBudget,
     reader: &mut R,
-) -> Result<(R::Format, Arc<Predicate>), T::Error>
+) -> LoadedSource<R::Format, T::Error>
 where
     E: Project,
     T: SourceCacheOwner<E>,
     R: ReadSource<E, T>,
 {
-    let InspectedSource {
-        key,
-        format,
-        input,
-        size,
-        remote,
-        expansion,
-    } = reader.inspect(owner)?;
+    let source = reader.inspect(owner)?;
     let cache = owner.source_cache();
-    if let Some(cached) = cache.predicates.get(&key) {
-        require_nonempty_remote(cached, remote)?;
-        return Ok((format, cached.clone()));
+    if let Some(cached) = cache.predicates.get(&source.key) {
+        require_nonempty_remote(cached, source.remote)?;
+        return Ok((source.format, cached.clone()));
     }
     cache.admit()?;
+    compile_inspected(owner, budget, reader, source)
+}
 
-    let predicate = compile_source(owner, budget, |charge| {
+fn compile_inspected<E, T, R>(
+    owner: &mut T,
+    budget: &mut CompileBudget,
+    reader: &mut R,
+    source: ReaderInput<E, T, R>,
+) -> LoadedSource<R::Format, T::Error>
+where
+    E: Project,
+    T: SourceCacheOwner<E>,
+    R: ReadSource<E, T>,
+{
+    let result = compile_source(owner, budget, |charge| {
         charge
-            .charge(expansion.reserve(size), 0)
+            .charge(source.expansion.reserve(source.size), 0)
             .map_err(CompileError::from)?;
-        reader.decode(format, input, size, charge)
-    })
-    .map_err(|error| {
-        if remote {
-            reader.redact_remote(error)
-        } else {
-            error
-        }
-    })?;
-
-    require_nonempty_remote(&predicate, remote)?;
-    reader.loaded(format, size);
+        reader.decode(source.format, source.input, source.size, charge)
+    });
+    let predicate = if source.remote {
+        result.map_err(|error| reader.redact_remote(error))?
+    } else {
+        result?
+    };
+    require_nonempty_remote(&predicate, source.remote)?;
+    reader.loaded(source.format, source.size);
     owner
         .source_cache()
         .predicates
-        .insert(key, predicate.clone());
-    Ok((format, predicate))
+        .insert(source.key, predicate.clone());
+    Ok((source.format, predicate))
 }
 
 fn require_nonempty_remote(predicate: &Predicate, remote: bool) -> Result<(), SourceError> {
@@ -292,6 +308,15 @@ impl<E> Default for SourceGroups<E> {
 }
 
 impl<E> SourceGroups<E> {
+    fn take_pending(&mut self, name: &str) -> Result<E, GroupError> {
+        if !self.resolving.insert(name.to_owned()) {
+            return Err(GroupError::Cyclic(name.to_owned()));
+        }
+        self.pending
+            .remove(name)
+            .ok_or_else(|| GroupError::Unknown(name.to_owned()))
+    }
+
     pub fn register(&mut self, name: String, expression: E) {
         self.pending.insert(name, expression);
     }
@@ -415,12 +440,7 @@ where
     if let Some(predicate) = groups.compiled(&name) {
         return Ok(predicate.clone());
     }
-    if !groups.resolving.insert(name.clone()) {
-        return Err(GroupError::Cyclic(name).into());
-    }
-    let Some(expression) = groups.pending.remove(&name) else {
-        return Err(GroupError::Unknown(name).into());
-    };
+    let expression = groups.take_pending(&name)?;
     let predicate = budget
         .visit_at_depth(expression, depth + 1, owner)
         .map_err(|error| T::group_context(error, &name))?;

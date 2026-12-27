@@ -52,58 +52,14 @@ async fn start_uot_fixture_with_server_udp(
     udp_enabled: Option<bool>,
 ) -> TestResult<UotFixture> {
     let mut ports = common::port_helper::PortHelper::new();
-    let (blazecore_ip, blazecore_port) = ports.get_listener_port();
-    let (singbox_ip, singbox_port) = ports.get_listener_port();
+    let core_addr = ports.get_listener_port();
+    let peer_addr = ports.get_listener_port();
     let echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let destination = echo.local_addr();
-
-    let mut protocol =
-        serde_json::json!({"type":"shadowsocks","cipher":method,"password":password});
-    if let Some(enabled) = udp_enabled {
-        protocol["udp_enabled"] = enabled.into();
-    }
-    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
-        "address":format!("{blazecore_ip}:{blazecore_port}"), "protocol":protocol
-    }]))?;
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{
-    "type": "socks",
-    "tag": "socks-in",
-    "listen": "{singbox_ip}",
-    "listen_port": {singbox_port}
-  }}],
-  "outbounds": [{{
-    "type": "shadowsocks",
-    "tag": "ss-out",
-    "server": "{blazecore_ip}",
-    "server_port": {blazecore_port},
-    "method": "{method}",
-    "password": "{password}",
-    "udp_over_tcp": {{
-      "enabled": true,
-      "version": {version}
-    }}
-  }}],
-  "route": {{ "final": "ss-out" }}
-}}"#
-    );
-
-    let (blazecore, blazecore_config) = start_blazecore_server(&blazecore_config)?;
-    let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
+    let core = start_core(&core_addr, method, password, udp_enabled)?;
+    let peer = start_peer(&peer_addr, &core_addr, method, password, version)?;
     ports.wait_for_all_ports().await?;
-    let association = Socks5UdpAssociation::connect(&singbox_ip, singbox_port).await?;
-
-    Ok(UotFixture {
-        association,
-        destination,
-        _echo: echo,
-        _blazecore: blazecore,
-        _blazecore_config: blazecore_config,
-        _singbox: singbox,
-        _singbox_config: singbox_config,
-    })
+    let association = Socks5UdpAssociation::connect(&peer_addr.0, peer_addr.1).await?;
+    Ok(running(core, peer, echo, association))
 }
 
 async fn assert_uot_round_trip(
@@ -190,16 +146,10 @@ async fn test_shadowsocks_uot_config_parses() -> TestResult {
     let mut ports = common::port_helper::PortHelper::new();
     let (ip, port) = ports.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{ip}:{port}",
-    "protocol": {{
-      "type": "shadowsocks",
-      "cipher": "aes-256-gcm",
-      "password": "{TEST_PASSWORD}"
-    }}
-  }}
-]"#
+        include_str!("shadowsocks_uot_integration/shadowsocks_uot_config_parses.json.in"),
+        ip = ip,
+        port = port,
+        TEST_PASSWORD = TEST_PASSWORD
     );
     let (_blazecore, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
@@ -228,4 +178,63 @@ async fn test_shadowsocks_server_rejects_uot_when_disabled() -> TestResult {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     Ok(())
+}
+
+type Address = (String, u16);
+type Service = (ProcessGuard, NamedTempFile);
+fn start_core(
+    (blazecore_ip, blazecore_port): &Address,
+    method: &str,
+    password: &str,
+    udp_enabled: Option<bool>,
+) -> TestResult<Service> {
+    let mut protocol =
+        serde_json::json!({"type":"shadowsocks","cipher":method,"password":password});
+    if let Some(enabled) = udp_enabled {
+        protocol["udp_enabled"] = enabled.into();
+    }
+    let blazecore_config = blazecore_test_support::config::to_string(&serde_json::json!([{
+        "address":format!("{blazecore_ip}:{blazecore_port}"), "protocol":protocol
+    }]))?;
+    Ok(start_blazecore_server(&blazecore_config)?)
+}
+
+fn start_peer(
+    (singbox_ip, singbox_port): &Address,
+    (blazecore_ip, blazecore_port): &Address,
+    method: &str,
+    password: &str,
+    version: u8,
+) -> TestResult<Service> {
+    let singbox_config = format!(
+        include_str!(
+            "shadowsocks_uot_integration/start_uot_fixture_with_server_udp_singbox.json.in"
+        ),
+        singbox_ip = singbox_ip,
+        singbox_port = singbox_port,
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        method = method,
+        password = password,
+        version = version
+    );
+    Ok(start_singbox_server(&singbox_config)?)
+}
+
+fn running(
+    core: Service,
+    peer: Service,
+    echo: TestServer,
+    association: Socks5UdpAssociation,
+) -> UotFixture {
+    let destination = echo.local_addr();
+    UotFixture {
+        association,
+        destination,
+        _echo: echo,
+        _blazecore: core.0,
+        _blazecore_config: core.1,
+        _singbox: peer.0,
+        _singbox_config: peer.1,
+    }
 }

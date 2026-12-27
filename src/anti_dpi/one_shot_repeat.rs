@@ -33,6 +33,28 @@ impl OneShotRepeat {
             first: true,
         }
     }
+    fn repeat(&mut self, cx: &mut Context<'_>, bytes: &[u8]) {
+        let strategy = self.strategy;
+        let budget = strategy
+            .one_shot_budget()
+            .expect("one-shot repeat requires a one-shot profile");
+        let accepted_at = budget.effective_window_ms().is_some().then(Instant::now);
+        let eligible = one_shot_eligibility(strategy, bytes)
+            .expect("one-shot repeat requires a one-shot profile");
+        if eligible {
+            let (deadline, mut remaining) = one_shot_limits(budget, accepted_at);
+            send_udp_repeats(
+                &mut *self.inner,
+                strategy,
+                cx,
+                bytes,
+                deadline,
+                remaining.as_mut(),
+            );
+        } else {
+            note_udp(&*self.inner, strategy, NoteEvent::Skipped);
+        }
+    }
 }
 
 impl AsyncWriteMessage for OneShotRepeat {
@@ -43,26 +65,7 @@ impl AsyncWriteMessage for OneShotRepeat {
     ) -> Poll<io::Result<()>> {
         ready!(Pin::new(&mut self.inner).poll_write_message(cx, bytes))?;
         if std::mem::take(&mut self.first) {
-            let strategy = self.strategy;
-            let budget = strategy
-                .one_shot_budget()
-                .expect("one-shot repeat requires a one-shot profile");
-            let accepted_at = budget.effective_window_ms().is_some().then(Instant::now);
-            let eligible = one_shot_eligibility(strategy, bytes)
-                .expect("one-shot repeat requires a one-shot profile");
-            if eligible {
-                let (deadline, mut remaining) = one_shot_limits(budget, accepted_at);
-                send_udp_repeats(
-                    &mut *self.inner,
-                    strategy,
-                    cx,
-                    bytes,
-                    deadline,
-                    remaining.as_mut(),
-                );
-            } else {
-                note_udp(&*self.inner, strategy, NoteEvent::Skipped);
-            }
+            self.repeat(cx, bytes);
         }
         Poll::Ready(Ok(()))
     }

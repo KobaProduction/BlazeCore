@@ -93,11 +93,7 @@ impl Names {
     pub fn matches(&self, name: &str, kind: DomainKind) -> bool {
         let names = match self {
             Self::Small(names) => {
-                return names.iter().any(|base| {
-                    (kind != DomainKind::Subdomains && &**base == name)
-                        || (kind != DomainKind::Exact
-                            && name.strip_suffix(&**base).is_some_and(|p| p.ends_with('.')))
-                });
+                return names.iter().any(|base| kind.accepts(name, base));
             }
             Self::Indexed(names) => names,
         };
@@ -119,6 +115,13 @@ pub enum DomainKind {
     Subdomains,
 }
 
+impl DomainKind {
+    fn accepts(self, name: &str, base: &str) -> bool {
+        (self != Self::Subdomains && name == base)
+            || (self != Self::Exact && name.strip_suffix(base).is_some_and(|p| p.ends_with('.')))
+    }
+}
+
 pub fn wildcard(pattern: &str) -> Result<String, NameError> {
     let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
     if pattern.is_empty() || pattern.len() > 253 {
@@ -129,15 +132,18 @@ pub fn wildcard(pattern: &str) -> Result<String, NameError> {
         if i != 0 {
             result.push_str("\\.");
         }
-        if label == "*" {
-            result.push_str("[^.]+");
-        } else {
-            // Normalize only literal labels; '*' is an operator, not a hostname.
-            let label =
-                normalize(label).map_err(|cause| NameError::WildcardLabel(Box::new(cause)))?;
-            result.push_str(&regex::escape(&label));
-        }
+        append_wildcard_label(&mut result, label)?;
     }
     result.push_str(")$");
     Ok(result)
+}
+
+fn append_wildcard_label(result: &mut String, label: &str) -> Result<(), NameError> {
+    if label == "*" {
+        result.push_str("[^.]+");
+    } else {
+        let label = normalize(label).map_err(|cause| NameError::WildcardLabel(Box::new(cause)))?;
+        result.push_str(&regex::escape(&label));
+    }
+    Ok(())
 }

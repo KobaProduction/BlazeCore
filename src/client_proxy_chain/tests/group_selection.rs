@@ -91,25 +91,16 @@ async fn exercise_interleaved_group(tracked: bool) {
     let (group, calls) = direct_group(&["east", "west"]);
     let group = if tracked { observed(group).0 } else { group };
     let (resolver, target) = resolver_and_target();
-    assert_eq!(
-        group.select_bind_interface().unwrap().as_deref(),
-        Some("east")
-    );
+    assert_east(&group);
     let udp = group
         .connect_udp_with_info(&resolver, target.clone(), FlowInfo::default())
         .await
         .unwrap();
     let mut first = group.connect_tcp(target.clone(), &resolver).await.unwrap();
-    assert_eq!(
-        group.select_bind_interface().unwrap().as_deref(),
-        Some("east")
-    );
+    assert_east(&group);
     let mut second = group.connect_tcp(target, &resolver).await.unwrap();
     assert_pinned_tcp_payloads(&mut first, &mut second).await;
-    assert_eq!(
-        *calls.lock().unwrap(),
-        [("udp", "west"), ("tcp", "east"), ("tcp", "west")]
-    );
+    assert_interleaved_calls(&calls);
     assert_eq!(first.client_stream.flow().is_some(), tracked);
     assert_eq!(udp.flow().is_some(), tracked);
     assert_eq!(group.next_tcp_index.load(Ordering::Relaxed), 2);
@@ -131,24 +122,13 @@ async fn actual_group_cursor_wraps_as_u32_before_mapping() {
         .unwrap();
     group.connect_tcp(target.clone(), &resolver).await.unwrap();
     group.connect_tcp(target, &resolver).await.unwrap();
-    assert_eq!(
-        *calls.lock().unwrap(),
-        [
-            ("udp", "a"),
-            ("tcp", ["a", "b", "c"][u32::MAX as usize % 3]),
-            ("tcp", "a")
-        ]
-    );
+    assert_wrapped(&calls);
     assert_eq!(group.next_udp_index.load(Ordering::Relaxed), 1);
     assert_eq!(group.next_tcp_index.load(Ordering::Relaxed), 1);
 }
 #[tokio::test]
 async fn actual_rejections_preserve_both_cursors_and_publish_no_flow() {
-    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![proxy_entry(1080, false)],
-        vec![],
-    )]);
-    let (group, registry) = observed(group);
+    let (group, registry) = tcp_only();
     let (resolver, target) = resolver_and_target();
     group.next_tcp_index.store(9, Ordering::Relaxed);
     group.next_udp_index.store(7, Ordering::Relaxed);
@@ -174,31 +154,47 @@ async fn scalar_anti_dpi_rejects_wrong_transport_before_dial() {
         DatagramStrategy::QuicInitialRepeat(Default::default()),
         DatagramStrategy::DiscordDiscoveryRepeat(Default::default()),
     ] {
-        let (group, calls) = direct_group(&["direct"]);
-        let udp = group.with_anti_dpi(Some(ProfileStrategies::single(Strategy::Datagram(
-            strategy,
-        ))));
-        let error = udp
-            .connect_tcp(target.clone(), &resolver)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert_eq!(
-            error.to_string(),
-            "the selected anti_dpi profile requires UDP"
-        );
-        assert!(calls.lock().unwrap().is_empty());
-        assert_eq!(udp.next_tcp_index.load(Ordering::Relaxed), 0);
+        reject_tcp(strategy, &resolver, &target).await;
     }
-
+    reject_udp(&resolver, target).await;
+}
+async fn reject_tcp(
+    strategy: DatagramStrategy,
+    resolver: &Arc<dyn Resolver>,
+    target: &ResolvedLocation,
+) {
     let (group, calls) = direct_group(&["direct"]);
-    let strategy = Strategy::HttpHostCase(
-        blazecore_domain::anti_dpi::HttpHostCase::new(Some("hOsT"), false, false).unwrap(),
+    let udp = group.with_anti_dpi(Some(ProfileStrategies::single(Strategy::Datagram(
+        strategy,
+    ))));
+    let error = udp
+        .connect_tcp(target.clone(), resolver)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "the selected anti_dpi profile requires UDP"
     );
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(udp.next_tcp_index.load(Ordering::Relaxed), 0);
+}
+fn http_strategy() -> Strategy {
+    Strategy::HttpHostCase(
+        blazecore_domain::anti_dpi::HttpHostCase::with_host_options(
+            Some("hOsT"),
+            Default::default(),
+        )
+        .unwrap(),
+    )
+}
+async fn reject_udp(resolver: &Arc<dyn Resolver>, target: ResolvedLocation) {
+    let (group, calls) = direct_group(&["direct"]);
+    let strategy = http_strategy();
     let tcp = group.with_anti_dpi(Some(ProfileStrategies::single(strategy)));
     let error = tcp
-        .connect_udp_with_info(&resolver, target, FlowInfo::default())
+        .connect_udp_with_info(resolver, target, FlowInfo::default())
         .await
         .err()
         .unwrap();
@@ -228,4 +224,35 @@ async fn observed_failed_dial_consumes_only_tcp_ticket_without_registering_flow(
     assert_eq!(group.next_tcp_index.load(Ordering::Relaxed), 1);
     assert_eq!(group.next_udp_index.load(Ordering::Relaxed), 0);
     assert!(registry.snapshot(0).connections.is_empty());
+}
+
+fn assert_east(group: &ClientChainGroup) {
+    assert_eq!(
+        group.select_bind_interface().unwrap().as_deref(),
+        Some("east")
+    );
+}
+fn assert_wrapped(calls: &Calls) {
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            ("udp", "a"),
+            ("tcp", ["a", "b", "c"][u32::MAX as usize % 3]),
+            ("tcp", "a")
+        ]
+    );
+}
+fn tcp_only() -> (ClientChainGroup, Arc<FlowRegistry>) {
+    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
+        vec![proxy_entry(1080, false)],
+        vec![],
+    )]);
+    observed(group)
+}
+
+fn assert_interleaved_calls(calls: &Calls) {
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [("udp", "west"), ("tcp", "east"), ("tcp", "west")]
+    );
 }

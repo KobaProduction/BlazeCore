@@ -22,6 +22,8 @@ const MAX_CAPTURE_BYTES: usize = 4 + u16::MAX as usize;
 const PCAP_ERROR_BYTES: usize = 256;
 
 type CaptureHandle = *mut c_void;
+type OpenedCapture = (NonNull<c_void>, [c_char; PCAP_ERROR_BYTES]);
+type CaptureInfo = (usize, Option<Duration>);
 
 #[repr(C)]
 struct PacketHeader {
@@ -66,7 +68,25 @@ struct Library(HMODULE);
 
 impl Library {
     fn open() -> io::Result<Self> {
-        let path = std::env::var_os("BLAZECORE_TEST_WPCAP")
+        let path = Self::library_path()?;
+        let wide = Self::wide_path(path)?;
+        // The absolute NUL-terminated path stays live, and dependency search is scoped to
+        // this DLL's directory and System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(module))
+    }
+
+    fn library_path() -> io::Result<PathBuf> {
+        std::env::var_os("BLAZECORE_TEST_WPCAP")
             .map(PathBuf::from)
             .filter(|path| {
                 path.is_absolute()
@@ -81,7 +101,10 @@ impl Library {
                     io::ErrorKind::InvalidInput,
                     "set BLAZECORE_TEST_WPCAP to an absolute Npcap DLL path on a local drive",
                 )
-            })?;
+            })
+    }
+
+    fn wide_path(path: std::path::PathBuf) -> io::Result<Vec<u16>> {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
@@ -90,19 +113,7 @@ impl Library {
             ));
         }
         wide.push(0);
-        // The absolute NUL-terminated path stays live, and dependency search is scoped to
-        // this DLL's directory and System32.
-        let module = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if module.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(module))
+        Ok(wide)
     }
 
     fn symbol(&self, name: &CStr) -> io::Result<SystemProc> {
@@ -212,19 +223,7 @@ impl Capture {
             ));
         }
         let api = Api::load()?;
-        let mut error = [0; PCAP_ERROR_BYTES];
-        // Npcap writes diagnostics into the documented 256-byte buffer.
-        let raw = unsafe {
-            (api.open_live)(
-                cr"\Device\NPF_Loopback".as_ptr(),
-                MAX_CAPTURE_BYTES as c_int,
-                0,
-                20,
-                error.as_mut_ptr(),
-            )
-        };
-        let handle = NonNull::new(raw)
-            .ok_or_else(|| io::Error::other("could not open Npcap loopback capture"))?;
+        let (handle, mut error) = Self::open_live(&api)?;
         let capture = Self {
             handle,
             api,
@@ -238,13 +237,46 @@ impl Capture {
         Ok(capture)
     }
 
+    fn open_live(api: &Api) -> io::Result<OpenedCapture> {
+        let mut error = [0; PCAP_ERROR_BYTES];
+        // Npcap writes diagnostics into the documented 256-byte buffer.
+        let raw = unsafe {
+            (api.open_live)(
+                cr"\Device\NPF_Loopback".as_ptr(),
+                MAX_CAPTURE_BYTES as c_int,
+                0,
+                20,
+                error.as_mut_ptr(),
+            )
+        };
+        let handle = NonNull::new(raw)
+            .ok_or_else(|| io::Error::other("could not open Npcap loopback capture"))?;
+        Ok((handle, error))
+    }
+
     fn set_filter(&self, kind: FilterKind) -> io::Result<()> {
         let handle = self.handle.as_ptr();
         // The live capture handle owns its link type.
         if unsafe { (self.api.data_link)(handle) } != DLT_NULL {
             return Err(io::Error::other("Npcap loopback did not report DLT_NULL"));
         }
-        let port = self.destination.port();
+        let filter = Self::filter_expression(kind, self.destination.port());
+        let mut program = self.compile_filter(handle, &filter)?;
+        // pcap_setfilter installs a copy of the instructions.
+        let result = unsafe {
+            let result = (self.api.set_filter)(handle, &mut program);
+            (self.api.free_code)(&mut program);
+            result
+        };
+        if result != 0 {
+            return Err(io::Error::other(
+                "could not install owned-loopback capture filter",
+            ));
+        }
+        Ok(())
+    }
+
+    fn filter_expression(kind: FilterKind, port: u16) -> CString {
         let filter = match kind {
             FilterKind::Udp => {
                 format!(
@@ -258,7 +290,10 @@ impl Capture {
                 "ip and tcp and src host 127.0.0.1 and dst host 127.0.0.1 and dst port {port}"
             ),
         };
-        let filter = CString::new(filter).expect("ASCII IPv4 loopback capture filter");
+        CString::new(filter).expect("ASCII IPv4 loopback capture filter")
+    }
+
+    fn compile_filter(&self, handle: CaptureHandle, filter: &CString) -> io::Result<FilterProgram> {
         let mut program = FilterProgram {
             len: 0,
             code: ptr::null_mut(),
@@ -272,18 +307,7 @@ impl Capture {
                 "could not compile owned-loopback capture filter",
             ));
         }
-        // pcap_setfilter installs a copy of the instructions.
-        let result = unsafe {
-            let result = (self.api.set_filter)(handle, &mut program);
-            (self.api.free_code)(&mut program);
-            result
-        };
-        if result != 0 {
-            return Err(io::Error::other(
-                "could not install owned-loopback capture filter",
-            ));
-        }
-        Ok(())
+        Ok(program)
     }
 
     pub(super) async fn receive(
@@ -345,18 +369,9 @@ impl Capture {
             1 if !header.is_null() && !data.is_null() => {
                 // A successful read with nonnull outputs supplies a header and caplen bytes.
                 let header = unsafe { &*header };
-                let captured_len = header.captured_len as usize;
-                if captured_len > MAX_CAPTURE_BYTES {
-                    return Err(io::Error::other(
-                        "Npcap returned a capture larger than the snapshot limit",
-                    ));
-                }
-                if header.captured_len != header.wire_len {
+                let Some((captured_len, timestamp)) = header.capture_info()? else {
                     return Ok(None);
-                }
-                let timestamp = (header.seconds >= 0
-                    && (0..1_000_000).contains(&header.microseconds))
-                .then(|| Duration::new(header.seconds as u64, header.microseconds as u32 * 1000));
+                };
                 // The data remains live until the next Npcap read on this handle.
                 let bytes = unsafe { std::slice::from_raw_parts(data, captured_len) };
                 Ok(Some(CapturedPacket { bytes, timestamp }))
@@ -386,93 +401,22 @@ impl Drop for Capture {
     }
 }
 
-struct LoopbackIpv4<'a> {
-    transport: &'a [u8],
-    flags: u16,
-    ttl: u8,
-}
-
-fn parse_loopback_ipv4(packet: &[u8], protocol: u8) -> Option<LoopbackIpv4<'_>> {
-    let ipv4 = packet.strip_prefix(&2u32.to_ne_bytes())?;
-    let header = ipv4.get(..20)?;
-    let header_len = usize::from(header[0] & 0x0f) * 4;
-    let total_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
-    let flags = u16::from_be_bytes([header[6], header[7]]);
-    if header[0] >> 4 != 4
-        || header_len < 20
-        || header[9] != protocol
-        || flags & 0x3fff != 0
-        || header[12..16] != Ipv4Addr::LOCALHOST.octets()
-        || header[16..20] != Ipv4Addr::LOCALHOST.octets()
-    {
-        return None;
+#[path = "npcap_capture/loopback.rs"]
+mod loopback;
+use loopback::*;
+impl PacketHeader {
+    fn capture_info(&self) -> io::Result<Option<CaptureInfo>> {
+        let captured_len = self.captured_len as usize;
+        if captured_len > MAX_CAPTURE_BYTES {
+            return Err(io::Error::other(
+                "Npcap returned a capture larger than the snapshot limit",
+            ));
+        }
+        if self.captured_len != self.wire_len {
+            return Ok(None);
+        }
+        let timestamp = (self.seconds >= 0 && (0..1_000_000).contains(&self.microseconds))
+            .then(|| Duration::new(self.seconds as u64, self.microseconds as u32 * 1000));
+        Ok(Some((captured_len, timestamp)))
     }
-    Some(LoopbackIpv4 {
-        transport: ipv4.get(header_len..total_len)?,
-        flags,
-        ttl: header[8],
-    })
-}
-
-fn parse_loopback_udp(
-    packet: &[u8],
-    destination_port: u16,
-    expected: &[u8],
-) -> Option<CapturedUdp> {
-    let ipv4 = parse_loopback_ipv4(packet, 17)?;
-    let udp = ipv4.transport;
-    let ports = udp.get(..8)?;
-    let source_port = u16::from_be_bytes([ports[0], ports[1]]);
-    let destination = u16::from_be_bytes([ports[2], ports[3]]);
-    let udp_len = usize::from(u16::from_be_bytes([ports[4], ports[5]]));
-    (source_port != 0
-        && destination == destination_port
-        && udp.len() == udp_len
-        && &udp[8..] == expected)
-        .then_some(CapturedUdp {
-            source_port,
-            dont_fragment: ipv4.flags & 0x4000 != 0,
-            ttl: ipv4.ttl,
-        })
-}
-
-fn parse_loopback_syn(packet: &[u8], destination_port: u16) -> Option<CapturedSyn> {
-    let tcp = parse_loopback_tcp(packet, destination_port)?;
-    tcp.is_syn().then_some(CapturedSyn {
-        source_port: tcp.source_port,
-        ttl: tcp.ttl,
-    })
-}
-
-struct LoopbackTcp<'a> {
-    source_port: u16,
-    sequence: u32,
-    flags: u8,
-    payload: &'a [u8],
-    ttl: u8,
-}
-
-impl LoopbackTcp<'_> {
-    fn is_syn(&self) -> bool {
-        self.flags & 0x12 == 0x02
-    }
-}
-
-fn parse_loopback_tcp(packet: &[u8], destination_port: u16) -> Option<LoopbackTcp<'_>> {
-    let ipv4 = parse_loopback_ipv4(packet, 6)?;
-    let tcp = ipv4.transport.get(..20)?;
-    let header_len = usize::from(tcp[12] >> 4) * 4;
-    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let destination = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if source_port == 0 || destination != destination_port || header_len < 20 {
-        return None;
-    }
-    let payload = ipv4.transport.get(header_len..)?;
-    Some(LoopbackTcp {
-        source_port,
-        sequence: u32::from_be_bytes(tcp[4..8].try_into().ok()?),
-        flags: tcp[13],
-        payload,
-        ttl: ipv4.ttl,
-    })
 }

@@ -58,6 +58,20 @@ pub struct SelectionState {
     recheck: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct Candidates<'a> {
+    pub members: &'a [String],
+    pub eligible: &'a HashSet<&'a str>,
+}
+
+impl Candidates<'_> {
+    fn available(&self) -> impl Iterator<Item = &String> {
+        self.members
+            .iter()
+            .filter(|name| self.eligible.contains(name.as_str()))
+    }
+}
+
 impl SelectionState {
     pub fn revision(&self) -> u64 {
         self.revision
@@ -95,12 +109,11 @@ impl SelectionState {
     pub fn choose(
         &mut self,
         policy: Policy,
-        members: &[String],
-        eligible: &HashSet<&str>,
+        candidates: Candidates<'_>,
         udp: bool,
         now: Instant,
     ) -> Option<String> {
-        let selected = self.peek(policy, members, eligible, udp, now);
+        let selected = self.peek(policy, candidates, udp, now);
         self.incumbent[usize::from(udp)] = selected.clone();
         selected
     }
@@ -108,53 +121,41 @@ impl SelectionState {
     pub fn peek(
         &self,
         policy: Policy,
-        members: &[String],
-        eligible: &HashSet<&str>,
+        candidates: Candidates<'_>,
         udp: bool,
         now: Instant,
     ) -> Option<String> {
-        self.select_member(policy, members, eligible, udp, now)
+        self.select_member(policy, candidates, udp, now)
+    }
+
+    fn sample_delay(&self, name: &str, policy: Policy, now: Instant) -> Option<u16> {
+        self.samples
+            .get(name)
+            .filter(|sample| Self::fresh(policy, sample, now))
+            .and_then(|sample| sample.delay)
     }
 
     fn select_member(
         &self,
         policy: Policy,
-        members: &[String],
-        eligible: &HashSet<&str>,
+        candidates: Candidates<'_>,
         udp: bool,
         now: Instant,
     ) -> Option<String> {
-        let delay = |name: &str| {
-            self.samples
-                .get(name)
-                .filter(|sample| Self::fresh(policy, sample, now))
-                .and_then(|sample| sample.delay)
-        };
-        let best = members
-            .iter()
-            .filter(|name| eligible.contains(name.as_str()))
+        let delay = |name: &str| self.sample_delay(name, policy, now);
+        let best = candidates
+            .available()
             .filter_map(|name| delay(name).map(|delay| (name, delay)))
             .min_by_key(|(_, delay)| *delay);
-        let incumbent = self.incumbent[usize::from(udp)]
+        let current = self.incumbent[usize::from(udp)]
             .as_ref()
-            .filter(|name| eligible.contains(name.as_str()));
-        match (best, incumbent) {
-            (Some((best, best_delay)), Some(current)) => {
-                if delay(current).is_some_and(|delay| {
-                    u32::from(delay) <= u32::from(best_delay) + u32::from(policy.tolerance)
-                }) {
-                    Some(current.clone())
-                } else {
-                    Some(best.clone())
-                }
-            }
-            (Some((best, _)), None) => Some(best.clone()),
-            (None, Some(current)) => Some(current.clone()),
-            (None, None) => members
-                .iter()
-                .find(|name| eligible.contains(name.as_str()))
-                .cloned(),
-        }
+            .filter(|name| candidates.eligible.contains(name.as_str()));
+        let Some((best, fastest)) = best else {
+            return current.or_else(|| candidates.available().next()).cloned();
+        };
+        let limit = fastest.saturating_add(policy.tolerance);
+        let retained = current.filter(|name| delay(name).is_some_and(|d| d <= limit));
+        Some(retained.unwrap_or(best).clone())
     }
 
     pub fn health(&self, policy: Policy, member: &str, now: Instant) -> Health {

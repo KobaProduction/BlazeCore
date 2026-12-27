@@ -42,7 +42,17 @@ impl Events {
         let interfaces = Registration::new(&context, |context, handle| unsafe {
             NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed), context, false, handle)
         })?;
-        let addresses = match Registration::new(&context, |context, handle| unsafe {
+        let addresses = Self::observe_addresses(&context);
+        Ok(Self {
+            context,
+            _routes: routes,
+            _interfaces: interfaces,
+            _addresses: addresses,
+        })
+    }
+
+    fn observe_addresses(context: &Arc<EventContext>) -> Option<Registration> {
+        match Registration::new(context, |context, handle| unsafe {
             NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address_changed), context, false, handle)
         }) {
             Ok(addresses) => {
@@ -56,13 +66,7 @@ impl Events {
                 );
                 None
             }
-        };
-        Ok(Self {
-            context,
-            _routes: routes,
-            _interfaces: interfaces,
-            _addresses: addresses,
-        })
+        }
     }
 
     pub(super) async fn changed(&self) {

@@ -104,34 +104,90 @@ impl TendnsResolver {
         let private_deadline = Instant::now() + self.budget;
         Box::pin(async move {
             let request = super::message::decode(&bytes)?;
-            if !request
+            if request
                 .queries
                 .iter()
                 .any(|query| private.policy().claims(query.name()))
             {
-                return match deadline {
-                    Some(deadline) => raw.exchange_with_deadline(bytes, deadline).await,
-                    None => raw.exchange(bytes).await,
-                };
+                let deadline =
+                    deadline.map_or(private_deadline, |caller| caller.min(private_deadline));
+                return Self::answer(private, request, deadline).await;
             }
-            let deadline = deadline.map_or(private_deadline, |caller| caller.min(private_deadline));
-            check_deadline(deadline)?;
-            let invalid = if request.metadata.message_type != MessageType::Query {
-                Some(ResponseCode::FormErr)
-            } else if super::message::is_signed(&request) {
-                Some(ResponseCode::Refused)
-            } else {
-                tendns::resolver::validate_request(&request)
-            };
-            let response = match invalid {
-                Some(code) => tendns::resolver::local_response(&request, code),
-                None => private
-                    .answer_with_deadline(request, deadline)
-                    .await
-                    .map_err(map_error)?,
-            };
-            response.to_vec().map_err(io::Error::other)
+            match deadline {
+                Some(deadline) => raw.exchange_with_deadline(bytes, deadline).await,
+                None => raw.exchange(bytes).await,
+            }
         })
+    }
+    async fn answer(
+        private: Arc<tendns::Resolver>,
+        request: Message,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        check_deadline(deadline)?;
+        let invalid = if request.metadata.message_type != MessageType::Query {
+            Some(ResponseCode::FormErr)
+        } else if super::message::is_signed(&request) {
+            Some(ResponseCode::Refused)
+        } else {
+            tendns::resolver::validate_request(&request)
+        };
+        let response = match invalid {
+            Some(code) => tendns::resolver::local_response(&request, code),
+            None => private
+                .answer_with_deadline(request, deadline)
+                .await
+                .map_err(map_error)?,
+        };
+        response.to_vec().map_err(io::Error::other)
+    }
+    fn private_lookup(&self, name: Name, port: u16) -> ResolveFuture {
+        let private = self.private.clone();
+        let raw = self.raw.clone();
+        let strategy = self.strategy;
+        let deadline = Instant::now() + self.budget;
+        Box::pin(async move {
+            let mut external = None;
+            let native_addresses = &mut external;
+            let addresses = private
+                .lookup_ip(name, strategy, deadline, |target, deadline| {
+                    Self::fallback(raw, target.to_ascii(), port, deadline, native_addresses)
+                })
+                .await
+                .map_err(map_error)?;
+            Ok(Self::addresses(external, addresses, port))
+        })
+    }
+    fn addresses(
+        external: Option<Vec<SocketAddr>>,
+        addresses: Vec<IpAddr>,
+        port: u16,
+    ) -> Vec<SocketAddr> {
+        // Retains native IPv6 scope/flow information after private CNAME traversal.
+        if let Some(mut native) = external {
+            native.retain(|address| addresses.contains(&address.ip()));
+            return native;
+        }
+        addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    }
+
+    async fn fallback(
+        raw: Arc<dyn Resolver>,
+        target: String,
+        port: u16,
+        deadline: Instant,
+        native_addresses: &mut Option<Vec<SocketAddr>>,
+    ) -> anyhow::Result<Vec<IpAddr>> {
+        check_deadline(deadline)?;
+        let location = NetLocation::new(Address::Hostname(target), port);
+        // lookup_ip bounds this fallback with the same deadline.
+        let addresses = raw.resolve_location(&location).await?;
+        let ips = addresses.iter().map(SocketAddr::ip).collect();
+        *native_addresses = Some(addresses);
+        Ok(ips)
     }
 }
 
@@ -140,63 +196,16 @@ impl Resolver for TendnsResolver {
         let Address::Hostname(host) = location.address() else {
             return self.raw.resolve_location(location);
         };
-        // Inputs are hostnames, not DNS presentation strings with escape sequences.
-        if host.is_empty() || host.contains('\\') {
-            return Box::pin(async {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid hostname",
-                ))
-            });
-        }
         if is_ip_literal(host) {
             return self.raw.resolve_location(location);
         }
-        // Normalizes UTS 46 separators before Hickory splits the name into labels.
-        let normalized = host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
-        let name = match Name::from_str_relaxed(&normalized) {
-            Ok(name) => name,
-            Err(error) => {
-                // Rejects unparseable names rather than trusting native canonicalization
-                // not to turn them into protected names.
-                return Box::pin(
-                    async move { Err(io::Error::new(io::ErrorKind::InvalidInput, error)) },
-                );
+        match hostname(host) {
+            Ok(name) if self.private.policy().claims(&name) => {
+                self.private_lookup(name, location.port())
             }
-        };
-        if !self.private.policy().claims(&name) {
-            return self.raw.resolve_location(location);
+            Ok(_) => self.raw.resolve_location(location),
+            Err(error) => Box::pin(async move { Err(error) }),
         }
-        let private = self.private.clone();
-        let raw = self.raw.clone();
-        let strategy = self.strategy;
-        let port = location.port();
-        let deadline = Instant::now() + self.budget;
-        Box::pin(async move {
-            let mut external = None;
-            let native_addresses = &mut external;
-            let addresses = private
-                .lookup_ip(name, strategy, deadline, |target, deadline| async move {
-                    check_deadline(deadline)?;
-                    let location = NetLocation::new(Address::Hostname(target.to_ascii()), port);
-                    // lookup_ip bounds this fallback with the same deadline.
-                    let addresses = raw.resolve_location(&location).await?;
-                    let ips = addresses.iter().map(SocketAddr::ip).collect();
-                    *native_addresses = Some(addresses);
-                    Ok(ips)
-                })
-                .await
-                .map_err(map_error)?;
-            // Retains native IPv6 scope/flow information after private CNAME traversal.
-            if let Some(mut native) = external {
-                native.retain(|address| addresses.contains(&address.ip()));
-                return Ok(native);
-            }
-            Ok(addresses
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect())
-        })
     }
 
     fn exchange(&self, bytes: Vec<u8>) -> DnsExchangeFuture {
@@ -208,6 +217,19 @@ impl Resolver for TendnsResolver {
     }
 }
 
+fn hostname(host: &str) -> io::Result<Name> {
+    // Inputs are hostnames, not DNS presentation strings with escape sequences.
+    if host.is_empty() || host.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid hostname",
+        ));
+    }
+    // Normalizes UTS 46 separators before Hickory splits the name into labels.
+    let normalized = host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
+    Name::from_str_relaxed(&normalized)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
 fn is_ip_literal(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
         || (host.starts_with('[') && format!("{host}:0").parse::<SocketAddrV6>().is_ok())

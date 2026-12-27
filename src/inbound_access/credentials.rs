@@ -44,39 +44,44 @@ impl CredentialInput {
                 let credential = uuid_v4(&uuid)?;
                 (credential != subject).then(|| vless_key(credential.as_bytes()))
             }
-            Self::Trojan { password } if managed_password(&password, subject) => Some(trojan_key(
-                &crate::trojan_handler::create_password_hash(&password),
-            )),
-            Self::Trojan { .. } => None,
+            Self::Trojan { password } => managed_password(&password, subject)
+                .then(|| trojan_key(&crate::trojan_handler::create_password_hash(&password))),
             Self::Anytls { password } => managed_password(&password, subject)
                 .then(|| anytls_key(&crate::anytls::password_hash(&password))),
             Self::Hysteria2 { password } => {
                 managed_password(&password, subject).then(|| hysteria2_key(password.as_bytes()))
             }
-            Self::Naiveproxy { username, password } => (base64url_characters(&username, 32)
-                && managed_password(&password, subject))
-            .then(|| {
-                naive_key(crate::naiveproxy::encode_credentials(&username, &password).as_bytes())
-            }),
-            Self::Vmess { uuid } => {
-                let uuid = uuid_v4(&uuid).filter(|uuid| *uuid != subject)?;
-                let digest = vmess_key(uuid.as_bytes());
-                let key = crate::vmess::inbound_key::InboundKey::new(uuid.as_bytes());
-                keys.vmess.push((digest, Arc::new(key)));
-                Some(digest)
+            Self::Naiveproxy { username, password } => {
+                naive_credentials(&username, &password, subject)
             }
-            Self::Tuic { uuid, password } => {
-                let password = zeroize::Zeroizing::new(password);
-                let uuid = uuid_v4(&uuid).filter(|uuid| *uuid != subject)?;
-                if !managed_password(&password, subject) {
-                    return None;
-                }
-                let credential = TuicCredential::new(*uuid.as_bytes(), password);
-                let digest = credential.digest();
-                keys.tuic.push(credential);
-                Some(digest)
-            }
+            Self::Vmess { uuid } => keys.add_vmess(&uuid, subject),
+            Self::Tuic { uuid, password } => keys.add_tuic(&uuid, password, subject),
         }
+    }
+}
+fn naive_credentials(username: &str, password: &str, subject: Uuid) -> Option<Credential> {
+    (base64url_characters(username, 32) && managed_password(password, subject))
+        .then(|| naive_key(crate::naiveproxy::encode_credentials(username, password).as_bytes()))
+}
+impl ProtocolKeys {
+    fn add_vmess(&mut self, uuid: &str, subject: Uuid) -> Option<Credential> {
+        let uuid = uuid_v4(uuid).filter(|uuid| *uuid != subject)?;
+        let digest = vmess_key(uuid.as_bytes());
+        let key = crate::vmess::inbound_key::InboundKey::new(uuid.as_bytes());
+        self.vmess.push((digest, Arc::new(key)));
+        Some(digest)
+    }
+
+    fn add_tuic(&mut self, uuid: &str, password: String, subject: Uuid) -> Option<Credential> {
+        let password = zeroize::Zeroizing::new(password);
+        let uuid = uuid_v4(uuid).filter(|uuid| *uuid != subject)?;
+        if !managed_password(&password, subject) {
+            return None;
+        }
+        let credential = TuicCredential::new(*uuid.as_bytes(), password);
+        let digest = credential.digest();
+        self.tuic.push(credential);
+        Some(digest)
     }
 }
 

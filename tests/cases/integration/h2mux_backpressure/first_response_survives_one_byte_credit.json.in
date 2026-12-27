@@ -1,0 +1,9 @@
+[
+  {{
+    "address": "0.0.0.0:{blazecore_port}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{TEST_UUID}"
+    }}
+  }}
+]

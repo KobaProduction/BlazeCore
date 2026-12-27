@@ -50,29 +50,35 @@ impl CaptureAttachment {
         match &self.0 {
             #[cfg(target_os = "linux")]
             Capture::Linux(ingress) => {
-                let admission = linux::Ingress::tcp_admission(&config);
-                ingress
-                    .start_for_workers(
-                        &config,
-                        admission,
-                        tasks,
-                        crate::tun::TunClientFactory::new(resolver, transport),
-                    )
-                    .await
+                Self::start_linux(ingress, config, resolver, transport, tasks).await
             }
             #[cfg(windows)]
             Capture::Windows(device) => {
-                tasks.push(
-                    device
-                        .clone()
-                        .start_for_workers(config, resolver, transport)
-                        .await?,
-                );
+                let task = device
+                    .clone()
+                    .start_for_workers(config, resolver, transport)
+                    .await?;
+                tasks.push(task);
                 Ok(())
             }
             #[cfg(test)]
             Capture::Test(start) => start(config, tasks),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_linux(
+        ingress: &Arc<linux::Ingress>,
+        config: ResolvedTunConfig,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+        tasks: &mut Vec<TunTask>,
+    ) -> io::Result<()> {
+        let admission = linux::Ingress::tcp_admission(&config);
+        let factory = crate::tun::TunClientFactory::new(resolver, transport);
+        ingress
+            .start_for_workers(&config, admission, tasks, factory)
+            .await
     }
 
     #[cfg(test)]
@@ -96,6 +102,12 @@ fn validate_topology<T: Eq>(current: Option<&T>, proposed: Option<&T>) -> io::Re
     })
 }
 
+#[cfg(test)]
+type TestEvents = (
+    tokio::sync::mpsc::Receiver<()>,
+    tokio::sync::mpsc::Sender<()>,
+);
+
 #[derive(Default)]
 pub(crate) struct NetworkSession {
     #[cfg(target_os = "linux")]
@@ -107,10 +119,7 @@ pub(crate) struct NetworkSession {
     #[cfg(windows)]
     _standalone_events: Option<windows::NetworkEvents>,
     #[cfg(test)]
-    test_events: Option<(
-        tokio::sync::mpsc::Receiver<()>,
-        tokio::sync::mpsc::Sender<()>,
-    )>,
+    test_events: Option<TestEvents>,
 }
 
 #[cfg(target_os = "linux")]
@@ -127,86 +136,6 @@ enum WindowsSession {
 }
 
 impl NetworkSession {
-    pub(crate) async fn prepare(
-        configs: &[crate::config::Config],
-        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
-    ) -> io::Result<Self> {
-        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
-        for config in configs {
-            if let crate::config::Config::TunServer(tun) = config {
-                tun.stack.validate_compiled_support()?;
-            }
-        }
-        let native_requested = configs.iter().any(|config| {
-            matches!(config, crate::config::Config::GlobalSettings(settings) if settings.linux_wireguard.is_some())
-        });
-        let windows_native_requested = configs.iter().any(|config| {
-            matches!(config, crate::config::Config::GlobalSettings(settings) if settings.windows_wireguard.is_some())
-        });
-        if native_requested && !cfg!(target_os = "linux") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "global_settings.linux_wireguard requires the standalone Linux process",
-            ));
-        }
-        if windows_native_requested && !cfg!(windows) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "global_settings.windows_wireguard requires the standalone Windows process",
-            ));
-        }
-        #[cfg(all(target_os = "linux", feature = "flow-stack"))]
-        {
-            if let Some(spec) = linux::Spec::from_configs(configs)? {
-                if native_requested {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Linux WireGuard cannot coexist with managed TUN capture",
-                    ));
-                }
-                return Ok(Self {
-                    session: Some(LinuxSession::Managed(Box::new(
-                        linux::Session::prepare_scoped(spec, factory).await?,
-                    ))),
-                    ..Self::default()
-                });
-            }
-        }
-        #[cfg(windows)]
-        if !windows_native_requested
-            && let Some(session) = windows::Session::prepare(configs, factory).await?
-        {
-            return Ok(Self {
-                session: Some(WindowsSession::Managed(Box::new(session))),
-                ..Self::default()
-            });
-        }
-        #[cfg(target_os = "linux")]
-        let observation = linux::NetworkEvents::new(factory.resources().network_revision().clone());
-        #[cfg(windows)]
-        let observation =
-            windows::NetworkEvents::new(factory.resources().network_revision().clone(), false);
-        #[cfg(any(target_os = "linux", windows))]
-        let session = Self {
-            _standalone_events: match observation {
-                Ok(events) => Some(events),
-                Err(error) => {
-                    log::warn!(
-                        "Outbound network observation unavailable: {error}; automatic profiles will probe without reusing cached decisions"
-                    );
-                    None
-                }
-            },
-            ..Self::default()
-        };
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let session = {
-            let _ = (configs, factory);
-            Self::default()
-        };
-        Ok(session)
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) async fn prepare_native_wireguard(
         &mut self,
@@ -227,9 +156,8 @@ impl NetworkSession {
                 "native Linux WireGuard requires route observation",
             )
         })?;
-        self.session = Some(LinuxSession::Wireguard(Box::new(
-            linux::wireguard::Session::prepare(plan, events).await?,
-        )));
+        let session = linux::wireguard::Session::prepare(plan, events).await?;
+        self.session = Some(LinuxSession::Wireguard(Box::new(session)));
         Ok(())
     }
 
@@ -365,19 +293,23 @@ impl NetworkSession {
         #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
         let result = validate_config(configs);
         #[cfg(windows)]
-        let result = windows::Session::validate(
-            match &self.session {
-                Some(WindowsSession::Managed(session)) => Some(session),
-                _ => None,
-            },
-            configs,
-        );
+        let result = self.validate_windows(configs);
         #[cfg(not(any(target_os = "linux", windows)))]
         let result = {
             let _ = configs;
             Ok(())
         };
         result
+    }
+    #[cfg(windows)]
+    fn validate_windows(&self, configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
+        windows::Session::validate(
+            match &self.session {
+                Some(WindowsSession::Managed(session)) => Some(session),
+                _ => None,
+            },
+            configs,
+        )
     }
 
     #[cfg(any(windows, all(target_os = "linux", feature = "flow-stack")))]
@@ -453,6 +385,9 @@ impl NetworkSession {
             changes.recv().await.unwrap();
             return;
         }
+        self.wait_for_change().await
+    }
+    async fn wait_for_change(&mut self) {
         #[cfg(target_os = "linux")]
         match (&mut self.session, &mut self._standalone_events) {
             #[cfg(feature = "flow-stack")]
@@ -479,6 +414,10 @@ impl NetworkSession {
             reconciled.send(()).await.unwrap();
             return Ok(());
         }
+        self.reconcile_session().await
+    }
+
+    async fn reconcile_session(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         match &mut self.session {
             #[cfg(feature = "flow-stack")]
@@ -550,30 +489,5 @@ pub(crate) use linux::cleanup;
 #[cfg(all(windows, any(feature = "wireguard", feature = "amneziawg")))]
 pub(crate) use windows::wireguard_nt::bridge_transport_route;
 
-pub(crate) fn validate_config(configs: &[crate::config::ResolvedConfig]) -> io::Result<()> {
-    #[cfg(all(target_os = "linux", feature = "flow-stack"))]
-    {
-        linux::Spec::from_resolved_configs(configs)?;
-    }
-    #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
-    for config in configs {
-        if let crate::config::ResolvedConfig::TunServer(tun) = config {
-            tun.stack.validate_compiled_support()?;
-        }
-    }
-    #[cfg(windows)]
-    windows::Session::validate_config(configs)?;
-    #[cfg(not(any(target_os = "linux", windows)))]
-    for config in configs {
-        let crate::config::ResolvedConfig::TunServer(tun) = config else {
-            continue;
-        };
-        if tun.has_managed_options() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "managed TUN is currently supported on Linux and Windows",
-            ));
-        }
-    }
-    Ok(())
-}
+mod prepare;
+pub(crate) use prepare::validate_config;

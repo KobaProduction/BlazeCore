@@ -99,12 +99,12 @@ impl WindowsSocketPolicy {
     pub(crate) fn socket_index(
         &self,
         explicit: Option<NonZeroU32>,
-        ipv6: bool,
+        domain: socket2::Domain,
         local: bool,
     ) -> io::Result<NonZeroU32> {
         let state = self.interfaces.read();
         let interfaces = state.as_ref().ok_or_else(retired)?;
-        let family = usize::from(ipv6);
+        let family = usize::from(domain == socket2::Domain::IPV6);
         let index = match (explicit, local) {
             (Some(index), _) => Some(index),
             (None, true) => self.loopback[family],
@@ -182,12 +182,27 @@ fn validate_upstreams(
 mod tests {
     use super::*;
 
+    const IPV4: socket2::Domain = socket2::Domain::IPV4;
+    const IPV6: socket2::Domain = socket2::Domain::IPV6;
     #[test]
     fn windows_egress_refresh_and_retirement_remain_session_local() {
         let v4 = NonZeroU32::new(10).unwrap();
         let v6 = NonZeroU32::new(11).unwrap();
         let loopback = NonZeroU32::new(1).unwrap();
         let tun = NonZeroU32::new(20).unwrap();
+        let (policy, sibling) = policies(v4, v6, loopback, tun);
+        let _resolver = configure_bootstrap(&policy);
+        policy.set_tunnel(tun);
+        check_indices(&policy, &sibling, v4, loopback, tun);
+        check_retirement(&policy, v6);
+        assert_eq!(sibling.socket_index(None, IPV4, false).unwrap(), tun);
+    }
+    fn policies(
+        v4: NonZeroU32,
+        v6: NonZeroU32,
+        loopback: NonZeroU32,
+        tun: NonZeroU32,
+    ) -> (WindowsSocketPolicy, WindowsSocketPolicy) {
         let endpoint = "192.0.2.53:53".parse().unwrap();
         let policy = WindowsSocketPolicy::new(
             [Some(v4), None],
@@ -203,6 +218,9 @@ mod tests {
             vec![endpoint],
         )
         .unwrap();
+        (policy, sibling)
+    }
+    fn configure_bootstrap(policy: &WindowsSocketPolicy) -> Arc<dyn Resolver> {
         assert_eq!(
             policy.bootstrap().unwrap_err().kind(),
             io::ErrorKind::NotConnected
@@ -210,30 +228,38 @@ mod tests {
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         policy.set_bootstrap(&resolver).unwrap();
         assert!(Arc::ptr_eq(&policy.bootstrap().unwrap(), &resolver));
-        policy.set_tunnel(tun);
-        assert_eq!(policy.socket_index(None, false, false).unwrap(), v4);
-        assert_eq!(policy.socket_index(None, true, false).unwrap(), loopback);
-        assert_eq!(policy.socket_index(None, false, true).unwrap(), loopback);
-        assert!(policy.socket_index(Some(tun), false, false).is_err());
-        assert_eq!(sibling.socket_index(Some(tun), false, false).unwrap(), tun);
+        resolver
+    }
+    fn check_indices(
+        policy: &WindowsSocketPolicy,
+        sibling: &WindowsSocketPolicy,
+        v4: NonZeroU32,
+        loopback: NonZeroU32,
+        tun: NonZeroU32,
+    ) {
+        assert_eq!(policy.socket_index(None, IPV4, false).unwrap(), v4);
+        assert_eq!(policy.socket_index(None, IPV6, false).unwrap(), loopback);
+        assert_eq!(policy.socket_index(None, IPV4, true).unwrap(), loopback);
+        assert!(policy.socket_index(Some(tun), IPV4, false).is_err());
+        assert_eq!(sibling.socket_index(Some(tun), IPV4, false).unwrap(), tun);
         let subnet = "::ffff:198.51.100.9".parse().unwrap();
         assert!(policy.check_dns_endpoint(subnet).is_err());
         assert!(sibling.check_outbound_address(subnet).is_ok());
-
+    }
+    fn check_retirement(policy: &WindowsSocketPolicy, v6: NonZeroU32) {
         assert_eq!(
             policy.update_defaults([None, Some(v6)]).unwrap_err().kind(),
             io::ErrorKind::NetworkUnreachable
         );
-        assert_eq!(policy.socket_index(None, true, false).unwrap(), v6);
+        assert_eq!(policy.socket_index(None, IPV6, false).unwrap(), v6);
         policy.retire();
         assert_eq!(
-            policy.socket_index(None, true, false).unwrap_err().kind(),
+            policy.socket_index(None, IPV6, false).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
         assert_eq!(
             policy.bootstrap().unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        assert_eq!(sibling.socket_index(None, false, false).unwrap(), tun);
     }
 }

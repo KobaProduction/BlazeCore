@@ -1,0 +1,23 @@
+[
+  {{
+    "dns_group": "tuned-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://8.8.8.8",
+        "timeout_secs": 3,
+        "connect_timeout_secs": 1,
+        "attempts": 1,
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "tuned-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

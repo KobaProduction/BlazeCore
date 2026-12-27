@@ -158,18 +158,7 @@ impl Resolver for NotedResolver {
         let began = Instant::now();
         Box::pin(async move {
             let result = future.await;
-            if let Some(notes) = weak_notes.upgrade() {
-                match &result {
-                    Ok(addresses) => notes.event(
-                        phase,
-                        format_args!("DNS answer {:?}; {} us", addresses.first(), micros(began)),
-                    ),
-                    Err(error) => notes.event(
-                        phase,
-                        format_args!("DNS failed {:?}; {} us", error.kind(), micros(began)),
-                    ),
-                }
-            }
+            record_lookup(weak_notes, phase, began, &result);
             result
         })
     }
@@ -190,21 +179,53 @@ impl Resolver for NotedResolver {
         self.inner.exchange_with_deadline(request, deadline)
     }
 }
+fn record_lookup(
+    weak_notes: Weak<ConnectionNotes>,
+    phase: Phase,
+    began: Instant,
+    result: &std::io::Result<Vec<std::net::SocketAddr>>,
+) {
+    if let Some(notes) = weak_notes.upgrade() {
+        match result {
+            Ok(addresses) => notes.event(
+                phase,
+                format_args!("DNS answer {:?}; {} us", addresses.first(), micros(began)),
+            ),
+            Err(error) => notes.event(
+                phase,
+                format_args!("DNS failed {:?}; {} us", error.kind(), micros(began)),
+            ),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::flows::FlowRegistry;
 
+    struct NeverFormat;
+    impl fmt::Display for NeverFormat {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("formatted beyond the bound")
+        }
+    }
     #[test]
     fn connection_notes_bound_text_events_and_admission() {
-        struct NeverFormat;
-        impl fmt::Display for NeverFormat {
-            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                panic!("formatted beyond the bound")
-            }
-        }
         let huge = "\u{00e9}".repeat(1_000_000);
+        assert_text_limits(&huge);
+
+        let registry = FlowRegistry::new(true);
+        let mut buffers: Vec<_> = (0..MAX_FLOWS)
+            .map(|_| registry.start_notes().unwrap())
+            .collect();
+        assert!(registry.start_notes().is_none());
+        assert_event_limits(buffers.last().unwrap(), &huge);
+        drop(buffers.pop());
+        assert!(registry.start_notes().is_some());
+        assert!(FlowRegistry::default().start_notes().is_none());
+    }
+    fn assert_text_limits(huge: &str) {
         let text = Text::new(format_args!("{huge}{}", NeverFormat));
         assert_eq!(text.len, TEXT_BYTES);
         assert_eq!(
@@ -214,13 +235,8 @@ mod tests {
         let exact = "x".repeat(TEXT_BYTES);
         let text = Text::new(format_args!("{exact}{}", NeverFormat));
         assert_eq!(serde_json::to_value(text).unwrap(), exact);
-
-        let registry = FlowRegistry::new(true);
-        let mut buffers: Vec<_> = (0..MAX_FLOWS)
-            .map(|_| registry.start_notes().unwrap())
-            .collect();
-        assert!(registry.start_notes().is_none());
-        let notes = buffers.last().unwrap();
+    }
+    fn assert_event_limits(notes: &ConnectionNotes, huge: &str) {
         for _ in 0..MAX_EVENTS {
             notes.event(Phase::Routing, format_args!("{huge}"));
         }
@@ -235,53 +251,49 @@ mod tests {
                 .iter()
                 .all(|note| note["text"].as_str().unwrap().len() <= TEXT_BYTES)
         );
-        drop(buffers.pop());
-        assert!(registry.start_notes().is_some());
-        assert!(FlowRegistry::default().start_notes().is_none());
     }
 
-    #[tokio::test]
-    async fn connection_notes_resolver_forwards_without_retaining_buffers() {
-        use crate::dns::DnsContext;
-        struct Fixture {
-            fake_dns: Arc<DnsContext>,
+    use crate::dns::DnsContext;
+    struct Fixture {
+        fake_dns: Arc<DnsContext>,
+        deadline: tokio::time::Instant,
+    }
+    impl std::fmt::Debug for Fixture {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Fixture")
+        }
+    }
+    impl Resolver for Fixture {
+        fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
+            let fail = location.address().hostname() == Some("fail.test");
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                if fail {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "secret error",
+                    ))
+                } else {
+                    Ok(vec!["192.0.2.1:443".parse().unwrap()])
+                }
+            })
+        }
+        fn fake_dns_context(&self) -> Option<Arc<DnsContext>> {
+            Some(self.fake_dns.clone())
+        }
+        fn exchange(&self, request: Vec<u8>) -> DnsExchangeFuture {
+            Box::pin(async move { Ok(request) })
+        }
+        fn exchange_with_deadline(
+            &self,
+            request: Vec<u8>,
             deadline: tokio::time::Instant,
+        ) -> DnsExchangeFuture {
+            assert_eq!(deadline, self.deadline);
+            self.exchange(request)
         }
-        impl std::fmt::Debug for Fixture {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("Fixture")
-            }
-        }
-        impl Resolver for Fixture {
-            fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-                let fail = location.address().hostname() == Some("fail.test");
-                Box::pin(async move {
-                    tokio::task::yield_now().await;
-                    if fail {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "secret error",
-                        ))
-                    } else {
-                        Ok(vec!["192.0.2.1:443".parse().unwrap()])
-                    }
-                })
-            }
-            fn fake_dns_context(&self) -> Option<Arc<DnsContext>> {
-                Some(self.fake_dns.clone())
-            }
-            fn exchange(&self, request: Vec<u8>) -> DnsExchangeFuture {
-                Box::pin(async move { Ok(request) })
-            }
-            fn exchange_with_deadline(
-                &self,
-                request: Vec<u8>,
-                deadline: tokio::time::Instant,
-            ) -> DnsExchangeFuture {
-                assert_eq!(deadline, self.deadline);
-                self.exchange(request)
-            }
-        }
+    }
+    fn fixture(deadline: tokio::time::Instant) -> (Arc<DnsContext>, Arc<dyn Resolver>) {
         let fake_dns = Arc::new(
             DnsContext::new(
                 Default::default(),
@@ -289,17 +301,18 @@ mod tests {
             )
             .unwrap(),
         );
-        let deadline = tokio::time::Instant::now();
         let inner: Arc<dyn Resolver> = Arc::new(Fixture {
             fake_dns: fake_dns.clone(),
             deadline,
         });
-        assert!(Arc::ptr_eq(&resolver(&inner, None, Phase::Dial), &inner));
-        let registry = FlowRegistry::new(true);
-        let notes = registry.start_notes().unwrap();
-        let weak = Arc::downgrade(&notes);
-        let noted = resolver(&inner, Some(&notes), Phase::Routing);
-        assert!(Arc::ptr_eq(&noted.fake_dns_context().unwrap(), &fake_dns));
+        (fake_dns, inner)
+    }
+    async fn assert_forwarded(
+        noted: &Arc<dyn Resolver>,
+        fake_dns: &Arc<DnsContext>,
+        deadline: tokio::time::Instant,
+    ) {
+        assert!(Arc::ptr_eq(&noted.fake_dns_context().unwrap(), fake_dns));
         assert_eq!(noted.exchange(vec![1, 2]).await.unwrap(), [1, 2]);
         assert_eq!(
             noted
@@ -308,8 +321,35 @@ mod tests {
                 .unwrap(),
             [3, 4]
         );
+    }
+    #[tokio::test]
+    async fn connection_notes_resolver_forwards_without_retaining_buffers() {
+        let deadline = tokio::time::Instant::now();
+        let (fake_dns, inner) = fixture(deadline);
+        assert!(Arc::ptr_eq(&resolver(&inner, None, Phase::Dial), &inner));
+        let registry = FlowRegistry::new(true);
+        let notes = registry.start_notes().unwrap();
+        let weak = Arc::downgrade(&notes);
+        let noted = resolver(&inner, Some(&notes), Phase::Routing);
+        assert_forwarded(&noted, &fake_dns, deadline).await;
         let target = NetLocation::from_str("answer.test:443", None).unwrap();
-        let future = noted.resolve_location(&target);
+        check_answers(&noted, &notes, &target).await;
+        let pending = noted.resolve_location(&target);
+        drop(notes);
+        assert!(
+            weak.upgrade().is_none(),
+            "resolver and futures must not own note buffers"
+        );
+        assert!(pending.await.is_ok());
+        assert!(noted.resolve_location(&target).await.is_ok());
+    }
+
+    async fn check_answers(
+        noted: &Arc<dyn Resolver>,
+        notes: &ConnectionNotes,
+        target: &NetLocation,
+    ) {
+        let future = noted.resolve_location(target);
         assert_eq!(
             tokio::spawn(future).await.unwrap().unwrap(),
             ["192.0.2.1:443".parse().unwrap()]
@@ -322,13 +362,5 @@ mod tests {
         let snapshot = serde_json::to_string(&notes.snapshot()).unwrap();
         assert!(snapshot.contains("DNS answer") && snapshot.contains("NotFound"));
         assert!(!snapshot.contains("secret"));
-        let pending = noted.resolve_location(&target);
-        drop(notes);
-        assert!(
-            weak.upgrade().is_none(),
-            "resolver and futures must not own note buffers"
-        );
-        assert!(pending.await.is_ok());
-        assert!(noted.resolve_location(&target).await.is_ok());
     }
 }

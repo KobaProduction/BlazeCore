@@ -1,0 +1,43 @@
+{{
+  "log": {{
+    "level": "trace"
+  }},
+  "inbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-vision-in",
+      "listen": "{}",
+      "listen_port": {},
+      "users": [
+        {{
+          "uuid": "{}",
+          "flow": "xtls-rprx-vision"
+        }}
+      ],
+      "tls": {{
+        "enabled": true,
+        "server_name": "{}",
+        "reality": {{
+          "enabled": true,
+          "handshake": {{
+            "server": "{}",
+            "server_port": 443
+          }},
+          "private_key": "{}",
+          "short_id": [
+            "{}"
+          ]
+        }}
+      }}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "direct",
+      "tag": "direct"
+    }}
+  ],
+  "route": {{
+    "final": "direct"
+  }}
+}}

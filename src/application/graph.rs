@@ -1,6 +1,7 @@
 //! Complete-path selection over an immutable domain graph.
 use blazecore_domain::graph::{
-    Choice, ChoiceKey, ChoiceKind, LeafCapabilities, LeafKey, MAX_PATH_HOPS, Node, RuntimeGraph,
+    Choice, ChoiceKey, ChoiceKind, DatagramPath, LeafCapabilities, LeafKey, MAX_PATH_HOPS, Node,
+    RuntimeGraph,
 };
 use blazecore_domain::manual_selection::Choices;
 
@@ -25,63 +26,75 @@ pub fn select(
     sink: &mut impl LeafSink,
     udp_flow: bool,
 ) -> Result<(), SelectionUnavailable> {
-    if !eligible(graph.root(), udp_flow, true, choices) {
+    let path = DatagramPath {
+        required: udp_flow,
+        prefix_available: true,
+    };
+    if !eligible(graph.root(), path, choices) {
         return Err(SelectionUnavailable);
     }
-    select_node(
-        graph.root(),
-        udp_flow,
-        true,
+    let mut selection = Selection {
         udp_flow,
         choices,
         effects,
         sink,
-    )
-    .map(|_| ())
+    };
+    selection.select_node(graph.root(), path).map(|_| ())
 }
 
-fn eligible(node: &Node, require_udp: bool, prefix_udp: bool, choices: &Choices) -> bool {
-    node.required_input(require_udp, &|choice, index| {
+fn eligible(node: &Node, path: DatagramPath, choices: &Choices) -> bool {
+    node.required_input(path.required, &|choice, index| {
         member_allowed(choice, index, choices)
     })
-    .is_some_and(|required| !required || prefix_udp)
+    .is_some_and(|required| !required || path.prefix_available)
 }
 
 fn member_allowed(choice: &Choice, index: usize, choices: &Choices) -> bool {
     choice.kind != ChoiceKind::Manual || choices.get(&choice.name) == Some(&choice.labels[index])
 }
 
-fn choice_index(
-    choice: &Choice,
-    require_udp: bool,
-    prefix_udp: bool,
+struct Selection<'a, E, S> {
     udp_flow: bool,
-    choices: &Choices,
-    effects: &mut impl ChoiceEffects,
-) -> Result<usize, SelectionUnavailable> {
-    if let Some(eligible) = choice.static_members(require_udp, prefix_udp) {
-        return round_robin(choice.key, eligible, udp_flow, effects);
+    choices: &'a Choices,
+    effects: &'a mut E,
+    sink: &'a mut S,
+}
+
+impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
+    fn choice_index(
+        &mut self,
+        choice: &Choice,
+        path: DatagramPath,
+    ) -> Result<usize, SelectionUnavailable> {
+        if let Some(indices) = choice.static_members(path) {
+            return round_robin(choice.key, indices, self.udp_flow, self.effects);
+        }
+        let indices = self.eligible_members(choice, path);
+        if indices.is_empty() {
+            return Err(SelectionUnavailable);
+        }
+        if choice.kind == ChoiceKind::Automatic {
+            return self
+                .effects
+                .automatic(choice, &indices, self.udp_flow)
+                .filter(|index| indices.contains(index))
+                .ok_or(SelectionUnavailable);
+        }
+        round_robin(choice.key, &indices, self.udp_flow, self.effects)
     }
-    let eligible: Vec<_> = choice
-        .members
-        .iter()
-        .enumerate()
-        .filter_map(|(index, member)| {
-            (member_allowed(choice, index, choices)
-                && eligible(member, require_udp, prefix_udp, choices))
-            .then_some(index)
-        })
-        .collect();
-    if eligible.is_empty() {
-        return Err(SelectionUnavailable);
+
+    fn eligible_members(&self, choice: &Choice, path: DatagramPath) -> Vec<usize> {
+        choice
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| {
+                (member_allowed(choice, index, self.choices)
+                    && eligible(member, path, self.choices))
+                .then_some(index)
+            })
+            .collect()
     }
-    if choice.kind == ChoiceKind::Automatic {
-        return effects
-            .automatic(choice, &eligible, udp_flow)
-            .filter(|index| eligible.contains(index))
-            .ok_or(SelectionUnavailable);
-    }
-    round_robin(choice.key, &eligible, udp_flow, effects)
 }
 
 fn round_robin(
@@ -96,73 +109,57 @@ fn round_robin(
     Ok(eligible[effects.next(key, udp_flow) as usize % eligible.len()])
 }
 
-fn select_node(
-    node: &Node,
-    require_udp: bool,
-    prefix_udp: bool,
-    udp_flow: bool,
-    choices: &Choices,
-    effects: &mut impl ChoiceEffects,
-    sink: &mut impl LeafSink,
-) -> Result<bool, SelectionUnavailable> {
-    match node {
-        Node::Leaf(leaf) => {
-            sink.push(leaf.key, leaf.capabilities);
-            Ok(leaf.capabilities.udp.available(prefix_udp))
-        }
-        Node::Sequence(nodes) => select_sequence(
-            nodes,
-            require_udp,
-            prefix_udp,
-            udp_flow,
-            choices,
-            effects,
-            sink,
-        ),
-        Node::Choice(choice) => {
-            let selected =
-                choice_index(choice, require_udp, prefix_udp, udp_flow, choices, effects)?;
-            let start = sink.checkpoint();
-            let udp = select_node(
-                &choice.members[selected],
-                require_udp,
-                prefix_udp,
-                udp_flow,
-                choices,
-                effects,
-                sink,
-            )?;
-            if !choice.name.is_empty() {
-                sink.report_choice(start, &choice.name);
+impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
+    fn select_node(
+        &mut self,
+        node: &Node,
+        path: DatagramPath,
+    ) -> Result<bool, SelectionUnavailable> {
+        match node {
+            Node::Leaf(leaf) => {
+                self.sink.push(leaf.key, leaf.capabilities);
+                Ok(leaf.capabilities.udp.available(path.prefix_available))
             }
-            Ok(udp)
+            Node::Sequence(nodes) => self.select_sequence(nodes, path),
+            Node::Choice(choice) => self.select_choice(choice, path),
         }
     }
-}
 
-fn select_sequence(
-    nodes: &[Node],
-    mut require_udp: bool,
-    mut prefix_udp: bool,
-    udp_flow: bool,
-    choices: &Choices,
-    effects: &mut impl ChoiceEffects,
-    sink: &mut impl LeafSink,
-) -> Result<bool, SelectionUnavailable> {
-    // Propagate the required carrier backwards before selecting branches forwards.
-    let mut required_after = [false; MAX_PATH_HOPS];
-    let requirements = &mut required_after[..nodes.len()];
-    let manual_member = |choice: &Choice, index| member_allowed(choice, index, choices);
-    for (node, required) in nodes.iter().zip(requirements.iter_mut()).rev() {
-        *required = require_udp;
-        require_udp = node
-            .required_input(require_udp, &manual_member)
-            .ok_or(SelectionUnavailable)?;
+    fn select_choice(
+        &mut self,
+        choice: &Choice,
+        path: DatagramPath,
+    ) -> Result<bool, SelectionUnavailable> {
+        let selected = self.choice_index(choice, path)?;
+        let start = self.sink.checkpoint();
+        let udp = self.select_node(&choice.members[selected], path)?;
+        if !choice.name.is_empty() {
+            self.sink.report_choice(start, &choice.name);
+        }
+        Ok(udp)
     }
-    for (node, &required) in nodes.iter().zip(requirements.iter()) {
-        prefix_udp = select_node(node, required, prefix_udp, udp_flow, choices, effects, sink)?;
+
+    fn select_sequence(
+        &mut self,
+        nodes: &[Node],
+        mut path: DatagramPath,
+    ) -> Result<bool, SelectionUnavailable> {
+        // Propagate the required carrier backwards before selecting branches forwards.
+        let mut required_after = [false; MAX_PATH_HOPS];
+        let requirements = &mut required_after[..nodes.len()];
+        let manual_member = |choice: &Choice, index| member_allowed(choice, index, self.choices);
+        for (node, required) in nodes.iter().zip(requirements.iter_mut()).rev() {
+            *required = path.required;
+            path.required = node
+                .required_input(path.required, &manual_member)
+                .ok_or(SelectionUnavailable)?;
+        }
+        for (node, &required) in nodes.iter().zip(requirements.iter()) {
+            path.required = required;
+            path.prefix_available = self.select_node(node, path)?;
+        }
+        Ok(path.prefix_available)
     }
-    Ok(prefix_udp)
 }
 
 #[cfg(test)]

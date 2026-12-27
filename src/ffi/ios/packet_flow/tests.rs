@@ -65,13 +65,19 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
         blazecore_test_support::isolated::run_isolated(NAME, CHILD, "1");
         return;
     }
-    let config = cr#"{"version":1,"inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#;
+
     let packet = [0x45; 20];
     let descriptor = BlazeCorePacket {
         data: packet.as_ptr(),
         length: packet.len(),
     };
-    let start = || unsafe {
+    let first = check_initial(&descriptor);
+    check_successor(first, &descriptor);
+}
+
+fn start_generation() -> c_long {
+    let config = cr#"{"version":1,"inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"reject"}}}}"#;
+    unsafe {
         blazecore_start_packet_flow(
             config.as_ptr(),
             Some(accept_socket),
@@ -79,24 +85,23 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
             Some(release),
             42,
         )
-    };
-    let first = start();
+    }
+}
+
+fn check_initial(descriptor: &BlazeCorePacket) -> c_long {
+    let first = start_generation();
     assert!(first > 1);
-    assert_eq!(
-        unsafe { blazecore_submit_packets(first, &descriptor, 1) },
-        1
-    );
-    assert_eq!(start(), -1);
+    assert_eq!(unsafe { blazecore_submit_packets(first, descriptor, 1) }, 1);
+    assert_eq!(start_generation(), -1);
     assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
     super::super::blazecore_stop(first);
     assert_eq!(RELEASES.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        unsafe { blazecore_submit_packets(first, &descriptor, 1) },
-        0
-    );
-
+    assert_eq!(unsafe { blazecore_submit_packets(first, descriptor, 1) }, 0);
+    first
+}
+fn check_successor(first: c_long, descriptor: &BlazeCorePacket) {
     assert!(!super::super::blazecore_notify_network_changed(first));
-    let second = start();
+    let second = start_generation();
     assert!(second > first);
     assert!(!super::super::blazecore_notify_network_changed(first));
     assert!(super::super::blazecore_notify_network_changed(second));
@@ -105,7 +110,7 @@ fn packet_flow_handles_and_callback_ownership_follow_the_service_generation() {
     }));
     super::super::blazecore_stop(first);
     assert_eq!(
-        unsafe { blazecore_submit_packets(second, &descriptor, 1) },
+        unsafe { blazecore_submit_packets(second, descriptor, 1) },
         1
     );
     super::super::blazecore_stop(second);
@@ -128,29 +133,38 @@ fn packet_flow_c_abi_round_trips_dual_stack_tcp_and_udp() -> anyhow::Result<()> 
         ("127.0.0.1", "192.0.2.20", "198.51.100.88"),
         ("::1", "2001:db8::20", "2001:db8::88"),
     ] {
-        let local: IpAddr = local.parse()?;
-        let source: IpAddr = source.parse()?;
-        let target: IpAddr = target.parse()?;
-        let (tcp, udp) = runtime.block_on(async {
-            let tcp = TcpListener::bind((local, 0)).await?;
-            let udp = UdpSocket::bind(tcp.local_addr()?).await?;
-            Ok::<_, io::Error>((tcp, udp))
-        })?;
-        let upstream = tcp.local_addr()?;
-        let (session, mut output) = start_traffic_session(target, upstream)?;
-        let destination = SocketAddr::new(target, upstream.port());
-        let traffic = runtime.block_on(async {
-            timeout(EXCHANGE_TIMEOUT, async {
-                exchange_udp(session.0, &mut output, udp, source, destination).await?;
-                exchange_tcp(session.0, &mut output, tcp, source, destination).await
-            })
-            .await
-        });
-        drop(session);
-        assert!(output.is_closed(), "stop must release the write callback");
-        traffic??;
+        check_round_trip(&runtime, local.parse()?, source.parse()?, target.parse()?)?;
     }
     Ok(())
+}
+
+fn check_round_trip(
+    runtime: &tokio::runtime::Runtime,
+    local: IpAddr,
+    source: IpAddr,
+    target: IpAddr,
+) -> anyhow::Result<()> {
+    let (tcp, udp) = runtime.block_on(bind_echo(local))?;
+    let upstream = tcp.local_addr()?;
+    let (session, mut output) = start_traffic_session(target, upstream)?;
+    let destination = SocketAddr::new(target, upstream.port());
+    let traffic = runtime.block_on(async {
+        timeout(EXCHANGE_TIMEOUT, async {
+            exchange_udp(session.0, &mut output, udp, source, destination).await?;
+            exchange_tcp(session.0, &mut output, tcp, source, destination).await
+        })
+        .await
+    });
+    drop(session);
+    assert!(output.is_closed(), "stop must release the write callback");
+    traffic??;
+    Ok(())
+}
+
+async fn bind_echo(local: IpAddr) -> io::Result<(TcpListener, UdpSocket)> {
+    let tcp = TcpListener::bind((local, 0)).await?;
+    let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+    Ok::<_, io::Error>((tcp, udp))
 }
 
 struct PacketFlowHandle(c_long);
@@ -180,19 +194,7 @@ fn start_traffic_session(
     target: IpAddr,
     upstream: SocketAddr,
 ) -> anyhow::Result<(PacketFlowHandle, mpsc::Receiver<PacketBuffer>)> {
-    let prefix = if target.is_ipv6() { 128 } else { 32 };
-    let document = serde_json::json!({
-        "version":1,
-        "inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},
-        "routing":{"main":{
-            "rules":[{
-                "match":format!("{target}/{prefix}"),
-                "action":{"type":"route","target":"direct","override_address":upstream}
-            }],
-            "default":{"type":"reject"}
-        }}
-    });
-    let config = CString::new(document.to_string())?;
+    let config = traffic_config(target, upstream)?;
     let (output, input) = mpsc::channel::<PacketBuffer>(16);
     let context = Box::into_raw(Box::new(output)) as usize;
     let handle = unsafe {
@@ -206,6 +208,22 @@ fn start_traffic_session(
     };
     anyhow::ensure!(handle > 1, "could not start the packet-flow service");
     Ok((PacketFlowHandle(handle), input))
+}
+
+fn traffic_config(target: IpAddr, upstream: SocketAddr) -> anyhow::Result<CString> {
+    let prefix = if target.is_ipv6() { 128 } else { 32 };
+    let document = serde_json::json!({
+        "version":1,
+        "inbounds":{"packet":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},
+        "routing":{"main":{
+            "rules":[{
+                "match":format!("{target}/{prefix}"),
+                "action":{"type":"route","target":"direct","override_address":upstream}
+            }],
+            "default":{"type":"reject"}
+        }}
+    });
+    Ok(CString::new(document.to_string())?)
 }
 
 fn submit(handle: c_long, packet: &[u8]) -> io::Result<()> {
@@ -262,18 +280,20 @@ async fn exchange_tcp(
         assert_eq!(reply, b"tcp reply after FIN");
         Ok(())
     };
-    let upstream = async {
-        let (mut stream, _) = echo.accept().await?;
-        let mut request = Vec::new();
-        stream.read_to_end(&mut request).await?;
-        assert_eq!(request, b"tcp request");
-        stream.write_all(b"tcp reply after FIN").await?;
-        stream.shutdown().await
-    };
+    let upstream = echo_tcp(echo);
     tokio::select! {
         _exchanged = async { tokio::try_join!(exchange, upstream).map(|_| ()) } => _exchanged,
         _relayed = relay_packets(handle, &mut stack, output) => _relayed,
     }
+}
+
+async fn echo_tcp(echo: TcpListener) -> io::Result<()> {
+    let (mut stream, _) = echo.accept().await?;
+    let mut request = Vec::new();
+    stream.read_to_end(&mut request).await?;
+    assert_eq!(request, b"tcp request");
+    stream.write_all(b"tcp reply after FIN").await?;
+    stream.shutdown().await
 }
 
 async fn relay_packets(

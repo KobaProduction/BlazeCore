@@ -22,55 +22,19 @@ impl Engine {
     }
     pub(super) async fn restore(plan: WindowsWireguardPlan) -> io::Result<Option<Self>> {
         let generation = fingerprint(&plan)?;
-        let identity = super::identity::Identity::current()?;
-        let journal = super::state::Journal::open(&super::loader::system_directory()?)?;
-        let stored = journal.load()?;
-        let saved = stored.is_some();
-        let mut record = record_for(&plan, generation, &identity, stored)?;
-        let guard =
-            super::wfp::Guard::open(record.objects.clone(), record.policy.clone(), identity)?;
-        if !saved && guard.present()? {
-            return Err(io::Error::other(
-                "native WFP objects exist without a matching journal",
-            ));
-        }
-        let action = super::state::reconcile(record.phase, guard.presence()?)?;
-        // Use the journal's exact owned filter identity to close a prior live generation
-        // BEFORE consulting current routes or SDK profile ownership, either of which may drift.
-        super::state::protect(
-            action,
-            &mut Transition {
-                guard: &guard,
-                journal: &journal,
-                record: &mut record,
-                leases: &mut [],
-            },
-        )?;
-        if saved && super::policy::Policy::compile(&plan)? != record.policy {
-            return Err(io::Error::other(
-                "native route/interface policy drift; owned guard remains quiesced",
-            ));
-        }
+        let (mut recovery, action) = Recovery::open(&plan, generation)?;
         let mut leases = prepare_leases(&plan, generation).await?;
-        if !super::state::complete(
-            action,
-            &mut Transition {
-                guard: &guard,
-                journal: &journal,
-                record: &mut record,
-                leases: &mut leases,
-            },
-        )? {
+        if !super::state::complete(action, &mut recovery.transition(&mut leases))? {
             return Ok(None);
         }
-        super::ports::verify_unbound(&record.policy.ports)?;
+        super::ports::verify_unbound(&recovery.record.policy.ports)?;
         Ok(Some(Self {
             plan,
             leases,
             active: false,
-            guard,
-            journal,
-            record,
+            guard: recovery.guard,
+            journal: recovery.journal,
+            record: recovery.record,
             released: false,
         }))
     }
@@ -107,15 +71,7 @@ impl Engine {
         }
         self.verify_forwarding_scope()?;
         self.guard.resume()?;
-        super::state::Committer::save(
-            &mut Transition {
-                guard: &self.guard,
-                journal: &self.journal,
-                record: &mut self.record,
-                leases: &mut self.leases,
-            },
-            super::state::Phase::Guarded,
-        )
+        super::state::Committer::save(&mut self.transition(), super::state::Phase::Guarded)
     }
     pub(crate) fn verify_active(&self) -> io::Result<()> {
         if !self.active {
@@ -145,22 +101,9 @@ impl Engine {
         self.active = false;
         if self.record.phase == super::state::Phase::Releasing {
             let presence = self.guard.presence()?;
-            return super::state::stop_releasing(
-                presence,
-                &mut Transition {
-                    guard: &self.guard,
-                    journal: &self.journal,
-                    record: &mut self.record,
-                    leases: &mut self.leases,
-                },
-            );
+            return super::state::stop_releasing(presence, &mut self.transition());
         }
-        super::state::stop(&mut Transition {
-            guard: &self.guard,
-            journal: &self.journal,
-            record: &mut self.record,
-            leases: &mut self.leases,
-        })
+        super::state::stop(&mut self.transition())
     }
     pub(super) fn same_settings(&self, plan: &WindowsWireguardPlan) -> bool {
         &self.plan == plan
@@ -171,33 +114,12 @@ impl Engine {
         }
         if self.record.phase == super::state::Phase::Releasing {
             let action = super::state::reconcile(self.record.phase, self.guard.presence()?)?;
-            super::state::protect(
-                action,
-                &mut Transition {
-                    guard: &self.guard,
-                    journal: &self.journal,
-                    record: &mut self.record,
-                    leases: &mut self.leases,
-                },
-            )?;
+            super::state::protect(action, &mut self.transition())?;
             down_leases(&mut self.leases)?;
-            super::state::complete(
-                action,
-                &mut Transition {
-                    guard: &self.guard,
-                    journal: &self.journal,
-                    record: &mut self.record,
-                    leases: &mut self.leases,
-                },
-            )?;
+            super::state::complete(action, &mut self.transition())?;
         } else {
             self.deactivate()?;
-            super::state::release(&mut Transition {
-                guard: &self.guard,
-                journal: &self.journal,
-                record: &mut self.record,
-                leases: &mut self.leases,
-            })?;
+            super::state::release(&mut self.transition())?;
         }
         self.released = true;
         Ok(())
@@ -208,6 +130,69 @@ impl Engine {
             Err(cleanup) => Err(io::Error::other(format!(
                 "{error}; WGNT rollback failed: {cleanup}"
             ))),
+        }
+    }
+    fn transition(&mut self) -> Transition<'_> {
+        Transition {
+            guard: &self.guard,
+            journal: &self.journal,
+            record: &mut self.record,
+            leases: &mut self.leases,
+        }
+    }
+}
+struct Recovery {
+    guard: super::wfp::Guard,
+    journal: super::state::Journal,
+    record: super::state::Record,
+}
+impl Recovery {
+    fn open(
+        plan: &WindowsWireguardPlan,
+        generation: [u8; 32],
+    ) -> io::Result<(Self, super::state::Action)> {
+        let identity = super::identity::Identity::current()?;
+        let journal = super::state::Journal::open(&super::loader::system_directory()?)?;
+        let stored = journal.load()?;
+        let saved = stored.is_some();
+        let record = record_for(plan, generation, &identity, stored)?;
+        let guard =
+            super::wfp::Guard::open(record.objects.clone(), record.policy.clone(), identity)?;
+        if !saved && guard.present()? {
+            return Err(io::Error::other(
+                "native WFP objects exist without a matching journal",
+            ));
+        }
+        let mut recovery = Self {
+            guard,
+            journal,
+            record,
+        };
+        let action = recovery.protect(plan, saved)?;
+        Ok((recovery, action))
+    }
+    fn protect(
+        &mut self,
+        plan: &WindowsWireguardPlan,
+        saved: bool,
+    ) -> io::Result<super::state::Action> {
+        let action = super::state::reconcile(self.record.phase, self.guard.presence()?)?;
+        // Use the journal's exact owned filter identity to close a prior live generation
+        // BEFORE consulting current routes or SDK profile ownership, either of which may drift.
+        super::state::protect(action, &mut self.transition(&mut []))?;
+        if saved && super::policy::Policy::compile(plan)? != self.record.policy {
+            return Err(io::Error::other(
+                "native route/interface policy drift; owned guard remains quiesced",
+            ));
+        }
+        Ok(action)
+    }
+    fn transition<'a>(&'a mut self, leases: &'a mut [Lease]) -> Transition<'a> {
+        Transition {
+            guard: &self.guard,
+            journal: &self.journal,
+            record: &mut self.record,
+            leases,
         }
     }
 }
@@ -239,20 +224,7 @@ fn record_for(
     stored: Option<super::state::Record>,
 ) -> io::Result<super::state::Record> {
     if let Some(record) = stored {
-        let expected = super::wfp::Objects::for_generation(
-            generation,
-            record.policy.rules.len(),
-            record.policy.quiesce.len(),
-        );
-        if record.generation != generation
-            || &record.plan != plan
-            || record.identity != identity.stamp()?
-            || record.objects != expected
-        {
-            return Err(io::Error::other(
-                "native guard generation or identity differs; foreign state retained",
-            ));
-        }
+        validate_record(&record, plan, generation, identity)?;
         return Ok(record);
     }
     let policy = super::policy::Policy::compile(plan)?;
@@ -266,6 +238,29 @@ fn record_for(
         identity: identity.stamp()?,
         generation,
     })
+}
+
+fn validate_record(
+    record: &super::state::Record,
+    plan: &WindowsWireguardPlan,
+    generation: [u8; 32],
+    identity: &super::identity::Identity,
+) -> io::Result<()> {
+    let expected = super::wfp::Objects::for_generation(
+        generation,
+        record.policy.rules.len(),
+        record.policy.quiesce.len(),
+    );
+    if record.generation != generation
+        || &record.plan != plan
+        || record.identity != identity.stamp()?
+        || record.objects != expected
+    {
+        return Err(io::Error::other(
+            "native guard generation or identity differs; foreign state retained",
+        ));
+    }
+    Ok(())
 }
 async fn prepare_leases(
     plan: &WindowsWireguardPlan,

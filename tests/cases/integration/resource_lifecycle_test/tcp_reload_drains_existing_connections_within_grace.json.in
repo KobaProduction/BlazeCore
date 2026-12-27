@@ -1,0 +1,9 @@
+[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "forward",
+      "target": "127.0.0.1:{echo_port}"
+    }}
+  }}
+]

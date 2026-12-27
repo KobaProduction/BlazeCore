@@ -16,32 +16,31 @@ type ServerFields = (
     Option<NetLocation>,
 );
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSettings {
+    user_id: Option<String>,
+    #[serde(default)]
+    managed_users: bool,
+    #[serde(default)]
+    decryption: VlessEncryptionSetting,
+    #[serde(
+        default,
+        rename = "encryption",
+        deserialize_with = "reject_server_encryption"
+    )]
+    invalid_encryption: (),
+    #[serde(default)]
+    vision: bool,
+    encryption_limits: Option<VlessEncryptionLimits>,
+    #[serde(default = "super::common::default_true")]
+    udp_enabled: bool,
+    fallback: Option<NetLocation>,
+}
 pub(super) fn deserialize_server<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ServerFields, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Fields {
-        user_id: Option<String>,
-        #[serde(default)]
-        managed_users: bool,
-        #[serde(default)]
-        decryption: VlessEncryptionSetting,
-        #[serde(
-            default,
-            rename = "encryption",
-            deserialize_with = "reject_server_encryption"
-        )]
-        invalid_encryption: (),
-        #[serde(default)]
-        vision: bool,
-        encryption_limits: Option<VlessEncryptionLimits>,
-        #[serde(default = "super::common::default_true")]
-        udp_enabled: bool,
-        fallback: Option<NetLocation>,
-    }
-
-    let fields = Fields::deserialize(deserializer)?;
+    let fields = ServerSettings::deserialize(deserializer)?;
     Ok((
         fields.user_id,
         fields.managed_users,
@@ -143,7 +142,7 @@ mod tests {
 
     #[test]
     fn wrong_side_settings_are_rejected_without_echoing_values() {
-        use serde_json::{from_value, json};
+        use serde_json::json;
         for value in [
             json!("private-key-must-not-appear"),
             json!("none"),
@@ -151,22 +150,26 @@ mod tests {
             json!(true),
             json!({}),
         ] {
-            let mut config = json!({
-                "type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000", "decryption":value
-            });
-            let error = from_value::<crate::config::ClientProxyConfig>(config.clone())
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("VLESS client uses encryption, not decryption"));
-            assert!(!error.contains("private-key-must-not-appear"));
-            config.as_object_mut().unwrap().remove("decryption");
-            config["encryption"] = value;
-            let error = from_value::<crate::config::ServerProxyConfig>(config)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("VLESS server uses decryption, not encryption"));
-            assert!(!error.contains("private-key-must-not-appear"));
+            assert_wrong_side(value);
         }
+    }
+    fn assert_wrong_side(value: serde_json::Value) {
+        use serde_json::{from_value, json};
+        let mut config = json!({
+            "type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000", "decryption":value
+        });
+        let error = from_value::<crate::config::ClientProxyConfig>(config.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("VLESS client uses encryption, not decryption"));
+        assert!(!error.contains("private-key-must-not-appear"));
+        config.as_object_mut().unwrap().remove("decryption");
+        config["encryption"] = value;
+        let error = from_value::<crate::config::ServerProxyConfig>(config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("VLESS server uses decryption, not encryption"));
+        assert!(!error.contains("private-key-must-not-appear"));
     }
 
     #[test]

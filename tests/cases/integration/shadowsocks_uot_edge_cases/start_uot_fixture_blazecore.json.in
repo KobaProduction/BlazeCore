@@ -1,0 +1,10 @@
+[
+  {{
+    "address": "{blazecore_ip}:{blazecore_port}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "{method}",
+      "password": "{TEST_PASSWORD}"
+    }}
+  }}
+]

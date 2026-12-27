@@ -213,6 +213,11 @@ impl Drop for TcpConnection {
     }
 }
 
+fn register(slot: &mut Option<Waker>, waker: &Waker) {
+    if slot.as_ref().is_none_or(|old| !old.will_wake(waker)) {
+        *slot = Some(waker.clone());
+    }
+}
 impl AsyncRead for TcpConnection {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -220,38 +225,22 @@ impl AsyncRead for TcpConnection {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut inner = self.control.inner.lock();
-
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-
-        // Try to read from buffer first
         if !inner.recv_buffer.is_empty() {
-            let unfilled = buf.initialize_unfilled();
-            let n = inner.recv_buffer.dequeue_slice(unfilled);
+            let n = inner.recv_buffer.dequeue_slice(buf.initialize_unfilled());
             buf.advance(n);
-
             if n > 0 {
                 drop(inner);
                 self.notify();
             }
             return Poll::Ready(Ok(()));
         }
-
-        // If recv is closed, return EOF
-        if matches!(inner.recv_state, TcpSocketState::Closed) {
+        if inner.recv_state == TcpSocketState::Closed {
             return Poll::Ready(Ok(()));
         }
-
-        // Register waker and wait
-        if let Some(ref old_waker) = inner.recv_waker {
-            if !old_waker.will_wake(cx.waker()) {
-                inner.recv_waker = Some(cx.waker().clone());
-            }
-        } else {
-            inner.recv_waker = Some(cx.waker().clone());
-        }
-
+        register(&mut inner.recv_waker, cx.waker());
         Poll::Pending
     }
 }
@@ -278,15 +267,7 @@ impl AsyncWrite for TcpConnection {
             return Poll::Ready(Ok(n));
         }
 
-        // Buffer full - register waker
-        if let Some(ref old_waker) = inner.send_waker {
-            if !old_waker.will_wake(cx.waker()) {
-                inner.send_waker = Some(cx.waker().clone());
-            }
-        } else {
-            inner.send_waker = Some(cx.waker().clone());
-        }
-
+        register(&mut inner.send_waker, cx.waker());
         Poll::Pending
     }
 
@@ -310,15 +291,7 @@ impl AsyncWrite for TcpConnection {
             inner.send_state = TcpSocketState::Close;
         }
 
-        // FIN scheduling wakes the writer.
-        if let Some(ref old_waker) = inner.send_waker {
-            if !old_waker.will_wake(cx.waker()) {
-                inner.send_waker = Some(cx.waker().clone());
-            }
-        } else {
-            inner.send_waker = Some(cx.waker().clone());
-        }
-
+        register(&mut inner.send_waker, cx.waker());
         drop(inner);
         self.notify();
 
@@ -343,36 +316,30 @@ mod tests {
 
     #[test]
     fn async_buffer_and_lifecycle_changes_notify_the_stack() {
-        use std::time::Duration;
-
         let (wake, mut receiver) = Wake::new().unwrap();
         let control = Arc::new(TcpConnectionControl::new(32, 32));
         let mut connection = TcpConnection::new(control.clone(), wake);
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(
-            Pin::new(&mut connection)
-                .poll_write(&mut cx, b"request")
-                .is_ready()
-        );
-        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
-        receiver.drain().unwrap();
+        let mut stream = Pin::new(&mut connection);
+        assert!(stream.as_mut().poll_write(&mut cx, b"request").is_ready());
+        expect_notification(&mut receiver);
         control.enqueue_recv_data(b"reply");
+        let mut data = [0; 32];
         assert!(
-            Pin::new(&mut connection)
-                .poll_read(&mut cx, &mut ReadBuf::new(&mut [0; 32]))
+            stream
+                .as_mut()
+                .poll_read(&mut cx, &mut ReadBuf::new(&mut data))
                 .is_ready()
         );
-        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
-        receiver.drain().unwrap();
-        assert!(
-            Pin::new(&mut connection)
-                .poll_shutdown(&mut cx)
-                .is_pending()
-        );
-        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
-        receiver.drain().unwrap();
+        expect_notification(&mut receiver);
+        assert!(stream.poll_shutdown(&mut cx).is_pending());
+        expect_notification(&mut receiver);
         drop(connection);
-        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+        assert!(receiver.wait(-1, Some(std::time::Duration::ZERO)).unwrap());
+    }
+    fn expect_notification(receiver: &mut crate::ip_stack::wake::WakeReceiver) {
+        assert!(receiver.wait(-1, Some(std::time::Duration::ZERO)).unwrap());
+        receiver.drain().unwrap();
     }
 
     #[test]

@@ -91,82 +91,88 @@ impl TlsDeframer {
     /// - `Ok(None)` if more data is needed
     /// - `Err(...)` if the data is malformed
     pub fn next_record(&mut self) -> io::Result<Option<Bytes>> {
-        loop {
-            match self.state {
-                DeframerState::ReadingHeader => {
-                    // Need at least 5 bytes for header
-                    if self.buffer.len() < TLS_RECORD_HEADER_SIZE {
-                        return Ok(None);
-                    }
-
-                    // Parse TLS record header
-                    let content_type = self.buffer[0];
-                    let version_major = self.buffer[1];
-                    let version_minor = self.buffer[2];
-                    let payload_len = u16::from_be_bytes([self.buffer[3], self.buffer[4]]) as usize;
-
-                    // Validate protocol version (should be 0x03XX for TLS 1.x)
-                    // Accept TLS 1.0 (0x0301), TLS 1.1 (0x0302), TLS 1.2 (0x0303), and TLS 1.3 (0x0303)
-                    // TLS 1.3 uses 0x0303 in the record layer for backwards compatibility
-                    if version_major != TLS_PROTOCOL_VERSION_MAJOR
-                        || !(TLS_PROTOCOL_VERSION_MINOR_MIN..=TLS_PROTOCOL_VERSION_MINOR_MAX)
-                            .contains(&version_minor)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "Invalid TLS protocol version: 0x{:02x}{:02x} (expected 0x0301 to 0x0303)",
-                                version_major, version_minor
-                            ),
-                        ));
-                    }
-
-                    // Validate ciphertext payload length
-                    // The `payload_len` from the TLS record header specifies encrypted data size.
-                    // TLS 1.2 allows up to 18,432 bytes (16,384 plaintext + 2,048 overhead).
-                    if payload_len > MAX_TLS_CIPHERTEXT_LEN {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "TLS record ciphertext length {} exceeds maximum {} (TLS 1.2 limit)",
-                                payload_len, MAX_TLS_CIPHERTEXT_LEN
-                            ),
-                        ));
-                    }
-
-                    // Validate content type (basic sanity check)
-                    // Valid types: 0x14-0x18 (ChangeCipherSpec, Alert, Handshake, Application Data, Heartbeat)
-                    if !(0x14..=0x18).contains(&content_type) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Invalid TLS content type: 0x{:02x}", content_type),
-                        ));
-                    }
-
-                    // Transition to reading payload
-                    self.state = DeframerState::ReadingPayload { payload_len };
-                }
-
-                DeframerState::ReadingPayload { payload_len } => {
-                    let total_len = TLS_RECORD_HEADER_SIZE + payload_len;
-
-                    // Check if we have the complete record
-                    if self.buffer.len() < total_len {
-                        return Ok(None);
-                    }
-
-                    // We have a complete record! Extract it using split_to for zero-copy.
-                    // BytesMut::split_to() returns a Bytes object that shares the underlying
-                    // buffer without copying, and advances the BytesMut past the split point.
-                    let record = self.buffer.split_to(total_len).freeze();
-
-                    // Reset state for next record
-                    self.state = DeframerState::ReadingHeader;
-
-                    return Ok(Some(record));
-                }
+        let payload_len = match self.state {
+            DeframerState::ReadingHeader if self.buffer.len() < TLS_RECORD_HEADER_SIZE => {
+                return Ok(None);
             }
+            DeframerState::ReadingHeader => self.header()?,
+            DeframerState::ReadingPayload { payload_len } => payload_len,
+        };
+        let total_len = TLS_RECORD_HEADER_SIZE + payload_len;
+        if self.buffer.len() < total_len {
+            self.state = DeframerState::ReadingPayload { payload_len };
+            return Ok(None);
         }
+        // We have a complete record! Extract it using split_to for zero-copy.
+        // BytesMut::split_to() returns a Bytes object that shares the underlying
+        // buffer without copying, and advances the BytesMut past the split point.
+        let record = self.buffer.split_to(total_len).freeze();
+
+        // Reset state for next record
+        self.state = DeframerState::ReadingHeader;
+        Ok(Some(record))
+    }
+    fn header(&self) -> io::Result<usize> {
+        // Parse TLS record header
+        let content_type = self.buffer[0];
+        let version_major = self.buffer[1];
+        let version_minor = self.buffer[2];
+        let payload_len = u16::from_be_bytes([self.buffer[3], self.buffer[4]]) as usize;
+        Self::check_version(version_major, version_minor)?;
+        Self::check_length(payload_len)?;
+        // Validate content type (basic sanity check)
+        // Valid types: 0x14-0x18 (ChangeCipherSpec, Alert, Handshake, Application Data, Heartbeat)
+        if !(0x14..=0x18).contains(&content_type) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid TLS content type: 0x{:02x}", content_type),
+            ));
+        }
+        Ok(payload_len)
+    }
+    fn check_version(version_major: u8, version_minor: u8) -> io::Result<()> {
+        // Validate protocol version (should be 0x03XX for TLS 1.x)
+        // Accept TLS 1.0 (0x0301), TLS 1.1 (0x0302), TLS 1.2 (0x0303), and TLS 1.3 (0x0303)
+        // TLS 1.3 uses 0x0303 in the record layer for backwards compatibility
+        if version_major != TLS_PROTOCOL_VERSION_MAJOR
+            || !(TLS_PROTOCOL_VERSION_MINOR_MIN..=TLS_PROTOCOL_VERSION_MINOR_MAX)
+                .contains(&version_minor)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid TLS protocol version: 0x{:02x}{:02x} (expected 0x0301 to 0x0303)",
+                    version_major, version_minor
+                ),
+            ));
+        }
+        Ok(())
+    }
+    fn check_length(payload_len: usize) -> io::Result<()> {
+        // Validate ciphertext payload length
+        // The `payload_len` from the TLS record header specifies encrypted data size.
+        // TLS 1.2 allows up to 18,432 bytes (16,384 plaintext + 2,048 overhead).
+        if payload_len > MAX_TLS_CIPHERTEXT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "TLS record ciphertext length {} exceeds maximum {} (TLS 1.2 limit)",
+                    payload_len, MAX_TLS_CIPHERTEXT_LEN
+                ),
+            ));
+        }
+        Ok(())
+    }
+    fn read_len(&self, capacity: usize, read_ahead: bool) -> usize {
+        if read_ahead {
+            return capacity;
+        }
+        // Finish seeded input at a record boundary before returning to backend reads.
+        let record_len = match self.state {
+            DeframerState::ReadingHeader => TLS_RECORD_HEADER_SIZE,
+            DeframerState::ReadingPayload { payload_len } => TLS_RECORD_HEADER_SIZE + payload_len,
+        };
+        capacity.min(record_len - self.buffer.len())
     }
 
     pub fn poll_read_record<IO: AsyncRead + Unpin + ?Sized>(
@@ -181,18 +187,7 @@ impl TlsDeframer {
                 return Poll::Ready(Ok(Some(record)));
             }
 
-            let read_len = if read_ahead {
-                scratch.len()
-            } else {
-                // Finish seeded input at a record boundary before returning to backend reads.
-                let record_len = match self.state {
-                    DeframerState::ReadingHeader => TLS_RECORD_HEADER_SIZE,
-                    DeframerState::ReadingPayload { payload_len } => {
-                        TLS_RECORD_HEADER_SIZE + payload_len
-                    }
-                };
-                scratch.len().min(record_len - self.buffer.len())
-            };
+            let read_len = self.read_len(scratch.len(), read_ahead);
             let mut buf = ReadBuf::new(&mut scratch[..read_len]);
             ready!(Pin::new(&mut *io).poll_read(cx, &mut buf))?;
             if buf.filled().is_empty() {

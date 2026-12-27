@@ -1,0 +1,23 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": false
+          }}
+        }}
+      }}
+    }}
+  }}
+]

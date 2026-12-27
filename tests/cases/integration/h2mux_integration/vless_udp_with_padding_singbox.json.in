@@ -1,0 +1,21 @@
+{{
+  "log": {{ "level": "debug" }},
+  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
+  "outbounds": [{{
+    "type": "vless",
+    "tag": "vless-out",
+    "server": "{}",
+    "server_port": {},
+    "uuid": "{}",
+    "tls": {{ "enabled": true, "server_name": "test.local", "insecure": true }},
+    "multiplex": {{
+      "enabled": true,
+      "protocol": "h2mux",
+      "max_connections": 1,
+      "min_streams": 1,
+      "max_streams": 0,
+      "padding": true
+    }}
+  }}],
+  "route": {{ "final": "vless-out" }}
+}}

@@ -3,6 +3,13 @@ use super::*;
 use crate::config::{Config, ResolvedClientProxyConfig, ServerProxyConfig};
 use serde_json::{Value, json};
 
+mod carriers;
+#[cfg(feature = "wireguard")]
+mod clients;
+#[cfg(feature = "wireguard")]
+mod identities;
+mod providers;
+
 fn key(byte: u8) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode([byte; 32])
@@ -70,266 +77,19 @@ fn servers_keep_inbound_sniff_setting() {
 }
 
 #[cfg(feature = "wireguard")]
-#[test]
-fn server_names_and_public_keys_have_separate_stable_identities() {
-    let original = validate(json!([server()]))
-        .unwrap()
-        .wireguard_endpoints
-        .remove(0)
-        .id;
-    assert!(original.starts_with("server:key:"));
-    let mut unnamed = server();
-    unnamed["protocol"]["wireguard_name"] = json!("");
-    let mut equivalent_key = [41; 32];
-    equivalent_key[0] ^= 7;
-    equivalent_key[31] ^= 128;
-    use base64::Engine;
-    unnamed["protocol"]["private_key"] =
-        json!(base64::engine::general_purpose::STANDARD.encode(equivalent_key));
-    assert_eq!(
-        validate(json!([unnamed])).unwrap().wireguard_endpoints[0].id,
-        original
-    );
-    let mut blank = server();
-    blank["protocol"]["wireguard_name"] = Value::Null;
-    assert_eq!(
-        validate(json!([blank])).unwrap().wireguard_endpoints[0].id,
-        original
-    );
-
-    let mut named = server();
-    named["address"] = json!("[::]:51821");
-    named["protocol"]["wireguard_name"] = json!(original.strip_prefix("server:key:").unwrap());
-    let validated = validate(json!([server(), named.clone()])).unwrap();
-    assert_ne!(
-        validated.wireguard_endpoints[0].id,
-        validated.wireguard_endpoints[1].id
-    );
-    let expected = validated.wireguard_endpoints[1].id.clone();
-    named["protocol"]["private_key"] = json!(key(44));
-    let protocol: ServerProxyConfig = serde_json::from_str(&named["protocol"].to_string()).unwrap();
-    let roundtrip = serde_json::to_string(&protocol).unwrap();
-    let ServerProxyConfig::Wireguard(protocol) = serde_json::from_str(&roundtrip).unwrap() else {
-        panic!("expected WireGuard protocol");
-    };
-    assert_eq!(protocol.server_id(), expected);
-    let validated = validate(json!([named])).unwrap();
-    assert_eq!(validated.wireguard_endpoints[0].id, expected);
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn server_identities_cannot_turn_private_dns_references_into_urls() {
-    let mut identities = HashSet::new();
-    for name in [
-        "region://gateway",
-        "//edge",
-        "/",
-        "%2F",
-        "gateway",
-        "Gateway",
-    ] {
-        for fake_ip in [false, true] {
-            let mut config = server();
-            config["protocol"]["wireguard_name"] = json!(name);
-            config["dns"] = json!({"fake_ip": fake_ip});
-            let validated = validate(json!([config])).unwrap();
-            let device = &validated.wireguard_endpoints[0];
-            assert!(!device.id.contains('/'));
-            if fake_ip {
-                assert!(identities.insert(device.id.clone()));
-            }
-            assert_eq!(
-                device
-                    .inbound
-                    .as_ref()
-                    .unwrap()
-                    .dns
-                    .as_ref()
-                    .unwrap()
-                    .resolved_group(),
-                Some(format!("__inline_fake_dns:wireguard:{}", device.id).as_str())
-            );
-        }
-    }
-    for fake_ip in [false, true] {
-        let mut config = server();
-        config["protocol"]["private_key"] = json!("CCUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
-        config["dns"] = json!({"fake_ip": fake_ip});
-        let validated = validate(json!([config])).unwrap();
-        let device = &validated.wireguard_endpoints[0];
-        assert_eq!(
-            device.id,
-            "server:key:__326N9SoT-V7q8es5GvY-Pop9oC_6MG7LMYJCNWgTs"
-        );
-        assert_eq!(
-            device
-                .inbound
-                .as_ref()
-                .unwrap()
-                .dns
-                .as_ref()
-                .unwrap()
-                .resolved_group(),
-            Some(format!("__inline_fake_dns:wireguard:{}", device.id).as_str())
-        );
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn duplicate_server_identities_reject_with_or_without_fake_dns() {
-    for name in [None, Some(""), Some("gateway")] {
-        for fake_ip in [None, Some(false), Some(true)] {
-            let mut first = server();
-            if let Some(name) = name {
-                first["protocol"]["wireguard_name"] = json!(name);
-            }
-            if let Some(fake_ip) = fake_ip {
-                first["dns"] = json!({"fake_ip":fake_ip});
-            }
-            let mut second = first.clone();
-            second["address"] = json!("[::]:51821");
-            if name == Some("gateway") {
-                second["protocol"]["private_key"] = json!(key(44));
-            }
-            let error = validate(json!([first, second])).err().unwrap();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(
-                error
-                    .to_string()
-                    .contains("duplicate WireGuard server identity"),
-                "{error}"
-            );
-            assert!(!error.to_string().contains(&key(41)));
-        }
-    }
-    let mut second = server();
-    second["protocol"]["wireguard_name"] = json!("other");
-    let error = validate(json!([server(), second])).err().unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("duplicate WireGuard server listen address"),
-        "{error}"
-    );
-}
-
-#[cfg(feature = "wireguard")]
-#[tokio::test]
-async fn server_private_dns_ownership_survives_reordering_clients_and_key_rotation() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    use crate::dns::{build_dns_registry, build_dns_registry_reusing};
-
-    let mut first = server();
-    first["protocol"]["wireguard_name"] = json!("first");
-    first["dns"] = json!({"fake_ip":true});
-    let mut second = first.clone();
-    second["address"] = json!("[::]:51821");
-    second["protocol"]["wireguard_name"] = json!("second");
-    let initial = validate(json!([first.clone(), second.clone()])).unwrap();
-    let group_names: Vec<_> = initial
-        .wireguard_endpoints
-        .iter()
-        .map(|device| {
-            let group = device
-                .inbound
-                .as_ref()
-                .unwrap()
-                .dns
-                .as_ref()
-                .unwrap()
-                .resolved_group()
-                .unwrap();
-            assert_eq!(group, format!("__inline_fake_dns:wireguard:{}", device.id));
-            group.to_owned()
-        })
-        .collect();
-    let mut registry = build_dns_registry(initial.dns_groups, &resources)
-        .await
-        .unwrap();
-    let mut mappings = Vec::new();
-    for (group, hostname) in group_names.iter().zip(["first.example", "second.example"]) {
-        let context = registry
-            .get_by_name(group)
-            .unwrap()
-            .fake_dns_context()
-            .unwrap();
-        mappings.push((
-            group.clone(),
-            hostname,
-            context.allocate(hostname, false).unwrap(),
-        ));
-    }
-    first["protocol"]["private_key"] = json!(key(44));
-    for enabled in [true, false, true] {
-        first["dns"]["fake_ip"] = json!(enabled);
-        second["dns"]["fake_ip"] = json!(enabled);
-        let mut configs = copies(client());
-        configs
-            .as_array_mut()
-            .unwrap()
-            .extend([second.clone(), first.clone()]);
-        let validated = validate(configs).unwrap();
-        assert!(
-            validated
-                .wireguard_endpoints
-                .iter()
-                .any(|device| device.inbound.is_none())
-        );
-        for device in validated
-            .wireguard_endpoints
-            .iter()
-            .filter(|device| device.inbound.is_some())
-        {
-            let group = device
-                .inbound
-                .as_ref()
-                .unwrap()
-                .dns
-                .as_ref()
-                .unwrap()
-                .resolved_group()
-                .unwrap();
-            let index = match device.listen.unwrap().port() {
-                51820 => 0,
-                51821 => 1,
-                port => panic!("unexpected server port {port}"),
-            };
-            assert_eq!(group, group_names[index]);
-            assert_eq!(group, format!("__inline_fake_dns:wireguard:{}", device.id));
-        }
-        let next = build_dns_registry_reusing(
-            validated.dns_groups,
-            resources.limits(),
-            Some(&registry),
-            &resources,
-        )
-        .await
-        .unwrap();
-        for (group, hostname, ip) in &mappings {
-            let context = next.get_by_name(group).unwrap().fake_dns_context();
-            if enabled {
-                assert_eq!(
-                    context.unwrap().restore(*ip).unwrap().as_deref(),
-                    Some(*hostname)
-                );
-            } else {
-                assert!(context.is_none());
-            }
-        }
-        registry = next;
-    }
+fn proxied_server() -> Value {
+    let mut config = server();
+    config.as_object_mut().unwrap().remove("address");
+    config["protocol"]["peer_client_chain"] = json!("direct");
+    config["protocol"]["peers"][0]["endpoint"] = json!("peer.example:51820");
+    config["protocol"]["peers"][0]["persistent_keepalive"] = json!(25);
+    config
 }
 
 #[cfg(feature = "wireguard")]
 #[test]
 fn proxied_servers_with_shared_keys_require_distinct_names() {
-    let mut first = server();
-    first.as_object_mut().unwrap().remove("address");
-    first["protocol"]["peer_client_chain"] = json!("direct");
-    first["protocol"]["peers"][0]["endpoint"] = json!("peer.example:51820");
-    first["protocol"]["peers"][0]["persistent_keepalive"] = json!(25);
+    let mut first = proxied_server();
     let mut second = first.clone();
     assert!(
         validate(json!([first, second]))
@@ -343,6 +103,40 @@ fn proxied_servers_with_shared_keys_require_distinct_names() {
     let validated = validate(json!([first, second])).unwrap();
     assert_eq!(validated.wireguard_endpoints[0].id, "server:name:Zmlyc3Q");
     assert_eq!(validated.wireguard_endpoints[1].id, "server:name:c2Vjb25k");
+}
+
+#[cfg(feature = "wireguard")]
+fn check_invalid_addresses() {
+    for address in [
+        json!("0.0.0.0:0"),
+        json!("[::]:0"),
+        json!("[fe80::1%3]:0"),
+        json!("localhost:51820"),
+        json!("127.0.0.1:51820-51821"),
+        json!(["127.0.0.1:51820", "127.0.0.1:51821"]),
+    ] {
+        let mut config = server();
+        config["address"] = address;
+        assert!(validate(json!([config])).is_err());
+    }
+}
+
+#[cfg(feature = "wireguard")]
+fn check_explicit_policy() {
+    for rules in [Value::Null, json!([])] {
+        let mut config = server();
+        config["rules"] = rules;
+        assert!(
+            validate(json!([config]))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("WireGuard server requires nonempty explicit rules")
+        );
+    }
+    let mut config = server();
+    config.as_object_mut().unwrap().remove("rules");
+    assert!(validate(json!([config])).is_err());
 }
 
 #[cfg(feature = "wireguard")]
@@ -365,32 +159,8 @@ fn servers_parse_literal_binds_and_reject_duplicates_and_implicit_policy() {
             .to_string()
             .contains("duplicate")
     );
-    for address in [
-        json!("0.0.0.0:0"),
-        json!("[::]:0"),
-        json!("[fe80::1%3]:0"),
-        json!("localhost:51820"),
-        json!("127.0.0.1:51820-51821"),
-        json!(["127.0.0.1:51820", "127.0.0.1:51821"]),
-    ] {
-        let mut config = server();
-        config["address"] = address;
-        assert!(validate(json!([config])).is_err());
-    }
-    for rules in [Value::Null, json!([])] {
-        let mut config = server();
-        config["rules"] = rules;
-        assert!(
-            validate(json!([config]))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("WireGuard server requires nonempty explicit rules")
-        );
-    }
-    let mut config = server();
-    config.as_object_mut().unwrap().remove("rules");
-    assert!(validate(json!([config])).is_err());
+    check_invalid_addresses();
+    check_explicit_policy();
 }
 
 #[test]
@@ -438,11 +208,7 @@ fn servers_reject_port_range_syntax_for_a_single_distinct_port() {
 #[cfg(feature = "wireguard")]
 #[test]
 fn proxied_servers_roundtrip_without_a_listener_and_require_return_mappings() {
-    let mut config = server();
-    config.as_object_mut().unwrap().remove("address");
-    config["protocol"]["peer_client_chain"] = json!("direct");
-    config["protocol"]["peers"][0]["endpoint"] = json!("peer.example:51820");
-    config["protocol"]["peers"][0]["persistent_keepalive"] = json!(25);
+    let mut config = proxied_server();
     let raw: Vec<Config> =
         serde_json::from_str(&serde_json::to_string(&json!([config])).unwrap()).unwrap();
     let serialized = serde_json::to_value(raw).unwrap();
@@ -464,16 +230,7 @@ fn proxied_servers_roundtrip_without_a_listener_and_require_return_mappings() {
 }
 
 #[cfg(feature = "wireguard")]
-#[test]
-fn wireguard_implies_udp_and_rejects_stream_transport_settings() {
-    for transport in ["tcp", "quic"] {
-        let mut client = client();
-        client["transport"] = json!(transport);
-        assert!(validate(copies(client)).is_err());
-        let mut server = server();
-        server["transport"] = json!(transport);
-        assert!(validate(json!([server])).is_err());
-    }
+fn check_udp_transport() {
     let mut explicit = client();
     explicit["transport"] = json!("udp");
     assert_eq!(
@@ -486,6 +243,20 @@ fn wireguard_implies_udp_and_rejects_stream_transport_settings() {
     let mut explicit = server();
     explicit["transport"] = json!("udp");
     validate(json!([explicit])).unwrap();
+}
+
+#[cfg(feature = "wireguard")]
+#[test]
+fn wireguard_implies_udp_and_rejects_stream_transport_settings() {
+    for transport in ["tcp", "quic"] {
+        let mut client = client();
+        client["transport"] = json!(transport);
+        assert!(validate(copies(client)).is_err());
+        let mut server = server();
+        server["transport"] = json!(transport);
+        assert!(validate(json!([server])).is_err());
+    }
+    check_udp_transport();
     let mut client = client();
     client["tcp_settings"] = json!({});
     assert!(validate(copies(client)).is_err());
@@ -527,145 +298,6 @@ fn server_overrides_reject_other_active_and_retained_fake_ranges() {
     assert!(error.to_string().contains("rule override"), "{error}");
 }
 
-#[test]
-fn wireguard_provider_feature_profiles_validate_client_and_server() {
-    for (feature, enabled, amnezia) in [
-        ("wireguard", cfg!(feature = "wireguard"), false),
-        ("amneziawg", cfg!(feature = "amneziawg"), true),
-    ] {
-        let mut client = client();
-        let mut server = server();
-        if amnezia {
-            let profile = json!({"version": "3.1"});
-            client["protocol"]["amnezia"] = profile.clone();
-            server["protocol"]["amnezia"] = profile;
-        }
-        let resolved_client = crate::config::test_support::from_json(client.clone()).unwrap();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let error = crate::tcp::chain_builder::try_build_client_proxy_chain(
-            crate::option_util::OneOrSome::One(ResolvedClientHop::Single(resolved_client)),
-            std::sync::Arc::new(crate::resolver::NativeResolver::new()),
-            &resources,
-        )
-        .expect_err("fixture has no prepared connector");
-        assert_eq!(
-            error.kind(),
-            if enabled {
-                io::ErrorKind::NotConnected
-            } else {
-                io::ErrorKind::Unsupported
-            },
-            "{feature} resolved client: {error}"
-        );
-
-        for (role, entries) in [
-            (
-                "client",
-                json!([{
-                    "address": "127.0.0.1:0",
-                    "protocol": {"type": "socks"},
-                    "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": [client]}]
-                }]),
-            ),
-            ("server", json!([server])),
-        ] {
-            let result = validate(entries);
-            if enabled {
-                let compiled = result.unwrap_or_else(|error| panic!("{feature} {role}: {error}"));
-                assert_eq!(compiled.wireguard_endpoints.len(), 1, "{feature} {role}");
-            } else {
-                let error = result.err().unwrap_or_else(|| {
-                    panic!("{feature} {role}: compiled with the selected provider disabled")
-                });
-                assert_eq!(
-                    error.kind(),
-                    io::ErrorKind::Unsupported,
-                    "{feature} {role}: {error}"
-                );
-                assert!(
-                    error.to_string().contains(feature),
-                    "{feature} {role}: {error}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn wireguard_backend_policy_requires_a_registered_native_adapter() {
-    for (profile, protocol) in [
-        (None, "WireGuard"),
-        (Some(json!({"version": "3.1"})), "AmneziaWG 3.1"),
-    ] {
-        let mut client = client();
-        let mut server = server();
-        for endpoint in [&mut client, &mut server] {
-            endpoint["protocol"]["backend"] = json!("require_native");
-            if let Some(amnezia) = &profile {
-                endpoint["protocol"]["amnezia"] = amnezia.clone();
-            }
-        }
-        for (role, entries) in [
-            (
-                "client",
-                json!([{
-                    "address": "127.0.0.1:0",
-                    "protocol": {"type": "socks"},
-                    "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": [client]}]
-                }]),
-            ),
-            ("server", json!([server])),
-        ] {
-            let error = validate(entries)
-                .err()
-                .expect("native policy must fail closed");
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-            assert_eq!(
-                error.to_string(),
-                format!("{protocol} {role} native backend unavailable (adapter is not built)")
-            );
-        }
-    }
-}
-
-#[cfg(all(feature = "wireguard", feature = "amneziawg"))]
-#[test]
-fn wireguard_backend_policy_preserves_both_providers_in_one_config() {
-    use crate::config::wireguard::WireguardProvider;
-    use blazecore_domain::data_plane::{Plane, Rejection, Unavailable};
-
-    let mut client = client();
-    client["protocol"]["backend"] = json!("prefer_native");
-    let mut server = server();
-    server["protocol"]["amnezia"] = json!({"version": "3.1"});
-    let compiled = validate(json!([
-        {
-            "address": "127.0.0.1:0",
-            "protocol": {"type": "socks"},
-            "rules": [{"masks": "0.0.0.0/0", "action": "allow", "client_chain": [client]}]
-        },
-        server
-    ]))
-    .unwrap();
-    let [client, server] = compiled.wireguard_endpoints.as_slice() else {
-        panic!("expected exactly two active endpoints");
-    };
-    assert!(client.inbound.is_none());
-    let client = client.prepare_backend().unwrap();
-    assert_eq!(client.provider, WireguardProvider::GotaTun);
-    assert_eq!(
-        client.fallback_from,
-        Some(Rejection {
-            plane: Plane::Native,
-            reason: Unavailable::AdapterNotBuilt,
-        })
-    );
-    assert!(server.inbound.is_some());
-    let server = server.prepare_backend().unwrap();
-    assert_eq!(server.provider, WireguardProvider::AwgTun);
-    assert_eq!(server.fallback_from, None);
-}
-
 fn validate(values: Value) -> io::Result<ValidatedConfigs> {
     super::super::create_server_configs(
         serde_json::from_str(&serde_json::to_string(&values).unwrap()).map_err(io::Error::other)?,
@@ -683,507 +315,15 @@ fn copies(second: Value) -> Value {
     ])
 }
 
-#[cfg(feature = "wireguard")]
-#[test]
-fn wireguard_backend_policy_checks_shared_endpoint_intent() {
-    let mut second = client();
-    second["protocol"]["backend"] = json!("auto");
-    assert_eq!(
-        validate(copies(second.clone()))
-            .unwrap()
-            .wireguard_endpoints
-            .len(),
-        1,
-    );
-    second["protocol"]["backend"] = json!("prefer_native");
-    let error = validate(copies(second)).err().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(
-        error.to_string(),
-        "conflicting WireGuard client backend policies for a shared endpoint",
-    );
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn copied_clients_share_after_defaults_and_normalization() {
-    let mut second = client();
-    second["address"] = json!("VPN.EXAMPLE:51820");
-    second["bind_interface"] = Value::Null;
-    let config = &mut second["protocol"];
-    config["mtu"] = json!(1408);
-    config["persistent_keepalive"] = json!(0);
-    config["allowed_ips"] = json!(["::/0", "0.0.0.0/0", "::/0"]);
-    config["addresses"] = json!(["fd77:0::2/128", "10.77.0.2/32"]);
-    config["pre_shared_key"] = json!(key(0));
-    config["resource_limits"] = json!({"max_tcp_connections": 256, "tcp_memory_bytes": 33554432});
-    use base64::Engine;
-    let mut equivalent_key = [42; 32];
-    equivalent_key[0] ^= 7;
-    equivalent_key[31] ^= 128;
-    config["private_key"] = json!(base64::engine::general_purpose::STANDARD.encode(equivalent_key));
-    let mut validated = validate(copies(second)).unwrap();
-    assert_eq!(validated.wireguard_endpoints.len(), 1);
-    assert_eq!(validated.wireguard_endpoints[0].peers.len(), 1);
-    let mut ids = Vec::new();
-    validated
-        .visit_clients(&mut |client| {
-            if let ResolvedClientProxyConfig::Wireguard(config) = &client.protocol {
-                ids.push(config.endpoint_id.clone());
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(ids.len(), 3);
-    assert!(ids.iter().all(|id| id == &ids[0]));
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn conflicting_copies_reject_every_device_setting_without_disclosing_keys() {
-    for (field, value) in [
-        ("mtu", json!(1280)),
-        ("addresses", json!(["10.77.0.3/32"])),
-        ("allowed_ips", json!(["192.0.2.0/24"])),
-        ("persistent_keepalive", json!(25)),
-        ("pre_shared_key", json!(key(99))),
-        ("resource_limits", json!({"max_udp_sessions": 2})),
-        #[cfg(feature = "amneziawg")]
-        ("amnezia", json!({"version": "3.1", "h1": 101})),
-        (
-            "peer_client_chain",
-            json!([{"protocol": {"type": "direct"}}]),
-        ),
-    ] {
-        let mut second = client();
-        second["protocol"][field] = value;
-        let error = validate(copies(second)).err().unwrap().to_string();
-        assert!(
-            error.contains("conflicting WireGuard client settings"),
-            "{field}: {error}"
-        );
-        assert!(!error.contains(&key(42)) && !error.contains(&key(99)));
-    }
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-    {
-        let mut second = client();
-        second["bind_interface"] = json!("lo");
-        assert!(
-            validate(copies(second))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("conflicting")
-        );
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn copied_clients_share_with_equivalent_carrier_socket_defaults() {
-    let mut first = client();
-    first["protocol"]["peer_client_chain"] = json!("direct");
-    for chain in [
-        json!("direct"),
-        json!("relay"),
-        json!([{"protocol": {"type": "direct"}}]),
-        json!([{"protocol": {"type": "direct"}, "bind_interface": null}]),
-        json!([{"protocol": {"type": "direct"}, "tcp_settings": {}}]),
-        json!([{"protocol": {"type": "direct"}, "tcp_settings": {"no_delay": true}}]),
-        json!([{"pool": [{"protocol": {"type": "direct"}, "tcp_settings": {}}]}]),
-    ] {
-        let mut second = client();
-        second["protocol"]["peer_client_chain"] = chain.clone();
-        let configs = json!([
-            {"client_group": "one", "client_chains": [first]},
-            {"client_group": "relay", "client_chains": [{"protocol": {"type": "direct"}}]},
-            {"address": "0.0.0.0:1080", "protocol": {"type": "socks"},
-             "rules": [{"masks": "0.0.0.0/0", "action": "allow",
-                        "client_chain": [{"pool": ["one", second]}]}]},
-        ]);
-        let validated =
-            validate(configs.clone()).unwrap_or_else(|error| panic!("{chain}: {error}"));
-        assert_eq!(validated.wireguard_endpoints.len(), 1);
-
-        let mut conflict = configs;
-        conflict[2]["rules"][0]["client_chain"][0]["pool"][1]["protocol"]["peer_client_chain"] =
-            json!([{"protocol": {"type": "direct"}, "tcp_settings": {"no_delay": false}}]);
-        assert!(
-            validate(conflict)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("conflicting")
-        );
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn simplification_round_robin_carrier_names_do_not_affect_device_identity() {
-    let mut first = client();
-    first["protocol"]["peer_client_chain"] = json!("relay");
-    let mut second = client();
-    second["protocol"]["peer_client_chain"] = json!([{"pool":["direct", "direct"]}]);
-    let configs = json!([
-        {"client_group":"relay", "client_chains":[{"chain": ["direct"]}, {"chain": ["direct"]}]},
-        {"address":"0.0.0.0:1080", "protocol":{"type":"socks"},
-            "rules":[{"masks":"0.0.0.0/0", "action":"allow",
-                "client_chain":[{"pool":[first, second]}]}]}
-    ]);
-    let validated = validate(configs.clone()).unwrap();
-    assert_eq!(validated.wireguard_endpoints.len(), 1);
-    let mut different_weight = configs;
-    different_weight[0]["client_chains"] =
-        json!([{"chain":["direct"]}, {"chain":["direct"]}, {"chain":["direct"]}]);
-    assert!(
-        validate(different_weight)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("conflicting")
-    );
-}
-
-#[test]
-fn carrier_mtu_checks_single_hop_choice_members() {
-    use crate::config::ResolvedClientChain as ClientChain;
-    use crate::option_util::OneOrSome;
-
-    for mtu in [1359, 1360] {
-        let mut carrier = client();
-        carrier["protocol"]["mtu"] = json!(mtu);
-        let single: ClientChain = crate::config::test_support::from_json(json!([carrier])).unwrap();
-        let multiple: ClientChain = crate::config::test_support::from_json(json!([
-            carrier,
-            {"address":"192.0.2.1:1080", "protocol":{"type":"socks"}}
-        ]))
-        .unwrap();
-        let choice = ClientChain {
-            hops: OneOrSome::One(super::super::composition::pool_choice(vec![
-                multiple.clone(),
-                single,
-            ])),
-        };
-        let result = validate_carrier_chain_mtu(&choice, 1280);
-        if mtu < 1360 {
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(
-                error.to_string(),
-                "WireGuard peer_client_chain requires carrier MTU >= 1360"
-            );
-        } else {
-            result.unwrap();
-        }
-        let choice = ClientChain {
-            hops: OneOrSome::One(super::super::composition::pool_choice(vec![multiple])),
-        };
-        validate_carrier_chain_mtu(&choice, 1280).unwrap();
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn carrier_mtu_checks_configured_wireguard_and_amnezia_packet_sizes() {
-    const INNER_MTU: u16 = 1281;
-    #[cfg(feature = "amneziawg")]
-    let data_profile = json!({"version": "3.1", "s4": 37});
-    for (case, endpoint, profile, required) in [
-        ("plain IPv4", "192.0.2.1:51820", None, 1376),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia IPv4 data",
-            "192.0.2.1:51820",
-            Some(data_profile.clone()),
-            1378,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia IPv6 data",
-            "[2001:db8::1]:51820",
-            Some(data_profile.clone()),
-            1398,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia hostname data",
-            "vpn.example:51820",
-            Some(data_profile),
-            1398,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia handshake initiation",
-            "[2001:db8::1]:51820",
-            Some(json!({"version": "3.1", "s1": 1210})),
-            1406,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia cookie enabled",
-            "[2001:db8::1]:51820",
-            Some(json!({"version": "3.1", "s3": 1294})),
-            1406,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia cookie disabled",
-            "[2001:db8::1]:51820",
-            Some(json!({"version": "3.1", "s3": 1294, "disable_cookies": true})),
-            1361,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia CPS initiation datagram",
-            "[2001:db8::1]:51820",
-            Some(json!({"version": "3.1", "i1": "<r 1362>"})),
-            1410,
-        ),
-        #[cfg(feature = "amneziawg")]
-        (
-            "Amnezia ranged junk",
-            "[2001:db8::1]:51820",
-            Some(json!({"version": "3.1", "jc": 1, "jmin": 1340, "jmax": 1361})),
-            1408,
-        ),
-    ] {
-        let protocol = if profile.is_some() {
-            "AmneziaWG"
-        } else {
-            "WireGuard"
-        };
-        let mut inner = client();
-        inner["address"] = json!(endpoint);
-        inner["protocol"]["mtu"] = json!(INNER_MTU);
-        inner["protocol"]["peer_client_chain"] = json!("carrier");
-        if let Some(profile) = profile {
-            inner["protocol"]["amnezia"] = profile;
-        }
-
-        let compile = |mtu| {
-            let mut carrier = client();
-            carrier["address"] = json!("192.0.2.2:51821");
-            carrier["protocol"]["mtu"] = json!(mtu);
-            validate(json!([
-                {"client_group": "carrier", "client_chains": [carrier]},
-                {"address": "127.0.0.1:1080", "protocol": {"type": "socks"},
-                 "rules": [{"masks": "0.0.0.0/0", "action": "allow",
-                            "client_chain": [inner]}]}
-            ]))
-        };
-
-        let accepted = compile(required)
-            .unwrap_or_else(|error| panic!("{case}: carrier MTU {required} failed: {error}"));
-        let mut mtus: Vec<_> = accepted
-            .wireguard_endpoints
-            .iter()
-            .map(|device| device.mtu)
-            .collect();
-        mtus.sort_unstable();
-        assert_eq!(mtus, [INNER_MTU, required], "{case}");
-
-        let below = required - 1;
-        let error = compile(below)
-            .err()
-            .unwrap_or_else(|| panic!("{case}: carrier MTU {below} unexpectedly compiled"));
-        assert_eq!(
-            error.kind(),
-            io::ErrorKind::InvalidInput,
-            "{case}: MTU {below}"
-        );
-        assert_eq!(
-            error.to_string(),
-            format!("{protocol} peer_client_chain requires carrier MTU >= {required}"),
-            "{case}"
-        );
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn copied_clients_share_local_addresses_with_different_prefix_lengths() {
-    let mut second = client();
-    second["protocol"]["addresses"] = json!(["10.77.0.2/24", "fd77::2/64"]);
-    let validated = validate(copies(second)).unwrap();
-    assert_eq!(validated.wireguard_endpoints.len(), 1);
-    assert_eq!(
-        validated.wireguard_endpoints[0].addresses,
-        ["10.77.0.2/32", "fd77::2/128"]
-    );
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn different_client_identities_do_not_share() {
-    for (pointer, value) in [
-        ("/address", json!("other.example:51820")),
-        ("/protocol/private_key", json!(key(44))),
-        ("/protocol/public_key", json!(key(45))),
-    ] {
-        let mut second = client();
-        *second.pointer_mut(pointer).unwrap() = value;
-        assert_eq!(
-            validate(copies(second)).unwrap().wireguard_endpoints.len(),
-            2
-        );
-    }
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn scoped_endpoints_share_by_address_and_numeric_scope() {
-    let mut first = client();
-    first["address"] = json!("[FE80:0:0::1%03]:51820");
-    let mut second = first.clone();
-    second["address"] = json!("[fe80::1%3]:51820");
-    let configs = json!([
-        {"address": "0.0.0.0:1080", "protocol": {"type": "socks"},
-         "rules": [{"masks": "0.0.0.0/0", "action": "allow",
-                    "client_chain": [{"pool": [first, second]}]}]},
-    ]);
-    let validated = validate(configs.clone()).unwrap();
-    assert_eq!(validated.wireguard_endpoints.len(), 1);
-    assert_eq!(
-        validated.wireguard_endpoints[0].peers[0]
-            .endpoint
-            .as_deref(),
-        Some("[fe80::1%3]:51820")
-    );
-    let mut different_scope = configs;
-    different_scope[0]["rules"][0]["client_chain"][0]["pool"][1]["address"] =
-        json!("[fe80::1%4]:51820");
-    assert_eq!(
-        validate(different_scope).unwrap().wireguard_endpoints.len(),
-        2
-    );
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn unused_groups_validate_without_starting_devices() {
-    let configs = json!([{"client_group": "unused", "client_chains": [client()]}]);
-    assert!(
-        validate(configs.clone())
-            .unwrap()
-            .wireguard_endpoints
-            .is_empty()
-    );
-    let mut invalid = configs;
-    invalid[0]["client_chains"][0]["protocol"]["mtu"] = json!(9000);
-    assert!(validate(invalid).is_err());
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn selectors_share_wireguard_devices_without_activating_unused_nodes() {
-    let mut configs = json!([
-        {"clash_api_address":"127.0.0.1:9090","secret":"test"},
-        {"client_group":"vpn","client_chains":[client()]},
-        {"client_group":"outbound","type":"selector","client_chains":[{"chain": ["vpn"]},{"chain": ["direct"]}]},
-        {"client_group":"another","type":"selector","client_chains":[{"chain": ["outbound"]},{"chain": ["vpn"]}]}
-    ]);
-    assert!(
-        validate(configs.clone())
-            .unwrap()
-            .wireguard_endpoints
-            .is_empty()
-    );
-    configs.as_array_mut().unwrap().push(json!({
-        "address":"127.0.0.1:1080","protocol":{"type":"socks"},
-        "rules":[{"mask":"0.0.0.0/0","action":"allow","client_chain":"another"}]
-    }));
-    assert_eq!(validate(configs).unwrap().wireguard_endpoints.len(), 1);
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn unused_wireguard_dns_groups_validate_without_starting_devices() {
-    use crate::config::test_support::tun_config_for_platform;
-
-    let configs = json!([
-        {"dns_group": "unused", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": [client()]}]},
-        {"dns_group": "direct", "dns_servers": ["system"]},
-        {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}},
-    ]);
-    let validated = validate(configs.clone()).unwrap();
-    assert!(validated.wireguard_endpoints.is_empty());
-    assert_eq!(validated.dns_groups.len(), 1);
-    assert_eq!(validated.dns_groups[0].name, "direct");
-
-    let mut invalid = configs.clone();
-    invalid[0]["dns_servers"][0]["client_chain"][0]["protocol"]["mtu"] = json!(9000);
-    assert!(validate(invalid).is_err());
-
-    let mut conflict = configs.clone();
-    let mut second = client();
-    second["protocol"]["pre_shared_key"] = json!(key(99));
-    conflict[0]["dns_servers"][0]["client_chain"] =
-        json!({"chain": [{"pool": [client(), second]}]});
-    let error = validate(conflict).err().unwrap();
-    assert!(error.to_string().contains("conflicting"), "{error}");
-
-    for root in [
-        json!({"address": "0.0.0.0:1080", "protocol": {"type": "socks"}}),
-        tun_config_for_platform(json!({"device_fd": 7, "rules": "block-all"})),
-        server(),
-    ] {
-        let mut referenced = configs.clone();
-        referenced[2] = root;
-        referenced[2]["dns"] = json!({"servers": "unused"});
-        let validated = validate(referenced).unwrap();
-        assert!(
-            validated
-                .dns_groups
-                .iter()
-                .any(|group| group.name == "unused")
-        );
-        assert!(
-            validated
-                .wireguard_endpoints
-                .iter()
-                .any(|device| device.inbound.is_none())
-        );
-    }
-
-    let mut composed = configs;
-    composed[2]["dns"] = json!({"servers": ["unused", "direct"]});
-    let validated = validate(composed).unwrap();
-    assert_eq!(validated.wireguard_endpoints.len(), 1);
-    assert_eq!(validated.dns_groups.len(), 2);
-    assert!(
-        validated
-            .dns_groups
-            .iter()
-            .all(|group| group.name != "unused")
-    );
-}
-
-#[cfg(feature = "wireguard")]
-#[test]
-fn discarded_dns_groups_keep_normalized_catalog_leaves() {
-    let mut client = client();
-    client["name"] = json!("dns-vpn");
-    client["protocol"]["peer_client_chain"] = json!("direct");
-    let validated = validate(json!([
-        {"clash_api_address":"127.0.0.1:0","secret":"test"},
-        {"dns_group":"unused","dns_servers":[{"url":"tcp://192.0.2.53","client_chain":client}]}
-    ]))
-    .unwrap();
-    assert!(validated.dns_groups.is_empty());
-    assert!(validated.wireguard_endpoints.is_empty());
-    let catalog = validated.catalog.unwrap();
-    let crate::control::catalog::CatalogNode::Leaf(client) = &catalog.nodes["dns-vpn"] else {
-        panic!()
-    };
-    let ResolvedClientProxyConfig::Wireguard(config) = &client.protocol else {
-        panic!()
-    };
-    assert!(!config.endpoint_id.is_empty());
-    assert!(config.peer_client_chain.is_some());
-    assert!(config.connector.is_none());
-    assert_eq!(config.resource_limits.max_tcp_connections, Some(256));
-}
+const DEPRECATED_FIELDS: &[&str] = &[
+    "peers",
+    "endpoint",
+    "wireguard_name",
+    "inbound",
+    "listen",
+    "outer_client_chain",
+    "upstream_client_chain",
+];
 
 #[test]
 fn old_endpoint_forms_and_client_peer_lists_are_rejected() {
@@ -1199,15 +339,7 @@ fn old_endpoint_forms_and_client_peer_lists_are_rejected() {
     ] {
         assert!(parse(value).is_err());
     }
-    for field in [
-        "peers",
-        "endpoint",
-        "wireguard_name",
-        "inbound",
-        "listen",
-        "outer_client_chain",
-        "upstream_client_chain",
-    ] {
+    for &field in DEPRECATED_FIELDS {
         let mut invalid = client();
         invalid["protocol"][field] = json!([]);
         assert!(parse(group(invalid)).is_err(), "accepted {field}");

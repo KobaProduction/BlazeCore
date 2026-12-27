@@ -12,6 +12,20 @@ use crate::config::{ResolvedTlsClientConfig, TlsKeyExchangeGroups};
 #[cfg(test)]
 mod hybrid_tests;
 
+mod server;
+pub(crate) use server::{
+    ServerTlsIdentity, ServerTlsSettings, try_create_server_config, try_create_server_config_at,
+};
+mod verification;
+pub(crate) use verification::process_fingerprints;
+use verification::{DisabledVerifier, ServerFingerprintVerifier};
+#[cfg(test)]
+mod material_tests;
+
+use std::io;
+type ClientBuilder = rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>;
+type VerifiedClient = rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>;
+
 /// Clock and optional trust roots supplied when composing outbound stream TLS.
 #[derive(Clone, Copy)]
 pub(crate) struct ClientTls<'a> {
@@ -42,21 +56,9 @@ impl<'a> ClientTls<'a> {
         sni: Option<String>,
         alpn_protocols: Vec<String>,
     ) -> std::io::Result<PreparedClientTls> {
-        let client_key_and_cert = tls
-            .key
-            .as_deref()
-            .zip(tls.cert.as_deref())
-            .map(|(key, cert)| (key.as_bytes().to_vec(), cert.as_bytes().to_vec()));
+        let settings = ClientTlsSettings::from_tls(tls, alpn_protocols, sni.is_some());
         let mut config = try_create_client_config_with_roots_at(
-            ClientTlsSettings {
-                verify_webpki: tls.verify,
-                server_fingerprints: tls.server_fingerprints.clone().into_vec(),
-                alpn_protocols,
-                enable_sni: sni.is_some(),
-                client_key_and_cert,
-                tls13_only: false,
-                key_exchange_groups: &tls.key_exchange_groups,
-            },
+            settings,
             self.clock.time_provider(),
             self.roots,
         )?;
@@ -85,39 +87,94 @@ pub(crate) fn tls_verification_name(
     rustls::pki_types::ServerName::try_from(identity).map_err(std::io::Error::other)
 }
 
-pub fn try_create_client_config(
-    verify_webpki: bool,
-    server_fingerprints: Vec<String>,
-    alpn_protocols: Vec<String>,
-    enable_sni: bool,
-    client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
-    tls13_only: bool,
-    key_exchange_groups: &TlsKeyExchangeGroups,
-) -> std::io::Result<rustls::ClientConfig> {
-    try_create_client_config_at(
-        ClientTlsSettings {
-            verify_webpki,
-            server_fingerprints,
-            alpn_protocols,
-            enable_sni,
-            client_key_and_cert,
-            tls13_only,
-            key_exchange_groups,
-        },
-        Arc::new(DefaultTimeProvider),
-    )
+pub(crate) fn try_create_client_config(
+    settings: ClientTlsSettings<'_>,
+) -> io::Result<rustls::ClientConfig> {
+    try_create_client_config_at(settings, Arc::new(DefaultTimeProvider))
 }
+type ClientKeyAndCert = (Vec<u8>, Vec<u8>);
 
 pub(crate) struct ClientTlsSettings<'a> {
     pub(crate) verify_webpki: bool,
     pub(crate) server_fingerprints: Vec<String>,
     pub(crate) alpn_protocols: Vec<String>,
     pub(crate) enable_sni: bool,
-    pub(crate) client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    pub(crate) client_key_and_cert: Option<ClientKeyAndCert>,
     pub(crate) tls13_only: bool,
     pub(crate) key_exchange_groups: &'a TlsKeyExchangeGroups,
 }
 
+impl<'a> ClientTlsSettings<'a> {
+    fn from_tls(
+        tls: &'a ResolvedTlsClientConfig,
+        alpn_protocols: Vec<String>,
+        enable_sni: bool,
+    ) -> Self {
+        let client_key_and_cert = tls
+            .key
+            .as_deref()
+            .zip(tls.cert.as_deref())
+            .map(|(key, cert)| (key.as_bytes().to_vec(), cert.as_bytes().to_vec()));
+        Self {
+            verify_webpki: tls.verify,
+            server_fingerprints: tls.server_fingerprints.clone().into_vec(),
+            alpn_protocols,
+            enable_sni,
+            client_key_and_cert,
+            tls13_only: false,
+            key_exchange_groups: &tls.key_exchange_groups,
+        }
+    }
+    fn builder(&self, time: Arc<dyn TimeProvider>) -> io::Result<ClientBuilder> {
+        let key_exchange_groups = self.key_exchange_groups;
+        let builder = rustls::ClientConfig::builder_with_details(
+            crypto_provider_with_groups(key_exchange_groups),
+            time,
+        );
+        if self.tls13_only || key_exchange_groups.requires_hybrid() {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
+        .map_err(std::io::Error::other)
+    }
+    fn verify(
+        &self,
+        builder: ClientBuilder,
+        roots: Option<&Arc<rustls::RootCertStore>>,
+    ) -> io::Result<VerifiedClient> {
+        let webpki = self
+            .verify_webpki
+            .then(|| server_verifier(roots))
+            .transpose()?;
+        if self.server_fingerprints.is_empty() {
+            return Ok(match webpki {
+                Some(verifier) => builder.with_webpki_verifier(verifier),
+                None => builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(get_disabled_verifier()),
+            });
+        }
+        let verifier = ServerFingerprintVerifier {
+            supported_algs: get_supported_algorithms(),
+            server_fingerprints: process_fingerprints(&self.server_fingerprints)?,
+            webpki_verifier: webpki,
+        };
+        Ok(builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier)))
+    }
+}
+fn server_verifier(
+    roots: Option<&Arc<rustls::RootCertStore>>,
+) -> io::Result<Arc<rustls::client::WebPkiServerVerifier>> {
+    rustls::client::WebPkiServerVerifier::builder_with_provider(
+        roots.cloned().unwrap_or_else(get_root_cert_store),
+        get_crypto_provider(),
+    )
+    .build()
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+}
 pub(crate) fn try_create_client_config_at(
     settings: ClientTlsSettings<'_>,
     time: Arc<dyn TimeProvider>,
@@ -130,194 +187,37 @@ fn try_create_client_config_with_roots_at(
     time: Arc<dyn TimeProvider>,
     roots: Option<&Arc<rustls::RootCertStore>>,
 ) -> std::io::Result<rustls::ClientConfig> {
-    let ClientTlsSettings {
-        verify_webpki,
-        server_fingerprints,
-        alpn_protocols,
-        enable_sni,
-        client_key_and_cert,
-        tls13_only,
-        key_exchange_groups,
-    } = settings;
-    let builder = rustls::ClientConfig::builder_with_details(
-        crypto_provider_with_groups(key_exchange_groups),
-        time,
-    );
-    let builder = if tls13_only || key_exchange_groups.requires_hybrid() {
-        builder.with_protocol_versions(&[&rustls::version::TLS13])
-    } else {
-        builder.with_safe_default_protocol_versions()
-    }
-    .map_err(std::io::Error::other)?;
-
-    let builder = if verify_webpki {
-        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            roots.cloned().unwrap_or_else(get_root_cert_store),
-            get_crypto_provider(),
-        )
-        .build()
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-        if !server_fingerprints.is_empty() {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
-                    supported_algs: get_supported_algorithms(),
-                    server_fingerprints: process_fingerprints(&server_fingerprints)?,
-                    webpki_verifier: Some(webpki_verifier),
-                }))
-        } else {
-            builder.with_webpki_verifier(webpki_verifier)
-        }
-    } else if !server_fingerprints.is_empty() {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ServerFingerprintVerifier {
-                supported_algs: get_supported_algorithms(),
-                server_fingerprints: process_fingerprints(&server_fingerprints)?,
-                webpki_verifier: None,
-            }))
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(get_disabled_verifier())
-    };
-
-    let mut config = match client_key_and_cert {
-        Some((key_bytes, cert_bytes)) => {
-            // Parse all certificates from the PEM file (client cert + intermediates if any)
-            let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(std::io::Error::other)?;
-
-            let privkey = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
-                .map_err(std::io::Error::other)?;
-            builder
-                .with_client_auth_cert(certs, privkey)
-                .map_err(std::io::Error::other)?
-        }
-        None => builder.with_no_client_auth(),
-    };
-
-    config.alpn_protocols = alpn_protocols
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect();
-
-    config.enable_sni = enable_sni;
-    if key_exchange_groups.requires_hybrid() {
+    let builder = settings.builder(time)?;
+    let verified = settings.verify(builder, roots)?;
+    let mut config = authenticate(verified, settings.client_key_and_cert)?;
+    config.alpn_protocols = encode_alpn(&settings.alpn_protocols);
+    config.enable_sni = settings.enable_sni;
+    if settings.key_exchange_groups.requires_hybrid() {
         config.enable_early_data = false;
     }
     Ok(config)
 }
+fn authenticate(
+    builder: VerifiedClient,
+    client_key_and_cert: Option<ClientKeyAndCert>,
+) -> io::Result<rustls::ClientConfig> {
+    let Some((key_bytes, cert_bytes)) = client_key_and_cert else {
+        return Ok(builder.with_no_client_auth());
+    };
+    // Parse all certificates from the PEM file (client cert + intermediates if any)
+    let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
 
-#[derive(Debug)]
-pub struct ServerFingerprintVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    server_fingerprints: BTreeSet<Vec<u8>>,
-    webpki_verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    let privkey = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
+        .map_err(std::io::Error::other)?;
+    builder
+        .with_client_auth_cert(certs, privkey)
+        .map_err(std::io::Error::other)
 }
-
-impl rustls::client::danger::ServerCertVerifier for ServerFingerprintVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier {
-            let _ = webpki_verifier.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            )?;
-        }
-
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
-        let fingerprint_bytes = fingerprint.as_ref();
-
-        if self.server_fingerprints.contains(fingerprint_bytes) {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            let hex_fingerprint = fingerprint_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<String>>()
-                .join(":");
-
-            Err(rustls::Error::General(format!(
-                "unknown server fingerprint: {hex_fingerprint}"
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
+fn encode_alpn(protocols: &[String]) -> Vec<Vec<u8>> {
+    protocols.iter().map(|s| s.as_bytes().to_vec()).collect()
 }
-
-#[derive(Debug)]
-pub struct DisabledVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl rustls::client::danger::ServerCertVerifier for DisabledVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
 fn get_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static INSTANCE: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     INSTANCE
@@ -397,608 +297,4 @@ pub(crate) fn create_dns_client_config_at(time: Arc<dyn TimeProvider>) -> rustls
         .unwrap()
         .with_root_certificates((*get_root_cert_store()).clone())
         .with_no_client_auth()
-}
-
-#[cfg(test)]
-pub fn try_create_server_config(
-    cert_bytes: &[u8],
-    key_bytes: &[u8],
-    ca_cert_bytes: Vec<Vec<u8>>,
-    alpn_protocols: &[String],
-    client_fingerprints: &[String],
-    key_exchange_groups: &TlsKeyExchangeGroups,
-) -> std::io::Result<rustls::ServerConfig> {
-    try_create_server_config_with_source(
-        cert_bytes,
-        key_bytes,
-        ca_cert_bytes,
-        alpn_protocols,
-        client_fingerprints,
-        key_exchange_groups,
-        None,
-    )
-}
-
-pub fn try_create_server_config_with_source(
-    cert_bytes: &[u8],
-    key_bytes: &[u8],
-    ca_cert_bytes: Vec<Vec<u8>>,
-    alpn_protocols: &[String],
-    client_fingerprints: &[String],
-    key_exchange_groups: &TlsKeyExchangeGroups,
-    source: Option<&Arc<crate::certificates::Source>>,
-) -> std::io::Result<rustls::ServerConfig> {
-    try_create_server_config_at(
-        ServerTlsIdentity {
-            cert_bytes,
-            key_bytes,
-            source,
-        },
-        ca_cert_bytes,
-        alpn_protocols,
-        client_fingerprints,
-        key_exchange_groups,
-        Arc::new(DefaultTimeProvider),
-    )
-}
-
-pub(crate) struct ServerTlsIdentity<'a> {
-    pub(crate) cert_bytes: &'a [u8],
-    pub(crate) key_bytes: &'a [u8],
-    pub(crate) source: Option<&'a Arc<crate::certificates::Source>>,
-}
-
-pub(crate) fn try_create_server_config_at(
-    identity: ServerTlsIdentity<'_>,
-    ca_cert_bytes: Vec<Vec<u8>>,
-    alpn_protocols: &[String],
-    client_fingerprints: &[String],
-    key_exchange_groups: &TlsKeyExchangeGroups,
-    time: Arc<dyn TimeProvider>,
-) -> std::io::Result<rustls::ServerConfig> {
-    let ServerTlsIdentity {
-        cert_bytes,
-        key_bytes,
-        source,
-    } = identity;
-    let webpki_verifier = if ca_cert_bytes.is_empty() {
-        None
-    } else {
-        let mut store = rustls::RootCertStore::empty();
-        for ca_cert in ca_cert_bytes.into_iter() {
-            let ca_cert = rustls::pki_types::CertificateDer::from_pem_slice(&ca_cert)
-                .map_err(std::io::Error::other)?
-                .into_owned();
-            store.add(ca_cert).map_err(std::io::Error::other)?;
-        }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(store),
-            get_crypto_provider(),
-        )
-        .build()
-        .map_err(std::io::Error::other)?;
-        Some(verifier)
-    };
-
-    let builder = rustls::ServerConfig::builder_with_details(
-        crypto_provider_with_groups(key_exchange_groups),
-        time,
-    );
-    let builder = if key_exchange_groups.requires_hybrid() {
-        builder.with_protocol_versions(&[&rustls::version::TLS13])
-    } else {
-        builder.with_safe_default_protocol_versions()
-    }
-    .map_err(std::io::Error::other)?;
-    // Always wraps in ClientFingerprintVerifier even for CA-only auth, because
-    // WebPkiClientVerifier's root_hint_subjects() leaks CA names to unauthenticated clients.
-    let builder = if client_fingerprints.is_empty() && webpki_verifier.is_none() {
-        builder.with_no_client_auth()
-    } else {
-        builder.with_client_cert_verifier(Arc::new(ClientFingerprintVerifier {
-            supported_algs: get_supported_algorithms(),
-            webpki_verifier,
-            client_fingerprints: process_fingerprints(client_fingerprints)?,
-        }))
-    };
-    let mut config = if let Some(source) = source {
-        builder.with_cert_resolver(source.clone())
-    } else {
-        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert_bytes)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(std::io::Error::other)?;
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_bytes)
-            .map_err(std::io::Error::other)?;
-        builder
-            .with_single_cert(certs, key)
-            .map_err(std::io::Error::other)?
-    };
-
-    config.alpn_protocols = alpn_protocols
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect();
-
-    config.max_fragment_size = None;
-    if key_exchange_groups.requires_hybrid() {
-        config.max_early_data_size = 0;
-        config.send_half_rtt_data = false;
-    }
-    config.ignore_client_order = true;
-
-    Ok(config)
-}
-
-pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<BTreeSet<Vec<u8>>> {
-    let mut result = BTreeSet::new();
-
-    for fingerprint in client_fingerprints {
-        // Remove any colons and whitespace
-        let clean_fp = fingerprint.replace(":", "").replace(" ", "");
-
-        if !clean_fp.is_ascii() || clean_fp.len() % 2 != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Invalid client fingerprint, expected pairs of ASCII hex digits: {fingerprint}"
-                ),
-            ));
-        }
-
-        let bytes = (0..clean_fp.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&clean_fp[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Invalid client fingerprint, could not convert to hex: {fingerprint}"),
-                )
-            })?;
-
-        result.insert(bytes);
-    }
-
-    Ok(result)
-}
-
-#[cfg(test)]
-mod material_tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    #[track_caller]
-    fn connection_pair(
-        client: &Arc<rustls::ClientConfig>,
-        server: &Arc<rustls::ServerConfig>,
-    ) -> (rustls::Connection, rustls::Connection) {
-        (
-            rustls::Connection::Client(
-                rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap())
-                    .unwrap(),
-            ),
-            rustls::Connection::Server(rustls::ServerConnection::new(server.clone()).unwrap()),
-        )
-    }
-
-    #[test]
-    fn prebuilt_dns_tls_config_uses_positive_and_negative_clock_corrections() {
-        const CHILD: &str = "BLAZECORE_DNS_TLS_CLOCK_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            blazecore_test_support::isolated::run_isolated(
-                "rustls_config_util::material_tests::prebuilt_dns_tls_config_uses_positive_and_negative_clock_corrections",
-                CHILD,
-                "1",
-            );
-            return;
-        }
-        use std::time::{Duration, SystemTime};
-        let clock = Arc::new(crate::clock::RuntimeClock::default());
-        for seconds in [600, -600] {
-            let raw = SystemTime::now();
-            let corrected = if seconds > 0 {
-                raw + Duration::from_secs(600)
-            } else {
-                raw - Duration::from_secs(600)
-            };
-            let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
-            params.not_before = (corrected - Duration::from_secs(100)).into();
-            params.not_after = (corrected + Duration::from_secs(100)).into();
-            let key = rcgen::KeyPair::generate().unwrap();
-            let cert = params.self_signed(&key).unwrap();
-            let server = Arc::new(
-                try_create_server_config(
-                    cert.pem().as_bytes(),
-                    key.serialize_pem().as_bytes(),
-                    vec![],
-                    &[],
-                    &[],
-                    &Default::default(),
-                )
-                .unwrap(),
-            );
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(cert.der().clone()).unwrap();
-            let mut client =
-                with_test_roots(roots, || create_dns_client_config_at(clock.time_provider()));
-            client.resumption = rustls::client::Resumption::disabled();
-            let client = Arc::new(client);
-            let (mut c, mut s) = connection_pair(&client, &server);
-            transfer_tls(&mut c, &mut s).unwrap();
-            assert!(transfer_tls(&mut s, &mut c).is_err());
-            let guard = crate::clock::test_offset(&clock, seconds * 1_000_000);
-            let (mut c, mut s) = connection_pair(&client, &server);
-            finish_handshake(&mut c, &mut s);
-            drop(guard);
-            let (mut c, mut s) = connection_pair(&client, &server);
-            transfer_tls(&mut c, &mut s).unwrap();
-            assert!(transfer_tls(&mut s, &mut c).is_err());
-        }
-    }
-
-    #[test]
-    fn prebuilt_tls_configs_use_corrected_clock_for_both_certificate_roles() {
-        const CHILD: &str = "BLAZECORE_TLS_CLOCK_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            blazecore_test_support::isolated::run_isolated(
-                "rustls_config_util::material_tests::prebuilt_tls_configs_use_corrected_clock_for_both_certificate_roles",
-                CHILD,
-                "1",
-            );
-            return;
-        }
-        let clock = Arc::new(crate::clock::RuntimeClock::default());
-        let raw = std::time::SystemTime::now();
-        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
-        params.not_before = (raw + std::time::Duration::from_secs(500)).into();
-        params.not_after = (raw + std::time::Duration::from_secs(700)).into();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = params.self_signed(&key).unwrap();
-        let pem = cert.pem().into_bytes();
-        let key = key.serialize_pem().into_bytes();
-        let server = Arc::new(
-            try_create_server_config_at(
-                ServerTlsIdentity {
-                    cert_bytes: &pem,
-                    key_bytes: &key,
-                    source: None,
-                },
-                vec![pem.clone()],
-                &[],
-                &[],
-                &Default::default(),
-                clock.time_provider(),
-            )
-            .unwrap(),
-        );
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.der().clone()).unwrap();
-        let mut client = with_test_roots(roots, || {
-            try_create_client_config_at(
-                ClientTlsSettings {
-                    verify_webpki: true,
-                    server_fingerprints: vec![],
-                    alpn_protocols: vec![],
-                    enable_sni: true,
-                    client_key_and_cert: Some((key, pem)),
-                    tls13_only: false,
-                    key_exchange_groups: &Default::default(),
-                },
-                clock.time_provider(),
-            )
-            .unwrap()
-        });
-        client.resumption = rustls::client::Resumption::disabled();
-        let client = Arc::new(client);
-        let (mut c, mut s) = connection_pair(&client, &server);
-        transfer_tls(&mut c, &mut s).unwrap();
-        assert!(transfer_tls(&mut s, &mut c).is_err());
-        let guard = crate::clock::test_offset(&clock, 600_000_000);
-        let (mut c, mut s) = connection_pair(&client, &server);
-        finish_handshake(&mut c, &mut s);
-        assert!(s.peer_certificates().is_some());
-        // The server also resolves time when verifying the client's certificate flight.
-        let (mut c, mut s) = connection_pair(&client, &server);
-        transfer_tls(&mut c, &mut s).unwrap();
-        transfer_tls(&mut s, &mut c).unwrap();
-        drop(guard);
-        assert!(transfer_tls(&mut c, &mut s).is_err());
-    }
-
-    #[test]
-    fn bundled_roots_exclude_removed_emsign_anchors() {
-        use x509_parser::prelude::{FromDer, X509Name};
-
-        let subjects = get_root_cert_store().subjects();
-        assert!(!subjects.is_empty());
-        for subject in subjects {
-            let (remaining, name) = X509Name::from_der(subject.as_ref()).unwrap();
-            assert!(remaining.is_empty());
-            for common_name in name.iter_common_name() {
-                let common_name = common_name.as_str().unwrap();
-                assert!(
-                    ![
-                        "emSign Root CA - C1",
-                        "emSign ECC Root CA - C3",
-                        "emSign ECC Root CA - G3",
-                    ]
-                    .contains(&common_name),
-                    "removed trust anchor: {common_name}"
-                );
-            }
-        }
-    }
-
-    fn resumption_configs() -> (Arc<rustls::ClientConfig>, rustls::ServerConfig) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let server = try_create_server_config(
-            cert.cert.pem().as_bytes(),
-            cert.signing_key.serialize_pem().as_bytes(),
-            vec![],
-            &[],
-            &[],
-            &Default::default(),
-        )
-        .unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let mut client = rustls::ClientConfig::builder_with_provider(get_crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client.enable_early_data = true;
-        (Arc::new(client), server)
-    }
-
-    fn transfer_tls(
-        from: &mut rustls::Connection,
-        to: &mut rustls::Connection,
-    ) -> Result<(), rustls::Error> {
-        let mut wire = Vec::new();
-        from.write_tls(&mut wire).unwrap();
-        let mut wire = std::io::Cursor::new(wire);
-        while wire.position() < wire.get_ref().len() as u64 {
-            assert!(to.read_tls(&mut wire).unwrap() > 0);
-            to.process_new_packets()?;
-        }
-        Ok(())
-    }
-
-    fn finish_handshake(client: &mut rustls::Connection, server: &mut rustls::Connection) {
-        for _ in 0..8 {
-            transfer_tls(client, server).unwrap();
-            transfer_tls(server, client).unwrap();
-            if !client.is_handshaking()
-                && !server.is_handshaking()
-                && !client.wants_write()
-                && !server.wants_write()
-            {
-                return;
-            }
-        }
-        panic!("TLS handshake did not complete");
-    }
-
-    #[test]
-    fn tcp_tls_disables_early_data_without_disabling_resumption() {
-        let (client_config, server_config) = resumption_configs();
-        assert_eq!(server_config.max_early_data_size, 0);
-        let server_config = Arc::new(server_config);
-        for expected in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
-            let mut client = rustls::ClientConnection::new(
-                client_config.clone(),
-                "localhost".try_into().unwrap(),
-            )
-            .unwrap();
-            assert!(client.early_data().is_none());
-            let mut client = rustls::Connection::Client(client);
-            let mut server = rustls::Connection::Server(
-                rustls::ServerConnection::new(server_config.clone()).unwrap(),
-            );
-            finish_handshake(&mut client, &mut server);
-            assert_eq!(client.handshake_kind(), Some(expected));
-            assert_eq!(server.handshake_kind(), Some(expected));
-            client.writer().write_all(b"proxy request").unwrap();
-            transfer_tls(&mut client, &mut server).unwrap();
-            let mut request = [0; 13];
-            server.reader().read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"proxy request");
-        }
-    }
-
-    #[test]
-    fn tcp_tls_rejects_stale_early_data_and_bounds_discarded_bytes() {
-        for early_len in [1024, 32 * 1024] {
-            let (client_config, mut previous_config) = resumption_configs();
-            previous_config.max_early_data_size = u32::MAX;
-            let mut current_config = previous_config.clone();
-            current_config.max_early_data_size = 0;
-            let mut client = rustls::Connection::Client(
-                rustls::ClientConnection::new(
-                    client_config.clone(),
-                    "localhost".try_into().unwrap(),
-                )
-                .unwrap(),
-            );
-            let mut server = rustls::Connection::Server(
-                rustls::ServerConnection::new(Arc::new(previous_config)).unwrap(),
-            );
-            finish_handshake(&mut client, &mut server);
-
-            let mut resumed =
-                rustls::ClientConnection::new(client_config, "localhost".try_into().unwrap())
-                    .unwrap();
-            resumed.set_buffer_limit(None);
-            resumed
-                .early_data()
-                .unwrap()
-                .write_all(&vec![b'x'; early_len])
-                .unwrap();
-            let mut client = rustls::Connection::Client(resumed);
-            let mut server = rustls::Connection::Server(
-                rustls::ServerConnection::new(Arc::new(current_config)).unwrap(),
-            );
-            let result = transfer_tls(&mut client, &mut server);
-            if early_len > 16 * 1024 {
-                assert!(
-                    result.is_err(),
-                    "stale early data must not be discarded without a bound"
-                );
-                continue;
-            }
-            result.unwrap();
-            finish_handshake(&mut client, &mut server);
-            let rustls::Connection::Client(ref client_conn) = client else {
-                unreachable!()
-            };
-            assert!(!client_conn.is_early_data_accepted());
-            assert_eq!(
-                client.handshake_kind(),
-                Some(rustls::HandshakeKind::Resumed)
-            );
-            let rustls::Connection::Server(ref mut server_conn) = server else {
-                unreachable!()
-            };
-            assert!(server_conn.early_data().is_none());
-            assert_eq!(
-                server.reader().read(&mut [0]).unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            client.writer().write_all(b"retried").unwrap();
-            transfer_tls(&mut client, &mut server).unwrap();
-            let mut request = [0; 7];
-            server.reader().read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"retried");
-        }
-    }
-
-    #[test]
-    fn certificate_errors_are_fallible_for_both_roles() {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let pem = cert.cert.pem();
-        let key = cert.signing_key.serialize_pem();
-        let wrong_key = other.signing_key.serialize_pem();
-        for (cert, key, valid) in [
-            (pem.as_str(), key.as_str(), true),
-            ("invalid", key.as_str(), false),
-            (pem.as_str(), "invalid", false),
-            (pem.as_str(), wrong_key.as_str(), false),
-        ] {
-            assert_eq!(
-                try_create_server_config(
-                    cert.as_bytes(),
-                    key.as_bytes(),
-                    vec![],
-                    &[],
-                    &[],
-                    &Default::default()
-                )
-                .is_ok(),
-                valid
-            );
-            assert_eq!(
-                try_create_client_config(
-                    false,
-                    vec![],
-                    vec![],
-                    true,
-                    Some((key.as_bytes().to_vec(), cert.as_bytes().to_vec())),
-                    false,
-                    &Default::default(),
-                )
-                .is_ok(),
-                valid
-            );
-        }
-        assert!(
-            try_create_server_config(
-                pem.as_bytes(),
-                key.as_bytes(),
-                vec![b"invalid".to_vec()],
-                &[],
-                &[],
-                &Default::default(),
-            )
-            .is_err()
-        );
-        assert!(process_fingerprints(&["\u{e9}ab".into()]).is_err());
-    }
-}
-
-#[derive(Debug)]
-pub struct ClientFingerprintVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    webpki_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
-    client_fingerprints: BTreeSet<Vec<u8>>,
-}
-
-impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
-    fn offer_client_auth(&self) -> bool {
-        true
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        true
-    }
-
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        // Avoids leaking trusted CA names to unauthenticated clients.
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier {
-            let result = webpki_verifier.verify_client_cert(end_entity, intermediates, now);
-            if result.is_ok() {
-                return Ok(rustls::server::danger::ClientCertVerified::assertion());
-            }
-        }
-
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
-        let fingerprint_bytes = fingerprint.as_ref();
-
-        if self.client_fingerprints.contains(fingerprint_bytes) {
-            Ok(rustls::server::danger::ClientCertVerified::assertion())
-        } else {
-            let hex_fingerprint = fingerprint_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<String>>()
-                .join(":");
-
-            Err(rustls::Error::General(format!(
-                "unknown client fingerprint: {hex_fingerprint}"
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
 }

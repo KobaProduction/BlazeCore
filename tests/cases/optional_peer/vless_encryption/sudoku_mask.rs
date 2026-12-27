@@ -53,24 +53,7 @@ fn masked(kind: Kind, mut config: Value, server: bool, case: &Case) -> Value {
             if stream.is_null() {
                 *stream = json!({"network":"tcp","security":"none"});
             }
-            let masks: Vec<_> = case
-                .masks
-                .iter()
-                .rev()
-                .map(|options| {
-                    let mut settings = options.clone();
-                    for (blazecore, xray) in [
-                        ("custom_tables", "customTables"),
-                        ("padding_min", "paddingMin"),
-                        ("padding_max", "paddingMax"),
-                    ] {
-                        if let Some(value) = settings.as_object_mut().unwrap().remove(blazecore) {
-                            settings[xray] = value;
-                        }
-                    }
-                    json!({"type":"sudoku","settings":settings})
-                })
-                .collect();
+            let masks: Vec<_> = case.masks.iter().rev().map(xray_mask).collect();
             stream["finalmask"] = json!({"tcp":masks});
         }
         _ => unreachable!(),
@@ -120,68 +103,19 @@ async fn transfer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 async fn run(case: Case) {
-    eprintln!(
-        "Sudoku {:?} client={} {:?} native={:?} vision={}",
-        case.peer, case.peer_client, case.transport, case.native, case.vision
-    );
-    let (server_kind, client_kind) = peer_roles(case.peer, case.peer_client);
-    let (encryption, decryption) = case.native_credentials();
-    let native_vision = case.vision && case.native.is_some();
+    log_case(&case);
+    let roles = peer_roles(case.peer, case.peer_client);
+    let credentials = case.native_credentials();
     let (cover, connector, mut cover_task) = tls_echo(false).await;
     let (target, _, mut echo_task) = echo().await;
     let udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
         .await
         .unwrap();
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_port = free_port().await;
-    let server_settings = masked_endpoint(
-        server_kind,
-        server_config(server_kind, server_port, &decryption, native_vision),
-        true,
-        &case,
-        (&cert, &key),
-        cover,
-    );
-    let server = start(server_kind, server_port, server_settings).await;
-    let (tap_port, captures, downlink, mut tap_task) = tap_both(server_port).await;
-    let client_port = free_port().await;
-    let client_settings = masked_endpoint(
-        client_kind,
-        client_config(
-            client_kind,
-            client_port,
-            tap_port,
-            &encryption,
-            native_vision,
-        ),
-        false,
-        &case,
-        (&cert, &key),
-        cover,
-    );
-    let client = start(client_kind, client_port, client_settings).await;
-    let result = timeout(
-        Duration::from_secs(30),
-        verify_masked_transfers(
-            client_port,
-            target,
-            udp.local_addr().port(),
-            cover,
-            &connector,
-            &case,
-        ),
-    )
-    .await;
-    assert!(
-        matches!(result, Ok(Ok(()))),
-        "{result:?}\n{}",
-        pair_logs(&client, &server)
-    );
-    assert_masked_wire(&captures, &downlink, case.masks[0]["ascii"] == "ascii");
-    assert_expected_vision_transition(case.vision, server_kind, &server, &client);
-    drop((client, server));
-    tap_task.stop().await;
+    let mut peers = start_masked(&case, cover, roles, credentials).await;
+    let ports = (target, udp.local_addr().port(), cover);
+    check_masked(&peers, &case, ports, &connector, roles.0).await;
+    drop((peers.client, peers.server));
+    peers.tap_task.stop().await;
     echo_task.stop().await;
     cover_task.stop().await;
 }
@@ -208,14 +142,23 @@ fn assert_expected_vision_transition(
 }
 
 fn masked_endpoint(
-    kind: Kind,
-    config: Value,
+    (kind, config): (Kind, Value),
     server: bool,
     case: &Case,
     (cert, key): (&str, &str),
     cover: u16,
 ) -> Value {
-    let mut settings = wrap(kind, config, server, case.transport, cert, key, cover);
+    let mut settings = wrap(
+        kind,
+        config,
+        server,
+        case.transport,
+        Cover {
+            cert,
+            key,
+            cover_port: cover,
+        },
+    );
     if case.vision && case.native.is_none() {
         legacy_vision(kind, &mut settings, server, case.transport);
     }
@@ -224,8 +167,7 @@ fn masked_endpoint(
 
 async fn verify_masked_transfers(
     client_port: u16,
-    target: u16,
-    udp_port: u16,
+    (target, udp_port): (u16, u16),
     cover: u16,
     connector: &tokio_rustls::TlsConnector,
     case: &Case,
@@ -328,22 +270,7 @@ async fn blazecore_xhttp_masked_carriers() {
 #[tokio::test]
 async fn xray_layouts_padding_and_stack_order() {
     for peer_client in [false, true] {
-        for masks in [
-            vec![json!({"password":"example"})],
-            vec![json!({"password":"example","padding_min":10,"padding_max":10})],
-            vec![json!({"ascii":"ascii","password":"example","padding_min":10,"padding_max":10})],
-            vec![
-                json!({"custom_tables":["xpxvvpvv"],"password":"example","padding_min":10,"padding_max":10}),
-            ],
-            vec![json!({"ascii":"ascii","password":"example","padding_min":100,"padding_max":100})],
-            vec![
-                json!({"custom_tables":["xpxvvpvv","vxpvxvvp"],"password":"rotating","padding_min":5,"padding_max":15}),
-            ],
-            vec![
-                json!({"ascii":"ascii","password":"outer"}),
-                json!({"password":"inner","custom_tables":["","vxpvxvvp"]}),
-            ],
-        ] {
+        for masks in mask_layouts() {
             let mut case = Case::new(Kind::Xray, peer_client, Transport::Raw);
             case.masks = masks;
             run(case).await;
@@ -354,19 +281,7 @@ async fn xray_layouts_padding_and_stack_order() {
 #[tokio::test]
 async fn xray_tcp_carriers_and_native_encryption() {
     for peer_client in [false, true] {
-        for transport in [
-            Transport::Tls,
-            Transport::Reality,
-            Transport::Websocket,
-            Transport::XhttpMode {
-                version: "h1",
-                mode: "packet-up",
-            },
-            Transport::XhttpMode {
-                version: "h2",
-                mode: "stream-one",
-            },
-        ] {
+        for transport in xray_transports() {
             run(Case::new(Kind::Xray, peer_client, transport)).await;
         }
         for native in ["native", "random"] {
@@ -400,159 +315,171 @@ async fn vision_direct_cannot_bypass_the_mask() {
 
 #[tokio::test]
 async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
-    let prefix_port = free_port().await;
-    let prefix = start(
-        Kind::BlazeCore,
-        prefix_port,
-        json!([{
-            "address":format!("0.0.0.0:{prefix_port}"),"protocol":{"type":"socks"}
-        }]),
-    )
-    .await;
-    let (target, _, mut echo_task) = echo().await;
-    let client_port = free_port().await;
-    let mut peers = Vec::new();
-    let mut taps = Vec::new();
-    let mut pool = Vec::new();
-    for (index, xhttp) in [false, true].into_iter().enumerate() {
-        let server_port = free_port().await;
-        let mut server = server_config(Kind::BlazeCore, server_port, "none", false);
-        let mut client = client_config(Kind::BlazeCore, client_port, server_port, "none", false);
-        if xhttp {
-            for (config, is_server) in [(&mut server, true), (&mut client, false)] {
-                let protocol = blazecore_protocol_mut(config, is_server);
-                let inner = protocol.take();
-                *protocol = json!({"type":"xhttp","http_version":"h2","mode":"stream-one",
-                    "path":"/pooled", "protocol":inner});
-            }
-            blazecore_protocol_mut(&mut client, false)["xmux"] = json!({"maxConnections": 1});
-        } else {
-            blazecore_protocol_mut(&mut client, false)["h2mux"] =
-                json!({"max_connections":1,"min_streams":8,"padding":true});
-        }
-        let masks = [json!({"password":format!("pool-{index}"),"ascii":"ascii","padding_min":100})];
-        mask_protocol(blazecore_protocol_mut(&mut server, true), &masks);
-        mask_protocol(blazecore_protocol_mut(&mut client, false), &masks);
-        peers.push(start(Kind::BlazeCore, server_port, server).await);
-        let (tap_port, captures, task) = tap(server_port).await;
-        let mut hop = client[0]["rules"][0]["client_chain"].take();
-        hop["address"] = json!(format!("127.0.0.1:{tap_port}"));
-        pool.push(hop);
-        taps.push((captures, task));
-    }
-    let client = start(
-        Kind::BlazeCore,
-        client_port,
-        json!([{
-            "address":format!("0.0.0.0:{client_port}"), "protocol":{"type":"socks"},
-            "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":[
-                {"address":format!("127.0.0.1:{prefix_port}"),"protocol":{"type":"socks"}},
-                {"pool":pool}
-            ]}]
-        }]),
-    )
-    .await;
-    let result = timeout(Duration::from_secs(30), async {
-        for _ in 0..8 {
-            let mut stream = socks_connect(client_port, target).await?;
-            transfer(&mut stream).await?;
-        }
-        Ok::<_, io::Error>(())
-    })
-    .await;
-    assert!(
-        matches!(result, Ok(Ok(()))),
-        "{result:?}\n{}\n{}\n{}",
-        client.logs(),
-        peers[0].logs(),
-        peers[1].logs()
-    );
-    for (index, (captures, _)) in taps.iter().enumerate() {
-        let captures = captures.lock().unwrap();
-        let active: Vec<_> = captures.iter().filter(|bytes| !bytes.is_empty()).collect();
-        // Eight round-robin sessions: H2MUX uses each supplied transport; H2 reuses one.
-        assert_eq!(active.len(), if index == 0 { 4 } else { 1 }, "pool {index}");
-        assert!(active.iter().all(|bytes| {
-            bytes
-                .iter()
-                .all(|b| *b == b'\n' || (0x20..=0x7e).contains(b))
-        }));
-    }
-    drop((client, peers, prefix));
-    for (_, mut task) in taps {
-        task.stop().await;
-    }
-    echo_task.stop().await;
+    pool::mixed_pool().await
 }
 
 #[tokio::test]
 async fn anytls_separate_tasks_preserve_full_duplex_under_backpressure() {
-    for transport in [Transport::Raw, Transport::Tls] {
-        let (target, _, mut echo_task) = echo().await;
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-        let server_port = free_port().await;
-        let client_port = free_port().await;
-        let mut server = server_config(Kind::BlazeCore, server_port, "none", false);
-        *blazecore_protocol_mut(&mut server, true) = json!({"type":"anytls",
-            "users":[{"name":"test","password":"anytls-secret"}]});
-        let mut client = client_config(Kind::BlazeCore, client_port, server_port, "none", false);
-        *blazecore_protocol_mut(&mut client, false) =
-            json!({"type":"anytls","password":"anytls-secret"});
-        let mut case = Case::new(Kind::BlazeCore, false, transport);
-        case.masks[0]["padding_min"] = json!(100);
-        let server = start(
-            Kind::BlazeCore,
-            server_port,
-            masked(
-                Kind::BlazeCore,
-                wrap(Kind::BlazeCore, server, true, transport, &cert, &key, 0),
-                true,
-                &case,
-            ),
-        )
-        .await;
-        let client = start(
-            Kind::BlazeCore,
-            client_port,
-            masked(
-                Kind::BlazeCore,
-                wrap(Kind::BlazeCore, client, false, transport, &cert, &key, 0),
-                false,
-                &case,
-            ),
-        )
-        .await;
-        let result = timeout(Duration::from_secs(30), async {
-            for _ in 0..2 {
-                let mut stream = socks_connect(client_port, target).await?;
-                let (mut read, mut write) = stream.split();
-                let payload: Vec<_> = (0..2 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
-                tokio::try_join!(
-                    async {
-                        write.write_all(&payload).await?;
-                        write.flush().await
-                    },
-                    async {
-                        let mut output = vec![0; payload.len()];
-                        for chunk in output.chunks_mut(4096) {
-                            read.read_exact(chunk).await?;
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                        assert_eq!(output, payload);
-                        Ok::<_, io::Error>(())
-                    }
-                )?;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await;
-        assert!(
-            matches!(result, Ok(Ok(()))),
-            "{result:?}\n{}",
-            pair_logs(&client, &server)
-        );
-        drop((client, server));
-        echo_task.stop().await;
+    anytls::check_duplex().await
+}
+
+fn xray_mask(options: &Value) -> Value {
+    let mut settings = options.clone();
+    for (blazecore, xray) in [
+        ("custom_tables", "customTables"),
+        ("padding_min", "paddingMin"),
+        ("padding_max", "paddingMax"),
+    ] {
+        if let Some(value) = settings.as_object_mut().unwrap().remove(blazecore) {
+            settings[xray] = value;
+        }
     }
+    json!({"type":"sudoku","settings":settings})
+}
+
+fn mask_layouts() -> [Vec<Value>; 7] {
+    [
+        vec![json!({"password":"example"})],
+        vec![json!({"password":"example","padding_min":10,"padding_max":10})],
+        vec![json!({"ascii":"ascii","password":"example","padding_min":10,"padding_max":10})],
+        vec![
+            json!({"custom_tables":["xpxvvpvv"],"password":"example","padding_min":10,"padding_max":10}),
+        ],
+        vec![json!({"ascii":"ascii","password":"example","padding_min":100,"padding_max":100})],
+        vec![
+            json!({"custom_tables":["xpxvvpvv","vxpvxvvp"],"password":"rotating","padding_min":5,"padding_max":15}),
+        ],
+        vec![
+            json!({"ascii":"ascii","password":"outer"}),
+            json!({"password":"inner","custom_tables":["","vxpvxvvp"]}),
+        ],
+    ]
+}
+
+fn xray_transports() -> [Transport; 5] {
+    [
+        Transport::Tls,
+        Transport::Reality,
+        Transport::Websocket,
+        Transport::XhttpMode {
+            version: "h1",
+            mode: "packet-up",
+        },
+        Transport::XhttpMode {
+            version: "h2",
+            mode: "stream-one",
+        },
+    ]
+}
+
+#[path = "sudoku_mask/pool.rs"]
+mod pool;
+
+#[path = "sudoku_mask/anytls.rs"]
+mod anytls;
+
+struct MaskedPeers {
+    server: Peer,
+    client: Peer,
+    client_port: u16,
+    captures: Captures,
+    downlink: Captures,
+    tap_task: Task,
+}
+
+async fn start_masked(
+    case: &Case,
+    cover: u16,
+    (server_kind, client_kind): (Kind, Kind),
+    (encryption, decryption): (String, String),
+) -> MaskedPeers {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
+
+    let tls = Cover {
+        cert: &cert,
+        key: &key,
+        cover_port: cover,
+    };
+    let (server_port, server) = masked_server(case, server_kind, &decryption, tls).await;
+    let (tap_port, captures, downlink, tap_task) = tap_both(server_port).await;
+    let (client, client_port) = masked_client(case, client_kind, tap_port, &encryption, tls).await;
+    MaskedPeers {
+        server,
+        client,
+        client_port,
+        captures,
+        downlink,
+        tap_task,
+    }
+}
+
+async fn masked_server(
+    case: &Case,
+    server_kind: Kind,
+    decryption: &str,
+    tls: Cover<'_>,
+) -> (u16, Peer) {
+    let native_vision = case.vision && case.native.is_some();
+    let certs = (tls.cert, tls.key);
+    let cover = tls.cover_port;
+    let server_port = free_port().await;
+    let settings = server_config(server_kind, server_port, decryption, native_vision);
+    let server_settings = masked_endpoint((server_kind, settings), true, case, certs, cover);
+    let server = start(server_kind, server_port, server_settings).await;
+    (server_port, server)
+}
+
+async fn check_masked(
+    peers: &MaskedPeers,
+    case: &Case,
+    ports: (u16, u16, u16),
+    connector: &tokio_rustls::TlsConnector,
+    server_kind: Kind,
+) {
+    let (target, udp_port, cover) = ports;
+    let client_port = peers.client_port;
+    let result = timeout(
+        Duration::from_secs(30),
+        verify_masked_transfers(client_port, (target, udp_port), cover, connector, case),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "{result:?}\n{}",
+        pair_logs(&peers.client, &peers.server)
+    );
+    assert_masked_wire(
+        &peers.captures,
+        &peers.downlink,
+        case.masks[0]["ascii"] == "ascii",
+    );
+    assert_expected_vision_transition(case.vision, server_kind, &peers.server, &peers.client);
+}
+
+fn log_case(case: &Case) {
+    eprintln!(
+        "Sudoku {:?} client={} {:?} native={:?} vision={}",
+        case.peer, case.peer_client, case.transport, case.native, case.vision
+    );
+}
+
+async fn masked_client(
+    case: &Case,
+    kind: Kind,
+    tap: u16,
+    encryption: &str,
+    cover: Cover<'_>,
+) -> (Peer, u16) {
+    let port = free_port().await;
+    let native = case.vision && case.native.is_some();
+    let settings = client_config(kind, port, tap, encryption, native);
+    let config = masked_endpoint(
+        (kind, settings),
+        false,
+        case,
+        (cover.cert, cover.key),
+        cover.cover_port,
+    );
+    (start(kind, port, config).await, port)
 }

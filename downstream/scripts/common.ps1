@@ -13,9 +13,11 @@ if ($IsWindows) {
     $script:Toolchain += "-$architecture-pc-windows-msvc"
 }
 
+. (Join-Path $PSScriptRoot 'cargo-cache.ps1')
+
 function Invoke-CargoChecked {
     param([Parameter(Mandatory)][string[]]$CargoArguments)
-    & cargo "+$script:Toolchain" @CargoArguments
+    Invoke-BlazeCoreCargo $CargoArguments
     if ($LASTEXITCODE -ne 0) {
         throw "cargo $($CargoArguments -join ' ') failed (exit $LASTEXITCODE)."
     }

@@ -24,6 +24,7 @@ pub(crate) mod input;
 mod json_document;
 pub(crate) mod linux_wireguard;
 mod presets;
+pub(crate) mod runtime_change;
 pub(crate) mod runtime_edit;
 pub use linux_wireguard::{
     LinuxWireguardConfig, LinuxWireguardInitialState, LinuxWireguardPacketBridge,
@@ -42,12 +43,20 @@ pub(crate) mod raw_tun;
 pub mod resolved;
 pub(crate) mod resolved_visit;
 pub(crate) mod rule_visit;
+mod target_visit;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;
 mod validate;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi"),
+    all(test, unix, feature = "ffi")
+))]
+pub(crate) use validate::{CompileOptions, compile_session};
 #[cfg(any(unix, windows))]
 mod wireguard_devices;
 
@@ -107,6 +116,17 @@ pub(crate) struct ConfigCandidate {
 pub(crate) use json_document::Source as ConfigSource;
 
 impl ConfigCandidate {
+    pub(crate) async fn embedded(text: String) -> std::io::Result<std::sync::Arc<ConfigSource>> {
+        blocking_compile(move || {
+            let mut batch = json_document::Batch::default();
+            batch.add(&text, None).map_err(invalid_document)?;
+            Ok(std::sync::Arc::new(
+                batch.resolve().map_err(invalid_document)?,
+            ))
+        })
+        .await
+    }
+
     fn new(source: ConfigSource, retain: bool) -> std::io::Result<Self> {
         let configs = source.compile().map_err(invalid_document)?;
         let source = (retain
@@ -124,7 +144,11 @@ impl ConfigCandidate {
         blocking_compile(move || {
             let mut source = (*source).clone();
             source.edit(changes)?;
-            Self::new(source, true)
+            let configs = source.compile().map_err(invalid_document)?;
+            Ok(Self {
+                configs,
+                source: Some(std::sync::Arc::new(source)),
+            })
         })
         .await
     }
@@ -150,15 +174,7 @@ pub(crate) async fn load_config_candidate(
     let mut batch = json_document::Batch::default();
     let mut remaining = input::MAX_CONFIG_BATCH_BYTES;
     for filename in args {
-        let path = std::path::Path::new(filename);
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-        {
-            return Err(invalid_document(format!(
-                "Unsupported configuration file extension in {filename}. Expected JSON v1"
-            )));
-        }
+        check_config_extension(filename)?;
         let bytes = input::read_config(filename, remaining)
             .await
             .map_err(|error| {
@@ -166,21 +182,40 @@ pub(crate) async fn load_config_candidate(
             })?;
         remaining -= bytes.len() as u64;
         let filename = filename.clone();
-        batch = blocking_compile(move || {
-            let path = std::path::Path::new(&filename);
-            let source = std::str::from_utf8(&bytes)
-                .map_err(|_| invalid_document(format!("Config file {filename} must be UTF-8")))?;
-            batch.add(source, Some(path)).map_err(|error| {
-                invalid_document(format!("Could not parse config file {filename}: {error}"))
-            })?;
-            Ok(batch)
-        })
-        .await?;
+        batch = blocking_compile(move || append_document(batch, &filename, &bytes)).await?;
     }
     blocking_compile(move || {
         ConfigCandidate::new(batch.resolve().map_err(invalid_document)?, retain)
     })
     .await
+}
+
+fn check_config_extension(filename: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(filename);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+    {
+        return Err(invalid_document(format!(
+            "Unsupported configuration file extension in {filename}. Expected JSON v1"
+        )));
+    }
+
+    Ok(())
+}
+
+fn append_document(
+    mut batch: json_document::Batch,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<json_document::Batch> {
+    let path = std::path::Path::new(filename);
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_document(format!("Config file {filename} must be UTF-8")))?;
+    batch.add(source, Some(path)).map_err(|error| {
+        invalid_document(format!("Could not parse config file {filename}: {error}"))
+    })?;
+    Ok(batch)
 }
 
 fn invalid_document(message: String) -> std::io::Error {

@@ -58,17 +58,7 @@ impl DeviceConfig {
     }
 
     pub(crate) fn new<R, D>(config: &TunRecord<R, D>) -> io::Result<Self> {
-        if config.device_fd.is_some() || config.packet_information == Some(true) {
-            return Err(invalid(
-                "Wintun expects unframed packets and creates its own device",
-            ));
-        }
-        if config.destination.is_some() {
-            return Err(invalid("Windows TUN does not use the destination field"));
-        }
-        if config.segmentation_offload == Some(true) {
-            return Err(invalid("Wintun does not support TCP segmentation offload"));
-        }
+        validate_framing(config)?;
         let name = config.device_name.as_deref().unwrap_or("BlazeCore");
         if name.trim().is_empty() || name.contains('\0') || name.encode_utf16().count() >= 256 {
             return Err(invalid("invalid Windows TUN device name"));
@@ -90,17 +80,7 @@ impl DeviceConfig {
         config: &crate::config::ResolvedTunConfig,
         guid: uuid::Uuid,
     ) -> io::Result<Self> {
-        if config.device_fd.is_some()
-            || config.packet_information == Some(true)
-            || config.destination.is_some()
-            || config.address.is_some()
-            || config.netmask.is_some()
-            || config.has_managed_options()
-        {
-            return Err(invalid(
-                "a borrowed Wintun bridge uses the operator's interface settings",
-            ));
-        }
+        Self::validate_bridge(config)?;
         let name = config
             .device_name
             .clone()
@@ -113,6 +93,36 @@ impl DeviceConfig {
             borrowed: Some(guid),
         })
     }
+
+    fn validate_bridge(config: &crate::config::ResolvedTunConfig) -> io::Result<()> {
+        if config.device_fd.is_some()
+            || config.packet_information == Some(true)
+            || config.destination.is_some()
+            || config.address.is_some()
+            || config.netmask.is_some()
+            || config.has_managed_options()
+        {
+            return Err(invalid(
+                "a borrowed Wintun bridge uses the operator's interface settings",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_framing<R, D>(config: &TunRecord<R, D>) -> io::Result<()> {
+    if config.device_fd.is_some() || config.packet_information == Some(true) {
+        return Err(invalid(
+            "Wintun expects unframed packets and creates its own device",
+        ));
+    }
+    if config.destination.is_some() {
+        return Err(invalid("Windows TUN does not use the destination field"));
+    }
+    if config.segmentation_offload == Some(true) {
+        return Err(invalid("Wintun does not support TCP segmentation offload"));
+    }
+    Ok(())
 }
 
 fn device_networks<R, D>(config: &TunRecord<R, D>) -> io::Result<Vec<IpNetwork>> {
@@ -198,15 +208,7 @@ impl WindowsPacketIo {
         let adapter = Adapter::create(&wintun, &config.name, "BlazeCore", None)?;
         adapter.set_mtu(usize::from(config.mtu))?;
         let session = adapter.start_session(RING_CAPACITY)?;
-        for network in config.networks {
-            // In managed mode only the adapter address exists before the stack is ready.
-            let network = if config.managed {
-                IpNetwork::from(network.ip())
-            } else {
-                network
-            };
-            configure_address(&adapter, network)?;
-        }
+        configure_networks(&adapter, config)?;
         Ok(Self(session))
     }
 
@@ -310,27 +312,45 @@ fn configure_address(adapter: &Adapter, network: IpNetwork) -> io::Result<()> {
     }
 }
 
+fn configure_networks(adapter: &Adapter, config: DeviceConfig) -> io::Result<()> {
+    for network in config.networks {
+        // In managed mode only the adapter address exists before the stack is ready.
+        let network = if config.managed {
+            IpNetwork::from(network.ip())
+        } else {
+            network
+        };
+        configure_address(adapter, network)?;
+    }
+    Ok(())
+}
 pub(crate) fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
     match address {
-        IpAddr::V4(ip) => SOCKADDR_INET {
-            Ipv4: SOCKADDR_IN {
-                sin_family: AF_INET,
-                sin_addr: IN_ADDR {
-                    S_un: IN_ADDR_0 {
-                        S_addr: u32::from_ne_bytes(ip.octets()),
-                    },
+        IpAddr::V4(ip) => ipv4_addr(ip),
+        IpAddr::V6(ip) => ipv6_addr(ip),
+    }
+}
+fn ipv4_addr(ip: std::net::Ipv4Addr) -> SOCKADDR_INET {
+    SOCKADDR_INET {
+        Ipv4: SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(ip.octets()),
                 },
-                ..Default::default()
             },
+            ..Default::default()
         },
-        IpAddr::V6(ip) => SOCKADDR_INET {
-            Ipv6: SOCKADDR_IN6 {
-                sin6_family: AF_INET6,
-                sin6_addr: IN6_ADDR {
-                    u: IN6_ADDR_0 { Byte: ip.octets() },
-                },
-                ..Default::default()
+    }
+}
+fn ipv6_addr(ip: std::net::Ipv6Addr) -> SOCKADDR_INET {
+    SOCKADDR_INET {
+        Ipv6: SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: ip.octets() },
             },
+            ..Default::default()
         },
     }
 }
@@ -359,19 +379,23 @@ mod tests {
             assert_eq!(config.name, "BlazeCore");
             let network = config.networks[0];
             assert_eq!(network, expected.parse().unwrap());
-            let address = sockaddr(network.ip());
-            match network.ip() {
-                IpAddr::V4(ip) => {
-                    assert_eq!(unsafe { address.si_family }, AF_INET);
-                    assert_eq!(
-                        unsafe { address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
-                        ip.octets()
-                    );
-                }
-                IpAddr::V6(ip) => {
-                    assert_eq!(unsafe { address.si_family }, AF_INET6);
-                    assert_eq!(unsafe { address.Ipv6.sin6_addr.u.Byte }, ip.octets());
-                }
+            assert_socket_address(network);
+        }
+    }
+
+    fn assert_socket_address(network: IpNetwork) {
+        let address = sockaddr(network.ip());
+        match network.ip() {
+            IpAddr::V4(ip) => {
+                assert_eq!(unsafe { address.si_family }, AF_INET);
+                assert_eq!(
+                    unsafe { address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
+                    ip.octets()
+                );
+            }
+            IpAddr::V6(ip) => {
+                assert_eq!(unsafe { address.si_family }, AF_INET6);
+                assert_eq!(unsafe { address.Ipv6.sin6_addr.u.Byte }, ip.octets());
             }
         }
     }
@@ -391,19 +415,20 @@ mod tests {
         );
     }
 
+    const INVALID_SETTINGS: [&str; 9] = [
+        r#"{"device_fd":12}"#,
+        r#"{"packet_information":true}"#,
+        r#"{"segmentation_offload":true}"#,
+        r#"{"device_name":""}"#,
+        r#"{"destination":"192.0.2.1"}"#,
+        r#"{"netmask":"ffff:ffff:ffff:ffff::"}"#,
+        r#"{"netmask":"255.255.0.255"}"#,
+        r#"{"addresses":["2001:db8::17/80"]}"#,
+        r#"{"mtu":1000}"#,
+    ];
     #[test]
     fn manual_tun_configuration_rejects_invalid_device_settings() {
-        for invalid in [
-            r#"{"device_fd":12}"#,
-            r#"{"packet_information":true}"#,
-            r#"{"segmentation_offload":true}"#,
-            r#"{"device_name":""}"#,
-            r#"{"destination":"192.0.2.1"}"#,
-            r#"{"netmask":"ffff:ffff:ffff:ffff::"}"#,
-            r#"{"netmask":"255.255.0.255"}"#,
-            r#"{"addresses":["2001:db8::17/80"]}"#,
-            r#"{"mtu":1000}"#,
-        ] {
+        for invalid in INVALID_SETTINGS {
             let config: crate::config::ResolvedTunConfig = {
                 let mut input: serde_json::Value = serde_json::from_str(invalid).unwrap();
                 input["address"] = "192.0.2.17".into();

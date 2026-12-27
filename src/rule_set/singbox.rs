@@ -108,16 +108,9 @@ fn default_rule(value: Value) -> io::Result<Expression> {
         return Err(invalid("unsupported rule type"));
     }
     let mut parts = Parts::default();
-    for (kind, v) in [
-        (LiteralKind::Exact, rule.domain),
-        (LiteralKind::Suffix, rule.domain_suffix),
-        (LiteralKind::Keyword, rule.domain_keyword),
-    ] {
-        let v = values(v);
-        if !v.is_empty() {
-            parts.address.push(literals(v, kind)?);
-        }
-    }
+    append_literals(&mut parts, rule.domain, LiteralKind::Exact)?;
+    append_literals(&mut parts, rule.domain_suffix, LiteralKind::Suffix)?;
+    append_literals(&mut parts, rule.domain_keyword, LiteralKind::Keyword)?;
     let regex = values(rule.domain_regex);
     if !regex.is_empty() {
         parts.address.push(Expression::DomainRegex(regex));
@@ -126,43 +119,63 @@ fn default_rule(value: Value) -> io::Result<Expression> {
     if !ips.is_empty() {
         parts.address.push(Expression::IpCidr(ips));
     }
-    let ports = values(rule.port);
+    append_ports(&mut parts, rule.port, rule.port_range)?;
+    parts.finish(rule.invert)
+}
+fn append_literals(
+    parts: &mut Parts,
+    input: Option<Values<String>>,
+    kind: LiteralKind,
+) -> io::Result<()> {
+    let v = values(input);
+    if !v.is_empty() {
+        parts.address.push(literals(v, kind)?);
+    }
+    Ok(())
+}
+fn append_ports(
+    parts: &mut Parts,
+    ports: Option<Values<u16>>,
+    ranges: Option<Values<String>>,
+) -> io::Result<()> {
+    let ports = values(ports);
     if !ports.is_empty() {
         parts.ports.push(Expression::PortRanges(
             ports.into_iter().map(|p| (p, p)).collect(),
         ));
     }
-    let ranges = values(rule.port_range);
+    let ranges = values(ranges);
     if !ranges.is_empty() {
         parts.ports.push(port_ranges(ranges)?);
     }
-    parts.finish(rule.invert)
+    Ok(())
 }
 
 pub(super) fn port_ranges(values: Vec<String>) -> io::Result<Expression> {
     let ranges = values
         .into_iter()
-        .map(|s| {
-            let (a, b) = s
-                .split_once(':')
-                .ok_or_else(|| invalid("port range requires start:end"))?;
-            let a = if a.is_empty() {
-                0
-            } else {
-                a.parse().map_err(|_| invalid("invalid port range start"))?
-            };
-            let b = if b.is_empty() {
-                u16::MAX
-            } else {
-                b.parse().map_err(|_| invalid("invalid port range end"))?
-            };
-            if a > b {
-                return Err(invalid("descending port range"));
-            }
-            Ok((a, b))
-        })
+        .map(|s| parse_range(&s))
         .collect::<io::Result<Vec<_>>>()?;
     Ok(Expression::PortRanges(ranges))
+}
+fn parse_range(s: &str) -> io::Result<(u16, u16)> {
+    let (a, b) = s
+        .split_once(':')
+        .ok_or_else(|| invalid("port range requires start:end"))?;
+    let a = if a.is_empty() {
+        0
+    } else {
+        a.parse().map_err(|_| invalid("invalid port range start"))?
+    };
+    let b = if b.is_empty() {
+        u16::MAX
+    } else {
+        b.parse().map_err(|_| invalid("invalid port range end"))?
+    };
+    if a > b {
+        return Err(invalid("descending port range"));
+    }
+    Ok((a, b))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,19 +192,7 @@ pub(super) fn literals(input: Vec<String>, kind: LiteralKind) -> io::Result<Expr
     let mut strict = Vec::new();
     let mut uppercase = 0;
     for value in input {
-        if !value.is_ascii() || value.is_empty() || value.len() > MAX_STRING_BYTES {
-            return Err(invalid(
-                "sing-box literals must be nonempty ASCII strings of at most 64 KiB",
-            ));
-        }
-        let name = if kind == LiteralKind::Suffix {
-            value.strip_prefix('.').unwrap_or(&value)
-        } else {
-            &value
-        };
-        if kind != LiteralKind::Keyword {
-            domain::normalize(name)?;
-        }
+        let name = literal_name(&value, kind)?;
         if value.bytes().any(|b| b.is_ascii_uppercase()) {
             uppercase += 1;
             continue;
@@ -202,19 +203,41 @@ pub(super) fn literals(input: Vec<String>, kind: LiteralKind) -> io::Result<Expr
             names.push(value);
         }
     }
+    warn_uppercase(uppercase);
+    Ok(expression(kind, names, strict))
+}
+fn warn_uppercase(uppercase: usize) {
     if uppercase != 0 {
         log::warn!(
             "{uppercase} uppercase sing-box literal alternatives cannot match lowercase query names"
         );
     }
-    Ok(match kind {
+}
+fn literal_name(value: &str, kind: LiteralKind) -> io::Result<&str> {
+    if !value.is_ascii() || value.is_empty() || value.len() > MAX_STRING_BYTES {
+        return Err(invalid(
+            "sing-box literals must be nonempty ASCII strings of at most 64 KiB",
+        ));
+    }
+    let name = if kind == LiteralKind::Suffix {
+        value.strip_prefix('.').unwrap_or(value)
+    } else {
+        value
+    };
+    if kind != LiteralKind::Keyword {
+        domain::normalize(name)?;
+    }
+    Ok(name)
+}
+fn expression(kind: LiteralKind, names: Vec<String>, strict: Vec<String>) -> Expression {
+    match kind {
         LiteralKind::Exact => Expression::Domain(names),
         LiteralKind::Suffix => Expression::or(vec![
             Expression::DomainSuffix(names),
             Expression::Subdomains(strict),
         ]),
         LiteralKind::Keyword => Expression::DomainKeyword(names),
-    })
+    }
 }
 
 #[derive(Default)]
@@ -310,6 +333,9 @@ mod tests {
                 .unwrap();
             assert_eq!(p.evaluate(Some("example"), None, 1), Outcome::Match);
         }
+        invalid_rules();
+    }
+    fn invalid_rules() {
         for source in [
             r#"{"version":6,"rules":[]}"#,
             r#"{"version":1,"rules":[{}]}"#,

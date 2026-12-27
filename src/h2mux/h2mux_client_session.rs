@@ -107,55 +107,66 @@ impl H2MuxClientSession {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let errors = TransportErrors::default();
-        let (send_request, mut connection) = h2::client::Builder::new()
-            .initial_window_size(STREAM_WINDOW_SIZE)
-            .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
-            .max_frame_size(MAX_FRAME_SIZE)
-            .max_concurrent_streams(1024)
+        let (send_request, connection) = Self::builder()
             .handshake(errors.wrap(conn))
             .await
             .map_err(|e| errors.map_with("H2 client handshake failed", e))?;
         errors.start_driver();
 
-        // Take ping_pong handle before spawning - can only be called once
-        let ping_pong = connection.ping_pong();
-
         let is_closed = Arc::new(AtomicBool::new(false));
-        let driver_closed = Arc::clone(&is_closed);
-        let (drain_tx, drain_rx) = oneshot::channel();
-
-        // Spawn connection driver
-        let abort_handle = tokio::spawn(async move {
-            // Dropping the last owner must still flush queued DATA and END_STREAM.
-            let result = tokio::select! {
-                _result = &mut connection => Some(_result),
-                _ = drain_rx => tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await.ok(),
-            };
-            if let Some(Err(e)) = result {
-                debug!("H2MUX client connection ended: {}", e);
-            }
-            driver_closed.store(true, Ordering::Relaxed);
-        })
-        .abort_handle();
-
-        // Spawn PING keepalive task to detect dead connections
-        // (matches Go's http2.Transport.ReadIdleTimeout behavior)
-        let ping = ping_pong
-            .map(|pp| Self::spawn_ping_task(pp, Arc::clone(&is_closed), abort_handle.clone()));
-
+        let driver = Self::start_driver(connection, is_closed.clone());
         debug!("H2MuxClientSession: ready for multiplexing");
-
         Ok(Self {
             errors,
             send_request,
-            _driver_handle: Arc::new(DriverHandle {
-                _drain: drain_tx,
-                ping,
-            }),
+            _driver_handle: driver,
             padding_enabled,
             active_streams: Arc::new(AtomicU32::new(0)),
             is_closed,
         })
+    }
+    fn builder() -> h2::client::Builder {
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(STREAM_WINDOW_SIZE)
+            .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
+            .max_frame_size(MAX_FRAME_SIZE)
+            .max_concurrent_streams(1024);
+        builder
+    }
+    fn start_driver<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        mut connection: h2::client::Connection<IO, Bytes>,
+        is_closed: Arc<AtomicBool>,
+    ) -> Arc<DriverHandle> {
+        // Take ping_pong handle before spawning - can only be called once
+        let ping_pong = connection.ping_pong();
+        let driver_closed = Arc::clone(&is_closed);
+        let (drain_tx, drain_rx) = oneshot::channel();
+        let abort_handle =
+            tokio::spawn(Self::drive(connection, drain_rx, driver_closed)).abort_handle();
+        // Spawn PING keepalive task to detect dead connections
+        // (matches Go's http2.Transport.ReadIdleTimeout behavior)
+        let ping = ping_pong
+            .map(|pp| Self::spawn_ping_task(pp, Arc::clone(&is_closed), abort_handle.clone()));
+        Arc::new(DriverHandle {
+            _drain: drain_tx,
+            ping,
+        })
+    }
+    async fn drive<IO: AsyncRead + AsyncWrite + Unpin>(
+        mut connection: h2::client::Connection<IO, Bytes>,
+        drain_rx: oneshot::Receiver<()>,
+        driver_closed: Arc<AtomicBool>,
+    ) {
+        // Dropping the last owner must still flush queued DATA and END_STREAM.
+        let result = tokio::select! {
+            _result = &mut connection => Some(_result),
+            _ = drain_rx => tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await.ok(),
+        };
+        if let Some(Err(e)) = result {
+            debug!("H2MUX client connection ended: {}", e);
+        }
+        driver_closed.store(true, Ordering::Relaxed);
     }
 
     /// Spawn PING keepalive task to detect dead connections.
@@ -168,10 +179,7 @@ impl H2MuxClientSession {
         driver: tokio::task::AbortHandle,
     ) -> tokio::task::AbortHandle {
         tokio::spawn(async move {
-            let mut timer = interval(PING_INTERVAL);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip the first tick which returns immediately
-            timer.tick().await;
+            let mut timer = Self::ping_timer().await;
 
             loop {
                 timer.tick().await;
@@ -180,26 +188,37 @@ impl H2MuxClientSession {
                     break;
                 }
 
-                // Send PING and wait for PONG
-                match tokio::time::timeout(PING_TIMEOUT, ping_pong.ping(Ping::opaque())).await {
-                    Ok(Ok(_pong)) => {
-                        debug!("H2MUX client: PING/PONG successful");
-                    }
-                    Ok(Err(e)) => {
-                        debug!("H2MUX client: PING failed: {}", e);
-                        is_closed.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Err(_) => {
-                        debug!("H2MUX client: PING timeout");
-                        is_closed.store(true, Ordering::Relaxed);
-                        break;
-                    }
+                if !Self::ping(&mut ping_pong).await {
+                    is_closed.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
             driver.abort();
         })
         .abort_handle()
+    }
+    async fn ping_timer() -> tokio::time::Interval {
+        let mut timer = interval(PING_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the first tick which returns immediately
+        timer.tick().await;
+        timer
+    }
+    async fn ping(ping_pong: &mut PingPong) -> bool {
+        match tokio::time::timeout(PING_TIMEOUT, ping_pong.ping(Ping::opaque())).await {
+            Ok(Ok(_pong)) => {
+                debug!("H2MUX client: PING/PONG successful");
+                true
+            }
+            Ok(Err(e)) => {
+                debug!("H2MUX client: PING failed: {}", e);
+                false
+            }
+            Err(_) => {
+                debug!("H2MUX client: PING timeout");
+                false
+            }
+        }
     }
 
     /// Check if the session is still usable.
@@ -208,7 +227,6 @@ impl H2MuxClientSession {
     }
 
     /// Get the number of active streams.
-    #[allow(dead_code)]
     #[cfg(test)]
     pub fn active_streams(&self) -> u32 {
         self.active_streams.load(Ordering::Relaxed)
@@ -270,19 +288,7 @@ impl H2MuxClientSession {
         destination: &NetLocation,
         is_tcp: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        // Create CONNECT request - h2 crate handles proper pseudo-header encoding
-        let http_request = Request::builder()
-            .method(Method::CONNECT)
-            .uri("https://localhost")
-            .version(Version::HTTP_2)
-            .body(())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        // Send CONNECT request
-        let (response_future, send_stream) = self
-            .send_request
-            .send_request(http_request, false)
-            .map_err(|e| self.errors.map_with("Failed to send CONNECT", e))?;
+        let (response_future, send_stream) = self.send_connect()?;
 
         // Create unified client stream with lazy response resolution
         let client_stream = H2MuxClientStream::new(
@@ -299,199 +305,20 @@ impl H2MuxClientSession {
 
         Ok(Box::new(client_stream))
     }
+    fn send_connect(&mut self) -> io::Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
+        self.send_request
+            .send_request(Self::connect_request()?, false)
+            .map_err(|e| self.errors.map_with("Failed to send CONNECT", e))
+    }
+    fn connect_request() -> io::Result<Request<()>> {
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://localhost")
+            .version(Version::HTTP_2)
+            .body(())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn stream_errors_preserve_transport_causes_with_and_without_padding() {
-        use crate::http2::transport::tests::{Fault, cases};
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            for padding in [false, true] {
-                for lazy in [false, true] {
-                    for (make_error, local) in cases() {
-                        let fault = Fault::new(make_error);
-                        let (client, peer) = tokio::io::duplex(8192);
-                        let (accepted_tx, accepted_rx) = oneshot::channel();
-                        let server = tokio::spawn(async move {
-                            let resources =
-                                crate::resources::test_support::new_scope(Default::default());
-                            let mut session =
-                                super::super::H2MuxServerSession::new(peer, &resources)
-                                    .await
-                                    .unwrap();
-                            let inbound = session.accept().await.unwrap();
-                            accepted_tx.send(inbound).ok().unwrap();
-                            while session.accept().await.is_some() {}
-                        });
-                        let options = H2MuxOptions {
-                            padding,
-                            ..Default::default()
-                        };
-                        let mut session = H2MuxClientSession::new(fault.wrap(client), &options)
-                            .await
-                            .unwrap();
-                        let mut stream = session
-                            .open_tcp(&NetLocation::from_str("example.com:80", None).unwrap())
-                            .await
-                            .unwrap();
-                        let inbound = if lazy {
-                            None
-                        } else {
-                            stream.write_all(b"x").await.unwrap();
-                            let mut inbound = accepted_rx.await.unwrap();
-                            inbound.stream.write_all(b"y").await.unwrap();
-                            assert_eq!(stream.read_u8().await.unwrap(), b'y');
-                            Some(inbound)
-                        };
-                        fault.inject();
-                        let error = stream.read_u8().await.unwrap_err();
-                        assert_eq!(
-                            crate::clash_api::probes::local_failure(&error),
-                            local,
-                            "padding={padding} lazy={lazy}: {error:?}"
-                        );
-                        drop(inbound);
-                        drop(stream);
-                        drop(session);
-                        server.abort();
-                        let _ = server.await;
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
-    #[tokio::test]
-    async fn streams_own_driver_until_last_stream_is_dropped() {
-        for _ in 0..16 {
-            let (client, peer) = tokio::io::duplex(65536);
-            let peer = tokio::spawn(async move {
-                let resources = crate::resources::test_support::new_scope(Default::default());
-                let mut session = super::super::H2MuxServerSession::new(peer, &resources)
-                    .await
-                    .unwrap();
-                let mut inbound = session.accept().await.unwrap();
-                let mut bytes = [0; 3];
-                inbound.stream.read_exact(&mut bytes).await.unwrap();
-                inbound.stream.write_all(&bytes).await.unwrap();
-                inbound.stream.flush().await.unwrap();
-                while session.accept().await.is_some() {}
-            });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
-            let owner = Arc::downgrade(&session._driver_handle);
-            let closed = Arc::clone(&session.is_closed);
-            let destination = NetLocation::from_str("example.com:443", None).unwrap();
-            let mut stream = session.open_tcp(&destination).await.unwrap();
-            assert_eq!(session.active_streams(), 1);
-            drop(session);
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                stream.write_all(b"abc").await.unwrap();
-                stream.flush().await.unwrap();
-                let mut bytes = [0; 3];
-                stream.read_exact(&mut bytes).await.unwrap();
-                assert_eq!(&bytes, b"abc");
-            })
-            .await
-            .unwrap();
-            drop(stream);
-            assert!(owner.upgrade().is_none());
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while !closed.load(Ordering::Relaxed) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            peer.abort();
-            let _ = peer.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn last_stream_drop_drains_tail_after_peer_half_close() {
-        let (client, mut peer) = tokio::io::duplex(65536);
-        let peer = tokio::spawn(async move {
-            SessionRequest::decode(&mut peer).await.unwrap();
-            let mut connection = h2::server::handshake(peer).await.unwrap();
-            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            let mut send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
-            let mut receive = request.into_body();
-            let read = async {
-                let warmup = receive.data().await.unwrap().unwrap();
-                assert!(warmup.ends_with(b"warmup"));
-                receive
-                    .flow_control()
-                    .release_capacity(warmup.len())
-                    .unwrap();
-                send.send_data(Bytes::from_static(&[0]), true).unwrap();
-
-                let mut tail = Vec::new();
-                while let Some(data) = receive.data().await {
-                    let data = data.unwrap();
-                    receive.flow_control().release_capacity(data.len()).unwrap();
-                    tail.extend_from_slice(&data);
-                }
-                tail
-            };
-            tokio::pin!(read);
-            tokio::select! {
-                _tail = &mut read => _tail,
-                _accepted = connection.accept() => {
-                    assert!(!matches!(_accepted, Some(Ok(_))));
-                    read.await
-                }
-            }
-        });
-        let options = H2MuxOptions {
-            padding: false,
-            ..Default::default()
-        };
-        let mut session = H2MuxClientSession::new(client, &options).await.unwrap();
-        let destination = NetLocation::from_str("example.com:443", None).unwrap();
-        let mut stream = session.open_tcp(&destination).await.unwrap();
-        drop(session);
-        stream.write_all(b"warmup").await.unwrap();
-        stream.read_to_end(&mut Vec::new()).await.unwrap();
-        stream.write_all(b"FINAL-TAIL").await.unwrap();
-        stream.flush().await.unwrap();
-        stream.shutdown().await.unwrap();
-        drop(stream);
-        let tail = tokio::time::timeout(std::time::Duration::from_secs(1), peer)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(tail, b"FINAL-TAIL");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn last_owner_drain_is_bounded_when_peer_stalls() {
-        let (client, _peer) = tokio::io::duplex(64);
-        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-            .await
-            .unwrap();
-        let closed = Arc::clone(&session.is_closed);
-        let destination = NetLocation::from_str("example.com:443", None).unwrap();
-        let stream = session.open_tcp(&destination).await.unwrap();
-        drop(session);
-        drop(stream);
-        tokio::task::yield_now().await;
-        assert!(!closed.load(Ordering::Relaxed));
-        tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT + std::time::Duration::from_millis(1)).await;
-        assert!(closed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn test_session_clone() {
-        fn assert_clone<T: Clone>() {}
-        assert_clone::<H2MuxClientSession>();
-    }
-}
+mod tests;

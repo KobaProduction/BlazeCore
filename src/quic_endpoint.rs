@@ -82,10 +82,10 @@ impl QuicEndpoint {
         resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
         Self::with_abstract_socket(
+            quinn::EndpointConfig::default(),
             config,
             quinn::TokioRuntime.wrap_udp_socket(socket)?,
             memory_bytes,
-            None,
             resources,
         )
     }
@@ -98,43 +98,37 @@ impl QuicEndpoint {
         resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<(Self, oneshot::Receiver<()>)> {
         let (release, released) = oneshot::channel();
-        let endpoint = Self::with_endpoint_config(
+        let socket = MemorySocket {
+            inner: quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            endpoint_memory: None,
+            _release: Some(release),
+        };
+        let endpoint = Self::from_socket(
             endpoint_config,
             Some(config),
-            quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            socket,
             memory_bytes,
-            Some(release),
             resources,
         )?;
         Ok((endpoint, released))
     }
 
     pub(crate) fn with_abstract_socket(
-        config: Option<quinn::ServerConfig>,
-        socket: Arc<dyn AsyncUdpSocket>,
-        memory_bytes: usize,
-        release: Option<oneshot::Sender<()>>,
-        resources: Arc<crate::resources::ResourceScope>,
-    ) -> io::Result<Self> {
-        Self::with_endpoint_config(
-            quinn::EndpointConfig::default(),
-            config,
-            socket,
-            memory_bytes,
-            release,
-            resources,
-        )
-    }
-
-    pub(crate) fn with_endpoint_config(
         endpoint_config: quinn::EndpointConfig,
         config: Option<quinn::ServerConfig>,
         socket: Arc<dyn AsyncUdpSocket>,
         memory_bytes: usize,
-        release: Option<oneshot::Sender<()>>,
         resources: Arc<crate::resources::ResourceScope>,
     ) -> io::Result<Self> {
-        let (runtime, retirement): (Arc<dyn Runtime>, _) = if release.is_some() {
+        let socket = MemorySocket {
+            inner: socket,
+            endpoint_memory: None,
+            _release: None,
+        };
+        Self::from_socket(endpoint_config, config, socket, memory_bytes, resources)
+    }
+    fn runtime(listener: bool) -> (Arc<dyn Runtime>, Option<DropGuard>) {
+        if listener {
             let retired = CancellationToken::new();
             let runtime = ListenerRuntime {
                 endpoint_started: AtomicBool::new(false),
@@ -143,12 +137,16 @@ impl QuicEndpoint {
             (Arc::new(runtime), Some(retired.drop_guard()))
         } else {
             (Arc::new(quinn::TokioRuntime), None)
-        };
-        let socket = MemorySocket {
-            inner: socket,
-            endpoint_memory: None,
-            _release: release,
-        };
+        }
+    }
+    fn from_socket(
+        endpoint_config: quinn::EndpointConfig,
+        config: Option<quinn::ServerConfig>,
+        socket: MemorySocket,
+        memory_bytes: usize,
+        resources: Arc<crate::resources::ResourceScope>,
+    ) -> io::Result<Self> {
+        let (runtime, retirement) = Self::runtime(socket._release.is_some());
         quinn::Endpoint::new_with_abstract_socket(
             endpoint_config,
             config,

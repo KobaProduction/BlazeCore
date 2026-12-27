@@ -33,6 +33,10 @@ fn layout_validates_empty_labels_positions_and_generation_local_keys() {
         Layout::new(Node::Sequence(vec![Node::Sequence(vec![leaf(0, false)])])),
         Err(GraphError::NestedSequence)
     ));
+}
+
+#[test]
+fn layout_rejects_invalid_keys_and_initial_only_positions() {
     assert!(matches!(
         Layout::new(leaf(1, false)),
         Err(GraphError::InvalidLeafKey)
@@ -49,15 +53,19 @@ fn layout_validates_empty_labels_positions_and_generation_local_keys() {
         })
     ));
 }
-#[test]
-fn alternatives_use_longest_hop_length_and_count_all_materialized_leaves() {
-    let root = choice(
+fn unequal_paths() -> Node {
+    choice(
         0,
         vec![
             leaf(0, false),
             Node::sequence(vec![leaf(1, false), leaf(2, false)]),
         ],
-    );
+    )
+}
+
+#[test]
+fn alternatives_use_longest_hop_length_and_count_all_materialized_leaves() {
+    let root = unequal_paths();
     let layout = Layout::new(root).unwrap();
     assert_eq!(layout.leaf_count(), 3);
     assert_eq!(layout.choice_count(), 1);
@@ -65,16 +73,10 @@ fn alternatives_use_longest_hop_length_and_count_all_materialized_leaves() {
         layout.finalize(&[true]),
         Err(GraphError::IncompleteCapabilities)
     ));
-    let valid = Layout::new(choice(
-        0,
-        vec![
-            leaf(0, false),
-            Node::sequence(vec![leaf(1, false), leaf(2, false)]),
-        ],
-    ))
-    .unwrap()
-    .finalize(&[false, false, true])
-    .unwrap();
+    let valid = Layout::new(unequal_paths())
+        .unwrap()
+        .finalize(&[false, false, true])
+        .unwrap();
     assert_eq!(valid.root().num_hops(), 2);
     assert!(valid.root().supports_udp());
 }

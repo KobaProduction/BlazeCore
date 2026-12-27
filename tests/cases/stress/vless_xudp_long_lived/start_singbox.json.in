@@ -1,0 +1,25 @@
+{{
+  "log": {{"level": "warn"}},
+  "inbounds": [{{
+    "type": "vless",
+    "tag": "vless-in",
+    "listen": "{singbox_ip}",
+    "listen_port": {singbox_port},
+    "users": [{{"uuid": "{TEST_UUID}"}}]
+  }}],
+  "outbounds": [{{
+    "type": "vless",
+    "tag": "vless-out",
+    "server": "{blazecore_ip}",
+    "server_port": {blazecore_port},
+    "uuid": "{TEST_UUID}",
+    "flow": "xtls-rprx-vision",
+    "tls": {{
+      "enabled": true,
+      "server_name": "test.local",
+      "insecure": true
+    }},
+    "packet_encoding": "xudp"
+  }}],
+  "route": {{"final": "vless-out"}}
+}}

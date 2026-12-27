@@ -17,6 +17,14 @@ struct Fake {
     cancelled: bool,
     pair_failure: Option<PairStep>,
 }
+impl Fake {
+    fn position(&self, expected: Event) -> usize {
+        self.trace
+            .iter()
+            .position(|event| *event == expected)
+            .unwrap()
+    }
+}
 impl Effects for Fake {
     type Prepared = u8;
     type Running = ();
@@ -156,6 +164,9 @@ fn initial_activation_recipes_stop_at_each_failed_stage() {
         assert_eq!(failure.error, (1, step));
         assert_eq!(fake.trace, stages(1, &before[..=index]));
     }
+}
+#[test]
+fn initial_readiness_stops_at_each_failed_stage() {
     let after = [
         Step::ResumeControl,
         Step::StartCertificates,
@@ -204,15 +215,13 @@ fn shutdown_after_native_scope_check_prevents_initial_readiness() {
     }
 
     let mut fake = Fake::default();
-    assert!(
-        !run(finish_initial(
-            &mut fake,
-            &mut 1,
-            &mut (),
-            &mut Monitor(false)
-        ))
-        .unwrap()
-    );
+    let ready = run(finish_initial(
+        &mut fake,
+        &mut 1,
+        &mut (),
+        &mut Monitor(false),
+    ));
+    assert!(!ready.unwrap());
     assert_eq!(
         fake.trace.last(),
         Some(&Event::Stage(1, Step::CheckNativeNetwork))
@@ -293,13 +302,8 @@ fn cleanup_collects_every_error_without_skipping_later_resources() {
         ..Fake::default()
     };
     let failures = run(shutdown_mobile(&mut fake, &mut 1, &mut ()));
-    assert_eq!(
-        failures
-            .iter()
-            .map(|failure| failure.step)
-            .collect::<Vec<_>>(),
-        steps
-    );
+    let failed: Vec<_> = failures.iter().map(|failure| failure.step).collect();
+    assert_eq!(failed, steps);
     assert_eq!(fake.trace, stages(1, &steps));
 }
 
@@ -316,6 +320,9 @@ fn process_shutdown_preserves_network_error_and_per_registry_close_order() {
     let report = run(shutdown_process(&mut fake, &mut 1, &mut (), true));
     assert_eq!(report.network, Some((1, Step::DeactivateNetwork)));
     assert_eq!(report.workers.len(), 2);
+    assert_shutdown_order(&fake);
+}
+fn assert_shutdown_order(fake: &Fake) {
     assert!(fake.trace.starts_with(&stages(
         1,
         &[
@@ -332,177 +339,7 @@ fn process_shutdown_preserves_network_error_and_per_registry_close_order() {
     ]));
 }
 
-#[test]
-fn reservation_fences_before_old_runtime_retirement() {
-    let mut fake = Fake::default();
-    run(reserve(&mut fake, &mut 1, &mut 2, &mut ())).unwrap();
-    assert_eq!(
-        fake.trace,
-        vec![
-            Event::Pair(PairStep::ReserveListeners),
-            Event::Stage(2, Step::BeginActivation)
-        ]
-    );
-    assert!(matches!(
-        run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-        Replacement::Applied
-    ));
-    let retirement = fake
-        .trace
-        .iter()
-        .position(|event| *event == Event::Stage(1, Step::StopClock))
-        .unwrap();
-    let activation = fake
-        .trace
-        .iter()
-        .position(|event| *event == Event::Stage(2, Step::StartClock))
-        .unwrap();
-    assert!(retirement < activation);
-    assert!(fake.trace.ends_with(&stages(
-        2,
-        &[
-            Step::AdmitConnections,
-            Step::CheckNativeNetwork,
-            Step::CheckTunWorkers,
-            Step::CommitReadiness
-        ],
-    )));
-}
-
-#[test]
-fn reservation_failure_never_retires_the_previous_generation() {
-    let mut fake = Fake {
-        pair_failure: Some(PairStep::ReserveListeners),
-        ..Fake::default()
-    };
-    assert!(run(reserve(&mut fake, &mut 1, &mut 2, &mut ())).is_err());
-    assert_eq!(fake.trace, vec![Event::Pair(PairStep::ReserveListeners)]);
-    let mut fake = Fake {
-        failures: vec![(2, Step::BeginActivation)],
-        ..Fake::default()
-    };
-    assert!(run(reserve(&mut fake, &mut 1, &mut 2, &mut ())).is_err());
-    assert!(!fake.trace.contains(&Event::Stage(1, Step::StopClock)));
-}
-
-#[test]
-fn retirement_failure_prevents_candidate_activation() {
-    let mut fake = Fake {
-        failures: vec![(1, Step::WaitQuic)],
-        ..Fake::default()
-    };
-    assert!(matches!(
-        run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-        Replacement::RetirementFailed((1, Step::WaitQuic))
-    ));
-    assert!(!fake.trace.contains(&Event::Stage(2, Step::ConfigureLimits)));
-}
-
-#[test]
-fn every_candidate_activation_failure_restores_previous_generation() {
-    for &step in WORKERS.iter().chain(
-        [
-            Step::Publish,
-            Step::ResumeControl,
-            Step::StartCertificates,
-            Step::AdmitConnections,
-            Step::CheckNativeNetwork,
-            Step::CheckTunWorkers,
-            Step::CommitReadiness,
-        ]
-        .iter(),
-    ) {
-        let mut fake = Fake {
-            failures: vec![(2, step)],
-            ..Fake::default()
-        };
-        assert!(matches!(
-            run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-            Replacement::Restored(error) if error == (2, step)
-        ));
-        assert!(fake.trace.ends_with(&stages(
-            1,
-            &[
-                Step::Publish,
-                Step::ResumeControl,
-                Step::StartCertificates,
-                Step::AdmitConnections,
-                Step::CheckNativeNetwork,
-                Step::CheckTunWorkers,
-                Step::CommitReadiness,
-            ]
-        )));
-        assert_eq!(
-            fake.trace.contains(&Event::Stage(2, Step::CommitReadiness)),
-            step == Step::CommitReadiness,
-        );
-        let released = fake
-            .trace
-            .iter()
-            .position(|event| *event == Event::Pair(PairStep::ReleaseCandidateListeners))
-            .unwrap();
-        let restarted = fake
-            .trace
-            .iter()
-            .position(|event| *event == Event::Stage(1, Step::ConfigureLimits))
-            .unwrap();
-        assert!(released < restarted);
-    }
-}
-
-#[test]
-fn restoration_failure_retains_both_errors() {
-    for (activation, restoration) in [
-        ((2, Step::StartListeners), (1, Step::StartWireguard)),
-        ((2, Step::CheckTunWorkers), (1, Step::CheckTunWorkers)),
-    ] {
-        let mut fake = Fake {
-            failures: vec![activation, restoration],
-            ..Fake::default()
-        };
-        assert_eq!(
-            run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-            Replacement::Failed {
-                activation,
-                restoration
-            },
-        );
-        assert!(!fake.trace.contains(&Event::Stage(1, Step::CommitReadiness)));
-    }
-}
-
-#[test]
-fn cancellation_ready_at_retirement_completion_prevents_activation() {
-    let mut fake = Fake {
-        cancel_after: Some((1, Step::WaitQuic)),
-        ..Fake::default()
-    };
-    assert!(matches!(
-        run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-        Replacement::Cancelled
-    ));
-    assert!(!fake.trace.contains(&Event::Stage(2, Step::ConfigureLimits)));
-    assert!(!fake.trace.contains(&Event::Stage(2, Step::Publish)));
-}
-
-#[test]
-fn cancellation_ready_at_activation_failure_prevents_restoration() {
-    let mut fake = Fake {
-        cancel_after: Some((2, Step::StartListeners)),
-        failures: vec![(2, Step::StartListeners)],
-        ..Fake::default()
-    };
-    assert!(matches!(
-        run(replace(&mut fake, &mut 1, &mut 2, &mut ())),
-        Replacement::Cancelled
-    ));
-    assert!(
-        !fake
-            .trace
-            .contains(&Event::Pair(PairStep::ReleaseCandidateListeners))
-    );
-    assert!(!fake.trace.contains(&Event::Stage(1, Step::ConfigureLimits)));
-}
+mod replacement;
 
 #[test]
 fn cancellation_does_not_advance_after_incomplete_stage() {
@@ -512,28 +349,26 @@ fn cancellation_does_not_advance_after_incomplete_stage() {
     };
     let mut prepared = 1;
     let mut running = ();
-    {
-        let future = start_workers(Mode::Initial, &mut fake, &mut prepared, &mut running);
-        let mut future = pin!(future);
-        assert!(
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    }
+    poll_start(&mut fake, &mut prepared, &mut running);
     assert_eq!(
         fake.trace,
         stages(1, &[Step::ConfigureLimits, Step::StartClock])
     );
-    run(shutdown_process(
-        &mut fake,
-        &mut prepared,
-        &mut running,
-        true,
-    ));
+    let shutdown = shutdown_process(&mut fake, &mut prepared, &mut running, true);
+    run(shutdown);
     assert!(
         fake.trace
             .contains(&Event::Stage(1, Step::DeactivateNetwork))
+    );
+}
+
+fn poll_start(fake: &mut Fake, prepared: &mut u8, running: &mut ()) {
+    let future = start_workers(Mode::Initial, fake, prepared, running);
+    let mut future = pin!(future);
+    assert!(
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
     );
 }

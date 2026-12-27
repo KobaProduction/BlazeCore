@@ -11,6 +11,8 @@ pub use crate::routing::ingress::fixed::FixedUdpIngress;
 pub use crate::routing::ingress::session::SessionUdpIngress;
 pub use crate::routing::ingress::targeted::TargetedUdpIngress;
 
+pub type FailureResponse = fn(std::io::ErrorKind) -> Vec<u8>;
+
 pub enum TcpServerSetupResult {
     TcpForward {
         remote_location: NetLocation,
@@ -18,7 +20,7 @@ pub enum TcpServerSetupResult {
         need_initial_flush: bool,
         /// Response to write to the server stream after connection to remote location succeeds
         connection_success_response: Option<Box<[u8]>>,
-        connection_failure_response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
+        connection_failure_response: Option<FailureResponse>,
         /// Initial data to send to the remote location
         initial_remote_data: Option<Box<[u8]>>,
         /// Scoped application ingress capability for this connection.
@@ -48,30 +50,22 @@ pub enum TcpServerSetupResult {
 }
 
 impl TcpServerSetupResult {
-    pub fn set_need_initial_flush(&mut self, need_initial_flush: bool) {
+    pub fn set_need_initial_flush(&mut self, required: bool) {
         match self {
-            TcpServerSetupResult::TcpForward {
-                need_initial_flush: flush,
-                ..
+            Self::TcpForward {
+                need_initial_flush, ..
             }
-            | TcpServerSetupResult::FixedUdp {
-                need_initial_flush: flush,
-                ..
+            | Self::FixedUdp {
+                need_initial_flush, ..
             }
-            | TcpServerSetupResult::MultiDirectionalUdp {
-                need_initial_flush: flush,
-                ..
+            | Self::MultiDirectionalUdp {
+                need_initial_flush, ..
             }
-            | TcpServerSetupResult::SessionBasedUdp {
-                need_initial_flush: flush,
-                ..
-            } => {
-                *flush = need_initial_flush;
-            }
-            TcpServerSetupResult::Session(_) => {}
-            TcpServerSetupResult::Authorized(setup) => {
-                setup.1.set_need_initial_flush(need_initial_flush)
-            }
+            | Self::SessionBasedUdp {
+                need_initial_flush, ..
+            } => *need_initial_flush = required,
+            Self::Session(_) => {}
+            Self::Authorized(setup) => setup.1.set_need_initial_flush(required),
         }
     }
 }

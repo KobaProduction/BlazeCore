@@ -75,14 +75,7 @@ impl TryFrom<String> for Bandwidth {
         let number = value[..number_end]
             .parse::<f64>()
             .map_err(|_| "invalid XHTTP QUIC bandwidth")?;
-        let shift = match value[number_end..].trim().to_ascii_lowercase().as_str() {
-            "" | "b" | "bps" => 0,
-            "k" | "kb" | "kbps" => 10,
-            "m" | "mb" | "mbps" => 20,
-            "g" | "gb" | "gbps" => 30,
-            "t" | "tb" | "tbps" => 40,
-            _ => return Err("invalid XHTTP QUIC bandwidth unit"),
-        };
+        let shift = bandwidth_shift(&value[number_end..])?;
         let bits = number * (1u64 << shift) as f64;
         if bits >= u64::MAX as f64 {
             return Err("XHTTP QUIC bandwidth is too large");
@@ -90,7 +83,17 @@ impl TryFrom<String> for Bandwidth {
         Ok(Self(bits as u64 / 8))
     }
 }
-
+fn bandwidth_shift(unit: &str) -> Result<u32, &'static str> {
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" | "bps" => 0,
+        "k" | "kb" | "kbps" => 10,
+        "m" | "mb" | "mbps" => 20,
+        "g" | "gb" | "gbps" => 30,
+        "t" | "tb" | "tbps" => 40,
+        _ => return Err("invalid XHTTP QUIC bandwidth unit"),
+    };
+    Ok(shift)
+}
 impl From<Bandwidth> for String {
     fn from(value: Bandwidth) -> Self {
         (value.0 * 8).to_string()
@@ -181,6 +184,9 @@ impl XhttpQuicParams {
         if self.keep_alive_period != 0 && !(2..=60).contains(&self.keep_alive_period) {
             return Err(super::invalid("XHTTP QUIC keepalive must be 2-60 seconds"));
         }
+        self.validate_receive_windows()
+    }
+    fn validate_receive_windows(&self) -> io::Result<()> {
         if [
             self.init_stream_receive_window,
             self.max_stream_receive_window,
@@ -213,6 +219,20 @@ impl XhttpQuicParams {
     }
 
     pub(crate) fn apply(&self, transport: &mut quinn::TransportConfig, limits: GlobalLimits) {
+        self.apply_receive_windows(transport, limits);
+        self.configure_congestion(transport);
+        if self.max_idle_timeout != 0 {
+            let idle = Duration::from_secs(self.max_idle_timeout.into());
+            transport.max_idle_timeout(Some(idle.try_into().unwrap()));
+        }
+        if self.disable_path_mtu_discovery {
+            transport.mtu_discovery_config(None);
+        }
+        if self.disable_gso {
+            transport.enable_segmentation_offload(false);
+        }
+    }
+    fn apply_receive_windows(&self, transport: &mut quinn::TransportConfig, limits: GlobalLimits) {
         let connection = bounded_window(
             limits.quic_receive_window as u32,
             self.init_conn_receive_window,
@@ -226,31 +246,13 @@ impl XhttpQuicParams {
         transport
             .receive_window(connection.into())
             .stream_receive_window(stream.into());
-        self.configure_congestion(transport);
-        if self.max_idle_timeout != 0 {
-            let idle = Duration::from_secs(self.max_idle_timeout.into());
-            transport.max_idle_timeout(Some(idle.try_into().unwrap()));
-        }
-        if self.disable_path_mtu_discovery {
-            transport.mtu_discovery_config(None);
-        }
-        if self.disable_gso {
-            transport.enable_segmentation_offload(false);
-        }
     }
 
     pub(crate) fn configure_congestion(&self, transport: &mut quinn::TransportConfig) {
         transport
             .congestion_controller_factory(Arc::new(quinn::congestion::NewRenoConfig::default()));
         match self.congestion {
-            Congestion::Bbr => {
-                let mut config = quinn::congestion::BbrConfig::default();
-                config.profile(self.bbr_profile.into());
-                if self.debug {
-                    config.diagnostics(log_bbr_diagnostic);
-                }
-                transport.established_congestion_controller_factory(Arc::new(config));
-            }
+            Congestion::Bbr => self.configure_bbr(transport),
             Congestion::Reno => {}
             Congestion::ForceBrutal => {
                 let rate = NonZeroU64::new(self.brutal_up.0).expect("validated XHTTP brutalUp");
@@ -262,7 +264,14 @@ impl XhttpQuicParams {
             }
         }
     }
-
+    fn configure_bbr(&self, transport: &mut quinn::TransportConfig) {
+        let mut config = quinn::congestion::BbrConfig::default();
+        config.profile(self.bbr_profile.into());
+        if self.debug {
+            config.diagnostics(log_bbr_diagnostic);
+        }
+        transport.established_congestion_controller_factory(Arc::new(config));
+    }
     pub(crate) fn stream_limit(&self, default: u32, local_limit: u32) -> u32 {
         match self.max_incoming_streams {
             0 => default,
@@ -289,6 +298,18 @@ mod tests {
 
     #[test]
     fn force_brutal_requires_a_valid_upload_rate() {
+        reject_invalid_upload_rates();
+        let config: XhttpQuicParams = serde_json::from_value(json!({
+            "congestion": "force-brutal", "brutalUp": "1.5 Mbps",
+            "brutalDown": "512 kbps", "brutalDisableLossCompensation": true,
+        }))
+        .unwrap();
+        config.validate(true).unwrap();
+        assert_eq!(config.brutal_up.0, 196608);
+        assert_eq!(config.brutal_down.0, 65536);
+        assert!(config.brutal_disable_loss_compensation);
+    }
+    fn reject_invalid_upload_rates() {
         for rate in [
             "",
             "1 kbps",
@@ -304,14 +325,5 @@ mod tests {
                 "{rate}"
             );
         }
-        let config: XhttpQuicParams = serde_json::from_value(json!({
-            "congestion": "force-brutal", "brutalUp": "1.5 Mbps",
-            "brutalDown": "512 kbps", "brutalDisableLossCompensation": true,
-        }))
-        .unwrap();
-        config.validate(true).unwrap();
-        assert_eq!(config.brutal_up.0, 196608);
-        assert_eq!(config.brutal_down.0, 65536);
-        assert!(config.brutal_disable_loss_compensation);
     }
 }

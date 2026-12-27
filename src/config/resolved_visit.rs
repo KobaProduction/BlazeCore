@@ -1,7 +1,6 @@
 use std::io;
 
 use super::ValidatedConfigs;
-use super::client_visit::sorted_targets;
 use super::resolved::{
     ResolvedClientChain as ClientChain, ResolvedClientConfig as ClientConfig,
     ResolvedClientHop as ClientChainHop, ResolvedClientProxyConfig as ClientProxyConfig,
@@ -9,6 +8,7 @@ use super::resolved::{
     ResolvedRuleConfig as RuleConfig, ResolvedServerProxyConfig as ServerProxyConfig,
     ResolvedShadowTlsServerHandshakeConfig as ShadowTlsServerHandshakeConfig,
 };
+use super::target_visit::VisitTargets;
 use crate::option_util::NoneOrSome;
 
 type Visitor<'a> = dyn FnMut(&mut ClientConfig) -> io::Result<()> + 'a;
@@ -26,44 +26,59 @@ pub(crate) fn rules(configs: &[Config]) -> impl Iterator<Item = &RuleConfig> {
     })
 }
 
-fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &RuleConfig> + '_> {
-    let mut targets = Vec::new();
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for target in tls_targets
-                .values()
-                .chain(default_tls_target.iter().map(Box::as_ref))
-            {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-            for target in shadowtls_targets.values() {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-            for target in reality_targets.values() {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-        }
-        ServerProxyConfig::Websocket { targets: websocket } => {
-            targets.extend(
-                websocket
-                    .iter()
-                    .map(|target| (&target.override_rules, &target.protocol)),
-            );
-        }
-        ServerProxyConfig::SudokuMask(config) => return protocol_rules(&config.protocol),
-        ServerProxyConfig::Xhttp(config) => return protocol_rules(&config.protocol),
-        _ => {}
+fn protocol_rules(protocol: &ServerProxyConfig) -> impl Iterator<Item = &RuleConfig> {
+    protocol_rule_sets(protocol).flat_map(|rules| rules.iter())
+}
+
+type RuleTarget<'a> = (&'a NoneOrSome<RuleConfig>, &'a ServerProxyConfig);
+
+fn plain_tls_rules<'a>(
+    targets: impl Iterator<Item = &'a super::resolved::ResolvedTlsServerConfig>,
+    default: Option<&'a super::resolved::ResolvedTlsServerConfig>,
+) -> Vec<RuleTarget<'a>> {
+    targets
+        .chain(default)
+        .map(|target| (&target.override_rules, &target.protocol))
+        .collect()
+}
+
+fn tls_rules(protocol: &ServerProxyConfig) -> Vec<RuleTarget<'_>> {
+    let ServerProxyConfig::Tls {
+        tls_targets,
+        default_tls_target,
+        shadowtls_targets,
+        reality_targets,
+        ..
+    } = protocol
+    else {
+        return Vec::new();
+    };
+    let mut targets = plain_tls_rules(tls_targets.values(), default_tls_target.as_deref());
+    for target in shadowtls_targets.values() {
+        targets.push((&target.override_rules, &target.protocol));
     }
+    for target in reality_targets.values() {
+        targets.push((&target.override_rules, &target.protocol));
+    }
+    targets
+}
+
+pub(crate) fn protocol_rule_sets(
+    protocol: &ServerProxyConfig,
+) -> Box<dyn Iterator<Item = &NoneOrSome<RuleConfig>> + '_> {
+    let targets: Vec<_> = match protocol {
+        ServerProxyConfig::Websocket { targets } => targets
+            .iter()
+            .map(|target| (&target.override_rules, &target.protocol))
+            .collect(),
+        ServerProxyConfig::SudokuMask(config) => return protocol_rule_sets(&config.protocol),
+        ServerProxyConfig::Xhttp(config) => return protocol_rule_sets(&config.protocol),
+        _ => tls_rules(protocol),
+    };
     Box::new(
-        targets
-            .into_iter()
-            .flat_map(|(rules, protocol)| rules.iter().chain(protocol_rules(protocol))),
+        targets.into_iter().flat_map(|(rules, protocol)| {
+            std::iter::once(rules).chain(protocol_rule_sets(protocol))
+        }),
     )
 }
 
@@ -112,58 +127,105 @@ fn visit_rules(rules: &mut NoneOrSome<RuleConfig>, visitor: &mut Visitor<'_>) ->
     Ok(())
 }
 
-fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Wireguard(config) => {
-            if let Some(chain) = &mut config.peer_client_chain {
-                visit_chain(chain, visitor)?;
+struct Clients<'a, 'b>(&'a mut Visitor<'b>);
+
+impl VisitTargets for Clients<'_, '_> {
+    type Protocol = ServerProxyConfig;
+    type Rule = RuleConfig;
+    type Hop = ClientChainHop;
+    type Handshake = ShadowTlsServerHandshakeConfig;
+
+    fn target(
+        &mut self,
+        rules: &mut NoneOrSome<Self::Rule>,
+        protocol: &mut ServerProxyConfig,
+    ) -> io::Result<()> {
+        visit_rules(rules, self.0)?;
+        visit_protocol(protocol, self.0)
+    }
+
+    fn handshake(&mut self, handshake: &mut Self::Handshake) -> io::Result<()> {
+        if let ShadowTlsServerHandshakeConfig::Remote(remote) = handshake {
+            for hop in remote.client_chain.iter_mut() {
+                visit_hop(hop, self.0)?;
             }
         }
+        Ok(())
+    }
+
+    fn destination(&mut self, chain: &mut NoneOrSome<Self::Hop>) -> io::Result<()> {
+        for hop in chain.iter_mut() {
+            visit_hop(hop, self.0)?;
+        }
+        Ok(())
+    }
+}
+
+fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
+    match protocol {
         ServerProxyConfig::Tls {
             tls_targets,
             default_tls_target,
             shadowtls_targets,
             reality_targets,
             ..
-        } => {
-            for (_, target) in sorted_targets(tls_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-            }
-            if let Some(target) = default_tls_target {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-            }
-            for (_, target) in sorted_targets(shadowtls_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-                if let ShadowTlsServerHandshakeConfig::Remote(remote) = &mut target.handshake {
-                    for hop in remote.client_chain.iter_mut() {
-                        visit_hop(hop, visitor)?;
-                    }
-                }
-            }
-            for (_, target) in sorted_targets(reality_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-                for hop in target.dest_client_chain.iter_mut() {
-                    visit_hop(hop, visitor)?;
-                }
-            }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(config) => {
-            visit_protocol(&mut config.protocol, visitor)?;
-        }
-        ServerProxyConfig::Xhttp(config) => visit_protocol(&mut config.protocol, visitor)?,
-        _ => {}
+        } => Clients(visitor).tls(
+            tls_targets,
+            default_tls_target.as_deref_mut(),
+            shadowtls_targets,
+            reality_targets,
+        ),
+        ServerProxyConfig::Websocket { targets } => Clients(visitor).websocket(targets),
+        _ => visit_transport(protocol, visitor),
     }
-    Ok(())
+}
+
+fn visit_transport(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
+    match protocol {
+        ServerProxyConfig::Wireguard(config) => {
+            if let Some(chain) = &mut config.peer_client_chain {
+                visit_chain(chain, visitor)?;
+            }
+            Ok(())
+        }
+        ServerProxyConfig::SudokuMask(config) => visit_protocol(&mut config.protocol, visitor),
+        ServerProxyConfig::Xhttp(config) => visit_protocol(&mut config.protocol, visitor),
+        _ => Ok(()),
+    }
+}
+
+fn raw_ip(protocol: &ServerProxyConfig) -> bool {
+    matches!(protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp)
+}
+
+fn visit_flow_config(config: &mut Config, visitor: &mut Visitor<'_>) -> io::Result<()> {
+    match config {
+        Config::Server(server) => {
+            if !raw_ip(&server.protocol) {
+                visit_rules(&mut server.rules, visitor)?;
+            }
+            visit_protocol(&mut server.protocol, visitor)
+        }
+        Config::TunServer(tun) if tun.stack.uses_flow() => visit_rules(&mut tun.rules, visitor),
+        _ => Ok(()),
+    }
+}
+
+fn visit_packet_config(config: &mut Config, visitor: &mut Visitor<'_>) -> io::Result<()> {
+    match config {
+        Config::Server(server) if raw_ip(&server.protocol) => {
+            visit_rules(&mut server.rules, visitor)
+        }
+        Config::TunServer(tun) if tun.stack.uses_packets() => {
+            let rules = if tun.stack == super::tun::TunStack::Hybrid {
+                &mut tun.settings.packet_rules
+            } else {
+                &mut tun.settings.rules
+            };
+            visit_rules(rules, visitor)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl ValidatedConfigs {
@@ -185,21 +247,13 @@ impl ValidatedConfigs {
             }
         }
         for config in &mut self.configs {
-            match config {
-                Config::Server(server) => {
-                    if !matches!(&server.protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp)
-                    {
-                        visit_rules(&mut server.rules, visitor)?;
-                    }
-                    visit_protocol(&mut server.protocol, visitor)?;
-                }
-                Config::TunServer(tun) => {
-                    if tun.stack.uses_flow() {
-                        visit_rules(&mut tun.rules, visitor)?;
-                    }
-                }
-            }
+            visit_flow_config(config, visitor)?;
         }
+        self.visit_endpoint_clients(visitor)?;
+        self.visit_dns_clients(visitor)
+    }
+
+    fn visit_endpoint_clients(&mut self, visitor: &mut Visitor<'_>) -> io::Result<()> {
         for endpoint in &mut self.wireguard_endpoints {
             if let Some(chain) = &mut endpoint.peer_client_chain {
                 visit_chain(chain, visitor)?;
@@ -210,6 +264,10 @@ impl ValidatedConfigs {
                 visit_rules(&mut inbound.rules, visitor)?;
             }
         }
+        Ok(())
+    }
+
+    fn visit_dns_clients(&mut self, visitor: &mut Visitor<'_>) -> io::Result<()> {
         for group in &mut self.dns_groups {
             for spec in &mut group.specs {
                 for chain in &mut spec.client_chains {
@@ -222,20 +280,7 @@ impl ValidatedConfigs {
 
     pub(crate) fn visit_packet_clients(&mut self, visitor: &mut Visitor<'_>) -> io::Result<()> {
         for config in &mut self.configs {
-            match config {
-                Config::Server(server) if matches!(&server.protocol, ServerProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) => {
-                    visit_rules(&mut server.rules, visitor)?
-                }
-                Config::TunServer(tun) if tun.stack.uses_packets() => {
-                    let rules = if tun.stack == super::tun::TunStack::Hybrid {
-                        &mut tun.settings.packet_rules
-                    } else {
-                        &mut tun.settings.rules
-                    };
-                    visit_rules(rules, visitor)?
-                }
-                _ => {}
-            }
+            visit_packet_config(config, visitor)?;
         }
         for endpoint in &mut self.wireguard_endpoints {
             if endpoint.traffic == super::wireguard::WireguardTraffic::RawIp

@@ -106,42 +106,13 @@ pub async fn start_udp_asymmetric_echo_server(
     let primary_address = primary.local_addr()?;
     let response_address = response.local_addr()?;
     let suffix = suffix.to_vec();
-    let task = tokio::spawn(async move {
-        let mut buffer = vec![0; 65_536];
-        loop {
-            let (length, client) = match primary.recv_from(&mut buffer).await {
-                Ok(packet) => packet,
-                Err(error) => {
-                    eprintln!("[TEST_SERVER] primary UDP receive failed: {error}");
-                    break;
-                }
-            };
-            if let Err(error) = primary.send_to(&buffer[..length], response_address).await {
-                eprintln!("[TEST_SERVER] UDP forwarding failed: {error}");
-                break;
-            }
-
-            let (length, forwarder) = match response.recv_from(&mut buffer).await {
-                Ok(packet) => packet,
-                Err(error) => {
-                    eprintln!("[TEST_SERVER] response UDP receive failed: {error}");
-                    break;
-                }
-            };
-            if forwarder != primary_address {
-                eprintln!("[TEST_SERVER] unexpected UDP forwarder {forwarder}");
-                break;
-            }
-
-            let mut reply = Vec::with_capacity(length + suffix.len());
-            reply.extend_from_slice(&buffer[..length]);
-            reply.extend_from_slice(&suffix);
-            if let Err(error) = response.send_to(&reply, client).await {
-                eprintln!("[TEST_SERVER] asymmetric UDP response failed: {error}");
-                break;
-            }
-        }
-    });
+    let task = tokio::spawn(serve_asymmetric(
+        primary,
+        response,
+        primary_address,
+        response_address,
+        suffix,
+    ));
     Ok((TestServer::new(task, primary_address), response_address))
 }
 
@@ -149,38 +120,7 @@ pub async fn start_tcp_eof_echo_server(ip: &str, port: u16) -> std::io::Result<T
     let addr = socket_addr(ip, port)?;
     let listener = TcpListener::bind(addr).await?;
     let address = listener.local_addr()?;
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _result = listener.accept() => match _result {
-                    Ok((mut stream, _)) => {
-                        connections.spawn(async move {
-                            let mut payload = Vec::new();
-                            stream.read_to_end(&mut payload).await?;
-                            payload.extend_from_slice(b" [ECHO]");
-                            stream.write_all(&payload).await
-                        });
-                    }
-                    Err(error) => {
-                        eprintln!("[TEST_SERVER] TCP echo accept failed: {error}");
-                        break;
-                    }
-                },
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    match _result {
-                        Some(Ok(Err(error))) => {
-                            eprintln!("[TEST_SERVER] TCP echo connection failed: {error}");
-                        }
-                        Some(Err(error)) => {
-                            eprintln!("[TEST_SERVER] TCP echo task failed: {error}");
-                        }
-                        Some(Ok(Ok(()))) | None => {}
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(serve_tcp(listener, "TCP echo", echo_eof));
     Ok(TestServer::new(task, address))
 }
 
@@ -201,33 +141,7 @@ async fn echo_stream(
 pub async fn start_tcp_stream_echo_server(ip: &str, port: u16) -> std::io::Result<TestServer> {
     let listener = TcpListener::bind(socket_addr(ip, port)?).await?;
     let address = listener.local_addr()?;
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => match _accepted {
-                    Ok((stream, _)) => {
-                        connections.spawn(echo_stream(stream));
-                    }
-                    Err(error) => {
-                        eprintln!("[TEST_SERVER] TCP echo accept failed: {error}");
-                        break;
-                    }
-                },
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    match _result {
-                        Some(Ok(Err(error))) => {
-                            eprintln!("[TEST_SERVER] TCP echo connection failed: {error}");
-                        }
-                        Some(Err(error)) => {
-                            eprintln!("[TEST_SERVER] TCP echo task failed: {error}");
-                        }
-                        Some(Ok(Ok(()))) | None => {}
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(serve_tcp(listener, "TCP echo", echo_stream));
     Ok(TestServer::new(task, address))
 }
 
@@ -240,242 +154,9 @@ pub enum TlsVersion {
     Tls13Only,
 }
 
-/// Chunk size for streaming responses (64KB chunks)
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-
-/// Threshold above which responses are streamed instead of buffered (1MB)
-const STREAM_THRESHOLD: usize = 1024 * 1024;
-
-/// Enhanced HTTP request handler that supports GET and POST
-///
-/// GET endpoints:
-/// - /bytes/N - Return N bytes of data (filled with 'X')
-///   - For N > 1MB, response is streamed in chunks to avoid memory buffering
-/// - /bytes_verified/N - Return N bytes of data + 32-byte SHA256 digest
-///   - Used for integrity verification in streaming tests
-///   - Total response size is N + 32 bytes
-///
-/// POST endpoints:
-/// - /echo - Echo back the request body
-/// - /sink - Accept data and return JSON with byte count
-/// - /validate/N - Validate that all received bytes equal N
-async fn handle_request(
-    req: Request<hyper::body::Incoming>,
-) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
-    use hyper::Method;
-
-    let method = req.method();
-    let path = req.uri().path();
-
-    eprintln!(
-        "[TEST_SERVER] Received {} request for path: {}",
-        method, path
-    );
-
-    match *method {
-        // GET /bytes_verified/N - Return N bytes of data + 32-byte SHA256 digest
-        // Always streams (intended for large transfers with integrity check)
-        Method::GET if path.starts_with("/bytes_verified/") => {
-            let data_size = path
-                .strip_prefix("/bytes_verified/")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1024);
-
-            let total_size = data_size + 32; // data + SHA256 digest
-            eprintln!(
-                "[TEST_SERVER] Streaming {} bytes + 32-byte SHA256 digest (total {})",
-                data_size, total_size
-            );
-
-            // Use Arc<Mutex> to share hasher state across async chunks
-            use std::sync::Mutex;
-            let hasher = Arc::new(Mutex::new(Context::new(&SHA256)));
-            let hasher_clone = hasher.clone();
-
-            // Stream: data chunks, then final digest
-            let stream = futures::stream::unfold(
-                (0usize, false), // (bytes_sent, digest_sent)
-                move |(sent, digest_sent)| {
-                    let hasher = hasher_clone.clone();
-                    async move {
-                        if digest_sent {
-                            None
-                        } else if sent >= data_size {
-                            // Send the digest as final chunk
-                            let digest = {
-                                let ctx = hasher.lock().unwrap();
-                                ctx.clone().finish()
-                            };
-                            let digest_bytes = digest.as_ref().to_vec();
-                            let hex: String =
-                                digest_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-                            eprintln!("[TEST_SERVER] SHA256 digest: {}", hex);
-                            Some((
-                                Ok::<_, Infallible>(Frame::data(Bytes::from(digest_bytes))),
-                                (sent, true),
-                            ))
-                        } else {
-                            // Send data chunk
-                            let chunk_size = std::cmp::min(STREAM_CHUNK_SIZE, data_size - sent);
-                            let chunk = vec![b'X'; chunk_size];
-
-                            // Update hasher
-                            {
-                                let mut ctx = hasher.lock().unwrap();
-                                ctx.update(&chunk);
-                            }
-
-                            Some((
-                                Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))),
-                                (sent + chunk_size, false),
-                            ))
-                        }
-                    }
-                },
-            );
-
-            let body = StreamBody::new(stream);
-            Ok(Response::builder()
-                .header("Content-Length", total_size.to_string())
-                .body(BodyExt::boxed(body))
-                .unwrap())
-        }
-
-        // GET /bytes/N - Return N bytes of data
-        // For large sizes (>1MB), stream in chunks to avoid memory buffering
-        Method::GET => {
-            let data_size = if path.starts_with("/bytes/") {
-                path.strip_prefix("/bytes/")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1024)
-            } else {
-                1024
-            };
-
-            if data_size > STREAM_THRESHOLD {
-                // Stream large responses in chunks
-                eprintln!(
-                    "[TEST_SERVER] Streaming {} bytes in {} chunks",
-                    data_size,
-                    data_size.div_ceil(STREAM_CHUNK_SIZE)
-                );
-
-                let stream = futures::stream::unfold(0usize, move |sent| async move {
-                    if sent >= data_size {
-                        None
-                    } else {
-                        let chunk_size = std::cmp::min(STREAM_CHUNK_SIZE, data_size - sent);
-                        let chunk = vec![b'X'; chunk_size];
-                        Some((
-                            Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))),
-                            sent + chunk_size,
-                        ))
-                    }
-                });
-
-                let body = StreamBody::new(stream);
-                Ok(Response::builder()
-                    .header("Content-Length", data_size.to_string())
-                    .body(BodyExt::boxed(body))
-                    .unwrap())
-            } else {
-                // Small responses: buffer in memory (original behavior)
-                let data = vec![b'X'; data_size];
-                Ok(Response::new(Full::new(Bytes::from(data)).boxed()))
-            }
-        }
-
-        // POST /echo - Echo back the request body
-        Method::POST if path == "/echo" => {
-            let whole_body = match req.collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(e) => {
-                    eprintln!("[TEST_SERVER] Error reading body: {:?}", e);
-                    return Ok(Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("Error reading body")).boxed())
-                        .unwrap());
-                }
-            };
-
-            let received_len = whole_body.len();
-            eprintln!("[TEST_SERVER] POST /echo received {} bytes", received_len);
-
-            Ok(Response::new(Full::new(whole_body).boxed()))
-        }
-
-        // POST /sink - Accept data and return JSON with byte count
-        Method::POST if path == "/sink" => {
-            let whole_body = match req.collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(e) => {
-                    eprintln!("[TEST_SERVER] Error reading body: {:?}", e);
-                    return Ok(Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("Error reading body")).boxed())
-                        .unwrap());
-                }
-            };
-
-            let received_len = whole_body.len();
-            eprintln!("[TEST_SERVER] POST /sink received {} bytes", received_len);
-
-            let response_json = format!(r#"{{"received": {}, "status": "ok"}}"#, received_len);
-
-            Ok(Response::builder()
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from(response_json)).boxed())
-                .unwrap())
-        }
-
-        // POST /validate/N - Validate that all received bytes equal N
-        Method::POST if path.starts_with("/validate/") => {
-            let expected_byte = path
-                .strip_prefix("/validate/")
-                .and_then(|s| s.parse::<u8>().ok())
-                .unwrap_or(b'Y');
-
-            let whole_body = match req.collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(e) => {
-                    eprintln!("[TEST_SERVER] Error reading body: {:?}", e);
-                    return Ok(Response::builder()
-                        .status(500)
-                        .body(Full::new(Bytes::from("Error reading body")).boxed())
-                        .unwrap());
-                }
-            };
-
-            let received_len = whole_body.len();
-            let all_match = whole_body.iter().all(|&b| b == expected_byte);
-
-            eprintln!(
-                "[TEST_SERVER] POST /validate/{} received {} bytes, valid={}",
-                expected_byte, received_len, all_match
-            );
-
-            let response_json = format!(
-                r#"{{"received": {}, "valid": {}, "expected_byte": {}}}"#,
-                received_len, all_match, expected_byte
-            );
-
-            Ok(Response::builder()
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from(response_json)).boxed())
-                .unwrap())
-        }
-
-        // Unsupported method or path
-        _ => {
-            eprintln!("[TEST_SERVER] Unsupported {} request for {}", method, path);
-            Ok(Response::builder()
-                .status(405)
-                .body(Full::new(Bytes::from("Method Not Allowed")).boxed())
-                .unwrap())
-        }
-    }
-}
-
+#[path = "test_servers/requests.rs"]
+mod requests;
+use requests::handle_request;
 /// Start a local HTTP server on the specified IP and port
 ///
 /// Returns an owning guard that stops the server when dropped.
@@ -485,38 +166,7 @@ pub async fn start_local_http_server(ip: &str, port: u16) -> std::io::Result<Tes
     let address = listener.local_addr()?;
     eprintln!("[TEST_SERVER] HTTP server listening on {}", address);
 
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => {
-                    let (tcp, _) = match _accepted {
-                        Ok(connection) => connection,
-                        Err(error) => {
-                            eprintln!("[TEST_SERVER] Accept error: {}", error);
-                            break;
-                        }
-                    };
-                    let io = TokioIo::new(tcp);
-                    connections.spawn(async move {
-                        if let Err(error) = http1::Builder::new()
-                            .half_close(true)
-                            .timer(TokioTimer::new())
-                            .serve_connection(io, service_fn(handle_request))
-                            .await
-                        {
-                            eprintln!("[TEST_SERVER] Error serving connection: {:?}", error);
-                        }
-                    });
-                }
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = _result {
-                        eprintln!("[TEST_SERVER] Connection task failed: {}", error);
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(serve_tcp(listener, "", serve_http));
 
     Ok(TestServer::new(task, address))
 }
@@ -527,22 +177,8 @@ fn create_tls_config(
     key_path: &Path,
     tls_version: TlsVersion,
 ) -> std::io::Result<Arc<ServerConfig>> {
-    // Load certificate
-    let cert_file = File::open(cert_path)?;
-    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
-        .collect::<Result<_, _>>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    // Load private key
-    let key_file = File::open(key_path)?;
-    let keys = PrivatePkcs8KeyDer::pem_reader_iter(key_file)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let key = keys
-        .into_iter()
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no private key"))?;
+    let certs = load_certs(cert_path)?;
+    let key = load_key(key_path)?;
 
     // Create server config based on TLS version
     let config = match tls_version {
@@ -561,6 +197,29 @@ fn create_tls_config(
     };
 
     Ok(Arc::new(config))
+}
+
+fn load_certs(cert_path: &std::path::Path) -> std::io::Result<Vec<CertificateDer<'static>>> {
+    // Load certificate
+    let cert_file = File::open(cert_path)?;
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(cert_file)
+        .collect::<Result<_, _>>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(certs)
+}
+
+fn load_key(key_path: &std::path::Path) -> std::io::Result<PrivatePkcs8KeyDer<'static>> {
+    // Load private key
+    let key_file = File::open(key_path)?;
+    let keys = PrivatePkcs8KeyDer::pem_reader_iter(key_file)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let key = keys
+        .into_iter()
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no private key"))?;
+    Ok(key)
 }
 
 /// Start a local HTTPS server on the specified IP and port with specific TLS version
@@ -587,7 +246,16 @@ pub async fn start_local_https_server(
 
     let tls_config = create_tls_config(cert_path, key_path, tls_version)?;
     let tls_acceptor = TlsAcceptor::from(tls_config);
+    log_https_address(tls_version, address);
 
+    let task = tokio::spawn(serve_tcp(listener, "", move |stream| {
+        serve_https(stream, tls_acceptor.clone())
+    }));
+
+    Ok(TestServer::new(task, address))
+}
+
+fn log_https_address(tls_version: TlsVersion, address: std::net::SocketAddr) {
     let version_str = match tls_version {
         TlsVersion::Tls12Only => "TLS 1.2",
         TlsVersion::Tls13Only => "TLS 1.3",
@@ -596,48 +264,6 @@ pub async fn start_local_https_server(
         "[TEST_SERVER] HTTPS ({}) server listening on {}",
         version_str, address
     );
-
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => {
-                    let (stream, _) = match _accepted {
-                        Ok(connection) => connection,
-                        Err(error) => {
-                            eprintln!("[TEST_SERVER] Accept error: {}", error);
-                            break;
-                        }
-                    };
-                    let tls_acceptor = tls_acceptor.clone();
-                    connections.spawn(async move {
-                        let tls_stream = match tls_acceptor.accept(stream).await {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                eprintln!("[TEST_SERVER] TLS accept error: {}", error);
-                                return;
-                            }
-                        };
-                        let io = TokioIo::new(tls_stream);
-                        if let Err(error) = http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .serve_connection(io, service_fn(handle_request))
-                            .await
-                        {
-                            eprintln!("[TEST_SERVER] Connection error: {}", error);
-                        }
-                    });
-                }
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = _result {
-                        eprintln!("[TEST_SERVER] Connection task failed: {}", error);
-                    }
-                }
-            }
-        }
-    });
-
-    Ok(TestServer::new(task, address))
 }
 
 pub async fn start_tls_stream_echo_server(
@@ -650,37 +276,9 @@ pub async fn start_tls_stream_echo_server(
     let listener = TcpListener::bind(socket_addr(ip, port)?).await?;
     let address = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(create_tls_config(cert_path, key_path, tls_version)?);
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => match _accepted {
-                    Ok((stream, _)) => {
-                        let acceptor = acceptor.clone();
-                        connections.spawn(async move {
-                            let stream = acceptor.accept(stream).await?;
-                            echo_stream(stream).await
-                        });
-                    }
-                    Err(error) => {
-                        eprintln!("[TEST_SERVER] TLS echo accept failed: {error}");
-                        break;
-                    }
-                },
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    match _result {
-                        Some(Ok(Err(error))) => {
-                            eprintln!("[TEST_SERVER] TLS echo connection failed: {error}");
-                        }
-                        Some(Err(error)) => {
-                            eprintln!("[TEST_SERVER] TLS echo task failed: {error}");
-                        }
-                        Some(Ok(Ok(()))) | None => {}
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(serve_tcp(listener, "TLS echo", move |stream| {
+        serve_tls_echo(stream, acceptor.clone())
+    }));
     Ok(TestServer::new(task, address))
 }
 
@@ -729,10 +327,20 @@ async fn serve_reality_tls_template(
     let mut client_hello = header.to_vec();
     client_hello.resize(5 + payload_len, 0);
     stream.read_exact(&mut client_hello[5..]).await?;
+    let wire = prepare_flight(config, &client_hello)?;
+    // Split the optional seventh record after three header bytes.
+    let split = wire.len() - 61;
+    stream.write_all(&wire[..split]).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    stream.write_all(&wire[split..]).await?;
+    tokio::io::copy(stream, &mut tokio::io::sink()).await?;
+    Ok(())
+}
 
+fn prepare_flight(config: Arc<ServerConfig>, client_hello: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut target =
         rustls::ServerConnection::new(config.clone()).map_err(std::io::Error::other)?;
-    let wire = template_server_flight(&mut target, &client_hello)?;
+    let wire = template_server_flight(&mut target, client_hello)?;
     let server_hello_len = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
     let prepared = rustls::reality::PreparedServerHello::new(
         &client_hello[5..],
@@ -745,287 +353,130 @@ async fn serve_reality_tls_template(
         .map_err(std::io::Error::other)?;
     let mut target = rustls::ServerConnection::new_reality(config, prepared.with_flight_plan(plan))
         .map_err(std::io::Error::other)?;
-    let wire = template_server_flight(&mut target, &client_hello)?;
-    // Split the optional seventh record after three header bytes.
-    let split = wire.len() - 61;
-    stream.write_all(&wire[..split]).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    stream.write_all(&wire[split..]).await?;
-    tokio::io::copy(stream, &mut tokio::io::sink()).await?;
-    Ok(())
+    let wire = template_server_flight(&mut target, client_hello)?;
+    Ok(wire)
 }
 
 pub async fn start_reality_tls_template() -> std::io::Result<TestServer> {
     let config = reality_tls_template_config()?;
     let listener = TcpListener::bind("0.0.0.0:0").await?;
     let address = listener.local_addr()?;
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => match _accepted {
-                    Ok((mut stream, _)) => {
-                        let config = config.clone();
-                        connections.spawn(async move {
-                            if let Err(error) = serve_reality_tls_template(&mut stream, config).await {
-                                eprintln!("[TEST_SERVER] TLS template: {error}");
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        eprintln!("[TEST_SERVER] TLS template accept failed: {error}");
-                        break;
-                    }
-                },
-                _result = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = _result {
-                        eprintln!("[TEST_SERVER] TLS template task failed: {error}");
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(serve_tcp(listener, "TLS template", move |stream| {
+        serve_template(stream, config.clone())
+    }));
     Ok(TestServer::new(task, address))
 }
 
 // Re-export certificate generation from certs module
 pub use super::certs::generate_test_cert_files as generate_test_cert;
 
+async fn echo_eof(mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
+    let mut payload = Vec::new();
+    stream.read_to_end(&mut payload).await?;
+    payload.extend_from_slice(b" [ECHO]");
+    stream.write_all(&payload).await
+}
+
+async fn serve_http(tcp: tokio::net::TcpStream) -> std::io::Result<()> {
+    let io = TokioIo::new(tcp);
+    if let Err(error) = http1::Builder::new()
+        .half_close(true)
+        .timer(TokioTimer::new())
+        .serve_connection(io, service_fn(handle_request))
+        .await
+    {
+        eprintln!("[TEST_SERVER] Error serving connection: {:?}", error);
+    }
+    Ok(())
+}
+
+async fn serve_https(
+    stream: tokio::net::TcpStream,
+    tls_acceptor: TlsAcceptor,
+) -> std::io::Result<()> {
+    let tls_stream = match tls_acceptor.accept(stream).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("[TEST_SERVER] TLS accept error: {}", error);
+            return Ok(());
+        }
+    };
+    let io = TokioIo::new(tls_stream);
+    if let Err(error) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .serve_connection(io, service_fn(handle_request))
+        .await
+    {
+        eprintln!("[TEST_SERVER] Connection error: {}", error);
+    }
+    Ok(())
+}
+
+async fn serve_tls_echo(
+    stream: tokio::net::TcpStream,
+    acceptor: TlsAcceptor,
+) -> std::io::Result<()> {
+    let stream = acceptor.accept(stream).await?;
+    echo_stream(stream).await
+}
+
+async fn serve_template(
+    mut stream: tokio::net::TcpStream,
+    config: Arc<ServerConfig>,
+) -> std::io::Result<()> {
+    if let Err(error) = serve_reality_tls_template(&mut stream, config).await {
+        eprintln!("[TEST_SERVER] TLS template: {error}");
+    }
+    Ok(())
+}
+
+async fn serve_tcp<F, T>(listener: TcpListener, label: &str, serve: F)
+where
+    F: Fn(tokio::net::TcpStream) -> T,
+    T: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _accepted = listener.accept() => match _accepted {
+                Ok((stream, _)) => { connections.spawn(serve(stream)); }
+                Err(error) => {
+                    log_accept_error(label, error);
+                    break;
+                }
+            },
+            _result = connections.join_next(), if !connections.is_empty() => {
+                log_connection(label, _result);
+            }
+        }
+    }
+}
+fn log_accept_error(label: &str, error: std::io::Error) {
+    if label.is_empty() {
+        eprintln!("[TEST_SERVER] Accept error: {}", error);
+    } else {
+        eprintln!("[TEST_SERVER] {label} accept failed: {error}");
+    }
+}
+
+type ConnectionResult = Result<std::io::Result<()>, tokio::task::JoinError>;
+fn log_connection(label: &str, result: Option<ConnectionResult>) {
+    match result {
+        Some(Ok(Err(error))) => eprintln!("[TEST_SERVER] {label} connection failed: {error}"),
+        Some(Err(error)) if label.is_empty() => {
+            eprintln!("[TEST_SERVER] Connection task failed: {}", error)
+        }
+        Some(Err(error)) => eprintln!("[TEST_SERVER] {label} task failed: {error}"),
+        Some(Ok(Ok(()))) | None => {}
+    }
+}
+
+#[path = "test_servers/udp.rs"]
+mod udp;
+use udp::*;
+
 // Test Functions for Local HTTP/HTTPS Servers
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io;
-    use std::time::Duration;
-    use tokio::time::sleep;
-
-    const SOCKET_TEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-    async fn wait_for_listener_close(address: SocketAddr) -> io::Result<()> {
-        tokio::time::timeout(SOCKET_TEST_TIMEOUT, async {
-            loop {
-                match tokio::net::TcpStream::connect(address).await {
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
-                    Err(error) if error.kind() != io::ErrorKind::ConnectionReset => {
-                        return Err(error);
-                    }
-                    // A connect already in progress can be reset as the listener closes.
-                    _ => sleep(Duration::from_millis(10)).await,
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "listener did not refuse connections",
-            )
-        })?
-    }
-
-    /// Test helper that verifies local HTTP server works and returns correct data size
-    async fn test_local_http_with_size(data_size: usize) -> Result<(), Box<dyn std::error::Error>> {
-        let server = start_local_http_server("127.0.0.1", 0).await?;
-        let url = format!("http://{}/bytes/{data_size}", server.local_addr());
-        let output = super::super::curl::curl_direct(&url).await?;
-
-        assert!(
-            output.status.success(),
-            "curl failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout.len(), data_size);
-
-        Ok(())
-    }
-
-    /// Test helper for HTTPS with TLS 1.3
-    async fn test_local_https_tls13_with_size(
-        data_size: usize,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let (cert_path, key_path) = generate_test_cert()?;
-
-        let server = start_local_https_server(
-            "127.0.0.1",
-            0,
-            AsRef::<Path>::as_ref(&cert_path),
-            AsRef::<Path>::as_ref(&key_path),
-            TlsVersion::Tls13Only,
-        )
-        .await?;
-
-        let url = format!("https://{}/bytes/{data_size}", server.local_addr());
-        let output = super::super::curl::curl_https_insecure_direct(&url).await?;
-
-        assert!(
-            output.status.success(),
-            "curl failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout.len(), data_size);
-
-        Ok(())
-    }
-
-    /// Test helper for HTTPS with TLS 1.2
-    async fn test_local_https_tls12_with_size(
-        data_size: usize,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let (cert_path, key_path) = generate_test_cert()?;
-
-        let server = start_local_https_server(
-            "127.0.0.1",
-            0,
-            AsRef::<Path>::as_ref(&cert_path),
-            AsRef::<Path>::as_ref(&key_path),
-            TlsVersion::Tls12Only,
-        )
-        .await?;
-
-        let url = format!("https://{}/bytes/{data_size}", server.local_addr());
-        let output = super::super::curl::curl_https_tls12_direct(&url).await?;
-
-        assert!(
-            output.status.success(),
-            "curl failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout.len(), data_size);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_local_http_server_works() -> Result<(), Box<dyn std::error::Error>> {
-        test_local_http_with_size(1024).await
-    }
-
-    #[tokio::test]
-    async fn http_server_accepts_request_followed_by_fin() -> std::io::Result<()> {
-        let server = start_local_http_server("0.0.0.0", 0).await?;
-        // Queues the request and FIN before the current-thread runtime can accept it.
-        let mut client = std::net::TcpStream::connect(("127.0.0.1", server.local_addr().port()))?;
-        std::io::Write::write_all(
-            &mut client,
-            b"GET /bytes/1024 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
-        )?;
-        client.shutdown(std::net::Shutdown::Write)?;
-        client.set_nonblocking(true)?;
-        let mut client = tokio::net::TcpStream::from_std(client)?;
-        let mut response = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut response),
-        )
-        .await??;
-        assert!(response.starts_with(b"HTTP/1.1 200"));
-        assert!(response.len() >= 1024);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn dropping_server_guard_stops_listener() -> Result<(), Box<dyn std::error::Error>> {
-        let server = start_local_http_server("127.0.0.1", 0).await?;
-        let address = server.local_addr();
-        drop(tokio::net::TcpStream::connect(address).await?);
-        drop(server);
-        wait_for_listener_close(address).await?;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn dropping_tls_template_closes_pending_handshake()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (server, mut stream) = tokio::time::timeout(SOCKET_TEST_TIMEOUT, async {
-            let server = start_reality_tls_template().await?;
-            let address = ("127.0.0.1", server.local_addr().port());
-            let mut stream = tokio::net::TcpStream::connect(address).await?;
-            let config = rustls::ClientConfig::builder_with_provider(
-                reality_tls_template_config()?.crypto_provider().clone(),
-            )
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-            let mut client =
-                rustls::ClientConnection::new(Arc::new(config), "localhost".try_into()?)?;
-            let mut hello = Vec::new();
-            client.write_tls(&mut hello)?;
-            stream.write_all(&hello).await?;
-
-            // Receiving ServerHello proves the connection is owned by a handshake task,
-            // not merely queued on the listener. No client Finished is sent.
-            let mut header = [0; 5];
-            stream.read_exact(&mut header).await?;
-            assert_eq!(header[0], 22);
-            let mut body = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
-            stream.read_exact(&mut body).await?;
-            assert_eq!(body[0], 2);
-            assert!(client.is_handshaking());
-
-            Ok::<_, Box<dyn std::error::Error>>((server, stream))
-        })
-        .await
-        .map_err(|_| "TLS test did not reach the handshake checkpoint")??;
-
-        let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
-        drop(server);
-        tokio::time::timeout(SOCKET_TEST_TIMEOUT, stream.read_to_end(&mut Vec::new()))
-            .await
-            .map_err(|_| "pending TLS connection did not close")??;
-        wait_for_listener_close(address).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn udp_echo_server_is_owned_by_guard() -> Result<(), Box<dyn std::error::Error>> {
-        let server = start_udp_echo_server("127.0.0.1", 0).await?;
-        let addr = server.local_addr();
-        assert_ne!(addr.port(), 0);
-        let client = UdpSocket::bind("127.0.0.1:0").await?;
-        client.send_to(b"hello", addr).await?;
-        let mut response = [0; 32];
-        let (length, _) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
-        assert_eq!(&response[..length], b"hello [ECHO]");
-
-        drop(server);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if UdpSocket::bind(addr).await.is_ok() {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn asymmetric_udp_echo_uses_the_response_socket() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let (server, response_address) =
-            start_udp_asymmetric_echo_server("127.0.0.1", 0, "127.0.0.2", 0, b" response").await?;
-        let client = UdpSocket::bind("127.0.0.1:0").await?;
-        client.send_to(b"request", server.local_addr()).await?;
-
-        let mut response = [0; 32];
-        let (length, peer) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
-        assert_eq!(peer, response_address);
-        assert_eq!(&response[..length], b"request response");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_local_https_tls13_server_works() -> Result<(), Box<dyn std::error::Error>> {
-        test_local_https_tls13_with_size(1024).await
-    }
-
-    #[tokio::test]
-    async fn test_local_https_tls12_server_works() -> Result<(), Box<dyn std::error::Error>> {
-        test_local_https_tls12_with_size(1024).await
-    }
-}
+#[path = "test_servers/tests.rs"]
+mod tests;

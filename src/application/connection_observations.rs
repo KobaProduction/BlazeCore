@@ -98,7 +98,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn traffic_and_rss_samples_advance_across_resets_and_read_failures() {
+    fn traffic_samples_advance_across_resets() {
         let mut traffic = TrafficSampler::default();
         for (upload_total, download_total, elapsed, upload_rate, download_rate) in [
             (90, 21, Duration::from_millis(1500), 60, 14),
@@ -117,7 +117,10 @@ mod tests {
                 }
             );
         }
+    }
 
+    #[test]
+    fn rss_samples_keep_last_reading_across_failures() {
         let mut rss = RssSampler::default();
         for (reading, bytes, entered_failure) in [
             (None, 0, true),

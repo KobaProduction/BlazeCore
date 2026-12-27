@@ -44,69 +44,95 @@ impl ClientRegistry {
         if !client.protocol.is_wireguard() {
             return Ok(());
         }
-        // Compares effective carrier socket defaults without rewriting ordinary clients.
-        let mut settings = client.clone();
-        // The leaf's placement chooses this device; only its carriers affect device identity.
-        settings.control = None;
-        let mut selection_paths = Vec::new();
-        visit_client(&mut settings, &mut |carrier| {
-            if let ResolvedClientProxyConfig::Wireguard(config) = &mut carrier.protocol
-                && let Some(chain) = &mut config.peer_client_chain
-            {
-                normalize_round_robin_names(chain);
-            }
-            selection_paths.push(
-                carrier
-                    .control
-                    .as_ref()
-                    .map(crate::control::catalog::MemberOrigin::policy_path)
-                    .unwrap_or_default(),
-            );
-            if carrier.bind_interface.is_unspecified() {
-                carrier.bind_interface = NoneOrOne::None;
-            }
-            if carrier
-                .tcp_settings
-                .as_ref()
-                .is_some_and(|tcp| tcp.no_delay)
-            {
-                carrier.tcp_settings = None;
-            }
-            Ok(())
-        })?;
-        // Serialization excludes generation-local IDs and prepared connectors.
-        let settings = serde_json::to_value((settings, selection_paths))
-            .map_err(|_| invalid("cannot compare WireGuard client settings"))?;
+        let settings = comparable_settings(client)?;
         let ResolvedClientProxyConfig::Wireguard(config) = &mut client.protocol else {
             unreachable!("checked WireGuard protocol")
         };
         let identity = ClientIdentity::new(&client.address, config);
         if let Some(&index) = self.identities.get(&identity) {
-            if config.backend != self.devices[index].backend {
-                return Err(invalid(
-                    "conflicting WireGuard client backend policies for a shared endpoint",
-                ));
-            }
-            if settings != self.settings[index] {
-                return Err(invalid(format!(
-                    "conflicting WireGuard client settings for {}; the same endpoint and key pair must use identical settings",
-                    client.address,
-                )));
-            }
-            config.endpoint_id = self.devices[index].id.clone();
-            return Ok(());
+            return self.reuse(index, &client.address, config, &settings);
         }
+        let device = config.device(&client.address, client.bind_interface.clone().into_option());
+        config.endpoint_id = self.insert(identity, settings, device)?;
+        Ok(())
+    }
 
-        let mut device =
-            config.device(&client.address, client.bind_interface.clone().into_option());
+    fn reuse(
+        &self,
+        index: usize,
+        endpoint: &NetLocation,
+        config: &mut ResolvedWireguardClientConfig,
+        settings: &serde_json::Value,
+    ) -> io::Result<()> {
+        if config.backend != self.devices[index].backend {
+            return Err(invalid(
+                "conflicting WireGuard client backend policies for a shared endpoint",
+            ));
+        }
+        if settings != &self.settings[index] {
+            return Err(invalid(format!(
+                "conflicting WireGuard client settings for {}; the same endpoint and key pair must use identical settings",
+                endpoint,
+            )));
+        }
+        config.endpoint_id = self.devices[index].id.clone();
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        identity: ClientIdentity,
+        settings: serde_json::Value,
+        mut device: WireguardDeviceConfig,
+    ) -> io::Result<String> {
         validate_carrier_mtu(&device)?;
         let index = self.devices.len();
-        config.endpoint_id = format!("client-{index}");
-        device.id = config.endpoint_id.clone();
+        let id = format!("client-{index}");
+        device.id = id.clone();
         self.identities.insert(identity, index);
         self.devices.push(device);
         self.settings.push(settings);
+        Ok(id)
+    }
+}
+
+fn comparable_settings(client: &ResolvedClientConfig) -> io::Result<serde_json::Value> {
+    // Compares effective carrier socket defaults without rewriting ordinary clients.
+    let mut settings = client.clone();
+    // The leaf's placement chooses this device; only its carriers affect device identity.
+    settings.control = None;
+    let mut selection_paths = Vec::new();
+    visit_client(&mut settings, &mut |carrier| {
+        normalize_carrier(carrier);
+        selection_paths.push(
+            carrier
+                .control
+                .as_ref()
+                .map(crate::control::catalog::MemberOrigin::policy_path)
+                .unwrap_or_default(),
+        );
         Ok(())
+    })?;
+    // Serialization excludes generation-local IDs and prepared connectors.
+    serde_json::to_value((settings, selection_paths))
+        .map_err(|_| invalid("cannot compare WireGuard client settings"))
+}
+
+fn normalize_carrier(carrier: &mut ResolvedClientConfig) {
+    if let ResolvedClientProxyConfig::Wireguard(config) = &mut carrier.protocol
+        && let Some(chain) = &mut config.peer_client_chain
+    {
+        normalize_round_robin_names(chain);
+    }
+    if carrier.bind_interface.is_unspecified() {
+        carrier.bind_interface = NoneOrOne::None;
+    }
+    if carrier
+        .tcp_settings
+        .as_ref()
+        .is_some_and(|tcp| tcp.no_delay)
+    {
+        carrier.tcp_settings = None;
     }
 }
 
@@ -133,26 +159,18 @@ pub(super) fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<
     if client.bind_interface.is_unspecified() {
         client.bind_interface = NoneOrOne::None;
     }
-    if let Address::Hostname(host) = client.address.address()
-        && host.starts_with('[')
-    {
-        let endpoint: SocketAddrV6 = client
-            .address
-            .to_string()
-            .parse()
-            .map_err(|_| invalid("invalid scoped WireGuard peer endpoint"))?;
-        client.address = NetLocation::from_str(&endpoint.to_string(), None)?;
+    normalize_endpoint(&mut client.address)?;
+    normalize_keys(config);
+    normalize_cidrs(&mut config.addresses, false)?;
+    normalize_cidrs(&mut config.allowed_ips, true)?;
+    if config.traffic == super::wireguard::WireguardTraffic::TcpUdp {
+        config.resource_limits = super::types::wireguard::device_limits(&config.resource_limits);
     }
-    let address = match client.address.address() {
-        Address::Hostname(host) if !host.starts_with('[') => {
-            crate::address::parse_address(&host.to_ascii_lowercase())?
-        }
-        Address::Ipv6(ip) if ip.to_ipv4_mapped().is_some() => {
-            Address::Ipv4(ip.to_ipv4_mapped().unwrap())
-        }
-        address => address.clone(),
-    };
-    client.address = NetLocation::new(address, client.address.port());
+    config.peer_client_chain = config.peer_client_chain.take().map(normalize_fixed_chain);
+    Ok(())
+}
+
+fn normalize_keys(config: &mut ResolvedWireguardClientConfig) {
     // X25519 ignores these scalar bits, so equivalent encodings share one identity.
     config.private_key.0[0] &= 248;
     config.private_key.0[31] &= 127;
@@ -164,37 +182,60 @@ pub(super) fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<
     {
         config.pre_shared_key = None;
     }
-    normalize_cidrs(&mut config.addresses, false)?;
-    normalize_cidrs(&mut config.allowed_ips, true)?;
-    if config.traffic == super::wireguard::WireguardTraffic::TcpUdp {
-        config.resource_limits = super::types::wireguard::device_limits(&config.resource_limits);
+}
+
+fn normalize_endpoint(endpoint: &mut NetLocation) -> io::Result<()> {
+    if let Address::Hostname(host) = endpoint.address()
+        && host.starts_with('[')
+    {
+        let scoped: SocketAddrV6 = endpoint
+            .to_string()
+            .parse()
+            .map_err(|_| invalid("invalid scoped WireGuard peer endpoint"))?;
+        *endpoint = NetLocation::from_str(&scoped.to_string(), None)?;
     }
-    config.peer_client_chain = config.peer_client_chain.take().map(normalize_fixed_chain);
+    let address = canonical_address(endpoint.address())?;
+    *endpoint = NetLocation::new(address, endpoint.port());
     Ok(())
+}
+
+fn canonical_address(address: &Address) -> io::Result<Address> {
+    Ok(match address {
+        Address::Hostname(host) if !host.starts_with('[') => {
+            crate::address::parse_address(&host.to_ascii_lowercase())?
+        }
+        Address::Ipv6(ip) if ip.to_ipv4_mapped().is_some() => {
+            Address::Ipv4(ip.to_ipv4_mapped().unwrap())
+        }
+        address => address.clone(),
+    })
 }
 
 fn normalize_fixed_chain(chain: super::ResolvedClientChain) -> super::ResolvedClientChain {
     let mut hops = Vec::new();
     for hop in chain.hops.into_vec() {
-        match hop {
-            ResolvedClientHop::Choice(mut choice) => {
-                choice.members = choice
-                    .members
-                    .into_iter()
-                    .map(normalize_fixed_chain)
-                    .collect();
-                // A fixed alias carries no scheduling policy; leaf origins retain selectors.
-                if choice.group_type == super::GroupType::RoundRobin && choice.members.len() == 1 {
-                    hops.extend(choice.members.remove(0).hops.into_vec());
-                } else {
-                    hops.push(ResolvedClientHop::Choice(choice));
-                }
-            }
-            hop => hops.push(hop),
-        }
+        append_normalized(&mut hops, hop);
     }
     super::ResolvedClientChain {
         hops: crate::option_util::OneOrSome::Some(hops),
+    }
+}
+
+fn append_normalized(hops: &mut Vec<ResolvedClientHop>, hop: ResolvedClientHop) {
+    let ResolvedClientHop::Choice(mut choice) = hop else {
+        hops.push(hop);
+        return;
+    };
+    choice.members = choice
+        .members
+        .into_iter()
+        .map(normalize_fixed_chain)
+        .collect();
+    // A fixed alias carries no scheduling policy; leaf origins retain selectors.
+    if choice.group_type == super::GroupType::RoundRobin && choice.members.len() == 1 {
+        hops.extend(choice.members.remove(0).hops.into_vec());
+    } else {
+        hops.push(ResolvedClientHop::Choice(choice));
     }
 }
 
@@ -287,20 +328,42 @@ pub(super) fn collect_devices(
     catalog: &mut Option<crate::control::catalog::CatalogDraft>,
 ) -> io::Result<()> {
     let mut clients = ClientRegistry::default();
-    // Unused groups are validated for conflicts but do not start devices.
-    groups.visit_named_clients(&mut |client| {
-        super::resolved_visit::visit_client(client, &mut |client| clients.register(client))
-    })?;
-    validated.visit_clients(&mut |client| {
-        if matches!(&client.protocol, ResolvedClientProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) {
-            return Err(invalid("raw IP WireGuard endpoints cannot serve transport-flow routes"));
-        }
-        clients.register(client)
-    })?;
-    validated.visit_packet_clients(&mut |client| clients.register(client))?;
+    clients.register_all(validated, groups)?;
     if !validated.control.listeners.is_empty() {
         super::validate::refresh_catalog_clients(validated, groups, catalog)?;
     }
+    retain_listener_dns(validated);
+    let used = used_endpoints(validated)?;
+    validated.wireguard_endpoints = clients
+        .devices
+        .into_iter()
+        .filter(|device| used.contains(&device.id))
+        .collect();
+    collect_servers(validated)
+}
+
+impl ClientRegistry {
+    fn register_all(
+        &mut self,
+        validated: &mut ValidatedConfigs,
+        groups: &mut super::compiler::Groups,
+    ) -> io::Result<()> {
+        // Unused groups are validated for conflicts but do not start devices.
+        groups.visit_named_clients(&mut |client| {
+            visit_client(client, &mut |client| self.register(client))
+        })?;
+        validated.visit_clients(&mut |client| {
+        if matches!(&client.protocol, ResolvedClientProxyConfig::Wireguard(profile) if profile.traffic == super::wireguard::WireguardTraffic::RawIp) {
+            return Err(invalid("raw IP WireGuard endpoints cannot serve transport-flow routes"));
+        }
+        self.register(client)
+    })?;
+        validated.visit_packet_clients(&mut |client| self.register(client))?;
+        Ok(())
+    }
+}
+
+fn retain_listener_dns(validated: &mut ValidatedConfigs) {
     let referenced_dns: HashSet<_> = validated
         .configs
         .iter()
@@ -319,6 +382,9 @@ pub(super) fn collect_devices(
                     .any(super::validate::chain_uses_wireguard)
             })
     });
+}
+
+fn used_endpoints(validated: &mut ValidatedConfigs) -> io::Result<HashSet<String>> {
     let mut used = HashSet::new();
     let mut mark_used = |client: &mut ResolvedClientConfig| {
         if let ResolvedClientProxyConfig::Wireguard(config) = &client.protocol {
@@ -328,11 +394,10 @@ pub(super) fn collect_devices(
     };
     validated.visit_clients(&mut mark_used)?;
     validated.visit_packet_clients(&mut mark_used)?;
-    validated.wireguard_endpoints = clients
-        .devices
-        .into_iter()
-        .filter(|device| used.contains(&device.id))
-        .collect();
+    Ok(used)
+}
+
+fn collect_servers(validated: &mut ValidatedConfigs) -> io::Result<()> {
     let mut listeners = Vec::new();
     let mut binds = HashSet::new();
     for config in std::mem::take(&mut validated.configs) {
@@ -340,13 +405,7 @@ pub(super) fn collect_devices(
             && let ResolvedServerProxyConfig::Wireguard(protocol) = &server.protocol
         {
             let mut device = protocol.device(server)?;
-            if let Some(listen) = device.listen
-                && !binds.insert(listen)
-            {
-                return Err(invalid(format!(
-                    "duplicate WireGuard server listen address: {listen}"
-                )));
-            }
+            check_bind(&device, &mut binds)?;
             validate_carrier_mtu(&device)?;
             device.id = protocol.server_id();
             validated.wireguard_endpoints.push(device);
@@ -355,6 +414,20 @@ pub(super) fn collect_devices(
         }
     }
     validated.configs = listeners;
+    Ok(())
+}
+
+fn check_bind(
+    device: &WireguardDeviceConfig,
+    binds: &mut HashSet<std::net::SocketAddr>,
+) -> io::Result<()> {
+    if let Some(listen) = device.listen
+        && !binds.insert(listen)
+    {
+        return Err(invalid(format!(
+            "duplicate WireGuard server listen address: {listen}"
+        )));
+    }
     Ok(())
 }
 

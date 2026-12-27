@@ -5,6 +5,9 @@ use serde::Deserialize;
 use serde::de::{Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+mod evaluate;
+mod validate;
+
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 200_000;
 const MAX_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
@@ -18,16 +21,12 @@ pub(super) struct Diagnostic {
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            out,
-            "{} at {}",
-            self.code,
-            if self.path.is_empty() {
-                "#"
-            } else {
-                &self.path
-            }
-        )?;
+        let path = if self.path.is_empty() {
+            "#"
+        } else {
+            &self.path
+        };
+        write!(out, "{} at {}", self.code, path)?;
         if !self.calls.is_empty() {
             write!(
                 out,
@@ -132,15 +131,19 @@ impl Parameter {
 
 enum Expression<'a> {
     Parameter(&'a str),
-    Use {
-        name: &'a str,
-        arguments: Option<&'a Map<String, Value>>,
-    },
-    Select {
-        selector: &'a Value,
-        cases: &'a Map<String, Value>,
-        default: Option<&'a Value>,
-    },
+    Use(Invocation<'a>),
+    Select(Selection<'a>),
+}
+
+struct Invocation<'a> {
+    name: &'a str,
+    arguments: Option<&'a Map<String, Value>>,
+}
+
+struct Selection<'a> {
+    selector: &'a Value,
+    cases: &'a Map<String, Value>,
+    default: Option<&'a Value>,
 }
 
 fn expression<'a>(value: &'a Value, path: &str) -> Result<Option<Expression<'a>>> {
@@ -178,7 +181,7 @@ fn parse_use<'a>(map: &'a Map<String, Value>, path: &str) -> Result<Expression<'
     if map.len() != 1 + usize::from(arguments.is_some()) {
         return Err(error("invalid_preset_call", path));
     }
-    Ok(Expression::Use { name, arguments })
+    Ok(Expression::Use(Invocation { name, arguments }))
 }
 
 fn parse_select<'a>(outer: &'a Map<String, Value>, path: &str) -> Result<Expression<'a>> {
@@ -196,21 +199,15 @@ fn parse_select<'a>(outer: &'a Map<String, Value>, path: &str) -> Result<Express
     if outer.len() != 1 || select.len() != 2 + usize::from(default.is_some()) {
         return Err(error("invalid_select", path));
     }
-    Ok(Expression::Select {
+    Ok(Expression::Select(Selection {
         selector,
         cases,
         default,
-    })
+    }))
 }
 
 type Presets = BTreeMap<String, Preset>;
-type Bindings = BTreeMap<String, Argument>;
 pub(super) type Origins = BTreeMap<String, PathBuf>;
-
-struct Argument {
-    value: Value,
-    origins: Origins,
-}
 
 pub(super) fn origin_at<'a>(origins: &'a Origins, mut path: &str) -> Option<&'a Path> {
     loop {
@@ -245,22 +242,8 @@ pub(super) fn expand_document(mut document: Value, origins: &Origins) -> Result<
             .as_object_mut()
             .and_then(|root| root.remove("presets")),
     )?;
-    validate_definitions(&presets)?;
-    let mut validator = Validator {
-        presets: &presets,
-        calls: BTreeSet::new(),
-    };
-    validator.visit(&document, "", &BTreeMap::new(), 0)?;
-    let mut evaluator = Evaluator {
-        presets: &presets,
-        budget: Budget::default(),
-        origins,
-        expanded: Origins::new(),
-        definition_file: None,
-        provenance_bytes: 0,
-    };
-    let value = evaluator.value(&document, "", &Bindings::new(), 0)?;
-    Ok((value, evaluator.expanded))
+    validate::document(&document, &presets)?;
+    evaluate::expand(&document, &presets, origins)
 }
 
 fn definitions(value: Option<Value>) -> Result<Presets> {
@@ -282,161 +265,6 @@ fn definitions(value: Option<Value>) -> Result<Presets> {
             Ok((name, preset))
         })
         .collect()
-}
-
-fn validate_definitions(presets: &Presets) -> Result<()> {
-    let mut graph = BTreeMap::new();
-    for (name, preset) in presets {
-        let path = child(&child("/presets", name), "body");
-        let mut validator = Validator {
-            presets,
-            calls: BTreeSet::new(),
-        };
-        validator.visit(&preset.body, &path, &preset.params, 0)?;
-        graph.insert(name.clone(), validator.calls);
-    }
-    let mut complete = BTreeSet::new();
-    for name in graph.keys() {
-        check_cycle(name, &graph, &mut BTreeSet::new(), &mut complete)?;
-    }
-    Ok(())
-}
-
-fn check_cycle<'a>(
-    name: &'a str,
-    graph: &'a BTreeMap<String, BTreeSet<String>>,
-    active: &mut BTreeSet<&'a str>,
-    complete: &mut BTreeSet<&'a str>,
-) -> Result<()> {
-    if complete.contains(name) {
-        return Ok(());
-    }
-    if active.len() >= MAX_DEPTH || !active.insert(name) {
-        return Err(error(
-            "preset_cycle_or_call_depth",
-            &child("/presets", name),
-        ));
-    }
-    for next in &graph[name] {
-        check_cycle(next, graph, active, complete)?;
-    }
-    active.remove(name);
-    complete.insert(name);
-    Ok(())
-}
-
-struct Validator<'a> {
-    presets: &'a Presets,
-    calls: BTreeSet<String>,
-}
-
-impl Validator<'_> {
-    fn visit(
-        &mut self,
-        value: &Value,
-        path: &str,
-        params: &BTreeMap<String, Parameter>,
-        depth: usize,
-    ) -> Result<()> {
-        if depth >= MAX_DEPTH {
-            return Err(error("preset_depth_limit", path));
-        }
-        match expression(value, path)? {
-            Some(Expression::Parameter(name)) => {
-                if params.contains_key(name) {
-                    Ok(())
-                } else {
-                    Err(error("unknown_parameter", path))
-                }
-            }
-            Some(Expression::Use { name, arguments }) => {
-                self.call(name, arguments, path, params, depth)
-            }
-            Some(Expression::Select {
-                selector,
-                cases,
-                default,
-            }) => {
-                self.visit(
-                    selector,
-                    &child(&child(path, "$select"), "on"),
-                    params,
-                    depth + 1,
-                )?;
-                for (key, branch) in cases {
-                    self.visit(
-                        branch,
-                        &child(&child(&child(path, "$select"), "cases"), key),
-                        params,
-                        depth + 1,
-                    )?;
-                }
-                if let Some(branch) = default {
-                    self.visit(
-                        branch,
-                        &child(&child(path, "$select"), "default"),
-                        params,
-                        depth + 1,
-                    )?;
-                }
-                Ok(())
-            }
-            None => self.children(value, path, params, depth),
-        }
-    }
-
-    fn call(
-        &mut self,
-        name: &str,
-        arguments: Option<&Map<String, Value>>,
-        path: &str,
-        params: &BTreeMap<String, Parameter>,
-        depth: usize,
-    ) -> Result<()> {
-        let preset = self
-            .presets
-            .get(name)
-            .ok_or_else(|| error("unknown_preset", path))?;
-        self.calls.insert(name.into());
-        let args_path = child(path, "args");
-        for (name, parameter) in &preset.params {
-            if parameter.default.is_none() && arguments.is_none_or(|args| !args.contains_key(name))
-            {
-                return Err(error("missing_preset_argument", &child(&args_path, name)));
-            }
-        }
-        for (name, value) in arguments.into_iter().flatten() {
-            let path = child(&args_path, name);
-            if !preset.params.contains_key(name) {
-                return Err(error("unknown_preset_argument", &path));
-            }
-            self.visit(value, &path, params, depth + 1)?;
-        }
-        Ok(())
-    }
-
-    fn children(
-        &mut self,
-        value: &Value,
-        path: &str,
-        params: &BTreeMap<String, Parameter>,
-        depth: usize,
-    ) -> Result<()> {
-        match value {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    self.visit(value, &child(path, key), params, depth + 1)?;
-                }
-            }
-            Value::Array(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    self.visit(value, &child(path, &index.to_string()), params, depth + 1)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -489,216 +317,6 @@ fn measure_expanded(value: &Value, budget: &mut Budget, depth: usize) -> Result<
         _ => {}
     }
     Ok(())
-}
-
-struct Evaluator<'a> {
-    presets: &'a Presets,
-    budget: Budget,
-    origins: &'a Origins,
-    expanded: Origins,
-    definition_file: Option<PathBuf>,
-    provenance_bytes: usize,
-}
-
-impl Evaluator<'_> {
-    fn value(
-        &mut self,
-        value: &Value,
-        path: &str,
-        params: &Bindings,
-        depth: usize,
-    ) -> Result<Value> {
-        self.budget.node(value, path, depth)?;
-        match expression(value, path)? {
-            Some(Expression::Parameter(name)) => {
-                let bound = params
-                    .get(name)
-                    .ok_or_else(|| error("unknown_parameter", path))?;
-                let value = self.literal(&bound.value, path, depth + 1)?;
-                for (relative, file) in &bound.origins {
-                    self.record_origin(format!("{path}{relative}"), file.clone())?;
-                }
-                Ok(value)
-            }
-            Some(Expression::Use { name, arguments }) => {
-                self.call(name, arguments, path, params, depth)
-            }
-            Some(Expression::Select {
-                selector,
-                cases,
-                default,
-            }) => {
-                let (selector, _) =
-                    self.capture(|evaluator| evaluator.value(selector, path, params, depth + 1))?;
-                let key = selector
-                    .as_str()
-                    .ok_or_else(|| error("expected_select_string", path))?;
-                let branch = cases
-                    .get(key)
-                    .or(default)
-                    .ok_or_else(|| error("no_select_case", path))?;
-                self.value(branch, path, params, depth + 1)
-            }
-            None => self.children(value, path, depth, Some(params)),
-        }
-    }
-
-    fn call(
-        &mut self,
-        name: &str,
-        arguments: Option<&Map<String, Value>>,
-        path: &str,
-        caller: &Bindings,
-        depth: usize,
-    ) -> Result<Value> {
-        let preset = self
-            .presets
-            .get(name)
-            .ok_or_else(|| error("unknown_preset", path))?;
-        let file = origin_at(self.origins, &child("/presets", name)).map(Path::to_owned);
-        let mut bound = Bindings::new();
-        for (name, parameter) in &preset.params {
-            let path = child(&child(path, "args"), name);
-            let argument = self.argument(
-                arguments.and_then(|args| args.get(name)),
-                parameter,
-                caller,
-                &path,
-                depth + 1,
-                file.as_deref(),
-            )?;
-            bound.insert(name.clone(), argument);
-        }
-        self.in_file(file, |evaluator| {
-            evaluator.value(&preset.body, path, &bound, depth + 1)
-        })
-        .map_err(|mut diagnostic| {
-            diagnostic.calls.push(name.to_owned());
-            diagnostic
-        })
-    }
-
-    fn argument(
-        &mut self,
-        supplied: Option<&Value>,
-        parameter: &Parameter,
-        caller: &Bindings,
-        path: &str,
-        depth: usize,
-        definition_file: Option<&Path>,
-    ) -> Result<Argument> {
-        let (value, origins) = self.capture(|evaluator| match supplied {
-            Some(value) => evaluator.value(value, path, caller, depth),
-            None => {
-                let value = parameter
-                    .default
-                    .as_ref()
-                    .ok_or_else(|| error("missing_preset_argument", path))?;
-                evaluator.in_file(definition_file.map(Path::to_owned), |evaluator| {
-                    evaluator.literal(value, path, depth)
-                })
-            }
-        })?;
-        if !parameter.accepts(&value) {
-            return Err(error("invalid_preset_argument_type", path));
-        }
-        let origins = origins
-            .into_iter()
-            .map(|(key, file)| (key[path.len()..].to_owned(), file))
-            .collect();
-        Ok(Argument { value, origins })
-    }
-
-    fn capture(
-        &mut self,
-        evaluate: impl FnOnce(&mut Self) -> Result<Value>,
-    ) -> Result<(Value, Origins)> {
-        let parent = std::mem::take(&mut self.expanded);
-        let value = evaluate(self);
-        let origins = std::mem::replace(&mut self.expanded, parent);
-        value.map(|value| (value, origins))
-    }
-
-    fn in_file(
-        &mut self,
-        file: Option<PathBuf>,
-        evaluate: impl FnOnce(&mut Self) -> Result<Value>,
-    ) -> Result<Value> {
-        let parent = std::mem::replace(&mut self.definition_file, file);
-        let value = evaluate(self);
-        self.definition_file = parent;
-        value
-    }
-
-    fn record_origin(&mut self, path: String, file: PathBuf) -> Result<()> {
-        self.provenance_bytes = self
-            .provenance_bytes
-            .saturating_add(path.len() + file.as_os_str().len() + 64);
-        if self.provenance_bytes > 64 * 1024 * 1024 {
-            return Err(error("preset_provenance_limit", &path));
-        }
-        self.expanded.insert(path, file);
-        Ok(())
-    }
-
-    fn literal(&mut self, value: &Value, path: &str, depth: usize) -> Result<Value> {
-        self.budget.node(value, path, depth)?;
-        self.children(value, path, depth, None)
-    }
-
-    fn children(
-        &mut self,
-        value: &Value,
-        path: &str,
-        depth: usize,
-        params: Option<&Bindings>,
-    ) -> Result<Value> {
-        match value {
-            Value::Object(values) => values
-                .iter()
-                .map(|(key, value)| {
-                    let next_path = child(path, key);
-                    self.budget
-                        .charge(key.len().saturating_mul(6).saturating_add(4), &next_path)?;
-                    self.child(value, &next_path, depth + 1, params)
-                        .map(|value| (key.clone(), value))
-                })
-                .collect::<Result<Map<_, _>>>()
-                .map(Value::Object),
-            Value::Array(values) => values
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    self.child(value, &child(path, &index.to_string()), depth + 1, params)
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Value::Array),
-            Value::String(_) => {
-                let file = self
-                    .definition_file
-                    .as_deref()
-                    .or_else(|| origin_at(self.origins, path));
-                if let Some(file) = file {
-                    self.record_origin(path.to_owned(), file.to_owned())?;
-                }
-                Ok(value.clone())
-            }
-            _ => Ok(value.clone()),
-        }
-    }
-
-    fn child(
-        &mut self,
-        value: &Value,
-        path: &str,
-        depth: usize,
-        params: Option<&Bindings>,
-    ) -> Result<Value> {
-        match params {
-            Some(params) => self.value(value, path, params, depth),
-            None => self.literal(value, path, depth),
-        }
-    }
 }
 
 struct JsonInput<'a> {

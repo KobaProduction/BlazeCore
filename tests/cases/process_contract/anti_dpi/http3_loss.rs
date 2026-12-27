@@ -1,10 +1,10 @@
 use std::{collections::HashMap, io::ErrorKind, net::SocketAddr, path::Path, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::{net::UdpSocket, process::Command, sync::Notify};
+use tokio::{net::UdpSocket, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::{PROTECTED, Process, Reply, origin, serve_probe};
+use super::{Process, Reply, origin, serve_probe};
 
 const MAX_INITIAL_SIGNATURES: usize = 32;
 
@@ -25,6 +25,13 @@ struct InitialLoss {
 }
 
 impl InitialLoss {
+    fn new(drop_count: usize) -> Self {
+        Self {
+            drop_count,
+            ..Self::default()
+        }
+    }
+
     fn stats(self) -> RelayStats {
         RelayStats {
             dropped_initials: self.seen.len(),
@@ -71,10 +78,7 @@ async fn relay(
     done: &CancellationToken,
     drop_count: usize,
 ) -> RelayStats {
-    let mut state = InitialLoss {
-        drop_count,
-        ..InitialLoss::default()
-    };
+    let mut state = InitialLoss::new(drop_count);
     let mut buffer = [0; 2048];
     loop {
         let received = tokio::select! {
@@ -82,16 +86,8 @@ async fn relay(
             _ = done.cancelled() => return state.stats(),
             _received = socket.recv_from(&mut buffer) => _received,
         };
-        let (length, source) = match received {
-            Ok(datagram) => datagram,
-            // Windows can surface ICMP from a closed UDP destination on the next read.
-            Err(error)
-                if error.kind() == ErrorKind::ConnectionReset
-                    && (state.origin_replied || done.is_cancelled()) =>
-            {
-                continue;
-            }
-            Err(error) => panic!("HTTP/3 loss relay receive failed ({error})"),
+        let Some((length, source)) = received_datagram(received, &state, done) else {
+            continue;
         };
         let packet = &buffer[..length];
         if let Some(destination) = state.destination(packet, source, origin) {
@@ -128,37 +124,13 @@ async fn run_probe(
     drop_count: usize,
 ) -> (Value, RelayStats, RelayStats) {
     let origin_addr = origin.local_addr().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_blazecore"));
-    command
-        .args([
-            "probe-anti-dpi",
-            "--http3",
-            "--get",
-            &format!(
-                "https://{PROTECTED}:{}/test?phase=http3",
-                origin_addr.port()
-            ),
-            &listeners[0].to_string(),
-            &listeners[1].to_string(),
-        ])
-        .arg(ca)
-        .kill_on_drop(true);
+    let command = loss_command(origin, listeners, ca);
     let done = CancellationToken::new();
     let probe_done = Notify::new();
-    let server = async {
-        tokio::select! {
-            _ = done.cancelled() => {},
-            _ = serve_probe(origin, Reply::Get(Some(b"data")), &probe_done) => {},
-        }
-    };
+    let server = serve_until_done(origin, &done, &probe_done);
     let (output, (), baseline, strategy) = tokio::time::timeout(Duration::from_secs(13), async {
         tokio::join!(
-            async {
-                let output = command.output().await;
-                done.cancel();
-                probe_done.notify_one();
-                output.unwrap()
-            },
+            collect_probe(command, &done, &probe_done),
             server,
             relay(baseline, origin_addr, &done, drop_count),
             relay(strategy, origin_addr, &done, drop_count),
@@ -166,6 +138,14 @@ async fn run_probe(
     })
     .await
     .expect("HTTP/3 loss comparison did not finish");
+    loss_report(output, baseline, strategy)
+}
+
+fn loss_report(
+    output: std::process::Output,
+    baseline: RelayStats,
+    strategy: RelayStats,
+) -> (Value, RelayStats, RelayStats) {
     assert!(
         output.status.success(),
         "HTTP/3 probe failed: {output:?}; baseline {baseline:?}; strategy {strategy:?}"
@@ -190,30 +170,18 @@ async fn anti_dpi_probe_http3_repeat_recovers_get_after_two_initial_losses() {
 
 async fn check_http3_initial_loss(repeat: Value, drop_count: usize) {
     let (origin, ca) = origin();
-    let sockets = [
-        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-    ];
-    let reservations = [
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-    ];
-    let listeners = reservations
-        .each_ref()
-        .map(|socket| socket.local_addr().unwrap());
+    let sockets = relay_sockets().await;
+    let [(baseline, baseline_addr), (routed, routed_addr)] = super::reserve_pair();
+    let listeners = [baseline_addr, routed_addr];
     let relays = sockets
         .each_ref()
         .map(|socket| socket.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("stand.json");
     let ca_path = dir.path().join("ca.pem");
-    std::fs::write(
-        &config,
-        blazecore_test_support::config::to_string(&stand(listeners, relays, repeat)).unwrap(),
-    )
-    .unwrap();
+    super::write_stand(&config, &stand(listeners, relays, repeat));
     std::fs::write(&ca_path, ca).unwrap();
-    drop(reservations);
+    drop((baseline, routed));
     let mut proxy = Process::start(&config, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
 
@@ -239,4 +207,61 @@ fn assert_loss_comparison(report: &Value, baseline: &RelayStats, strategy: &Rela
     assert!(strategy.dropped_initials >= 1, "{strategy:?}");
     assert!(strategy.forwarded_repeats >= 1, "{strategy:?}");
     assert!(strategy.origin_replied, "{strategy:?}");
+}
+
+fn received_datagram(
+    received: std::io::Result<(usize, SocketAddr)>,
+    state: &InitialLoss,
+    done: &CancellationToken,
+) -> Option<(usize, SocketAddr)> {
+    match received {
+        Ok(datagram) => Some(datagram),
+        // Windows can surface ICMP from a closed UDP destination on the next read.
+        Err(error)
+            if error.kind() == ErrorKind::ConnectionReset
+                && (state.origin_replied || done.is_cancelled()) =>
+        {
+            None
+        }
+        Err(error) => panic!("HTTP/3 loss relay receive failed ({error})"),
+    }
+}
+
+async fn serve_until_done(origin: &quinn::Endpoint, done: &CancellationToken, probe_done: &Notify) {
+    tokio::select! {
+        _ = done.cancelled() => {},
+        _ = serve_probe(origin, Reply::Get(Some(b"data")), probe_done) => {},
+    }
+}
+
+async fn collect_probe(
+    mut command: tokio::process::Command,
+    done: &CancellationToken,
+    probe_done: &Notify,
+) -> std::process::Output {
+    let output = command.output().await;
+    done.cancel();
+    probe_done.notify_one();
+    output.unwrap()
+}
+
+fn loss_command(
+    origin: &quinn::Endpoint,
+    listeners: [SocketAddr; 2],
+    ca: &Path,
+) -> tokio::process::Command {
+    super::probe_command(
+        origin,
+        listeners[0],
+        listeners[1],
+        ca,
+        Reply::Get(Some(b"data")),
+    )
+}
+
+async fn relay_sockets() -> [UdpSocket; 2] {
+    [
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    ]
 }

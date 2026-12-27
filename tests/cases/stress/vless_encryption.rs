@@ -27,12 +27,7 @@ async fn port() -> u16 {
 
 async fn connect(proxy: u16, target: u16) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(("127.0.0.1", proxy)).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut greeting = [0; 2];
-    stream.read_exact(&mut greeting).await?;
-    if greeting != [5, 0] {
-        return Err(io::Error::other("SOCKS authentication failed"));
-    }
+    authenticate(&mut stream).await?;
     let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
     request.extend_from_slice(&target.to_be_bytes());
     stream.write_all(&request).await?;
@@ -49,6 +44,16 @@ async fn connect(proxy: u16, target: u16) -> io::Result<TcpStream> {
     };
     stream.read_exact(&mut vec![0; size + 2]).await?;
     Ok(stream)
+}
+
+async fn authenticate(stream: &mut tokio::net::TcpStream) -> io::Result<()> {
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut greeting = [0; 2];
+    stream.read_exact(&mut greeting).await?;
+    if greeting != [5, 0] {
+        return Err(io::Error::other("SOCKS authentication failed"));
+    }
+    Ok(())
 }
 
 async fn probe(proxy: u16, target: u16) -> io::Result<TcpStream> {
@@ -83,90 +88,7 @@ async fn vless_encryption_pressure_cancellation_and_slow_duplex_remain_bounded()
 
 async fn run() {
     for mode in ["native", "xorpub", "random"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-            .args([
-                "generate-vless-encryption",
-                "--mode",
-                mode,
-                "--auth",
-                "x25519",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let settings: serde_yaml::Value = serde_yaml::from_slice(&output.stdout).unwrap();
-        let padding = |field: &str| {
-            let mut parts: Vec<_> = settings[field].as_str().unwrap().split('.').collect();
-            parts.insert(3, "100-35-35");
-            parts.join(".")
-        };
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let target = listener.local_addr().unwrap().port();
-        let mut tasks = JoinSet::new();
-        tasks.spawn(echo_until_stopped(listener));
-        let server_port = port().await;
-        let proxy = port().await;
-        let directory = tempfile::Builder::new()
-            .prefix("vless-stress-")
-            .tempdir_in(std::env::var_os("HOME").unwrap())
-            .unwrap();
-        let path = directory.path().join("config.json");
-        let user = "550e8400-e29b-41d4-a716-446655440000";
-        let config = json!([
-            {"address": format!("0.0.0.0:{server_port}"), "protocol": {
-                "type": "vless", "user_id": user, "vision": true,
-                "decryption": padding("decryption"),
-                "encryption_limits": {"max_sessions": 8, "max_replays": 16, "max_replays_per_session": 4},
-            }},
-            {"address": format!("0.0.0.0:{proxy}"), "protocol": {"type": "socks"}, "rules": [{
-                "masks": "0.0.0.0/0", "action": "allow", "client_chain": {
-                    "address": format!("127.0.0.1:{server_port}"), "protocol": {
-                        "type": "vless", "user_id": user, "vision": true, "encryption": padding("encryption"),
-                    },
-                },
-            }]},
-        ]);
-        std::fs::write(
-            &path,
-            blazecore_test_support::config::to_string(&config).unwrap(),
-        )
-        .unwrap();
-        let log_path = directory.path().join("blazecore.log");
-        let log = std::fs::File::create(&log_path).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-            .args(["--threads", "1", "--no-reload"])
-            .arg(path)
-            .env("RUST_LOG", "warn")
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let mut process = ProcessGuard::new(child, format!("vless-stress-{mode}"));
-        wait_for_vless_readiness(&mut process, proxy, target, &log_path).await;
-        #[cfg(target_os = "linux")]
-        let initial_memory = high_water_kib(process.id());
-
-        let failures = apply_replay_pressure(proxy, target, server_port).await;
-        assert!(
-            failures > 16,
-            "replay pressure was not exercised: {failures}"
-        );
-
-        verify_slow_duplex_under_cancellation(proxy, target).await;
-        assert_vless_recovers_after_pressure(proxy, target, &log_path).await;
-        #[cfg(target_os = "linux")]
-        {
-            let peak = high_water_kib(process.id());
-            eprintln!(
-                "{mode}: {failures} capacity failures recovered; VmHWM {initial_memory} -> {peak} KiB"
-            );
-            assert!(
-                peak.saturating_sub(initial_memory) < 64 * 1024,
-                "unbounded memory growth"
-            );
-        }
-        tasks.shutdown().await;
+        pressure_mode(mode).await;
     }
 }
 
@@ -262,23 +184,8 @@ async fn verify_slow_transfer(stream: TcpStream, index: u8) {
     let data = [index; 16384];
     let transfer = async {
         tokio::try_join!(
-            async {
-                for _ in 0..128 {
-                    write.write_all(&data).await?;
-                }
-                write.shutdown().await
-            },
-            async {
-                let mut reply = [0; 16384];
-                for block in 0..128 {
-                    read.read_exact(&mut reply).await?;
-                    assert_eq!(reply, data);
-                    if block % 16 == 0 {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                }
-                Ok::<_, io::Error>(())
-            }
+            write_slow_test_data(&mut write, &data),
+            receive_slow(&mut read, &data)
         )?;
         Ok::<_, io::Error>(())
     };
@@ -287,4 +194,153 @@ async fn verify_slow_transfer(stream: TcpStream, index: u8) {
     } else {
         timeout(LIMIT, transfer).await.unwrap().unwrap();
     }
+}
+async fn write_slow_test_data(
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+    data: &[u8],
+) -> io::Result<()> {
+    for _ in 0..128 {
+        write.write_all(data).await?;
+    }
+    write.shutdown().await
+}
+
+async fn pressure_mode(mode: &str) {
+    let settings = settings_for(mode);
+    let (mut tasks, target) = start_echo().await;
+    let server_port = port().await;
+    let proxy = port().await;
+    let (directory, path) = config_file();
+    let config = build_config(server_port, proxy, |field| padding(&settings, field));
+    let (mut process, log_path) = spawn_proxy(path, &directory, config, mode);
+    wait_for_vless_readiness(&mut process, proxy, target, &log_path).await;
+    #[cfg(target_os = "linux")]
+    let initial_memory = high_water_kib(process.id());
+    let failures = apply_replay_pressure(proxy, target, server_port).await;
+    check_pressure(failures);
+    verify_slow_duplex_under_cancellation(proxy, target).await;
+    assert_vless_recovers_after_pressure(proxy, target, &log_path).await;
+    #[cfg(target_os = "linux")]
+    check_peak(&process, mode, initial_memory, failures);
+    tasks.shutdown().await;
+}
+
+fn check_pressure(failures: usize) {
+    assert!(
+        failures > 16,
+        "replay pressure was not exercised: {failures}"
+    );
+}
+
+fn settings_for(mode: &str) -> serde_yaml::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .args([
+            "generate-vless-encryption",
+            "--mode",
+            mode,
+            "--auth",
+            "x25519",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    serde_yaml::from_slice(&output.stdout).unwrap()
+}
+
+async fn start_echo() -> (JoinSet<()>, u16) {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let target = listener.local_addr().unwrap().port();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(echo_until_stopped(listener));
+    (tasks, target)
+}
+
+fn config_file() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::Builder::new()
+        .prefix("vless-stress-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let path = directory.path().join("config.json");
+    (directory, path)
+}
+
+fn build_config(
+    server_port: u16,
+    proxy: u16,
+    padding: impl Fn(&str) -> String,
+) -> serde_json::Value {
+    let user = "550e8400-e29b-41d4-a716-446655440000";
+    json!([
+        {"address": format!("0.0.0.0:{server_port}"), "protocol": {
+            "type": "vless", "user_id": user, "vision": true,
+            "decryption": padding("decryption"),
+            "encryption_limits": {"max_sessions": 8, "max_replays": 16, "max_replays_per_session": 4},
+        }},
+        {"address": format!("0.0.0.0:{proxy}"), "protocol": {"type": "socks"}, "rules": [{
+            "masks": "0.0.0.0/0", "action": "allow", "client_chain": {
+                "address": format!("127.0.0.1:{server_port}"), "protocol": {
+                    "type": "vless", "user_id": user, "vision": true, "encryption": padding("encryption"),
+                },
+            },
+        }]},
+    ])
+}
+
+fn spawn_proxy(
+    path: std::path::PathBuf,
+    directory: &tempfile::TempDir,
+    config: serde_json::Value,
+    mode: &str,
+) -> (ProcessGuard, std::path::PathBuf) {
+    std::fs::write(
+        &path,
+        blazecore_test_support::config::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let log_path = directory.path().join("blazecore.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .args(["--threads", "1", "--no-reload"])
+        .arg(path)
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let process = ProcessGuard::new(child, format!("vless-stress-{mode}"));
+    (process, log_path)
+}
+
+async fn receive_slow(
+    read: &mut tokio::net::tcp::OwnedReadHalf,
+    data: &[u8; 16384],
+) -> io::Result<()> {
+    let mut reply = [0; 16384];
+    for block in 0..128 {
+        read.read_exact(&mut reply).await?;
+        assert_eq!(&reply, data);
+        if block % 16 == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    Ok::<_, io::Error>(())
+}
+
+fn padding(settings: &serde_yaml::Value, field: &str) -> String {
+    let mut parts: Vec<_> = settings[field].as_str().unwrap().split('.').collect();
+    parts.insert(3, "100-35-35");
+    parts.join(".")
+}
+
+#[cfg(target_os = "linux")]
+fn check_peak(process: &ProcessGuard, mode: &str, initial_memory: usize, failures: usize) {
+    let peak = high_water_kib(process.id());
+    eprintln!(
+        "{mode}: {failures} capacity failures recovered; VmHWM {initial_memory} -> {peak} KiB"
+    );
+    assert!(
+        peak.saturating_sub(initial_memory) < 64 * 1024,
+        "unbounded memory growth"
+    );
 }

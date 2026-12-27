@@ -87,7 +87,15 @@ fn only_destination_stable_policy_consults_or_populates_the_block_cache() {
         Err(StartRejected::CachedBlock)
     ));
     assert!(ledger.attempts.borrow().is_empty());
+}
 
+#[test]
+fn variable_destinations_bypass_the_block_cache() {
+    let ledger = Ledger::default();
+    let mut budget = Budget {
+        ledger: &ledger,
+        fail: Some(Reserve::Stream),
+    };
     for (route, protocol_rules) in [
         (ReplyRoute::Forward, true),
         (ReplyRoute::FakeAddress, false),
@@ -123,12 +131,14 @@ fn startup_reserves_stream_slot_and_bytes_before_retaining_and_rolls_back_on_pre
     );
     assert_eq!(ledger.active.get(), 0);
     ledger.attempts.borrow_mut().clear();
-
+    assert_empty_admitted(&ledger, &mut budget);
+}
+fn assert_empty_admitted(ledger: &Ledger, budget: &mut Budget<'_>) {
     let Ok(StartAdmission {
         route,
         stream,
         packet,
-    }) = admit_start(cache, no_match, 0, &mut budget)
+    }) = admit_start(BlockCache::Destination, || false, 0, budget)
     else {
         panic!("empty datagram did not acquire a retained slot");
     };
@@ -136,13 +146,16 @@ fn startup_reserves_stream_slot_and_bytes_before_retaining_and_rolls_back_on_pre
         *ledger.attempts.borrow(),
         [Reserve::Stream, Reserve::Slot, Reserve::Bytes(0)]
     );
-    assert_eq!(ledger.active.get(), 3);
-    drop(packet);
-    assert_eq!(ledger.active.get(), 1);
     assert_eq!(
         route.resolve(SetupCompletion::Connected { cancelled: true }),
         SetupResolution::ActivateThenCancel
     );
+    assert_permits(ledger, stream, packet);
+}
+fn assert_permits(ledger: &Ledger, stream: Permit<'_>, packet: impl Sized) {
+    assert_eq!(ledger.active.get(), 3);
+    drop(packet);
+    assert_eq!(ledger.active.get(), 1);
     drop(stream);
     assert_eq!(ledger.active.get(), 0);
 }
@@ -164,13 +177,29 @@ fn pending_write_queue_never_restarts_a_later_packet_ahead_of_the_head() {
         *ledger.attempts.borrow(),
         [Reserve::Slot, Reserve::Bytes(3)]
     );
-    assert_eq!(ROUTER.outgoing_write(false, 1, true), OutgoingWrite::Queue);
-    assert_eq!(ROUTER.outgoing_write(false, 4, true), OutgoingWrite::Skip);
-    assert_eq!(ROUTER.outgoing_write(false, 4, false), OutgoingWrite::Queue);
-    assert_eq!(ROUTER.outgoing_write(false, 0, true), OutgoingWrite::Poll);
-    assert_eq!(ROUTER.outgoing_write(true, 0, false), OutgoingWrite::Skip);
+    assert_pending_writes();
     drop(retained);
     assert_eq!(ledger.active.get(), 0);
+}
+
+fn assert_pending_writes() {
+    let mut directions = Directions::default();
+    for (pending, blocked, expected) in [
+        (1, true, OutgoingWrite::Queue),
+        (4, true, OutgoingWrite::Skip),
+        (4, false, OutgoingWrite::Queue),
+        (0, true, OutgoingWrite::Poll),
+    ] {
+        assert_eq!(
+            ROUTER.outgoing_write(directions, pending, blocked),
+            expected
+        );
+    }
+    directions.close_write();
+    assert_eq!(
+        ROUTER.outgoing_write(directions, 0, false),
+        OutgoingWrite::Skip
+    );
 }
 
 #[test]
@@ -199,25 +228,18 @@ fn abandoning_or_failing_setup_never_activates_and_only_policy_failures_cache() 
 
 #[test]
 fn read_eof_keeps_accepted_creates_until_empty_or_until_the_drain_deadline() {
-    let ready = |pending_creates| DrainWork {
-        sessions: 0,
-        pending_creates,
-        remote_writes: 0,
-        server_writes: 0,
-        remote_shutdowns: 0,
-        server_flush: false,
-    };
+    fn ready(pending_creates: usize) -> DrainWork {
+        DrainWork {
+            sessions: 0,
+            pending_creates,
+            remote_writes: 0,
+            server_writes: 0,
+            remote_shutdowns: 0,
+            server_flush: false,
+        }
+    }
     let mut server = Directions::default();
     assert!(!ready(0).complete(server, false));
-    assert_eq!(DatagramRead::classify(0, || false), DatagramRead::Message);
-    assert_eq!(
-        DatagramRead::classify(0, || true),
-        DatagramRead::EndOfStream
-    );
-    assert_eq!(
-        DatagramRead::classify(1, || panic!("message consulted EOF-on-empty")),
-        DatagramRead::Message
-    );
     assert!(server.close_read());
     assert!(!ready(1).complete(server, false));
     assert!(ready(0).complete(server, false));
@@ -248,4 +270,17 @@ fn packet_storage_rejects_before_compaction_and_local_limit_precedes_shared_slot
     assert!(!PACKET.session_expired(true, || PACKET.session_idle));
     assert!(PACKET.session_expired(true, || PACKET.session_idle + Duration::from_nanos(1)));
     assert!(PACKET.session_expired(false, || panic!("queried idle for a dead task")));
+}
+
+#[test]
+fn only_empty_messages_consult_eof_policy() {
+    assert_eq!(DatagramRead::classify(0, || false), DatagramRead::Message);
+    assert_eq!(
+        DatagramRead::classify(0, || true),
+        DatagramRead::EndOfStream
+    );
+    assert_eq!(
+        DatagramRead::classify(1, || panic!("message consulted EOF-on-empty")),
+        DatagramRead::Message
+    );
 }

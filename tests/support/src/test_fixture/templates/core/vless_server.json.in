@@ -1,0 +1,22 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "vless",
+        "user_id": "{2}"
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

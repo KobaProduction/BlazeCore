@@ -35,18 +35,7 @@ fn config(proxy: SocketAddr, gateway: SocketAddr, dns: SocketAddr, ca: &str) -> 
             "address": proxy,
             "protocol": {"type": "socks"},
             "dns": {"servers": format!("udp://{dns}"), "hosts": {(HOST): "127.0.0.1"}},
-            "rules": [
-                {
-                    "conditions": {"all": [{"network": "tcp"}, {"destination_port": [gateway.port()]}]},
-                    "anti_dpi_auto": {
-                        "target": format!("https://{HOST}:{}/probe", gateway.port()),
-                        "profiles": ["rejected", "working"],
-                        "ca_pem": "probe-ca",
-                    },
-                },
-                {"conditions": {"all": [{"network": "tcp"}, {"domain": [HOST]}]}},
-                "block-all",
-            ],
+            "rules": route_rules(gateway),
         },
     ])
 }
@@ -125,49 +114,8 @@ impl SelectionView {
 #[tokio::test]
 async fn explicit_fallback_follows_authenticated_candidate_exhaustion() {
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = reservation.local_addr().unwrap();
-    let selected = gateway.local_addr().unwrap();
-    let (connector, acceptor, ca) =
-        tls_pair_for_names(&[HOST], true, None, &rustls::version::TLS13);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    let mut config = config(proxy, selected, dns.local_addr().unwrap(), &ca);
-    config[1]["global_settings"]["anti_dpi_profiles"]["rescue"] =
-        config[1]["global_settings"]["anti_dpi_profiles"]["working"].clone();
-    let auto = &mut config[2]["rules"][0]["anti_dpi_auto"];
-    auto["profiles"] = json!(["rejected"]);
-    auto["fallback_profile"] = json!("rescue");
-    let controller = reserve_controller(&mut config);
-    let view = SelectionView {
-        controller: controller.local_addr().unwrap(),
-        profile: "rescue",
-        outcome: "fallback",
-    };
-    replace_config(&path, &config);
-    drop((reservation, controller));
-    let mut core = Process::start(&path, &["--no-reload"]);
-    core.wait_for("Servers ready").await;
-
-    timeout(Duration::from_secs(8), async {
-        let (response, ()) = tokio::join!(request(proxy, selected.port(), &connector), async {
-            serve_rejected_probe(&gateway, &origin, &acceptor).await;
-            serve_selected_flow(&gateway, &origin, &acceptor, Some(view)).await;
-        });
-        assert_eq!(response.unwrap(), RESPONSE);
-
-        let (response, ()) = tokio::join!(request(proxy, selected.port(), &connector), async {
-            if !HAS_NETWORK_OBSERVER {
-                serve_rejected_probe(&gateway, &origin, &acceptor).await;
-            }
-            serve_selected_flow(&gateway, &origin, &acceptor, None).await;
-        });
-        assert_eq!(response.unwrap(), RESPONSE);
-    })
-    .await
-    .expect("explicit fallback after candidate exhaustion did not finish");
+    let (stand, view) = HttpsStand::start(gateway, Selection::ExplicitFallback).await;
+    stand.fallback(view).await;
 }
 
 async fn serve_rejected_probe(gateway: &TcpListener, origin: &TcpListener, acceptor: &TlsAcceptor) {
@@ -239,6 +187,14 @@ async fn check_reloaded_route(
         record, 8,
         "the reloaded rule must try its current candidate"
     );
+    assert_closed_route(result);
+    assert!(
+        gateway.accept().now_or_never().is_none(),
+        "the failed probe must not open another upstream connection"
+    );
+}
+
+fn assert_closed_route(result: io::Result<Vec<u8>>) {
     let error = result.expect_err("an unconfirmed profile must not relay the user request");
     assert!(
         matches!(
@@ -250,78 +206,232 @@ async fn check_reloaded_route(
         ),
         "expected the route to close, got {error:?}"
     );
-    assert!(
-        gateway.accept().now_or_never().is_none(),
-        "the failed probe must not open another upstream connection"
-    );
 }
 
 #[tokio::test]
 async fn real_https_selects_applied_profile_only_for_the_configured_authority() {
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ordinary_gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (mut stand, view) = HttpsStand::start(gateway, Selection::Verified).await;
+    stand.check_selection(view).await;
+    stand.check_cached().await;
+    stand.check_ordinary(&ordinary_gateway).await;
+    stand.reload().await;
+}
+
+fn route_rules(gateway: SocketAddr) -> Value {
+    json!([
+        {
+            "conditions": {"all": [{"network": "tcp"}, {"destination_port": [gateway.port()]}]},
+            "anti_dpi_auto": {
+                "target": format!("https://{HOST}:{}/probe", gateway.port()),
+                "profiles": ["rejected", "working"],
+                "ca_pem": "probe-ca",
+            },
+        },
+        {"conditions": {"all": [{"network": "tcp"}, {"domain": [HOST]}]}},
+        "block-all",
+    ])
+}
+
+struct Running {
+    core: Process,
+    _directory: tempfile::TempDir,
+    path: std::path::PathBuf,
+    config: Value,
+}
+struct HttpsStand {
+    running: Running,
+    _dns: UdpSocket,
+    proxy: SocketAddr,
+    selected: SocketAddr,
+    gateway: TcpListener,
+    origin: TcpListener,
+    connector: TlsConnector,
+    acceptor: TlsAcceptor,
+}
+enum Selection {
+    ExplicitFallback,
+    Verified,
+}
+impl Selection {
+    fn configure(&self, config: &mut Value) {
+        if matches!(self, Self::ExplicitFallback) {
+            config[1]["global_settings"]["anti_dpi_profiles"]["rescue"] =
+                config[1]["global_settings"]["anti_dpi_profiles"]["working"].clone();
+            let auto = &mut config[2]["rules"][0]["anti_dpi_auto"];
+            auto["profiles"] = json!(["rejected"]);
+            auto["fallback_profile"] = json!("rescue");
+        }
+    }
+    fn view(&self, controller: SocketAddr) -> SelectionView {
+        let (profile, outcome) = match self {
+            Self::ExplicitFallback => ("rescue", "fallback"),
+            Self::Verified => ("working", "verified"),
+        };
+        SelectionView {
+            controller,
+            profile,
+            outcome,
+        }
+    }
+}
+impl HttpsStand {
+    async fn start(gateway: TcpListener, mode: Selection) -> (Self, SelectionView) {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (reservation, proxy) = reserve_proxy();
+        let selected = gateway.local_addr().unwrap();
+        let (connector, acceptor, ca) = stand_tls();
+        let (running, view) =
+            Running::launch(mode, reservation, selected, dns.local_addr().unwrap(), &ca).await;
+        let stand = Self {
+            running,
+            _dns: dns,
+            proxy,
+            selected,
+            gateway,
+            origin,
+            connector,
+            acceptor,
+        };
+        (stand, view)
+    }
+    async fn fallback(&self, view: SelectionView) {
+        timeout(Duration::from_secs(8), async {
+            self.request_fallback(Some(view)).await;
+            self.request_fallback(None).await;
+        })
+        .await
+        .expect("explicit fallback after candidate exhaustion did not finish");
+    }
+    async fn check_selection(&self, view: SelectionView) {
+        let deadline = Duration::from_secs(8);
+        let (response, ()) = timeout(deadline, async {
+            tokio::join!(
+                request(self.proxy, self.selected.port(), &self.connector),
+                async {
+                    serve_candidate_round(&self.gateway, &self.origin, &self.acceptor).await;
+                    serve_selected_flow(&self.gateway, &self.origin, &self.acceptor, Some(view))
+                        .await;
+                }
+            )
+        })
+        .await
+        .expect("automatic profile selection over local SOCKS did not finish");
+        assert_eq!(response.unwrap(), RESPONSE);
+    }
+    async fn check_cached(&self) {
+        let deadline = Duration::from_secs(8);
+
+        let (response, ()) = timeout(deadline, async {
+            tokio::join!(
+                request(self.proxy, self.selected.port(), &self.connector),
+                async {
+                    if !HAS_NETWORK_OBSERVER {
+                        serve_candidate_round(&self.gateway, &self.origin, &self.acceptor).await;
+                    }
+                    serve_selected_flow(&self.gateway, &self.origin, &self.acceptor, None).await;
+                }
+            )
+        })
+        .await
+        .expect("a second request to the selected authority did not finish");
+        assert_eq!(response.unwrap(), RESPONSE);
+    }
+    async fn check_ordinary(&self, ordinary_gateway: &TcpListener) {
+        let port = ordinary_gateway.local_addr().unwrap().port();
+        let deadline = Duration::from_secs(8);
+
+        let (response, record, ()) = timeout(deadline, async {
+            tokio::join!(
+                request(self.proxy, port, &self.connector),
+                relay_tls_record(ordinary_gateway, self.origin.local_addr().unwrap(), false),
+                serve_request(&self.origin, &self.acceptor, "/app"),
+            )
+        })
+        .await
+        .expect("the request to a different authority did not finish");
+        assert_eq!(response.unwrap(), RESPONSE);
+        assert!(
+            record > 8,
+            "the other port must get an ordinary TLS connection"
+        );
+    }
+    async fn reload(&mut self) {
+        self.running.config[2]["rules"][0]["anti_dpi_auto"]["profiles"] = json!(["rejected"]);
+        replace_config(&self.running.path, &self.running.config);
+        self.running.core.wait_for("Servers ready").await;
+        check_reloaded_route(
+            self.proxy,
+            &self.gateway,
+            self.origin.local_addr().unwrap(),
+            &self.connector,
+        )
+        .await;
+    }
+}
+
+impl Running {
+    async fn launch(
+        mode: Selection,
+        reservation: std::net::TcpListener,
+        selected: SocketAddr,
+        dns: SocketAddr,
+        ca: &str,
+    ) -> (Self, SelectionView) {
+        let proxy = reservation.local_addr().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let mut config = config(proxy, selected, dns, ca);
+        mode.configure(&mut config);
+        let controller = reserve_controller(&mut config);
+        let view = mode.view(controller.local_addr().unwrap());
+        replace_config(&path, &config);
+        drop((reservation, controller));
+        let core = Self::start_mode(mode, &path).await;
+        let running = Self {
+            core,
+            _directory: directory,
+            path,
+            config,
+        };
+        (running, view)
+    }
+
+    async fn start_mode(mode: Selection, path: &std::path::Path) -> Process {
+        let args: &[&str] = match mode {
+            Selection::ExplicitFallback => &["--no-reload"],
+            Selection::Verified => &[],
+        };
+        let mut core = Process::start(path, args);
+        core.wait_for("Servers ready").await;
+        core
+    }
+}
+
+impl HttpsStand {
+    async fn request_fallback(&self, view: Option<SelectionView>) {
+        let (response, ()) = tokio::join!(
+            request(self.proxy, self.selected.port(), &self.connector),
+            async {
+                if view.is_some() || !HAS_NETWORK_OBSERVER {
+                    serve_rejected_probe(&self.gateway, &self.origin, &self.acceptor).await;
+                }
+                serve_selected_flow(&self.gateway, &self.origin, &self.acceptor, view).await;
+            }
+        );
+        assert_eq!(response.unwrap(), RESPONSE);
+    }
+}
+
+fn stand_tls() -> (TlsConnector, TlsAcceptor, String) {
+    tls_pair_for_names(&[HOST], true, None, &rustls::version::TLS13)
+}
+
+fn reserve_proxy() -> (std::net::TcpListener, SocketAddr) {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let selected = gateway.local_addr().unwrap();
-    let ordinary = ordinary_gateway.local_addr().unwrap();
-    let (connector, acceptor, ca) =
-        tls_pair_for_names(&[HOST], true, None, &rustls::version::TLS13);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    let mut config = config(proxy, selected, dns.local_addr().unwrap(), &ca);
-    let controller = reserve_controller(&mut config);
-    let view = SelectionView {
-        controller: controller.local_addr().unwrap(),
-        profile: "working",
-        outcome: "verified",
-    };
-    replace_config(&path, &config);
-    drop((reservation, controller));
-    let mut core = Process::start(&path, &[]);
-    core.wait_for("Servers ready").await;
-
-    let deadline = Duration::from_secs(8);
-    let (response, ()) = timeout(deadline, async {
-        tokio::join!(request(proxy, selected.port(), &connector), async {
-            serve_candidate_round(&gateway, &origin, &acceptor).await;
-            serve_selected_flow(&gateway, &origin, &acceptor, Some(view)).await;
-        })
-    })
-    .await
-    .expect("automatic profile selection over local SOCKS did not finish");
-    assert_eq!(response.unwrap(), RESPONSE);
-
-    let (response, ()) = timeout(deadline, async {
-        tokio::join!(request(proxy, selected.port(), &connector), async {
-            if !HAS_NETWORK_OBSERVER {
-                serve_candidate_round(&gateway, &origin, &acceptor).await;
-            }
-            serve_selected_flow(&gateway, &origin, &acceptor, None).await;
-        })
-    })
-    .await
-    .expect("a second request to the selected authority did not finish");
-    assert_eq!(response.unwrap(), RESPONSE);
-
-    let (response, record, ()) = timeout(deadline, async {
-        tokio::join!(
-            request(proxy, ordinary.port(), &connector),
-            relay_tls_record(&ordinary_gateway, origin.local_addr().unwrap(), false),
-            serve_request(&origin, &acceptor, "/app"),
-        )
-    })
-    .await
-    .expect("the request to a different authority did not finish");
-    assert_eq!(response.unwrap(), RESPONSE);
-    assert!(
-        record > 8,
-        "the other port must get an ordinary TLS connection"
-    );
-
-    config[2]["rules"][0]["anti_dpi_auto"]["profiles"] = json!(["rejected"]);
-    replace_config(&path, &config);
-    core.wait_for("Servers ready").await;
-    check_reloaded_route(proxy, &gateway, origin.local_addr().unwrap(), &connector).await;
+    (reservation, proxy)
 }

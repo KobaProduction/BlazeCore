@@ -1,0 +1,119 @@
+use super::*;
+impl FlowContext {
+    pub fn register(
+        &self,
+        network: &str,
+        target: &ResolvedLocation,
+        chains: Vec<String>,
+        rule_payload: &str,
+        info: FlowInfo,
+    ) -> FlowGuard {
+        let entry = Arc::new(self.entry(network, target, chains, rule_payload, info));
+        self.registry
+            .state
+            .lock()
+            .entries
+            .insert(entry.id.clone(), entry.clone());
+        FlowGuard {
+            bindings: Vec::new(),
+            registry: self.registry.clone(),
+            entry,
+        }
+    }
+
+    fn entry(
+        &self,
+        network: &str,
+        target: &ResolvedLocation,
+        chains: Vec<String>,
+        rule_payload: &str,
+        mut info: FlowInfo,
+    ) -> FlowEntry {
+        let policy = self
+            .registry
+            .close_on_selection
+            .then(|| info.route_input.take().zip(info.policy_target.take()))
+            .flatten();
+        let metadata = self.metadata(network, target, &mut info);
+        FlowEntry {
+            scope: self.scope.clone(),
+            policy,
+            id: crate::uuid_util::generate_uuid(),
+            generation: self.generation,
+            start: chrono::Utc::now().to_rfc3339(),
+            metadata,
+            chains: normalize(chains),
+            rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
+            counters: accounting_counters(),
+            cancel: CancellationToken::new(),
+            notes: info.notes,
+            auto_selection: info.auto_selection,
+        }
+    }
+
+    fn metadata(
+        &self,
+        network: &str,
+        target: &ResolvedLocation,
+        info: &mut FlowInfo,
+    ) -> FlowMetadata {
+        let destination: &NetLocation = target.location();
+
+        let source = info.source;
+        FlowMetadata {
+            network: network.into(),
+            source_ip: source.map(|s| s.ip().to_string()).unwrap_or_default(),
+            source_port: source.map(|s| s.port().to_string()).unwrap_or_default(),
+            protocol: self.protocol.clone(),
+            destination_ip: destination_ip(target),
+            destination_port: destination.port().to_string(),
+            host: restored_host(info, destination),
+            sniff_host: info.sniff_host.take().unwrap_or_default(),
+            sniff_protocol: info.sniff_protocol.map_or("", |p| p.as_str()).into(),
+            remote_destination: destination.to_string(),
+            blazecore_original_destination: original_destination(info),
+            inbound_name: self.inbound.clone(),
+            dns_mode: if info.fake_dns { "fake-ip" } else { "normal" }.into(),
+            ..Default::default()
+        }
+    }
+}
+fn original_destination(info: &FlowInfo) -> String {
+    info.original
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+fn restored_host(info: &mut FlowInfo, destination: &NetLocation) -> String {
+    let hostname = destination.address().hostname();
+    info.restored_host
+        .take()
+        .unwrap_or_else(|| hostname.unwrap_or("").to_owned())
+}
+fn accounting_counters() -> FlowCounters {
+    FlowCounters {
+        subject: crate::inbound_access::accounting(),
+        ..FlowCounters::default()
+    }
+}
+fn normalize(chains: Vec<String>) -> Vec<String> {
+    if chains.is_empty() {
+        vec!["DIRECT".into()]
+    } else {
+        chains
+    }
+}
+fn destination_ip(target: &ResolvedLocation) -> String {
+    let destination: &NetLocation = target.location();
+    let hostname = destination.address().hostname();
+    target
+        .resolved_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| {
+            if hostname.is_none() {
+                destination.address().to_string()
+            } else {
+                String::new()
+            }
+        })
+}

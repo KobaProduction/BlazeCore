@@ -27,18 +27,10 @@ async fn assert_exchange(
     proxy: SocketAddr,
     origin: &TcpListener,
     target: &str,
-    request: &[u8],
-    prepared: &[u8],
+    (request, prepared): (&[u8], &[u8]),
     response: &[u8],
 ) {
-    let send = async {
-        let mut client = socks_connection(proxy, target).await;
-        client.write_all(request).await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut received = Vec::new();
-        client.read_to_end(&mut received).await.unwrap();
-        assert_eq!(received, response);
-    };
+    let send = send_request(proxy, target, request, response);
     let serve = async {
         let (mut peer, _) = origin.accept().await.unwrap();
         let mut received = Vec::new();
@@ -62,7 +54,91 @@ async fn start_host_profile_pair(
     let origin_addr = origin.local_addr().unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let config = json!([
+    let config = profile_config(proxy, origin_addr, standalone, pipeline);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop(reservation);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (directory, process, proxy, origin)
+}
+
+#[tokio::test]
+async fn anti_dpi_http_host_padding_preserves_body_subsequent_requests_and_existing_padding() {
+    let (_directory, _process, proxy, origin) = start_padding().await;
+    timeout(Duration::from_secs(8), async {
+        check_pipeline(proxy, &origin, FIRST, FIRST_PADDED, FIRST_PIPELINE).await;
+        assert_exchange(
+            proxy,
+            &origin,
+            PIPELINE,
+            (EXISTING, EXISTING_PIPELINE),
+            RESPONSE,
+        )
+        .await;
+        assert_exchange(proxy, &origin, PIPELINE, (OPAQUE, OPAQUE), OPAQUE_REPLY).await;
+    })
+    .await
+    .expect("the owned SOCKS HTTP padding exchanges timed out");
+}
+
+#[tokio::test]
+async fn anti_dpi_http_host_trailing_tab_preserves_port_and_request_tail() {
+    const REQUEST: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    const TABBED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    const PIPELINED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nX-Padding: 00000\r\nhOsT:service.test:8443\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    let (_directory, _process, proxy, origin) = start_tab().await;
+    timeout(Duration::from_secs(8), async {
+        check_pipeline(proxy, &origin, REQUEST, TABBED, PIPELINED).await;
+    })
+    .await
+    .expect("the owned SOCKS HTTP trailing tab exchanges timed out");
+}
+
+#[tokio::test]
+async fn anti_dpi_http_host_trailing_dot_preserves_port_and_absolute_form() {
+    const REQUEST: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    const DOTTED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test.:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    const PIPELINED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nX-Padding: 00000\r\nhOsT:service.test.:8443\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+    let (_directory, _process, proxy, origin) = start_dot().await;
+    timeout(Duration::from_secs(8), async {
+        check_pipeline(proxy, &origin, REQUEST, DOTTED, PIPELINED).await;
+        for pair in [
+            (ALREADY_DOTTED, DOTTED_PIPELINED),
+            (ABSOLUTE, ABSOLUTE_PIPELINED),
+        ] {
+            assert_exchange(proxy, &origin, PIPELINE, pair, RESPONSE).await;
+        }
+    })
+    .await
+    .expect("the owned SOCKS HTTP trailing dot exchanges timed out");
+}
+
+#[tokio::test]
+async fn anti_dpi_http_host_space_move_preserves_length_and_request_tail() {
+    let (_directory, _process, proxy, origin) = start_space().await;
+    timeout(Duration::from_secs(8), check_user_agent(proxy, origin))
+        .await
+        .expect("the owned SOCKS HTTP Host-space exchanges timed out");
+}
+
+async fn send_request(proxy: SocketAddr, target: &str, request: &[u8], response: &[u8]) {
+    let mut client = socks_connection(proxy, target).await;
+    client.write_all(request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, response);
+}
+
+fn profile_config(
+    proxy: SocketAddr,
+    origin_addr: SocketAddr,
+    standalone: Value,
+    pipeline: Value,
+) -> Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {
             "standalone": standalone,
             "pipeline": pipeline,
@@ -76,19 +152,11 @@ async fn start_host_profile_pair(
              "client_chain": "pipeline-direct", "override_address": origin_addr},
             {"conditions": {"any_destination": true}, "action": "block"},
         ]}
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop(reservation);
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
-    (directory, process, proxy, origin)
+    ])
 }
 
-#[tokio::test]
-async fn anti_dpi_http_host_padding_preserves_body_subsequent_requests_and_existing_padding() {
-    let (_directory, _process, proxy, origin) = start_host_profile_pair(
+async fn start_padding() -> (tempfile::TempDir, Process, SocketAddr, TcpListener) {
+    start_host_profile_pair(
         json!({"strategy": "http_host_case", "host_padding_bytes": 5}),
         json!({
             "strategy": "tcp_pipeline",
@@ -97,43 +165,32 @@ async fn anti_dpi_http_host_padding_preserves_body_subsequent_requests_and_exist
             "tcp_write_split": {"first_write_bytes": 5},
         }),
     )
-    .await;
-    timeout(Duration::from_secs(8), async {
-        let request = [FIRST, SECOND].concat();
-        let response = [FIRST_RESPONSE, RESPONSE].concat();
-        for (target, head) in [(STANDALONE, FIRST_PADDED), (PIPELINE, FIRST_PIPELINE)] {
-            assert_exchange(
-                proxy,
-                &origin,
-                target,
-                &request,
-                &[head, SECOND].concat(),
-                &response,
-            )
-            .await;
-        }
-        assert_exchange(
-            proxy,
-            &origin,
-            PIPELINE,
-            EXISTING,
-            EXISTING_PIPELINE,
-            RESPONSE,
-        )
-        .await;
-        assert_exchange(proxy, &origin, PIPELINE, OPAQUE, OPAQUE, OPAQUE_REPLY).await;
-    })
     .await
-    .expect("the owned SOCKS HTTP padding exchanges timed out");
 }
 
-#[tokio::test]
-async fn anti_dpi_http_host_trailing_tab_preserves_port_and_request_tail() {
-    const REQUEST: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const TABBED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const PIPELINED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nX-Padding: 00000\r\nhOsT:service.test:8443\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+async fn check_pipeline(
+    proxy: SocketAddr,
+    origin: &TcpListener,
+    first: &[u8],
+    standalone: &[u8],
+    pipeline: &[u8],
+) {
+    let request = [first, SECOND].concat();
+    let response = [FIRST_RESPONSE, RESPONSE].concat();
+    for (target, head) in [(STANDALONE, standalone), (PIPELINE, pipeline)] {
+        assert_exchange(
+            proxy,
+            origin,
+            target,
+            (&request, &[head, SECOND].concat()),
+            &response,
+        )
+        .await;
+    }
+}
 
-    let (_directory, _process, proxy, origin) = start_host_profile_pair(
+async fn start_tab() -> (tempfile::TempDir, Process, SocketAddr, TcpListener) {
+    start_host_profile_pair(
         json!({"strategy": "http_host_case", "host_trailing_tab": true}),
         json!({
             "strategy": "tcp_pipeline",
@@ -142,40 +199,11 @@ async fn anti_dpi_http_host_trailing_tab_preserves_port_and_request_tail() {
             "tcp_write_split": {"first_write_bytes": 5},
         }),
     )
-    .await;
-    timeout(Duration::from_secs(8), async {
-        let request = [REQUEST, SECOND].concat();
-        let response = [FIRST_RESPONSE, RESPONSE].concat();
-        for (target, head) in [(STANDALONE, TABBED), (PIPELINE, PIPELINED)] {
-            assert_exchange(
-                proxy,
-                &origin,
-                target,
-                &request,
-                &[head, SECOND].concat(),
-                &response,
-            )
-            .await;
-        }
-    })
     .await
-    .expect("the owned SOCKS HTTP trailing tab exchanges timed out");
 }
 
-#[tokio::test]
-async fn anti_dpi_http_host_trailing_dot_preserves_port_and_absolute_form() {
-    const REQUEST: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const DOTTED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nHost: \tservice.test.:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const PIPELINED: &[u8] = b"POST /one HTTP/1.1\r\nX-Lead: unchanged\r\nX-Padding: 00000\r\nhOsT:service.test.:8443\t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const ALREADY_DOTTED: &[u8] = b"GET /dotted HTTP/1.1\r\nHost: \tservice.test.:8443 \t\r\n\r\n";
-    const DOTTED_PIPELINED: &[u8] =
-        b"GET /dotted HTTP/1.1\r\nX-Padding: 00000\r\nhOsT:service.test.:8443\t\r\n\r\n";
-    const ABSOLUTE: &[u8] =
-        b"GET http://service.test:8443/path?q=a%20b HTTP/1.1\r\nHost: \tservice.test:8443 \t\r\n\r\n";
-    const ABSOLUTE_PIPELINED: &[u8] =
-        b"GET http://service.test:8443/path?q=a%20b HTTP/1.1\r\nX-Padding: 00000\r\nhOsT:service.test:8443\t\r\n\r\n";
-
-    let (_directory, _process, proxy, origin) = start_host_profile_pair(
+async fn start_dot() -> (tempfile::TempDir, Process, SocketAddr, TcpListener) {
+    start_host_profile_pair(
         json!({"strategy": "http_host_case", "host_trailing_dot": true}),
         json!({
             "strategy": "tcp_pipeline",
@@ -185,53 +213,11 @@ async fn anti_dpi_http_host_trailing_dot_preserves_port_and_absolute_form() {
             "tcp_write_split": {"first_write_bytes": 5},
         }),
     )
-    .await;
-    timeout(Duration::from_secs(8), async {
-        let request = [REQUEST, SECOND].concat();
-        let response = [FIRST_RESPONSE, RESPONSE].concat();
-        for (target, head) in [(STANDALONE, DOTTED), (PIPELINE, PIPELINED)] {
-            assert_exchange(
-                proxy,
-                &origin,
-                target,
-                &request,
-                &[head, SECOND].concat(),
-                &response,
-            )
-            .await;
-        }
-        assert_exchange(
-            proxy,
-            &origin,
-            PIPELINE,
-            ALREADY_DOTTED,
-            DOTTED_PIPELINED,
-            RESPONSE,
-        )
-        .await;
-        assert_exchange(
-            proxy,
-            &origin,
-            PIPELINE,
-            ABSOLUTE,
-            ABSOLUTE_PIPELINED,
-            RESPONSE,
-        )
-        .await;
-    })
     .await
-    .expect("the owned SOCKS HTTP trailing dot exchanges timed out");
 }
 
-#[tokio::test]
-async fn anti_dpi_http_host_space_move_preserves_length_and_request_tail() {
-    const UA_FIRST: &[u8] = b"POST /one HTTP/1.1\r\nUser-Agent: agent-a/1.0 \t\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const UA_FIRST_MOVED: &[u8] = b"POST /one HTTP/1.1\r\nUser-Agent: agent-a/1.0 \t \r\nHost:\tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const HOST_FIRST: &[u8] = b"POST /one HTTP/1.1\r\nHost:  service.test:8443 \t\r\nuSeR-aGeNt: agent-b/1.0\r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const HOST_FIRST_MOVED: &[u8] = b"POST /one HTTP/1.1\r\nhOsT: service.test:8443 \t\r\nuSeR-aGeNt: agent-b/1.0 \r\nContent-Length: 12\r\n\r\nHost: body!\n";
-    const DUPLICATE_UA: &[u8] = b"GET /duplicate HTTP/1.1\r\nHost: service.test:8443\r\nUser-Agent: first\r\nuser-agent: second\r\n\r\n";
-
-    let (_directory, _process, proxy, origin) = start_host_profile_pair(
+async fn start_space() -> (tempfile::TempDir, Process, SocketAddr, TcpListener) {
+    start_host_profile_pair(
         json!({"strategy": "http_host_case", "move_host_space_to_user_agent": true}),
         json!({
             "strategy": "tcp_pipeline",
@@ -240,34 +226,49 @@ async fn anti_dpi_http_host_space_move_preserves_length_and_request_tail() {
             "tcp_write_split": {"first_write_bytes": 5},
         }),
     )
-    .await;
-    timeout(Duration::from_secs(8), async {
-        let response = [FIRST_RESPONSE, RESPONSE].concat();
-        for (target, original, prepared) in [
-            (STANDALONE, UA_FIRST, UA_FIRST_MOVED),
-            (PIPELINE, HOST_FIRST, HOST_FIRST_MOVED),
-        ] {
-            assert_eq!(original.len(), prepared.len());
-            assert_exchange(
-                proxy,
-                &origin,
-                target,
-                &[original, SECOND].concat(),
-                &[prepared, SECOND].concat(),
-                &response,
-            )
-            .await;
-        }
+    .await
+}
+
+const UA_FIRST: &[u8] = b"POST /one HTTP/1.1\r\nUser-Agent: agent-a/1.0 \t\r\nHost: \tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+const UA_FIRST_MOVED: &[u8] = b"POST /one HTTP/1.1\r\nUser-Agent: agent-a/1.0 \t \r\nHost:\tservice.test:8443 \t\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+const HOST_FIRST: &[u8] = b"POST /one HTTP/1.1\r\nHost:  service.test:8443 \t\r\nuSeR-aGeNt: agent-b/1.0\r\nContent-Length: 12\r\n\r\nHost: body!\n";
+const HOST_FIRST_MOVED: &[u8] = b"POST /one HTTP/1.1\r\nhOsT: service.test:8443 \t\r\nuSeR-aGeNt: agent-b/1.0 \r\nContent-Length: 12\r\n\r\nHost: body!\n";
+const DUPLICATE_UA: &[u8] = b"GET /duplicate HTTP/1.1\r\nHost: service.test:8443\r\nUser-Agent: first\r\nuser-agent: second\r\n\r\n";
+
+async fn check_user_agent(proxy: SocketAddr, origin: TcpListener) {
+    let response = [FIRST_RESPONSE, RESPONSE].concat();
+    for (target, original, prepared) in [
+        (STANDALONE, UA_FIRST, UA_FIRST_MOVED),
+        (PIPELINE, HOST_FIRST, HOST_FIRST_MOVED),
+    ] {
+        assert_eq!(original.len(), prepared.len());
         assert_exchange(
             proxy,
             &origin,
-            STANDALONE,
-            DUPLICATE_UA,
-            DUPLICATE_UA,
-            RESPONSE,
+            target,
+            (&[original, SECOND].concat(), &[prepared, SECOND].concat()),
+            &response,
         )
         .await;
-    })
-    .await
-    .expect("the owned SOCKS HTTP Host-space exchanges timed out");
+    }
+    check_duplicate_ua(proxy, origin).await;
 }
+
+async fn check_duplicate_ua(proxy: SocketAddr, origin: TcpListener) {
+    assert_exchange(
+        proxy,
+        &origin,
+        STANDALONE,
+        (DUPLICATE_UA, DUPLICATE_UA),
+        RESPONSE,
+    )
+    .await;
+}
+
+const ALREADY_DOTTED: &[u8] = b"GET /dotted HTTP/1.1\r\nHost: \tservice.test.:8443 \t\r\n\r\n";
+const DOTTED_PIPELINED: &[u8] =
+    b"GET /dotted HTTP/1.1\r\nX-Padding: 00000\r\nhOsT:service.test.:8443\t\r\n\r\n";
+const ABSOLUTE: &[u8] =
+    b"GET http://service.test:8443/path?q=a%20b HTTP/1.1\r\nHost: \tservice.test:8443 \t\r\n\r\n";
+const ABSOLUTE_PIPELINED: &[u8] =
+        b"GET http://service.test:8443/path?q=a%20b HTTP/1.1\r\nX-Padding: 00000\r\nhOsT:service.test:8443\t\r\n\r\n";

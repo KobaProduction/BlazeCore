@@ -14,15 +14,7 @@ fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u8>> {
     let mut decoder =
         ruzstd::decoding::StreamingDecoder::new_with_max_window_size(bytes, MAX_WINDOW as u64)
             .map_err(|e| invalid(format!("MRS zstd header: {e}")))?;
-    let mut output = Vec::new();
-    let mut chunk = [0; 8192];
-    loop {
-        let len = decoder.read(&mut chunk)?;
-        if len == 0 {
-            break;
-        }
-        append_inflated(&mut output, &chunk[..len], budget)?;
-    }
+    let output = read_payload(&mut decoder, budget)?;
     let (remaining, decoder) = decoder.into_parts();
     if !remaining.is_empty() || !decoder.is_finished() {
         return Err(invalid("MRS requires exactly one complete zstd frame"));
@@ -38,6 +30,18 @@ fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
+fn read_payload(decoder: &mut impl Read, budget: &mut dyn Charge) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let len = decoder.read(&mut chunk)?;
+        if len == 0 {
+            break;
+        }
+        append_inflated(&mut output, &chunk[..len], budget)?;
+    }
+    Ok(output)
+}
 pub(super) fn decode(
     bytes: &[u8],
     behavior: Option<Behavior>,
@@ -45,9 +49,31 @@ pub(super) fn decode(
 ) -> io::Result<Expression> {
     let payload = inflate(bytes, budget)?;
     let mut r = Reader::new(&payload, budget);
+    let actual = header(&mut r, behavior)?;
+    let expression = match actual {
+        Behavior::Domain => domains(&mut r)?,
+        Behavior::Ipcidr => ranges(&mut r)?,
+        Behavior::Classical => unreachable!(),
+    };
+    r.end()?;
+    Ok(expression)
+}
+fn header(r: &mut Reader<'_>, behavior: Option<Behavior>) -> io::Result<Behavior> {
     if r.take(4)? != b"MRS\x01" {
         return Err(invalid("expected MRS version 1"));
     }
+    let actual = read_behavior(r)?;
+    if behavior.is_some_and(|b| b != actual) {
+        return Err(invalid("MRS behavior disagrees with config"));
+    }
+    if r.u64()? > MAX_ENTRIES as u64 {
+        return Err(invalid("negative or oversized MRS source count"));
+    }
+    let extra = r.count(true, 64 * 1024, 1)?;
+    r.take(extra)?;
+    Ok(actual)
+}
+fn read_behavior(r: &mut Reader<'_>) -> io::Result<Behavior> {
     let actual = match r.byte()? {
         0 => Behavior::Domain,
         1 => Behavior::Ipcidr,
@@ -57,53 +83,41 @@ pub(super) fn decode(
             ));
         }
     };
-    if behavior.is_some_and(|b| b != actual) {
-        return Err(invalid("MRS behavior disagrees with config"));
+    Ok(actual)
+}
+fn domains(r: &mut Reader<'_>) -> io::Result<Expression> {
+    let keys = r.domain_keys(true)?;
+    let mut rules = Vec::with_capacity(keys.len());
+    for key in keys {
+        rules.push(rule(&key)?);
     }
-    if r.u64()? > MAX_ENTRIES as u64 {
-        return Err(invalid("negative or oversized MRS source count"));
+    Ok(Expression::or(rules))
+}
+fn rule(key: &str) -> io::Result<Expression> {
+    if key.starts_with('.') || key.ends_with('.') || key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(invalid("noncanonical MRS domain key"));
     }
-    let extra = r.count(true, 64 * 1024, 1)?;
-    r.take(extra)?;
-    let expression = match actual {
-        Behavior::Domain => {
-            let keys = r.domain_keys(true)?;
-            let mut rules = Vec::with_capacity(keys.len());
-            for key in keys {
-                if key.starts_with('.')
-                    || key.ends_with('.')
-                    || key.bytes().any(|b| b.is_ascii_uppercase())
-                {
-                    return Err(invalid("noncanonical MRS domain key"));
-                }
-                // MRS's internal + marker denotes a strict suffix. Inclusive
-                // source entries also produce a separate exact terminal.
-                rules.push(domain_entry(if key.starts_with("+.") {
-                    &key[1..]
-                } else {
-                    &key
-                })?);
-            }
-            Expression::or(rules)
-        }
-        Behavior::Ipcidr => {
-            if r.byte()? != 1 {
-                return Err(invalid("unsupported MRS IP-set version"));
-            }
-            let count = r.count(true, MAX_ENTRIES, 32)?;
-            r.charge(count * 64)?;
-            let mut ranges = IpRanges::default();
-            for _ in 0..count {
-                ranges
-                    .add_encoded(r.take(16)?, r.take(16)?, true)
-                    .map_err(invalid_error)?;
-            }
-            Expression::Ranges(ranges, false)
-        }
-        Behavior::Classical => unreachable!(),
-    };
-    r.end()?;
-    Ok(expression)
+    // MRS's internal + marker denotes a strict suffix. Inclusive
+    // source entries also produce a separate exact terminal.
+    domain_entry(if key.starts_with("+.") {
+        &key[1..]
+    } else {
+        key
+    })
+}
+fn ranges(r: &mut Reader<'_>) -> io::Result<Expression> {
+    if r.byte()? != 1 {
+        return Err(invalid("unsupported MRS IP-set version"));
+    }
+    let count = r.count(true, MAX_ENTRIES, 32)?;
+    r.charge(count * 64)?;
+    let mut ranges = IpRanges::default();
+    for _ in 0..count {
+        ranges
+            .add_encoded(r.take(16)?, r.take(16)?, true)
+            .map_err(invalid_error)?;
+    }
+    Ok(Expression::Ranges(ranges, false))
 }
 
 #[cfg(test)]
@@ -163,6 +177,27 @@ mod tests {
         let p = Compiler::default()
             .compile(decode(&bytes, None, &mut Compiler::default()).unwrap())
             .unwrap();
+        assert_addresses(&p);
+        assert!(decode(&bytes, Some(Behavior::Domain), &mut Compiler::default()).is_err());
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n], None, &mut Compiler::default()).is_err());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode(&trailing, None, &mut Compiler::default()).is_err());
+        reject_invalid_bounds();
+    }
+    fn reject_invalid_bounds() {
+        let mixed = ip_frame(&[("::ffff:192.0.2.0", "2001:db8::1")]);
+        assert!(decode(&mixed, None, &mut Compiler::default()).is_err());
+        assert!(inflate(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0xff], &mut Compiler::default()).is_err());
+        let mut body = b"MRS\x01\x00".to_vec();
+        body.extend((-1i64).to_be_bytes());
+        body.extend(0i64.to_be_bytes());
+        assert!(decode(&raw_frame(&body), None, &mut Compiler::default()).is_err());
+    }
+
+    fn assert_addresses(p: &crate::rules::Predicate) {
         for ip in ["192.0.2.0", "192.0.2.255", "::ffff:192.0.2.1", "::1"] {
             assert_eq!(
                 p.evaluate(None, Some(ip.parse().unwrap()), 80),
@@ -173,22 +208,7 @@ mod tests {
             p.evaluate(None, Some("198.51.100.1".parse().unwrap()), 80),
             Outcome::Miss
         );
-        assert!(decode(&bytes, Some(Behavior::Domain), &mut Compiler::default()).is_err());
-        for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n], None, &mut Compiler::default()).is_err());
-        }
-        let mut trailing = bytes.clone();
-        trailing.push(0);
-        assert!(decode(&trailing, None, &mut Compiler::default()).is_err());
-        let mixed = ip_frame(&[("::ffff:192.0.2.0", "2001:db8::1")]);
-        assert!(decode(&mixed, None, &mut Compiler::default()).is_err());
-        assert!(inflate(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0xff], &mut Compiler::default()).is_err());
-        let mut body = b"MRS\x01\x00".to_vec();
-        body.extend((-1i64).to_be_bytes());
-        body.extend(0i64.to_be_bytes());
-        assert!(decode(&raw_frame(&body), None, &mut Compiler::default()).is_err());
     }
-
     #[test]
     fn upstream_provider_fixtures() {
         for (binary, text, behavior) in [
@@ -203,45 +223,58 @@ mod tests {
                 Behavior::Ipcidr,
             ),
         ] {
-            let actual = Compiler::default()
-                .compile(decode(binary, Some(behavior), &mut Compiler::default()).unwrap())
-                .unwrap();
-            let expected = Compiler::default()
-                .compile(
-                    super::super::mihomo::decode(text, false, behavior, &mut Compiler::default())
-                        .unwrap(),
-                )
-                .unwrap();
-            for name in [
-                None,
-                Some("exact.example"),
-                Some("suffix.example"),
-                Some("a.suffix.example"),
-                Some("strict.example"),
-                Some("a.b.strict.example"),
-                Some("a.wildcard.example"),
-                Some("a.b.wildcard.example"),
-                Some("a.b.middle.example"),
-            ] {
-                for ip in [
-                    None,
-                    Some("192.0.2.1".parse().unwrap()),
-                    Some("2001:db8::1".parse().unwrap()),
-                    Some("198.51.100.1".parse().unwrap()),
-                ] {
-                    assert_eq!(
-                        actual.evaluate(name, ip, 443),
-                        expected.evaluate(name, ip, 443),
-                        "{name:?} {ip:?}"
-                    );
-                }
-            }
-            for n in 0..binary.len() {
-                assert!(decode(&binary[..n], None, &mut Compiler::default()).is_err());
-            }
-            let mut corrupt = binary.to_vec();
-            *corrupt.last_mut().unwrap() ^= 1;
-            assert!(decode(&corrupt, None, &mut Compiler::default()).is_err());
+            check_provider(binary, text, behavior);
+        }
+    }
+    fn check_provider(binary: &[u8], text: &[u8], behavior: Behavior) {
+        let actual = Compiler::default()
+            .compile(decode(binary, Some(behavior), &mut Compiler::default()).unwrap())
+            .unwrap();
+        let expected = Compiler::default()
+            .compile(
+                super::super::mihomo::decode(text, false, behavior, &mut Compiler::default())
+                    .unwrap(),
+            )
+            .unwrap();
+        check_names(&actual, &expected);
+        for n in 0..binary.len() {
+            assert!(decode(&binary[..n], None, &mut Compiler::default()).is_err());
+        }
+        let mut corrupt = binary.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(decode(&corrupt, None, &mut Compiler::default()).is_err());
+    }
+    fn check_names(actual: &crate::rules::Predicate, expected: &crate::rules::Predicate) {
+        for name in [
+            None,
+            Some("exact.example"),
+            Some("suffix.example"),
+            Some("a.suffix.example"),
+            Some("strict.example"),
+            Some("a.b.strict.example"),
+            Some("a.wildcard.example"),
+            Some("a.b.wildcard.example"),
+            Some("a.b.middle.example"),
+        ] {
+            check_ips(actual, expected, name);
+        }
+    }
+    fn check_ips(
+        actual: &crate::rules::Predicate,
+        expected: &crate::rules::Predicate,
+        name: Option<&str>,
+    ) {
+        for ip in [
+            None,
+            Some("192.0.2.1".parse().unwrap()),
+            Some("2001:db8::1".parse().unwrap()),
+            Some("198.51.100.1".parse().unwrap()),
+        ] {
+            assert_eq!(
+                actual.evaluate(name, ip, 443),
+                expected.evaluate(name, ip, 443),
+                "{name:?} {ip:?}"
+            );
         }
     }
 }

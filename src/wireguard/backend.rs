@@ -48,66 +48,78 @@ pub(super) enum Backend {
     ),
 }
 
+pub(super) struct IpPair {
+    pub(super) sink: IpSink,
+    pub(super) source: IpSource,
+}
+
+fn report_start(provider: WireguardProvider, config: &WireguardDeviceConfig) {
+    let (protocol, provider) = match provider {
+        WireguardProvider::GotaTun => ("WireGuard", "GotaTun"),
+        WireguardProvider::AwgTun => ("AmneziaWG 3.1", "awgtun"),
+    };
+    log::info!(
+        "{protocol} backend {provider} started, plane=userspace, policy={:?}",
+        config.backend,
+    );
+}
+
 impl Backend {
     pub async fn start(
         provider: WireguardProvider,
         config: &WireguardDeviceConfig,
         peers: Vec<PeerSettings>,
         udp: Factory,
-        sink: IpSink,
-        source: IpSource,
+        ip: IpPair,
     ) -> io::Result<Self> {
         let backend = match (provider, &config.amnezia) {
             #[cfg(feature = "amneziawg")]
             (WireguardProvider::AwgTun, Some(profile)) => {
-                let device = amnezia::Device::new(
-                    profile.provider_config(config.mtu)?,
-                    config.private_key.0,
-                    peers,
-                )?;
-                let (sender, receiver) = udp.into_pair();
-                let (updates, incoming_updates) = tokio::sync::mpsc::channel(1);
-                let mut tasks = JoinSet::new();
-                let name = config.id.clone();
-                tasks.spawn(async move {
-                    if let Err(error) = device
-                        .run(&name, sender, receiver, sink, source, incoming_updates)
-                        .await
-                    {
-                        log::error!("AmneziaWG endpoint {name} failed: {error}");
-                    }
-                });
-                Ok(Self::Amnezia(tasks, updates))
+                let profile = profile.provider_config(config.mtu)?;
+                let key = config.private_key.0;
+                let device = amnezia::Device::new(profile, key, peers)?;
+                Ok(Self::amnezia(config.id.clone(), device, udp, ip))
             }
             #[cfg(feature = "wireguard")]
-            (WireguardProvider::GotaTun, None) => DeviceBuilder::new()
-                .with_udp(udp)
-                .with_private_key(StaticSecret::from(config.private_key.0))
-                .with_peers(peers.into_iter().map(gotatun_peer))
-                .with_ip_pair(sink, source)
-                .build()
-                .await
-                .map(Self::Wireguard)
-                .map_err(|error| {
-                    io::Error::other(format!("WireGuard device startup failed: {error}"))
-                }),
+            (WireguardProvider::GotaTun, None) => Self::gotatun(config, peers, udp, ip).await,
             (WireguardProvider::GotaTun, Some(_)) | (WireguardProvider::AwgTun, None) => Err(
                 io::Error::other("prepared tunnel backend and protocol profile differ"),
             ),
             #[cfg(not(all(feature = "wireguard", feature = "amneziawg")))]
             _ => Err(backend_unavailable(provider == WireguardProvider::AwgTun)),
         }?;
-        let (protocol, provider) = match provider {
-            WireguardProvider::GotaTun => ("WireGuard", "GotaTun"),
-            WireguardProvider::AwgTun => ("AmneziaWG 3.1", "awgtun"),
-        };
-        log::info!(
-            "{protocol} backend {provider} started, plane=userspace, policy={:?}",
-            config.backend,
-        );
+        report_start(provider, config);
         Ok(backend)
     }
 
+    #[cfg(feature = "wireguard")]
+    async fn gotatun(
+        config: &WireguardDeviceConfig,
+        peers: Vec<PeerSettings>,
+        udp: Factory,
+        ip: IpPair,
+    ) -> io::Result<Self> {
+        DeviceBuilder::new()
+            .with_udp(udp)
+            .with_private_key(StaticSecret::from(config.private_key.0))
+            .with_peers(peers.into_iter().map(gotatun_peer))
+            .with_ip_pair(ip.sink, ip.source)
+            .build()
+            .await
+            .map(Self::Wireguard)
+            .map_err(|error| io::Error::other(format!("WireGuard device startup failed: {error}")))
+    }
+    #[cfg(feature = "amneziawg")]
+    fn amnezia(name: String, device: amnezia::Device, udp: Factory, ip: IpPair) -> Self {
+        let (updates, incoming_updates) = tokio::sync::mpsc::channel(1);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            if let Err(error) = device.run(&name, udp, ip, incoming_updates).await {
+                log::error!("AmneziaWG endpoint {name} failed: {error}");
+            }
+        });
+        Self::Amnezia(tasks, updates)
+    }
     pub(super) async fn update_endpoints(
         &mut self,
         updates: Vec<PeerEndpointUpdate>,
@@ -117,19 +129,7 @@ impl Backend {
         }
         match self {
             #[cfg(feature = "wireguard")]
-            Self::Wireguard(device) => {
-                for update in updates {
-                    let updated = device
-                        .set_peer_endpoint(PublicKey::from(update.key), update.endpoint)
-                        .await;
-                    if !updated {
-                        return Err(io::Error::other(
-                            "WireGuard peer disappeared during endpoint refresh",
-                        ));
-                    }
-                }
-                Ok(())
-            }
+            Self::Wireguard(device) => Self::refresh_device(device, updates).await,
             #[cfg(feature = "amneziawg")]
             Self::Amnezia(_, sender) => {
                 let permit = sender
@@ -141,6 +141,23 @@ impl Backend {
                 Ok(())
             }
         }
+    }
+    #[cfg(feature = "wireguard")]
+    async fn refresh_device(
+        device: &mut Device<(Factory, IpSink, IpSource)>,
+        updates: Vec<PeerEndpointUpdate>,
+    ) -> io::Result<()> {
+        for update in updates {
+            let updated = device
+                .set_peer_endpoint(PublicKey::from(update.key), update.endpoint)
+                .await;
+            if !updated {
+                return Err(io::Error::other(
+                    "WireGuard peer disappeared during endpoint refresh",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn wait(&mut self) {

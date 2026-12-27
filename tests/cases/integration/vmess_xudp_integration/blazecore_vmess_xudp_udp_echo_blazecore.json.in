@@ -1,0 +1,11 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "vmess",
+      "user_id": "{}",
+      "cipher": "chacha20-poly1305",
+      "udp_enabled": true
+    }}
+  }}
+]

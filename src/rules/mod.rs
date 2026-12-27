@@ -114,6 +114,11 @@ mod tests {
                 unknown
             );
         }
+        check_resolution();
+        check_negation();
+    }
+    fn check_resolution() {
+        use Outcome::*;
         assert_eq!(
             Outcome::combine(
                 [
@@ -125,6 +130,9 @@ mod tests {
             ),
             Unknown { may_resolve: true }
         );
+    }
+    fn check_negation() {
+        use Outcome::*;
         let p = Compiler::default()
             .compile(Expression::Not(Box::new(Expression::Domain(vec![
                 "a.example".into(),

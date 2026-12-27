@@ -1,9 +1,7 @@
 #requires -Version 7.0
 
 function Get-BlazeCoreCargoTargetRoot {
-    $metadata = Invoke-CargoChecked @('metadata', '--format-version', '1', '--no-deps', '--locked') |
-        ConvertFrom-Json
-    return [IO.Path]::GetFullPath($metadata.target_directory)
+    Get-BlazeCoreCargoCache
 }
 
 function Restore-BlazeCoreWintun {

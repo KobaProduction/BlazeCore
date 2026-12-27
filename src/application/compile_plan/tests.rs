@@ -116,6 +116,17 @@ fn invalid_carrier_settings_stop_parent_finish() {
         [Event::Prepare(0), Event::Prepare(1), Event::Finish(1)]
     );
 }
+fn inline_error(input: Program, compiler: &mut Compiler) -> CompileError<&'static str> {
+    expand(
+        input,
+        &HashMap::new(),
+        &mut NodeBudget::default(),
+        compiler,
+        true,
+    )
+    .unwrap_err()
+}
+
 #[test]
 fn all_stage_carriers_expand_before_inline_settings() {
     let mut compiler = Compiler {
@@ -127,14 +138,7 @@ fn all_stage_carriers_expand_before_inline_settings() {
         source(0, None),
         source(1, Some(carrier)),
     ])]);
-    let error = expand(
-        input,
-        &HashMap::new(),
-        &mut NodeBudget::default(),
-        &mut compiler,
-        true,
-    )
-    .unwrap_err();
+    let error = inline_error(input, &mut compiler);
     assert!(matches!(
         error,
         CompileError::Plan(PlanError::UnknownGroup(_))
@@ -151,14 +155,7 @@ fn inline_settings_precede_unknown_reference_lookup() {
         source(0, None),
         reference("missing"),
     ])]);
-    let error = expand(
-        input,
-        &HashMap::new(),
-        &mut NodeBudget::default(),
-        &mut compiler,
-        true,
-    )
-    .unwrap_err();
+    let error = inline_error(input, &mut compiler);
     assert!(matches!(error, CompileError::Leaf("parent invalid")));
     assert_eq!(compiler.events, [Event::Prepare(0)]);
 }
@@ -178,8 +175,7 @@ fn reference_is_charged_before_any_binding_clone() {
     assert_eq!(budget.cloned_nodes(), 0);
 }
 
-#[test]
-fn named_group_budget_is_shared_before_forking_across_the_catalog() {
+fn dependent_groups() -> HashMap<GroupKey, Group> {
     let group = |name: &str, kind, value| {
         let key = GroupKey(name.into());
         (
@@ -193,11 +189,15 @@ fn named_group_budget_is_shared_before_forking_across_the_catalog() {
             },
         )
     };
-    let groups = HashMap::from([
+    HashMap::from([
         group("a", ChoiceKind::RoundRobin, source(0, None)),
         group("b", ChoiceKind::Manual, reference("a")),
         group("c", ChoiceKind::RoundRobin, reference("b")),
-    ]);
+    ])
+}
+#[test]
+fn named_group_budget_is_shared_before_forking_across_the_catalog() {
+    let groups = dependent_groups();
     let mut compiler = Compiler::default();
     let error = expand_groups_with_limit(groups.clone(), &mut compiler, 4).unwrap_err();
     assert!(matches!(
@@ -215,8 +215,7 @@ fn named_group_budget_is_shared_before_forking_across_the_catalog() {
     let plans = expand_groups_with_limit(groups, &mut Compiler::default(), 5).unwrap();
     assert_eq!(plans.plans().len(), 3);
 }
-#[test]
-fn all_named_expansion_precedes_leaf_lowering() {
+fn groups_with_empty_member() -> HashMap<GroupKey, Group> {
     let key = |name: &str| GroupKey(name.into());
     let group = |name: &str, member| Group {
         key: key(name),
@@ -225,15 +224,18 @@ fn all_named_expansion_precedes_leaf_lowering() {
         members: vec![member],
         annotate_origin: true,
     };
-    let groups = HashMap::from([
+    HashMap::from([
         (
             key("a"),
             group("a", program(vec![Stage::Single(source(0, None))])),
         ),
         (key("b"), group("b", program(vec![]))),
-    ]);
+    ])
+}
+#[test]
+fn all_named_expansion_precedes_leaf_lowering() {
     let mut compiler = Compiler::default();
-    assert!(expand_groups(groups, &mut compiler).is_err());
+    assert!(expand_groups(groups_with_empty_member(), &mut compiler).is_err());
     assert!(
         !compiler
             .events

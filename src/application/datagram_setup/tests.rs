@@ -47,6 +47,19 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    fn run(
+        &mut self,
+        deadlines: DeadlineProfile,
+        action: EarlyAction,
+    ) -> Result<Completed<Self>, SetupError<Error>> {
+        let trace = self.trace;
+        ready(setup(
+            self,
+            &BudgetDriver(trace),
+            request(deadlines, action),
+        ))
+    }
+
     fn record(&self, event: Event) {
         self.trace.lock().unwrap().push(event);
     }
@@ -195,16 +208,16 @@ fn split_deadlines_ack_before_peek_and_pin_effective_target_before_acquire() {
     let trace = Mutex::default();
     let mut context = Fixture::new(&trace);
     context.peek = Some((vec![1, 2, 3], true));
-    let setup = ready(setup(
-        &mut context,
-        &BudgetDriver(&trace),
-        request(DeadlineProfile::RouteAndAcquire, EarlyAction::Acknowledge),
-    ))
-    .unwrap();
+    let setup = context
+        .run(DeadlineProfile::RouteAndAcquire, EarlyAction::Acknowledge)
+        .unwrap();
     assert_eq!(setup.replay, Some(vec![1, 2, 3]));
     assert_eq!(setup.reply, ReplyCheckpoint::Committed);
     let address: SocketAddr = "192.0.2.20:5353".parse().unwrap();
     assert_eq!(setup.reply_identity.socket_addr(), Some(address));
+    assert_split_trace(&trace, address);
+}
+fn assert_split_trace(trace: &Mutex<Vec<Event>>, address: SocketAddr) {
     assert_eq!(
         *trace.lock().unwrap(),
         [
@@ -228,16 +241,16 @@ fn whole_budget_covers_flush_peek_and_acquire_with_existing_pin() {
     let mut context = Fixture::new(&trace);
     let address = "192.0.2.30:5353".parse().unwrap();
     context.pin = Some(address);
-    let setup = ready(setup(
-        &mut context,
-        &BudgetDriver(&trace),
-        request(DeadlineProfile::WholeSetup, EarlyAction::Flush),
-    ))
-    .unwrap();
+    let setup = context
+        .run(DeadlineProfile::WholeSetup, EarlyAction::Flush)
+        .unwrap();
     assert!(setup.initial_flush_done);
     assert_eq!(setup.replay, None);
     assert_eq!(setup.reply, ReplyCheckpoint::Pending);
     assert_eq!(setup.reply_identity.socket_addr(), Some(address));
+    assert_whole_trace(&trace, address);
+}
+fn assert_whole_trace(trace: &Mutex<Vec<Event>>, address: SocketAddr) {
     assert_eq!(
         *trace.lock().unwrap(),
         [
@@ -257,18 +270,13 @@ fn dns_interception_skips_ack_peek_and_route_selection() {
     let trace = Mutex::default();
     let mut context = Fixture::new(&trace);
     context.local = true;
-    let setup = ready(setup(
-        &mut context,
-        &BudgetDriver(&trace),
-        request(DeadlineProfile::Caller, EarlyAction::Acknowledge),
-    ))
-    .unwrap();
+    let setup = context
+        .run(DeadlineProfile::Caller, EarlyAction::Acknowledge)
+        .unwrap();
     assert!(!setup.outbound);
     assert_eq!(setup.reply, ReplyCheckpoint::Pending);
-    assert_eq!(
-        setup.reply_identity.socket_addr().unwrap(),
-        "192.0.2.10:53".parse().unwrap()
-    );
+    let expected = "192.0.2.10:53".parse().unwrap();
+    assert_eq!(setup.reply_identity.socket_addr(), Some(expected));
     assert_eq!(
         *trace.lock().unwrap(),
         [
@@ -280,36 +288,38 @@ fn dns_interception_skips_ack_peek_and_route_selection() {
     );
 }
 
+fn empty_peek(
+    trace: &Mutex<Vec<Event>>,
+    empty_is_eof: bool,
+) -> Result<Option<Vec<u8>>, SetupError<Error>> {
+    let mut context = Fixture::new(trace);
+    context.peek = Some((Vec::new(), empty_is_eof));
+    context
+        .run(DeadlineProfile::Caller, EarlyAction::Acknowledge)
+        .map(|result| result.replay)
+}
 #[test]
-fn empty_datagram_is_replayed_and_framed_eof_stops_after_committed_reply() {
-    for empty_is_eof in [false, true] {
-        let trace = Mutex::default();
-        let mut context = Fixture::new(&trace);
-        context.peek = Some((Vec::new(), empty_is_eof));
-        let result = ready(setup(
-            &mut context,
-            &BudgetDriver(&trace),
-            request(DeadlineProfile::Caller, EarlyAction::Acknowledge),
-        ));
-        if empty_is_eof {
-            let failure = result.err().unwrap();
-            assert_eq!(failure.stage, Stage::Inspect);
-            assert_eq!(failure.cause, Cause::EndOfStream);
-            assert_eq!(failure.reply, ReplyCheckpoint::Committed);
-            assert_eq!(
-                *trace.lock().unwrap(),
-                [
-                    Event::Prepare,
-                    Event::Early(EarlyAction::Acknowledge),
-                    Event::ReadyForRoute,
-                    Event::Peek,
-                ]
-            );
-        } else {
-            assert_eq!(result.unwrap().replay, Some(Vec::new()));
-            assert!(trace.lock().unwrap().contains(&Event::Classify(0)));
-        }
-    }
+fn empty_datagram_is_replayed() {
+    let trace = Mutex::default();
+    assert_eq!(empty_peek(&trace, false).unwrap(), Some(Vec::new()));
+    assert!(trace.lock().unwrap().contains(&Event::Classify(0)));
+}
+#[test]
+fn framed_eof_stops_after_committed_reply() {
+    let trace = Mutex::default();
+    let failure = empty_peek(&trace, true).unwrap_err();
+    assert_eq!(failure.stage, Stage::Inspect);
+    assert_eq!(failure.cause, Cause::EndOfStream);
+    assert_eq!(failure.reply, ReplyCheckpoint::Committed);
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            Event::Prepare,
+            Event::Early(EarlyAction::Acknowledge),
+            Event::ReadyForRoute,
+            Event::Peek,
+        ]
+    );
 }
 
 #[test]
@@ -356,7 +366,9 @@ fn buffered_rejection_runs_after_selection_before_reply_identity_for_either_form
             ]
         );
     }
-
+}
+#[test]
+fn raw_buffered_packet_proceeds_to_acquisition() {
     let trace = Mutex::default();
     let mut context = Fixture::new(&trace);
     context.reject_buffered = true;

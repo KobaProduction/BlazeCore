@@ -52,6 +52,12 @@ impl fmt::Debug for RawDnsExchange {
     }
 }
 
+#[derive(Copy, Clone)]
+struct Attempt<'a> {
+    request: &'a Message,
+    setups: &'a SetupWaits,
+    partial: &'a PartialAnswer,
+}
 impl RawDnsExchange {
     #[cfg(test)]
     pub fn new(
@@ -111,7 +117,15 @@ impl RawDnsExchange {
         bytes: Vec<u8>,
         deadline: Option<tokio::time::Instant>,
     ) -> io::Result<Vec<u8>> {
-        let mut request = super::message::decode(&bytes)?;
+        let (id, request) = Self::request(&bytes)?;
+        let timeout = self.timeout(deadline);
+        let mut answer = self.answer(&request, timeout).await?;
+        answer.metadata.id = id;
+        answer.queries.clone_from(&request.queries);
+        answer.to_vec().map_err(io::Error::other)
+    }
+    fn request(bytes: &[u8]) -> io::Result<(u16, Message)> {
+        let mut request = super::message::decode(bytes)?;
         if request.metadata.message_type != MessageType::Query
             || request.metadata.op_code != OpCode::Query
             || request.queries.len() != 1
@@ -128,27 +142,39 @@ impl RawDnsExchange {
             edns.set_max_payload(edns.max_payload().min(super::message::UDP_PAYLOAD_LIMIT));
             edns.options_mut().remove(EdnsCode::Cookie);
         }
+        Ok((id, request))
+    }
+    fn timeout(&self, deadline: Option<tokio::time::Instant>) -> std::time::Duration {
         let timeout = self
             .context
             .options
             .timeout
             .saturating_mul(self.context.options.attempts.max(1).min(u32::MAX as usize) as u32);
-        let timeout = deadline.map_or(timeout, |deadline| {
+        deadline.map_or(timeout, |deadline| {
             timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
-        });
+        })
+    }
+    async fn answer(&self, request: &Message, timeout: std::time::Duration) -> io::Result<Message> {
         let setups = parking_lot::Mutex::new(Vec::new());
         // A validated partial must survive cancellation of the remaining attempts.
         let partial = parking_lot::Mutex::new(None);
-        let result =
-            tokio::time::timeout(timeout, self.exchange_inner(&request, &setups, &partial))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "DNS exchange deadline exceeded",
-                    ))
-                })
-                .or_else(|error| partial.into_inner().ok_or(error));
+        let attempt = Attempt {
+            request,
+            setups: &setups,
+            partial: &partial,
+        };
+        let result = tokio::time::timeout(timeout, self.exchange_inner(attempt))
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS exchange deadline exceeded",
+                ))
+            })
+            .or_else(|error| partial.into_inner().ok_or(error));
+        Self::finish(result, &setups)
+    }
+    fn finish(result: io::Result<Message>, setups: &SetupWaits) -> io::Result<Message> {
         if result.is_err()
             && setups
                 .lock()
@@ -161,47 +187,17 @@ impl RawDnsExchange {
                 crate::resolver::DnsSetupPending,
             ));
         }
-        let mut answer = result?;
-        answer.metadata.id = id;
-        answer.queries.clone_from(&request.queries);
-        answer.to_vec().map_err(io::Error::other)
+        result
     }
 
-    async fn exchange_inner(
-        &self,
-        request: &Message,
-        setups: &SetupWaits,
-        partial: &PartialAnswer,
-    ) -> io::Result<Message> {
+    async fn exchange_inner(&self, attempt: Attempt<'_>) -> io::Result<Message> {
         let _permit = self.admission.acquire().await.map_err(io::Error::other)?;
         let mut error = io::Error::new(io::ErrorKind::NotFound, "no real DNS upstreams configured");
         for _ in 0..self.context.options.attempts.max(1) {
-            let upstreams: Vec<_> = self
-                .upstreams
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| {
-                    !matches!(candidate.config.protocol, ProtocolConfig::Tcp)
-                        || !self.upstreams.iter().any(|udp| {
-                            udp.server_index == candidate.server_index
-                                && udp.same_endpoint(candidate)
-                                && matches!(udp.config.protocol, ProtocolConfig::Udp)
-                        })
-                })
-                .map(|(index, _)| index)
-                .collect();
-            let concurrency = self.context.options.num_concurrent_reqs.max(1);
-            let waves = upstreams.len().div_ceil(concurrency).max(1);
-            let slot_timeout = self.context.options.timeout / waves.min(u32::MAX as usize) as u32;
-            let jobs = futures::stream::iter(upstreams).map(|index| {
-                self.upstream_job(
-                    &self.upstreams[index],
-                    request,
-                    slot_timeout,
-                    setups,
-                    partial,
-                )
-            });
+            let upstreams = self.primary_indices();
+            let (concurrency, slot_timeout) = self.wave_limits(upstreams.len());
+            let jobs = futures::stream::iter(upstreams)
+                .map(|index| self.upstream_job(&self.upstreams[index], attempt, slot_timeout));
             let mut answers = jobs.buffer_unordered(concurrency);
             while let Some(result) = answers.next().await {
                 match result {
@@ -214,14 +210,38 @@ impl RawDnsExchange {
         Err(error)
     }
 
+    fn wave_limits(&self, count: usize) -> (usize, std::time::Duration) {
+        let concurrency = self.context.options.num_concurrent_reqs.max(1);
+        let waves = count.div_ceil(concurrency).max(1);
+        let slot_timeout = self.context.options.timeout / waves.min(u32::MAX as usize) as u32;
+        (concurrency, slot_timeout)
+    }
+    fn primary_indices(&self) -> Vec<usize> {
+        self.upstreams
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                !matches!(candidate.config.protocol, ProtocolConfig::Tcp)
+                    || !self.upstreams.iter().any(|udp| {
+                        udp.server_index == candidate.server_index
+                            && udp.same_endpoint(candidate)
+                            && matches!(udp.config.protocol, ProtocolConfig::Udp)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
     fn upstream_job<'a>(
         &'a self,
         upstream: &'a Upstream,
-        request: &'a Message,
+        attempt: Attempt<'a>,
         timeout: std::time::Duration,
-        setups: &'a SetupWaits,
-        partial: &'a PartialAnswer,
     ) -> BoxFuture<'a, io::Result<Option<Message>>> {
+        let Attempt {
+            request,
+            setups,
+            partial,
+        } = attempt;
         Box::pin(async move {
             tokio::time::timeout(
                 timeout,
@@ -255,11 +275,7 @@ impl RawDnsExchange {
         if !matches!(upstream.config.protocol, ProtocolConfig::Udp) {
             return Ok(None);
         }
-        // Only use explicitly configured TCP, including system-discovered UDP+TCP pairs.
-        let Some(tcp) = self.upstreams.iter().find(|candidate| {
-            candidate.same_endpoint(upstream)
-                && matches!(candidate.config.protocol, ProtocolConfig::Tcp)
-        }) else {
+        let Some(tcp) = self.fallback(upstream) else {
             return Ok(None);
         };
         let answer = self.send_upstream(tcp, message.clone(), setups).await?;
@@ -267,6 +283,13 @@ impl RawDnsExchange {
         Ok((!answer.metadata.truncation).then_some(answer))
     }
 
+    fn fallback(&self, upstream: &Upstream) -> Option<&Upstream> {
+        // Only use explicitly configured TCP, including system-discovered UDP+TCP pairs.
+        self.upstreams.iter().find(|candidate| {
+            candidate.same_endpoint(upstream)
+                && matches!(candidate.config.protocol, ProtocolConfig::Tcp)
+        })
+    }
     async fn send_upstream(
         &self,
         upstream: &Upstream,
@@ -274,43 +297,12 @@ impl RawDnsExchange {
         setups: &SetupWaits,
     ) -> io::Result<Message> {
         for reconnect in 0..2 {
-            let (setup, reused) = {
-                let mut cached = upstream.connection.lock().await;
-                let reused = cached.is_some();
-                if cached.is_none() {
-                    let future = self
-                        .provider
-                        .new_connection(upstream.ip, &upstream.config, &self.context)
-                        .map_err(net_error)?;
-                    let deadline = tokio::time::Instant::now() + self.context.options.timeout;
-                    *cached = Some(connection_setup(future, deadline));
-                }
-                (cached.as_ref().unwrap().clone(), reused)
-            };
-            // Only canceled waits remain, even if another query completes their setup.
-            let wait_index = {
-                let mut setups = setups.lock();
-                let index = setups.len();
-                setups.push(Some(setup.clone()));
-                index
-            };
-            let connection = setup.clone().await;
-            setups.lock()[wait_index] = None;
-            let result = match connection {
-                Ok(connection) => send_message(&connection, message.clone()).await,
-                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-            };
+            let (setup, reused) = self.setup(upstream).await?;
+            let result = Self::send_cached(&setup, setups, message.clone()).await;
             match result {
                 Ok(answer) => return Ok(answer),
                 Err(error) => {
-                    let mut cached = upstream.connection.lock().await;
-                    if cached
-                        .as_ref()
-                        .is_some_and(|current| current.ptr_eq(&setup))
-                    {
-                        *cached = None;
-                    }
-                    drop(cached);
+                    Self::invalidate(upstream, &setup).await;
                     if reused && reconnect == 0 {
                         continue;
                     }
@@ -319,6 +311,44 @@ impl RawDnsExchange {
             }
         }
         unreachable!()
+    }
+    async fn setup(&self, upstream: &Upstream) -> io::Result<(Connection, bool)> {
+        let mut cached = upstream.connection.lock().await;
+        let reused = cached.is_some();
+        if cached.is_none() {
+            let future = self
+                .provider
+                .new_connection(upstream.ip, &upstream.config, &self.context)
+                .map_err(net_error)?;
+            let deadline = tokio::time::Instant::now() + self.context.options.timeout;
+            *cached = Some(connection_setup(future, deadline));
+        }
+        Ok((cached.as_ref().unwrap().clone(), reused))
+    }
+    async fn send_cached(
+        setup: &Connection,
+        setups: &SetupWaits,
+        message: Message,
+    ) -> io::Result<Message> {
+        // Only canceled waits remain, even if another query completes their setup.
+        let wait_index = {
+            let mut setups = setups.lock();
+            let index = setups.len();
+            setups.push(Some(setup.clone()));
+            index
+        };
+        let connection = setup.clone().await;
+        setups.lock()[wait_index] = None;
+        match connection {
+            Ok(connection) => send_message(&connection, message).await,
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    }
+    async fn invalidate(upstream: &Upstream, setup: &Connection) {
+        let mut cached = upstream.connection.lock().await;
+        if cached.as_ref().is_some_and(|current| current.ptr_eq(setup)) {
+            *cached = None;
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Admission limits for the packet stack shared by TUN and WireGuard.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TunResourceLimits {
     pub tcp_buffer_size: usize,

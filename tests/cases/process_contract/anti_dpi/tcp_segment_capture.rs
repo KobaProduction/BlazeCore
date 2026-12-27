@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -49,33 +49,8 @@ async fn observe_route(
     assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
     assert_eq!(server.local_addr().unwrap(), origin.local_addr().unwrap());
     let observe = capture.receive_tcp_data(peer.port(), REQUEST, CAPTURE_TIMEOUT);
-    let serve = async {
-        let mut request = [0; REQUEST.len()];
-        let mut previous = 0;
-        for &(boundary, configured_ms) in boundaries {
-            server
-                .read_exact(&mut request[previous..boundary])
-                .await
-                .unwrap();
-            assert_eq!(&request[..boundary], &REQUEST[..boundary]);
-            assert!(
-                timeout(minimum_pause(configured_ms), server.read(&mut [0]))
-                    .await
-                    .is_err(),
-                "the origin received bytes during the pause at byte {boundary}"
-            );
-            previous = boundary;
-        }
-        server.read_exact(&mut request[previous..]).await.unwrap();
-        assert_eq!(request.as_slice(), REQUEST);
-        server.write_all(RESPONSE).await.unwrap();
-    };
-    let send = async {
-        assert_eq!(client.write(REQUEST).await.unwrap(), REQUEST.len());
-        let mut response = [0; RESPONSE.len()];
-        client.read_exact(&mut response).await.unwrap();
-        assert_eq!(response.as_slice(), RESPONSE);
-    };
+    let serve = serve_request(&mut server, boundaries);
+    let send = send_request(&mut client);
     let (segments, (), ()) = tokio::join!(biased; observe, serve, send);
     segments.expect("observe the complete request from the accepted outbound peer")
 }
@@ -90,22 +65,7 @@ fn first_arrivals(
     let mut segments: Vec<_> = segments.iter().collect();
     segments.sort_by_key(|segment| segment.elapsed);
     for segment in segments {
-        assert!(segment.len > 0);
-        let end = segment.offset + segment.len;
-        let bytes = arrivals
-            .get_mut(segment.offset..end)
-            .expect("captured data extends beyond the expected request");
-        if bytes.iter().any(Option::is_none) {
-            assert!(
-                boundaries
-                    .iter()
-                    .all(|&(boundary, _)| !(segment.offset < boundary && boundary < end)),
-                "a segment with newly observed data crosses a profile boundary"
-            );
-        }
-        for arrival in bytes {
-            arrival.get_or_insert(segment.elapsed);
-        }
+        let end = record_segment(segment, &mut arrivals, boundaries);
         ranges.push(format!(
             "{}..{} at {:.3}ms",
             segment.offset,
@@ -141,14 +101,52 @@ async fn anti_dpi_tcp_write_split_shows_data_segment_pauses_in_loopback_capture(
     let profiled = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let plain_addr = ipv4_origin(&plain);
     let profiled_addr = ipv4_origin(&profiled);
-    let mut plain_capture =
-        Capture::open_tcp_data(plain_addr).expect("open plain TCP data capture");
-    let mut profiled_capture =
-        Capture::open_tcp_data(profiled_addr).expect("open profiled TCP data capture");
+    let (mut plain_capture, mut profiled_capture) = captures(plain_addr, profiled_addr);
+    let (proxy, _directory, _process) = start_proxy(plain_addr, profiled_addr).await;
 
+    timeout(
+        Duration::from_secs(9),
+        check_capture(
+            proxy,
+            &plain,
+            &profiled,
+            &mut plain_capture,
+            &mut profiled_capture,
+        ),
+    )
+    .await
+    .expect("owned SOCKS TCP data capture did not complete");
+}
+
+fn captures(plain_addr: SocketAddrV4, profiled_addr: SocketAddrV4) -> (Capture, Capture) {
+    let plain_capture = Capture::open_tcp_data(plain_addr).expect("open plain TCP data capture");
+    let profiled_capture =
+        Capture::open_tcp_data(profiled_addr).expect("open profiled TCP data capture");
+    (plain_capture, profiled_capture)
+}
+
+async fn start_proxy(
+    plain_addr: SocketAddrV4,
+    profiled_addr: SocketAddrV4,
+) -> (SocketAddr, tempfile::TempDir, Process) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let config = json!([
+    let config = paced_config(proxy, plain_addr, profiled_addr);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop(reservation);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (proxy, directory, process)
+}
+
+fn paced_config(
+    proxy: std::net::SocketAddr,
+    plain_addr: SocketAddrV4,
+    profiled_addr: SocketAddrV4,
+) -> Value {
+    json!([
         {"global_settings": {"anti_dpi_profiles": {
             "paced-start": {
                 "strategy": "tcp_write_split",
@@ -164,31 +162,86 @@ async fn anti_dpi_tcp_write_split_shows_data_segment_pauses_in_loopback_capture(
              "client_chain": "direct", "anti_dpi": "paced-start", "override_address": profiled_addr},
             {"conditions": {"any_destination": true}, "action": "block"},
         ]},
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop(reservation);
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
+    ])
+}
 
-    timeout(Duration::from_secs(9), async {
-        let plain_segments = observe_route(proxy, &plain, &mut plain_capture, ORDINARY, &[]).await;
-        drop(first_arrivals(&plain_segments, "plain", &[]));
+async fn check_capture(
+    proxy: std::net::SocketAddr,
+    plain: &tokio::net::TcpListener,
+    profiled: &tokio::net::TcpListener,
+    plain_capture: &mut Capture,
+    profiled_capture: &mut Capture,
+) {
+    let plain_segments = observe_route(proxy, plain, plain_capture, ORDINARY, &[]).await;
+    drop(first_arrivals(&plain_segments, "plain", &[]));
 
-        let profiled_segments = observe_route(
-            proxy,
-            &profiled,
-            &mut profiled_capture,
-            PROTECTED,
-            PROFILE_BOUNDARIES,
-        )
-        .await;
-        let arrivals = first_arrivals(&profiled_segments, "profiled", PROFILE_BOUNDARIES);
-        for &(boundary, configured_ms) in PROFILE_BOUNDARIES {
-            check_profile_pause(&arrivals, boundary, configured_ms);
-        }
-    })
-    .await
-    .expect("owned SOCKS TCP data capture did not complete");
+    let profiled_segments = observe_route(
+        proxy,
+        profiled,
+        profiled_capture,
+        PROTECTED,
+        PROFILE_BOUNDARIES,
+    )
+    .await;
+    let arrivals = first_arrivals(&profiled_segments, "profiled", PROFILE_BOUNDARIES);
+    for &(boundary, configured_ms) in PROFILE_BOUNDARIES {
+        check_profile_pause(&arrivals, boundary, configured_ms);
+    }
+}
+
+async fn serve_request(server: &mut tokio::net::TcpStream, boundaries: &[(usize, u64)]) {
+    let mut request = [0; REQUEST.len()];
+    let mut previous = 0;
+    for &(boundary, configured_ms) in boundaries {
+        server
+            .read_exact(&mut request[previous..boundary])
+            .await
+            .unwrap();
+        assert_eq!(&request[..boundary], &REQUEST[..boundary]);
+        assert_paused(server, boundary, configured_ms).await;
+        previous = boundary;
+    }
+    server.read_exact(&mut request[previous..]).await.unwrap();
+    assert_eq!(request.as_slice(), REQUEST);
+    server.write_all(RESPONSE).await.unwrap();
+}
+
+async fn send_request(client: &mut tokio::net::TcpStream) {
+    assert_eq!(client.write(REQUEST).await.unwrap(), REQUEST.len());
+    let mut response = [0; RESPONSE.len()];
+    client.read_exact(&mut response).await.unwrap();
+    assert_eq!(response.as_slice(), RESPONSE);
+}
+
+fn record_segment(
+    segment: &CapturedTcpSegment,
+    arrivals: &mut [Option<Duration>],
+    boundaries: &[(usize, u64)],
+) -> usize {
+    assert!(segment.len > 0);
+    let end = segment.offset + segment.len;
+    let bytes = arrivals
+        .get_mut(segment.offset..end)
+        .expect("captured data extends beyond the expected request");
+    if bytes.iter().any(Option::is_none) {
+        assert!(
+            boundaries
+                .iter()
+                .all(|&(boundary, _)| !(segment.offset < boundary && boundary < end)),
+            "a segment with newly observed data crosses a profile boundary"
+        );
+    }
+    for arrival in bytes {
+        arrival.get_or_insert(segment.elapsed);
+    }
+    end
+}
+
+async fn assert_paused(server: &mut tokio::net::TcpStream, boundary: usize, configured_ms: u64) {
+    assert!(
+        timeout(minimum_pause(configured_ms), server.read(&mut [0]))
+            .await
+            .is_err(),
+        "the origin received bytes during the pause at byte {boundary}"
+    );
 }

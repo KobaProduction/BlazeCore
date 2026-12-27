@@ -55,11 +55,7 @@ async fn serve(pipe: &mut NamedPipeServer, stop: &CancellationToken) -> io::Resu
         _ = stop.cancelled() => return Ok(()),
         _open = wire::timeout(wire::CONTROL_TIMEOUT, read_open(&mut pipe)) => _open?,
     };
-    let config = open.validate()?;
-    // Join the adapter creation before returning so a stopped service owns no Wintun handles.
-    let manage_dns = !open.dns.is_empty();
-    let mut capture =
-        tokio::task::spawn_blocking(move || Capture::open(config, manage_dns)).await??;
+    let mut capture = open_capture(&open).await?;
     let mut reader = PacketReader::start(capture.device())?;
     let result = tokio::select! {
         biased;
@@ -71,6 +67,14 @@ async fn serve(pipe: &mut NamedPipeServer, stop: &CancellationToken) -> io::Resu
         log::warn!("Failed to release Windows TUN capture: {error}");
     });
     result.and(cleanup)
+}
+
+async fn open_capture(open: &Open) -> io::Result<Capture> {
+    let config = open.validate()?;
+    // Join the adapter creation before returning so a stopped service owns no Wintun handles.
+    let manage_dns = !open.dns.is_empty();
+
+    tokio::task::spawn_blocking(move || Capture::open(config, manage_dns)).await?
 }
 
 async fn read_open(pipe: &mut wire::Transport<&mut NamedPipeServer>) -> io::Result<Open> {

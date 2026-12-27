@@ -6,6 +6,9 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+/// PEM-encoded certificate and key, in that order.
+pub type PemPair = (Vec<u8>, Vec<u8>);
+
 /// Struct to hold CA state
 struct CaState {
     key_pair: rcgen::KeyPair,
@@ -44,9 +47,15 @@ fn do_init_test_ca() -> io::Result<CaState> {
     eprintln!("[CA] Initializing test CA and installing to system trust store...");
 
     let (state, ca_cert_pem) = generate_test_ca()?;
+    install_ca(&ca_cert_pem)?;
 
+    eprintln!("[CA] Test CA installed successfully");
+    Ok(state)
+}
+
+fn install_ca(ca_cert_pem: &str) -> io::Result<()> {
     // Write CA cert to system location
-    std::fs::write(TEST_CA_SYSTEM_PATH, &ca_cert_pem).map_err(|e| {
+    std::fs::write(TEST_CA_SYSTEM_PATH, ca_cert_pem).map_err(|e| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -65,15 +74,29 @@ fn do_init_test_ca() -> io::Result<CaState> {
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-
-    eprintln!("[CA] Test CA installed successfully");
-    Ok(state)
+    Ok(())
 }
 
 fn generate_test_ca() -> io::Result<(CaState, String)> {
     // Generate CA key pair
     let ca_key_pair = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+    let ca_params = ca_parameters()?;
 
+    // Generate self-signed CA certificate
+    let ca_cert = ca_params
+        .self_signed(&ca_key_pair)
+        .map_err(io::Error::other)?;
+
+    Ok((
+        CaState {
+            key_pair: ca_key_pair,
+            params: ca_params,
+        },
+        ca_cert.pem(),
+    ))
+}
+
+fn ca_parameters() -> io::Result<rcgen::CertificateParams> {
     // Create CA certificate parameters with proper CN
     let mut ca_params = rcgen::CertificateParams::new(vec!["BlazeCore Test CA".to_string()])
         .map_err(io::Error::other)?;
@@ -94,19 +117,7 @@ fn generate_test_ca() -> io::Result<(CaState, String)> {
     let now = SystemTime::now();
     ca_params.not_before = (now - Duration::from_secs(24 * 60 * 60)).into();
     ca_params.not_after = (now + Duration::from_secs(30 * 24 * 60 * 60)).into();
-
-    // Generate self-signed CA certificate
-    let ca_cert = ca_params
-        .self_signed(&ca_key_pair)
-        .map_err(io::Error::other)?;
-
-    Ok((
-        CaState {
-            key_pair: ca_key_pair,
-            params: ca_params,
-        },
-        ca_cert.pem(),
-    ))
+    Ok(ca_params)
 }
 
 /// Remove the test CA from the system trust store (cleanup)
@@ -126,7 +137,7 @@ pub fn cleanup_test_ca() -> io::Result<()> {
 /// The CA must be initialized first with init_test_ca().
 ///
 /// Returns (cert_pem, key_pem) as byte vectors
-pub fn generate_ca_signed_cert(hostname: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub fn generate_ca_signed_cert(hostname: &str) -> io::Result<PemPair> {
     // Ensure CA is initialized
     init_test_ca()?;
 
@@ -137,17 +148,26 @@ pub fn generate_ca_signed_cert(hostname: &str) -> io::Result<(Vec<u8>, Vec<u8>)>
     generate_ca_signed_cert_with(hostname, ca_state)
 }
 
-fn generate_ca_signed_cert_with(
-    hostname: &str,
-    ca_state: &CaState,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn generate_ca_signed_cert_with(hostname: &str, ca_state: &CaState) -> io::Result<PemPair> {
     // Create issuer from CA params and key
     let issuer = rcgen::Issuer::from_params(&ca_state.params, &ca_state.key_pair);
 
     // Generate server key pair
     let server_key_pair = rcgen::KeyPair::generate().map_err(io::Error::other)?;
     let server_key_pem = server_key_pair.serialize_pem();
+    let server_params = server_parameters(hostname)?;
 
+    // Sign with CA
+    let server_cert = server_params
+        .signed_by(&server_key_pair, &issuer)
+        .map_err(io::Error::other)?;
+
+    let server_cert_pem = server_cert.pem();
+
+    Ok((server_cert_pem.into_bytes(), server_key_pem.into_bytes()))
+}
+
+fn server_parameters(hostname: &str) -> io::Result<rcgen::CertificateParams> {
     // Create server certificate parameters with proper CN
     let mut server_params =
         rcgen::CertificateParams::new(vec![hostname.to_string()]).map_err(io::Error::other)?;
@@ -160,15 +180,7 @@ fn generate_ca_signed_cert_with(
     let now = SystemTime::now();
     server_params.not_before = (now - Duration::from_secs(24 * 60 * 60)).into();
     server_params.not_after = (now + Duration::from_secs(7 * 24 * 60 * 60)).into();
-
-    // Sign with CA
-    let server_cert = server_params
-        .signed_by(&server_key_pair, &issuer)
-        .map_err(io::Error::other)?;
-
-    let server_cert_pem = server_cert.pem();
-
-    Ok((server_cert_pem.into_bytes(), server_key_pem.into_bytes()))
+    Ok(server_params)
 }
 
 /// Generate a CA-signed certificate and write it to temporary files
@@ -205,9 +217,7 @@ pub fn generate_ca_signed_cert_bundle_files(
     let mut cert_file = tempfile::NamedTempFile::new()?;
     let mut key_file = tempfile::NamedTempFile::new()?;
     let mut ca_file = tempfile::Builder::new().suffix(".crt").tempfile()?;
-
-    cert_file.write_all(&cert_pem)?;
-    key_file.write_all(&key_pem)?;
+    write_key_pair(&mut cert_file, &mut key_file, &cert_pem, &key_pem)?;
     ca_file.write_all(ca_pem.as_bytes())?;
     cert_file.flush()?;
     key_file.flush()?;
@@ -223,7 +233,7 @@ pub fn generate_ca_signed_cert_bundle_files(
 /// Generate a self-signed certificate and private key for testing
 ///
 /// Returns (cert_pem, key_pem) as byte vectors
-pub fn generate_test_cert() -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub fn generate_test_cert() -> io::Result<PemPair> {
     // Generate key pair
     let key_pair = rcgen::KeyPair::generate().map_err(io::Error::other)?;
 
@@ -298,24 +308,28 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
 /// Returns (cert_path, key_path) as tempfile::TempPath objects
 pub fn generate_test_cert_files() -> io::Result<(tempfile::TempPath, tempfile::TempPath)> {
     use std::io::Write;
-
     let (cert_pem, key_pem) = generate_test_cert()?;
 
     // Create temp files
     let mut cert_file = tempfile::NamedTempFile::new()?;
     let mut key_file = tempfile::NamedTempFile::new()?;
+    write_key_pair(&mut cert_file, &mut key_file, &cert_pem, &key_pem)?;
 
-    // Write the PEM data
-    cert_file.write_all(&cert_pem)?;
-    key_file.write_all(&key_pem)?;
-
-    // Flush to ensure data is written
     cert_file.flush()?;
     key_file.flush()?;
-
-    // Convert to TempPath (closes file handles but keeps paths alive for deletion on drop)
     let cert_temp_path = cert_file.into_temp_path();
     let key_temp_path = key_file.into_temp_path();
 
     Ok((cert_temp_path, key_temp_path))
+}
+
+fn write_key_pair(
+    cert_file: &mut tempfile::NamedTempFile,
+    key_file: &mut tempfile::NamedTempFile,
+    cert: &[u8],
+    key: &[u8],
+) -> io::Result<()> {
+    use std::io::Write;
+    cert_file.write_all(cert)?;
+    key_file.write_all(key)
 }

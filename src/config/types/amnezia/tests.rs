@@ -20,22 +20,10 @@ fn profile_uses_a_mapping() {
     }
 }
 
+use crate::config::types::wireguard::{WireguardClientRecord, WireguardServerRecord};
 #[test]
 fn missing_profiles_are_omitted_and_explicit_null_is_invalid() {
-    use crate::config::types::wireguard::{WireguardClientRecord, WireguardServerRecord};
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde_json::json;
-
-    let mut client = json!({
-        "private_key": STANDARD.encode([7; 32]),
-        "public_key": STANDARD.encode([8; 32]),
-        "addresses": ["10.77.0.1/32"],
-    });
-    let mut server = json!({
-        "private_key": STANDARD.encode([7; 32]),
-        "addresses": ["10.77.0.1/32"],
-        "peers": [],
-    });
+    let (mut client, mut server) = plain_configs();
     let plain_client = serde_json::from_value::<WireguardClientRecord<()>>(client.clone()).unwrap();
     let plain_server = serde_json::from_value::<WireguardServerRecord<()>>(server.clone()).unwrap();
     assert!(
@@ -55,12 +43,25 @@ fn missing_profiles_are_omitted_and_explicit_null_is_invalid() {
     assert!(serde_json::from_value::<WireguardClientRecord<()>>(client).is_err());
     assert!(serde_json::from_value::<WireguardServerRecord<()>>(server).is_err());
 }
+fn plain_configs() -> (serde_json::Value, serde_json::Value) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
 
+    let client = json!({
+        "private_key": STANDARD.encode([7; 32]),
+        "public_key": STANDARD.encode([8; 32]),
+        "addresses": ["10.77.0.1/32"],
+    });
+    let server = json!({
+        "private_key": STANDARD.encode([7; 32]),
+        "addresses": ["10.77.0.1/32"],
+        "peers": [],
+    });
+    (client, server)
+}
 #[cfg(all(any(unix, windows), feature = "amneziawg"))]
-#[test]
-fn converts_and_redacts_the_complete_profile() {
-    let key = "ac".repeat(32);
-    let json = serde_json::json!({
+fn complete_profile(key: &str) -> serde_json::Value {
+    serde_json::json!({
         "version": "3.1",
         "jc": 2, "jmin": 12, "jmax": 34,
         "s1": 12, "s2": 13, "s3": 14, "s4": 15,
@@ -70,12 +71,24 @@ fn converts_and_redacts_the_complete_profile() {
         "rekey_after_time": "80-100", "rekey_timeout": "2-4", "reject_after_time": "150-160",
         "keepalive_timeout": "7-9", "max_handshake_attempts": "12-15",
         "persistent_keepalive_interval": "20-30", "random_trailers": true, "disable_cookies": true,
-    });
+    })
+}
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
+#[test]
+fn converts_and_redacts_the_complete_profile() {
+    let key = "ac".repeat(32);
+    let json = complete_profile(&key);
     let profile: AmneziaConfig = serde_json::from_value(json.clone()).unwrap();
     let debug = format!("{profile:?}");
     assert!(!debug.contains(&key));
     assert!(!debug.contains("abad1dea"));
-
+    let expected = expected_config(&json);
+    let config = profile.provider_config(1408).unwrap();
+    assert!(config == expected);
+    assert_eq!(config.init_packets.active_chains().count(), 5);
+}
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
+fn expected_config(json: &serde_json::Value) -> awgtun::amnezia::Amnezia3Config {
     // Compare against the provider's own UAPI parser.
     let mut uapi = String::new();
     for (field, value) in json.as_object().unwrap() {
@@ -87,12 +100,8 @@ fn converts_and_redacts_the_complete_profile() {
             uapi.push_str(&format!("{field}={text}\n"));
         }
     }
-    let expected = awgtun::amnezia::Amnezia3Config::parse(&(uapi + "mtu=1408\n")).unwrap();
-    let config = profile.provider_config(1408).unwrap();
-    assert!(config == expected);
-    assert_eq!(config.init_packets.active_chains().count(), 5);
+    awgtun::amnezia::Amnezia3Config::parse(&(uapi + "mtu=1408\n")).unwrap()
 }
-
 #[cfg(all(any(unix, windows), feature = "amneziawg"))]
 #[test]
 fn provider_rejects_invalid_or_oversized_profiles_without_echoing_fields() {
@@ -115,7 +124,11 @@ fn provider_rejects_invalid_or_oversized_profiles_without_echoing_fields() {
         let error = profile.validate(1408).unwrap_err();
         assert!(!error.to_string().contains("sensitive-value"));
     }
-
+    check_maximum_datagram();
+}
+#[cfg(all(any(unix, windows), feature = "amneziawg"))]
+fn check_maximum_datagram() {
+    use serde_json::json;
     let profile: AmneziaConfig = serde_json::from_value(json!({
         "version":"3.1", "jc":1, "jmax":2048, "s1":1900, "s2":1956, "s3":1984,
         "s4":608, "i5":"<r 2048>"

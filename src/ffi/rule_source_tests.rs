@@ -24,16 +24,7 @@ async fn managed_cache_directory_without_remote_sources_is_rejected_by_ffi() {
 
 #[tokio::test]
 async fn remote_refresh_is_rejected_before_ffi_opens_resources() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = dir.path().join("cache.json");
-    std::fs::write(
-        &path,
-        include_bytes!("../../tests/fixtures/rule_sets/singbox.json"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (dir, path) = cache();
     let (_wire, tun) = UnixDatagram::pair().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let flags = unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) };
@@ -45,35 +36,59 @@ async fn remote_refresh_is_rejected_before_ffi_opens_resources() {
         {"address": listener.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}}
     ]);
     for state in ["valid", "corrupt", "missing", "memory"] {
-        match state {
-            "corrupt" => std::fs::write(&path, b"invalid JSON").unwrap(),
-            "missing" => std::fs::remove_file(&path).unwrap(),
-            "memory" => {
-                config[0]["rules"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("path");
-            }
-            _ => {}
-        }
-        let (_shutdown, rx) = oneshot::channel();
-        let error = start_from_config(
-            &blazecore_test_support::config::to_string(&config).unwrap(),
-            rx,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{state}: {error}");
-        assert!(error.to_string().contains("remote rule refresh"), "{error}");
-        assert_eq!(
-            unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
-            flags
-        );
-        assert!(!dir.path().join("cache.json.blazecore-update.tmp").exists());
-        assert!(!dir.path().join("cache.json.blazecore-update.lock").exists());
+        set_cache(&mut config, state, &path);
+        reject_cache(&config, state, &tun, flags, &dir).await;
     }
 }
-
+fn cache() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("cache.json");
+    std::fs::write(
+        &path,
+        include_bytes!("../../tests/fixtures/rule_sets/singbox.json"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, path)
+}
+fn set_cache(config: &mut serde_json::Value, state: &str, path: &std::path::Path) {
+    match state {
+        "corrupt" => std::fs::write(path, b"invalid JSON").unwrap(),
+        "missing" => std::fs::remove_file(path).unwrap(),
+        "memory" => {
+            config[0]["rules"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("path");
+        }
+        _ => {}
+    }
+}
+async fn reject_cache(
+    config: &serde_json::Value,
+    state: &str,
+    tun: &UnixDatagram,
+    flags: i32,
+    dir: &tempfile::TempDir,
+) {
+    let (_shutdown, rx) = oneshot::channel();
+    let error = start_from_config(
+        &blazecore_test_support::config::to_string(config).unwrap(),
+        rx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{state}: {error}");
+    assert!(error.to_string().contains("remote rule refresh"), "{error}");
+    assert_eq!(
+        unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
+        flags
+    );
+    assert!(!dir.path().join("cache.json.blazecore-update.tmp").exists());
+    assert!(!dir.path().join("cache.json.blazecore-update.lock").exists());
+}
 #[tokio::test]
 async fn invalid_sources_fail_before_ffi_opens_listeners_or_tun() {
     let dir = tempfile::tempdir().unwrap();
@@ -88,65 +103,72 @@ async fn invalid_sources_fail_before_ffi_opens_listeners_or_tun() {
         ("relative.srs".into(), "must be absolute for string configs"),
     ] {
         for named in [false, true] {
-            let mut configs = Vec::new();
-            let masks = if named {
-                configs.push(json!({"rule_source_group": "source", "rule": {"path": path}}));
-                json!({"rule_source_group": "source"})
-            } else {
-                json!({"path": path})
-            };
-            configs.push(json!({"device_fd": tun.as_raw_fd(), "rules": [{"masks": masks}]}));
-            configs.push(json!({
-                "address": listener.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}
-            }));
-            let (_shutdown, shutdown_rx) = oneshot::channel();
-            let error = timeout(
-                Duration::from_secs(5),
-                start_from_config(
-                    &blazecore_test_support::config::to_string(&configs).unwrap(),
-                    shutdown_rx,
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap_err();
-            assert!(
-                error.to_string().contains(message),
-                "named={named}: {error}"
-            );
-            assert_eq!(
-                error.kind(),
-                if path.is_absolute() && !path.exists() {
-                    io::ErrorKind::NotFound
-                } else {
-                    io::ErrorKind::InvalidInput
-                }
-            );
-            assert_eq!(
-                unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
-                flags,
-                "source rejection changed the caller's TUN descriptor"
-            );
+            let configs = invalid(&path, named, &tun, &listener);
+            let error = failure(configs).await;
+            check_error(&error, &path, message, named);
+            check_flags(&tun, flags);
         }
     }
 }
 
+fn check_flags(tun: &UnixDatagram, flags: libc::c_int) {
+    assert_eq!(
+        unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFL) },
+        flags,
+        "source rejection changed the caller's TUN descriptor"
+    );
+}
+fn invalid(
+    path: &std::path::Path,
+    named: bool,
+    tun: &UnixDatagram,
+    listener: &std::net::TcpListener,
+) -> Vec<serde_json::Value> {
+    let mut configs = Vec::new();
+    let masks = if named {
+        configs.push(json!({"rule_source_group": "source", "rule": {"path": path}}));
+        json!({"rule_source_group": "source"})
+    } else {
+        json!({"path": path})
+    };
+    configs.push(json!({"device_fd": tun.as_raw_fd(), "rules": [{"masks": masks}]}));
+    configs.push(json!({
+        "address": listener.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}
+    }));
+    configs
+}
+async fn failure(configs: Vec<serde_json::Value>) -> io::Error {
+    let (_shutdown, shutdown_rx) = oneshot::channel();
+    timeout(
+        Duration::from_secs(5),
+        start_from_config(
+            &blazecore_test_support::config::to_string(&configs).unwrap(),
+            shutdown_rx,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err()
+}
+fn check_error(error: &io::Error, path: &std::path::Path, message: &str, named: bool) {
+    assert!(
+        error.to_string().contains(message),
+        "named={named}: {error}"
+    );
+    assert_eq!(
+        error.kind(),
+        if path.is_absolute() && !path.exists() {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::InvalidInput
+        }
+    );
+}
 #[test]
 fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
     const CHILD: &str = "BLAZECORE_FFI_RULE_SOURCES_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ffi::common::rule_source_tests::ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-            "FFI source test failed: {}\n{stdout}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_isolated(CHILD);
         return;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -154,12 +176,7 @@ fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("list.srs");
-    std::fs::write(
-        &path,
-        include_bytes!("../../tests/fixtures/rule_sets/singbox-v2.srs"),
-    )
-    .unwrap();
+    let path = list_fixture(dir.path());
     runtime.block_on(async {
         for named in [false, true] {
             timeout(Duration::from_secs(10), route_source(&path, named))
@@ -169,35 +186,42 @@ fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
     });
 }
 
+fn list_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("list.srs");
+    std::fs::write(
+        &path,
+        include_bytes!("../../tests/fixtures/rule_sets/singbox-v2.srs"),
+    )
+    .unwrap();
+    path
+}
+
+fn run_isolated(marker: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ffi::common::rule_source_tests::ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd", "--nocapture"])
+            .env(marker, "1")
+            .output()
+            .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "FFI source test failed: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 async fn route_source(path: &std::path::Path, named: bool) {
     let (wire, tun) = UnixDatagram::pair().unwrap();
     wire.set_nonblocking(true).unwrap();
     let wire = tokio::net::UnixDatagram::from_std(wire).unwrap();
     let echo = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    let config = rule_source_config(
-        path,
-        named,
-        tun.as_raw_fd(),
-        echo.local_addr().unwrap().port(),
-    );
+    let config = config_for_echo(path, named, &tun, &echo);
     let (shutdown, shutdown_rx) = oneshot::channel();
     let mut service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         start_from_config(&config, shutdown_rx).await
     }));
-    wire.send(&rule_source_packet([192, 0, 2, 1], 443, b"allowed"))
-        .await
-        .unwrap();
-    let mut bytes = [0; 2048];
-    let (length, peer) = tokio::select! {
-        _service_result = &mut service => panic!("FFI service exited before routing: {_service_result:?}"),
-        _received = echo.recv_from(&mut bytes) => _received.unwrap(),
-    };
-    assert_eq!(&bytes[..length], b"allowed");
-    echo.send_to(&bytes[..length], peer).await.unwrap();
-    let length = wire.recv(&mut bytes).await.unwrap();
-    assert_routed_reply(&bytes[..length]);
-
-    assert_rule_source_filtering(&wire, &echo, &mut bytes).await;
+    exercise(&wire, &echo, &mut service).await;
     shutdown.send(()).unwrap();
     service.await.unwrap().unwrap();
     assert!(
@@ -205,7 +229,39 @@ async fn route_source(path: &std::path::Path, named: bool) {
         "FFI closed the caller's TUN descriptor"
     );
 }
+fn config_for_echo(
+    path: &std::path::Path,
+    named: bool,
+    tun: &UnixDatagram,
+    echo: &UdpSocket,
+) -> String {
+    rule_source_config(
+        path,
+        named,
+        tun.as_raw_fd(),
+        echo.local_addr().unwrap().port(),
+    )
+}
+async fn exercise(
+    wire: &tokio::net::UnixDatagram,
+    echo: &UdpSocket,
+    service: &mut tokio_util::task::AbortOnDropHandle<io::Result<()>>,
+) {
+    wire.send(&rule_source_packet([192, 0, 2, 1], 443, b"allowed"))
+        .await
+        .unwrap();
+    let mut bytes = [0; 2048];
+    let (length, peer) = tokio::select! {
+        _service_result = service => panic!("FFI service exited before routing: {_service_result:?}"),
+        _received = echo.recv_from(&mut bytes) => _received.unwrap(),
+    };
+    assert_eq!(&bytes[..length], b"allowed");
+    echo.send_to(&bytes[..length], peer).await.unwrap();
+    let length = wire.recv(&mut bytes).await.unwrap();
+    assert_routed_reply(&bytes[..length]);
 
+    assert_rule_source_filtering(wire, echo, &mut bytes).await;
+}
 fn rule_source_packet(destination: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
     let mut packet = Vec::new();
     etherparse::PacketBuilder::ipv4([10, 23, 0, 2], destination, 64)

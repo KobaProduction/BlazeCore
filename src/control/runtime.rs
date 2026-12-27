@@ -50,6 +50,7 @@ struct SelectionCommand {
     generation: u64,
     group: String,
     member: String,
+    preserve: bool,
     reply: Reply,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -85,27 +86,7 @@ impl ControlService {
     pub fn new(config: ControlConfig) -> io::Result<Self> {
         let owner = SelectionOwner::new(config.cache_file_path.as_deref())?;
         let (commands, receiver) = mpsc::channel(64);
-        let connection_notes = config
-            .listeners
-            .iter()
-            .any(|listener| listener.connection_notes);
-        let runtime = Arc::new(ControlRuntime {
-            config,
-            flows: Arc::new(FlowRegistry::new(connection_notes)),
-            shutdown: CancellationToken::new(),
-            activating: AtomicBool::new(true),
-            connections: Arc::new(tokio::sync::Semaphore::new(64)),
-            subscribers: Arc::new(tokio::sync::Semaphore::new(16)),
-            probes: Arc::new(tokio::sync::Semaphore::new(
-                super::probes::PROBE_CONCURRENCY,
-            )),
-            logs: Arc::new(super::logs::LogHub::new()),
-            active: RwLock::default(),
-            probe_epoch: RwLock::new(CancellationToken::new()),
-            next_generation: AtomicU64::new(1),
-            commands,
-            selections: Arc::new(tokio::sync::Semaphore::new(64)),
-        });
+        let runtime = Arc::new(ControlRuntime::new(config, commands));
         let weak = Arc::downgrade(&runtime);
         let task = tokio::spawn(run_owner(owner, receiver, weak, runtime.shutdown.clone()));
         Ok(Self {
@@ -123,7 +104,42 @@ impl ControlService {
     }
 }
 
+fn flow_registry(config: &ControlConfig) -> FlowRegistry {
+    let connection_notes = config
+        .listeners
+        .iter()
+        .any(|listener| listener.connection_notes);
+    if config
+        .listeners
+        .iter()
+        .any(|listener| listener.management_api)
+    {
+        FlowRegistry::managed(connection_notes)
+    } else {
+        FlowRegistry::new(connection_notes)
+    }
+}
 impl ControlRuntime {
+    fn new(config: ControlConfig, commands: mpsc::Sender<Command>) -> Self {
+        let flows = flow_registry(&config);
+        Self {
+            config,
+            flows: Arc::new(flows),
+            shutdown: CancellationToken::new(),
+            activating: AtomicBool::new(true),
+            connections: Arc::new(tokio::sync::Semaphore::new(64)),
+            subscribers: Arc::new(tokio::sync::Semaphore::new(16)),
+            probes: Arc::new(tokio::sync::Semaphore::new(
+                super::probes::PROBE_CONCURRENCY,
+            )),
+            logs: Arc::new(super::logs::LogHub::new()),
+            active: RwLock::default(),
+            probe_epoch: RwLock::new(CancellationToken::new()),
+            next_generation: AtomicU64::new(1),
+            commands,
+            selections: Arc::new(tokio::sync::Semaphore::new(64)),
+        }
+    }
     pub(crate) fn probe_epoch(&self) -> CancellationToken {
         self.probe_epoch.read().clone()
     }
@@ -207,7 +223,19 @@ impl ControlRuntime {
         self.active.write().ready = false;
     }
 
+    #[cfg(test)]
     pub async fn select(&self, generation: u64, group: String, member: String) -> io::Result<()> {
+        self.select_with_policy(generation, group, member, false)
+            .await
+    }
+
+    pub(crate) async fn select_with_policy(
+        &self,
+        generation: u64,
+        group: String,
+        member: String,
+        preserve: bool,
+    ) -> io::Result<()> {
         let permit = self
             .selections
             .clone()
@@ -218,6 +246,7 @@ impl ControlRuntime {
                 generation,
                 group,
                 member,
+                preserve,
                 reply,
                 _permit: permit,
             })
@@ -240,12 +269,7 @@ impl ControlRuntime {
         &self,
         validated: &mut ValidatedConfigs,
     ) -> io::Result<(u64, Vec<serde_json::Value>)> {
-        if validated.control != self.config {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "controller listeners, credentials, origins, and cache_file_path require a restart",
-            ));
-        }
+        self.check_config(validated)?;
         // Removing the last managed group still needs an empty publication to
         // retire the previous generation's automatic checks.
         let catalog = validated.catalog.get_or_insert_with(|| Catalog {
@@ -261,6 +285,16 @@ impl ControlRuntime {
             (!self.config.listeners.is_empty()).then(|| self.flows.clone()),
         )?;
         Ok((id, rules))
+    }
+
+    fn check_config(&self, validated: &ValidatedConfigs) -> io::Result<()> {
+        if validated.control != self.config {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "controller listeners, credentials, origins, and cache_file_path require a restart",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -328,33 +362,32 @@ async fn select_member(
     runtime: &Weak<ControlRuntime>,
     selection: SelectionCommand,
 ) -> Option<SelectionOwner> {
-    let SelectionCommand {
-        generation,
-        group,
-        member,
-        reply,
-        _permit,
-    } = selection;
-    if !runtime.upgrade().is_some_and(|runtime| {
-        runtime
-            .generation()
-            .is_ok_and(|active| active.id == generation)
-    }) {
-        let _ = reply.send(Err(io::Error::new(
+    if !current_generation(runtime, selection.generation) {
+        let error = io::Error::new(
             io::ErrorKind::WouldBlock,
             "generation changed; refetch before selecting",
-        )));
+        );
+        let _ = selection.reply.send(Err(error));
         return Some(owner);
     }
+    let (group, member) = (selection.group, selection.member);
+    let preserve = selection.preserve;
     // File sync must not block a Tokio worker or the forwarding tasks on it.
     let (owner, result) = tokio::task::spawn_blocking(move || {
-        let result = owner.select(&group, &member);
+        let result = owner.select_with_policy(&group, &member, preserve);
         (owner, result)
     })
     .await
     .ok()?;
-    let _ = reply.send(result);
+    let _ = selection.reply.send(result);
     Some(owner)
+}
+fn current_generation(runtime: &Weak<ControlRuntime>, generation: u64) -> bool {
+    runtime.upgrade().is_some_and(|runtime| {
+        runtime
+            .generation()
+            .is_ok_and(|active| active.id == generation)
+    })
 }
 
 async fn await_owner_command(
@@ -385,11 +418,34 @@ async fn run_owner(
     runtime: Weak<ControlRuntime>,
     shutdown: CancellationToken,
 ) {
-    let mut paused = false;
-    let mut pending: VecDeque<SelectionCommand> = VecDeque::new();
-    let mut automatic: Option<AbortOnDropHandle<()>> = None;
+    let mut queue = OwnerQueue::default();
     while !shutdown.is_cancelled() {
-        let command = if !paused && let Some(mut selection) = pending.pop_front() {
+        let Some(command) = queue.next(&runtime, &mut receiver, &shutdown).await else {
+            break;
+        };
+        let Some(next) = queue.dispatch(owner, &runtime, command).await else {
+            break;
+        };
+        owner = next;
+    }
+    stop_automatic(queue.automatic).await;
+}
+#[derive(Default)]
+struct OwnerQueue {
+    paused: bool,
+    pending: VecDeque<SelectionCommand>,
+    automatic: Option<AbortOnDropHandle<()>>,
+}
+impl OwnerQueue {
+    async fn next(
+        &mut self,
+        runtime: &Weak<ControlRuntime>,
+        receiver: &mut mpsc::Receiver<Command>,
+        shutdown: &CancellationToken,
+    ) -> Option<Command> {
+        if !self.paused
+            && let Some(mut selection) = self.pending.pop_front()
+        {
             selection.generation = runtime
                 .upgrade()
                 .and_then(|runtime| runtime.generation().ok())
@@ -397,296 +453,48 @@ async fn run_owner(
                 .unwrap_or(0);
             Some(Command::Select(selection))
         } else {
-            await_owner_command(&mut receiver, &mut automatic, &shutdown).await
-        };
-        let Some(command) = command else { break };
+            await_owner_command(receiver, &mut self.automatic, shutdown).await
+        }
+    }
+    async fn dispatch(
+        &mut self,
+        mut owner: SelectionOwner,
+        runtime: &Weak<ControlRuntime>,
+        command: Command,
+    ) -> Option<SelectionOwner> {
         match command {
             Command::Prepare(view, reply) => {
                 let _ = reply.send(owner.reconcile(&view));
             }
-            Command::Begin(view, reply) => {
-                let result = begin_owner_activation(
-                    &mut owner,
-                    &runtime,
-                    &view,
-                    &mut paused,
-                    &mut automatic,
-                )
-                .await;
-                let _ = reply.send(result);
-            }
+            Command::Begin(view, reply) => self.begin(&mut owner, runtime, &view, reply).await,
             Command::Publish(generation, reply) => {
-                publish_generation(&mut owner, &runtime, generation, reply);
+                publish_generation(&mut owner, runtime, generation, reply)
             }
-            Command::Resume(reply) => {
-                paused = false;
-                stop_automatic(automatic.take()).await;
-                automatic = restart_automatic(&runtime);
-                let _ = reply.send(Ok(()));
-            }
-            Command::Select(selection) if paused => {
-                pending.push_back(selection);
-            }
-            Command::Select(selection) => {
-                let Some(next_owner) = select_member(owner, &runtime, selection).await else {
-                    break;
-                };
-                owner = next_owner;
-            }
+            Command::Resume(reply) => self.resume(runtime, reply).await,
+            Command::Select(selection) if self.paused => self.pending.push_back(selection),
+            Command::Select(selection) => return select_member(owner, runtime, selection).await,
         }
+        Some(owner)
     }
-    stop_automatic(automatic).await;
+    async fn begin(
+        &mut self,
+        owner: &mut SelectionOwner,
+        runtime: &Weak<ControlRuntime>,
+        view: &SelectionView,
+        reply: Reply,
+    ) {
+        let result =
+            begin_owner_activation(owner, runtime, view, &mut self.paused, &mut self.automatic)
+                .await;
+        let _ = reply.send(result);
+    }
+    async fn resume(&mut self, runtime: &Weak<ControlRuntime>, reply: Reply) {
+        self.paused = false;
+        stop_automatic(self.automatic.take()).await;
+        self.automatic = restart_automatic(runtime);
+        let _ = reply.send(Ok(()));
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::selection::SelectorDefinition;
-
-    #[tokio::test]
-    async fn readiness_follows_activation_publication_rollback_and_shutdown() {
-        let mut service = ControlService::new(ControlConfig::default()).unwrap();
-        let runtime = service.runtime.clone();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let initial = generation(1, &resources);
-        let candidate = generation(2, &resources);
-
-        assert_eq!(runtime.readiness(), (None, false));
-        runtime.begin_activation(&initial).await.unwrap();
-        runtime.publish(initial.clone()).await.unwrap();
-        assert!(
-            runtime
-                .commit_readiness(1, || panic!("unready generation published"))
-                .is_err()
-        );
-        runtime.resume().await.unwrap();
-        assert!(runtime.with_probe_generation(1, || ()).is_ok());
-        assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.commit_readiness(1, || ()).unwrap();
-        assert_eq!(runtime.readiness(), (Some(1), true));
-
-        runtime.begin_activation(&candidate).await.unwrap();
-        assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.publish(initial).await.unwrap();
-        assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.resume().await.unwrap();
-        assert_eq!(runtime.readiness(), (Some(1), false));
-        runtime.commit_readiness(1, || ()).unwrap();
-        assert_eq!(runtime.readiness(), (Some(1), true));
-
-        runtime.begin_activation(&candidate).await.unwrap();
-        runtime.publish(candidate).await.unwrap();
-        assert_eq!(runtime.readiness(), (Some(2), false));
-        runtime.resume().await.unwrap();
-        assert!(runtime.commit_readiness(1, || ()).is_err());
-        assert_eq!(runtime.readiness(), (Some(2), false));
-        runtime.commit_readiness(2, || ()).unwrap();
-        assert_eq!(runtime.readiness(), (Some(2), true));
-
-        runtime.withdraw_readiness();
-        assert_eq!(runtime.readiness(), (Some(2), false));
-        service.shutdown().await;
-        assert!(runtime.commit_readiness(2, || ()).is_err());
-        assert_eq!(runtime.readiness(), (Some(2), false));
-    }
-
-    #[tokio::test]
-    async fn connection_notes_budget_survives_reload_without_retaining_generation() {
-        use crate::control::connection_notes::MAX_FLOWS;
-        let config = ControlConfig {
-            listeners: vec![
-                serde_json::from_str(
-                    r#"{"clash_api_address":"127.0.0.1:0","secret":"test","connection_notes":true}"#,
-                )
-                .unwrap(),
-            ],
-            ..Default::default()
-        };
-        let mut service = ControlService::new(config).unwrap();
-        let registry = service.runtime.flows.clone();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        let old = generation(1, &resources);
-        let weak = Arc::downgrade(&old);
-        service.runtime.publish(old).await.unwrap();
-        let buffers: Vec<_> = (0..MAX_FLOWS)
-            .map(|_| registry.start_notes().unwrap())
-            .collect();
-        service
-            .runtime
-            .publish(generation(2, &resources))
-            .await
-            .unwrap();
-        assert!(weak.upgrade().is_none());
-        assert!(Arc::ptr_eq(&registry, &service.runtime.flows));
-        assert!(registry.start_notes().is_none());
-        drop(buffers);
-        assert!(registry.start_notes().is_some());
-        let mut changed = crate::config::create_server_configs(
-            serde_json::from_str(r#"[{"clash_api_address":"127.0.0.1:0","secret":"test"}]"#)
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(
-            service.runtime.prepare(&mut changed).await.is_err(),
-            "changing opt-in requires restart"
-        );
-        service.shutdown().await;
-    }
-
-    fn generation(id: u64, resources: &Arc<crate::resources::ResourceScope>) -> Arc<Generation> {
-        let selection = SelectionOwner::new(None)
-            .unwrap()
-            .prepare(std::collections::BTreeMap::from([(
-                "outbound".into(),
-                SelectorDefinition {
-                    members: vec!["east".into(), "west".into()],
-                    default: Some("east".into()),
-                },
-            )]))
-            .unwrap();
-        Arc::new(Generation {
-            id,
-            catalog: Catalog {
-                nodes: Default::default(),
-                selection,
-            },
-            rules: Vec::new(),
-            probes: crate::clash_api::probes::ProbeState::new(
-                Arc::new(crate::resolver::NativeResolver::new()),
-                Vec::new(),
-                resources,
-            ),
-            leaf_udp_support: Default::default(),
-        })
-    }
-
-    #[tokio::test]
-    async fn preparation_only_attaches_flow_tracking_when_a_listener_is_configured() {
-        for mode in ["selector", "cache", "listener"] {
-            let directory = tempfile::tempdir().unwrap();
-            let cache = directory.path().join("cache.db");
-            let mut configs = serde_json::json!([
-                {"client_group":"outbound", "type":if mode == "selector" { "selector" } else { "round-robin" }, "client_chains":[
-                    {"name":"proxy", "address":"proxy.invalid:8080", "protocol":{"type":"http"}}
-                ]},
-                {"name":"entry", "address":"127.0.0.1:0", "protocol":{"type":"socks"}, "rules":[
-                    {"mask":"0.0.0.0/0", "action":"allow", "client_chain":"outbound"}
-                ]}
-            ]);
-            if mode == "cache" {
-                configs
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"cache_file_path":cache}));
-            } else if mode == "listener" {
-                configs
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"clash_api_address":"127.0.0.1:0", "secret":"test"}));
-            }
-            let mut validated =
-                crate::config::create_server_configs(serde_json::from_value(configs).unwrap())
-                    .unwrap();
-            assert!(validated.catalog.is_some(), "{mode}");
-            let mut service = ControlService::new(validated.control.clone()).unwrap();
-            let (id, rules) = service.runtime.prepare(&mut validated).await.unwrap();
-            assert_eq!(rules.len(), 1, "{mode}");
-            assert_eq!(rules[0]["proxy"], "outbound", "{mode}");
-            let crate::config::ResolvedConfig::Server(server) = &validated.configs[0] else {
-                panic!("{mode}")
-            };
-            let rule = server.rules.iter().next().unwrap();
-            let description = rule.criteria.description.as_ref().unwrap();
-            assert_eq!(description.proxy, "outbound", "{mode}");
-            if mode == "listener" {
-                let context = description.context.as_ref().unwrap();
-                assert_eq!(context.generation, id);
-                assert_eq!(context.inbound, "entry");
-                assert_eq!(context.scope, "root");
-                assert_eq!(context.protocol, "Socks5");
-                assert!(Arc::ptr_eq(&context.registry, &service.runtime.flows));
-            } else {
-                assert!(description.context.is_none(), "{mode}");
-            }
-            service.shutdown().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn activation_reconciles_latest_selection_and_saturation_cannot_block_publication() {
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let mut service = ControlService::new(ControlConfig::default()).unwrap();
-            let runtime = service.runtime.clone();
-            let resources = crate::resources::test_support::new_scope(Default::default());
-            let first = generation(1, &resources);
-            runtime.publish(first).await.unwrap();
-            runtime.resume().await.unwrap();
-            let candidate = generation(2, &resources);
-            runtime
-                .request(|reply| Command::Prepare(candidate.catalog.selection.clone(), reply))
-                .await
-                .unwrap();
-            runtime
-                .select(1, "outbound".into(), "west".into())
-                .await
-                .unwrap();
-            runtime.begin_activation(&candidate).await.unwrap();
-            assert_eq!(candidate.catalog.selection.snapshot()["outbound"], "west");
-            let mut requests = tokio::task::JoinSet::new();
-            for _ in 0..64 {
-                let runtime = runtime.clone();
-                requests.spawn(
-                    async move { runtime.select(1, "outbound".into(), "east".into()).await },
-                );
-            }
-            while runtime.selections.available_permits() != 0 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(
-                runtime
-                    .select(1, "outbound".into(), "east".into())
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::WouldBlock
-            );
-            runtime.publish(candidate.clone()).await.unwrap();
-            runtime.resume().await.unwrap();
-            while let Some(result) = requests.join_next().await {
-                assert!(result.unwrap().is_ok());
-            }
-            assert_eq!(candidate.catalog.selection.snapshot()["outbound"], "east");
-            assert_eq!(runtime.selections.available_permits(), 64);
-            service.shutdown().await;
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn shutdown_completes_owned_saves_and_releases_cache_lock() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cache.db");
-        let mut service = ControlService::new(ControlConfig {
-            cache_file_path: Some(path.clone()),
-            ..Default::default()
-        })
-        .unwrap();
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        service
-            .runtime
-            .publish(generation(1, &resources))
-            .await
-            .unwrap();
-        service.runtime.resume().await.unwrap();
-        service
-            .runtime
-            .select(1, "outbound".into(), "west".into())
-            .await
-            .unwrap();
-        assert!(super::super::store::SelectionStore::open(&path).is_err());
-        service.shutdown().await;
-        let (_, restored) = super::super::store::SelectionStore::open(&path).unwrap();
-        assert_eq!(restored["outbound"], "west");
-    }
-}
+mod tests;

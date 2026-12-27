@@ -58,9 +58,11 @@ async fn bootstrap(
         configs,
         retained_ranges,
         previous,
-        lease,
         &factory,
-        &Dialer::Native,
+        RefreshOptions {
+            cache_lease: lease,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -71,44 +73,61 @@ struct Downloaded {
     loaded: Arc<MemorySource>,
 }
 
-async fn download_source(
-    source: &ResolvedRuleSource,
-    previous: Option<&Arc<MemorySource>>,
-    dns: &DnsRegistry,
+struct Transfer<'a> {
+    dns: &'a DnsRegistry,
     global: GlobalLimits,
     limits: Limits,
-    state: &mut http::DownloadState,
-    retained_bytes: usize,
-) -> io::Result<Downloaded> {
-    let (bytes, digest) = crate::control::url_test::BACKGROUND
-        .scope(
-            (),
-            timeout(
-                limits.overall,
-                http::download(source, dns, global, limits, state),
-            ),
-        )
-        .await
-        .map_err(|_| invalid("overall rule download deadline exceeded"))??;
-    if let Some(previous) = previous
-        && previous.digest == digest
-        && previous.matches(source)?
-    {
-        return Ok(Downloaded {
-            bytes,
-            loaded: previous.clone(),
-        });
+}
+impl<'a> Transfer<'a> {
+    fn new(dns: &'a DnsRegistry, global: GlobalLimits) -> Self {
+        Self {
+            dns,
+            global,
+            limits: Limits::default(),
+        }
     }
-    let source = source.clone();
-    crate::config::blocking_compile(move || {
-        let loaded = crate::rule_set::load_memory(&source, &bytes, digest, retained_bytes)
-            .map_err(|_| invalid("download failed BlazeCore rule validation"))?;
-        Ok(Downloaded {
-            bytes,
-            loaded: Arc::new(loaded),
+    async fn fetch(
+        &self,
+        source: &ResolvedRuleSource,
+        state: &mut http::DownloadState,
+    ) -> io::Result<(Vec<u8>, blake3::Hash)> {
+        crate::control::url_test::BACKGROUND
+            .scope(
+                (),
+                timeout(
+                    self.limits.overall,
+                    http::download(source, self.dns, self.global, self.limits, state),
+                ),
+            )
+            .await
+            .map_err(|_| invalid("overall rule download deadline exceeded"))?
+    }
+    async fn download_source(
+        &self,
+        source: &ResolvedRuleSource,
+        previous: Option<&Arc<MemorySource>>,
+        state: &mut http::DownloadState,
+        retained_bytes: usize,
+    ) -> io::Result<Downloaded> {
+        let (bytes, digest) = self.fetch(source, state).await?;
+        if let Some(previous) = previous
+            && previous.digest == digest
+            && previous.matches(source)?
+        {
+            let loaded = previous.clone();
+            return Ok(Downloaded { bytes, loaded });
+        }
+        let source = source.clone();
+        crate::config::blocking_compile(move || {
+            let loaded = crate::rule_set::load_memory(&source, &bytes, digest, retained_bytes)
+                .map_err(|_| invalid("download failed BlazeCore rule validation"))?;
+            Ok(Downloaded {
+                bytes,
+                loaded: Arc::new(loaded),
+            })
         })
-    })
-    .await
+        .await
+    }
 }
 
 fn load_cached<C>(
@@ -127,18 +146,21 @@ fn load_cached<C>(
         .ok()
         .and_then(|modified| modified.elapsed().ok())
         .unwrap_or(interval);
-    let mut bytes = Vec::new();
-    file.take(metadata.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != metadata.len() {
-        return Err(invalid("rule cache changed while reading"));
-    }
+    let bytes = read_cache(file, metadata.len())?;
     let mut loaded =
         crate::rule_set::load_memory(source, &bytes, blake3::hash(&bytes), retained_bytes)?;
     let now = std::time::Instant::now();
     loaded.updated = now.checked_sub(age).unwrap_or(now - interval);
     Ok(Arc::new(loaded))
 }
-
+fn read_cache(file: std::fs::File, length: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(length + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(invalid("rule cache changed while reading"));
+    }
+    Ok(bytes)
+}
 async fn save_cache<C>(
     source: &RuleSource<C>,
     bytes: Vec<u8>,
@@ -183,11 +205,7 @@ async fn validate_memory_for_workers(
         browser,
     )
     .await
-    .map_err(|error| {
-        invalid(format!(
-            "download rejected by whole configuration validation: {error}"
-        ))
-    })?;
+    .map_err(validation_error)?;
     let egress = factory.egress().clone();
     tokio::task::spawn_blocking(move || {
         if validated.catalog.is_some() {
@@ -198,7 +216,11 @@ async fn validate_memory_for_workers(
     .await
     .map_err(io::Error::other)?
 }
-
+fn validation_error(error: io::Error) -> io::Error {
+    invalid(format!(
+        "download rejected by whole configuration validation: {error}"
+    ))
+}
 struct Scheduled {
     identity: serde_json::Value,
     source: ResolvedRuleSource,
@@ -207,59 +229,144 @@ struct Scheduled {
     download: http::DownloadState,
 }
 
-#[derive(Default)]
-struct RefreshOptions {
-    cache_lease: Option<Arc<CacheLease>>,
-    browser: Dialer,
+#[derive(Clone, Default)]
+pub(crate) struct RefreshOptions {
+    pub(crate) cache_lease: Option<Arc<CacheLease>>,
+    pub(crate) browser: Dialer,
 }
-
-async fn refresh_source(
-    source: &ResolvedRuleSource,
-    configs: &[Config],
-    memory: &mut MemorySources,
-    dns: &DnsRegistry,
-    global: GlobalLimits,
-    state: &mut http::DownloadState,
+struct RefreshContext<'a> {
+    configs: &'a [Config],
+    transfer: Transfer<'a>,
     options: RefreshOptions,
-) -> io::Result<bool> {
+}
+fn retained_budget(memory: &MemorySources, source: &ResolvedRuleSource) -> io::Result<usize> {
     let mut budget = crate::rules::Compiler::default();
     for (path, loaded) in memory.iter() {
         if path != &source.path {
             budget.charge(loaded.retained_bytes(), 0)?;
         }
     }
-    let previous = memory.get(&source.path);
-    let Downloaded { bytes, loaded } = download_source(
-        source,
-        previous,
-        dns,
-        global,
-        Limits::default(),
-        state,
-        budget.charged_bytes(),
-    )
-    .await?;
-    let changed = previous.is_none_or(|previous| !Arc::ptr_eq(previous, &loaded));
-    if changed {
+    Ok(budget.charged_bytes())
+}
+impl RefreshContext<'_> {
+    async fn validate(
+        &self,
+        memory: &MemorySources,
+        source: &ResolvedRuleSource,
+        loaded: &Arc<MemorySource>,
+    ) -> io::Result<()> {
         let mut candidate = memory.clone();
         candidate.insert(source.path.clone(), loaded.clone());
         validate_memory_for_workers(
-            configs.to_vec(),
+            self.configs.to_vec(),
             candidate,
-            &dns.client_transports(),
-            options.browser,
+            &self.transfer.dns.client_transports(),
+            self.options.browser.clone(),
         )
         .await?;
+        Ok(())
     }
-    if crate::rule_set::cache_directory(configs)?.is_some() {
-        // Identical downloads also retry persistence after a previous cache failure.
-        save_cache(source, bytes, loaded.digest, options.cache_lease).await;
+    async fn refresh_source(
+        self,
+        source: &ResolvedRuleSource,
+        memory: &mut MemorySources,
+        state: &mut http::DownloadState,
+    ) -> io::Result<bool> {
+        let previous = memory.get(&source.path);
+        let retained = retained_budget(memory, source)?;
+        let Downloaded { bytes, loaded } = self
+            .transfer
+            .download_source(source, previous, state, retained)
+            .await?;
+        let changed = previous.is_none_or(|previous| !Arc::ptr_eq(previous, &loaded));
+        if changed {
+            self.validate(memory, source, &loaded).await?;
+        }
+        if crate::rule_set::cache_directory(self.configs)?.is_some() {
+            // Identical downloads also retry persistence after a previous cache failure.
+            save_cache(source, bytes, loaded.digest, self.options.cache_lease).await;
+        }
+        // Recovery may cancel this poll. Publish the in-memory rules together with the reload signal.
+        if changed {
+            memory.insert(source.path.clone(), loaded);
+        }
+        Ok(changed)
     }
-    // Recovery may cancel this poll. Publish the in-memory rules together with the reload signal.
-    if changed {
-        memory.insert(source.path.clone(), loaded);
+}
+impl Scheduled {
+    fn new(
+        source: &ResolvedRuleSource,
+        previous: Option<&Refresh>,
+        memory: &MemorySources,
+    ) -> io::Result<Self> {
+        let identity = serde_json::to_value(source)?;
+        let prior = previous.and_then(|previous| {
+            previous
+                .scheduled
+                .iter()
+                .find(|item| item.source.path == source.path && item.identity == identity)
+        });
+        let due = Self::deadline(source, prior, memory)?;
+        Ok(Self {
+            identity,
+            source: source.clone(),
+            due,
+            failures: prior.map_or(0, |item| item.failures),
+            download: prior.map_or_else(http::DownloadState::default, |item| item.download.clone()),
+        })
     }
-    Ok(changed)
+    fn deadline(
+        source: &ResolvedRuleSource,
+        prior: Option<&Self>,
+        memory: &MemorySources,
+    ) -> io::Result<Instant> {
+        let interval = source.interval()?;
+        let due = if let Some(prior) = prior {
+            prior.due
+        } else if let Some(loaded) = memory.get(&source.path) {
+            Instant::now() + interval.saturating_sub(loaded.updated.elapsed())
+        } else {
+            return Err(invalid("remote rules unavailable in memory"));
+        };
+        Ok(due)
+    }
+    fn reschedule(&mut self, result: io::Result<bool>) -> bool {
+        self.set_delay(&result);
+        match result {
+            Ok(changed) => {
+                log::info!(
+                    "Remote rules {}: {}",
+                    if changed { "updated" } else { "unchanged" },
+                    self.source.path.display()
+                );
+                changed
+            }
+            Err(error) => {
+                log::warn!(
+                    "Remote rules retained for {}: {error}",
+                    self.source.path.display()
+                );
+                false
+            }
+        }
+    }
+    fn set_delay(&mut self, result: &io::Result<bool>) {
+        let interval = self.source.interval().expect("validated interval");
+        let delay = match result {
+            Ok(_) => {
+                self.failures = 0;
+                interval
+            }
+            Err(_) => {
+                self.failures = (self.failures + 1).min(10);
+                Duration::from_secs(5 * (1u64 << self.failures))
+                    .min(interval)
+                    .min(Duration::from_secs(3600))
+            }
+        };
+        let jitter = 0.9 + rand::random::<f64>() * 0.2;
+        self.due = Instant::now() + delay.mul_f64(jitter);
+    }
 }
 
 /// Polled by the process select loop. Dropping that future cancels the HTTP
@@ -285,8 +392,10 @@ impl Refresh {
             sources,
             memory,
             previous,
-            cache_lease,
-            Dialer::Native,
+            RefreshOptions {
+                cache_lease,
+                ..Default::default()
+            },
         )
     }
 
@@ -295,43 +404,17 @@ impl Refresh {
         sources: &[ResolvedRuleSource],
         memory: MemorySources,
         previous: Option<&Self>,
-        cache_lease: Option<Arc<CacheLease>>,
-        browser: Dialer,
+        options: RefreshOptions,
     ) -> io::Result<Self> {
         let mut scheduled = Vec::new();
         for source in sources {
-            let identity = serde_json::to_value(source)?;
-            let prior = previous.and_then(|previous| {
-                previous
-                    .scheduled
-                    .iter()
-                    .find(|item| item.source.path == source.path && item.identity == identity)
-            });
-            let interval = source.interval()?;
-            let due = if let Some(prior) = prior {
-                prior.due
-            } else if let Some(loaded) = memory.get(&source.path) {
-                Instant::now() + interval.saturating_sub(loaded.updated.elapsed())
-            } else {
-                return Err(invalid("remote rules unavailable in memory"));
-            };
-            scheduled.push(Scheduled {
-                identity,
-                source: source.clone(),
-                due,
-                failures: prior.map_or(0, |item| item.failures),
-                download: prior
-                    .map_or_else(http::DownloadState::default, |item| item.download.clone()),
-            });
+            scheduled.push(Scheduled::new(source, previous, &memory)?);
         }
         Ok(Self {
             configs,
             scheduled,
             memory,
-            options: RefreshOptions {
-                cache_lease,
-                browser,
-            },
+            options,
         })
     }
 
@@ -342,49 +425,16 @@ impl Refresh {
                 return;
             };
             tokio::time::sleep_until(item.due).await;
-            let result = refresh_source(
-                &item.source,
-                &self.configs,
-                &mut self.memory,
-                dns,
-                global,
-                &mut item.download,
-                RefreshOptions {
-                    cache_lease: self.options.cache_lease.clone(),
-                    browser: self.options.browser.clone(),
-                },
-            )
-            .await;
-            let interval = item.source.interval().expect("validated interval");
-            let delay = match &result {
-                Ok(_) => {
-                    item.failures = 0;
-                    interval
-                }
-                Err(_) => {
-                    item.failures = (item.failures + 1).min(10);
-                    Duration::from_secs(5 * (1u64 << item.failures))
-                        .min(interval)
-                        .min(Duration::from_secs(3600))
-                }
+            let context = RefreshContext {
+                configs: &self.configs,
+                transfer: Transfer::new(dns, global),
+                options: self.options.clone(),
             };
-            let jitter = 0.9 + rand::random::<f64>() * 0.2;
-            item.due = Instant::now() + delay.mul_f64(jitter);
-            match result {
-                Ok(changed) => {
-                    log::info!(
-                        "Remote rules {}: {}",
-                        if changed { "updated" } else { "unchanged" },
-                        item.source.path.display()
-                    );
-                    if changed {
-                        return;
-                    }
-                }
-                Err(error) => log::warn!(
-                    "Remote rules retained for {}: {error}",
-                    item.source.path.display()
-                ),
+            let result = context
+                .refresh_source(&item.source, &mut self.memory, &mut item.download)
+                .await;
+            if item.reschedule(result) {
+                return;
             }
         }
     }

@@ -38,13 +38,15 @@ pub(super) fn tcp_socket(buffer_size: usize) -> TcpSocket<'static> {
     socket
 }
 
+type PendingConnect = (oneshot::Sender<io::Result<TcpConnection>>, TcpConnection);
+
 pub(super) struct TcpEntry {
     pub(super) control: Arc<TcpConnectionControl>,
     pub(super) remote: SocketAddr,
     pub(super) local: SocketAddr,
     pub(super) outbound: bool,
     pub(super) established: bool,
-    pub(super) pending_connect: Option<(oneshot::Sender<io::Result<TcpConnection>>, TcpConnection)>,
+    pub(super) pending_connect: Option<PendingConnect>,
     pub(super) pending_accept: Option<(mpsc::OwnedPermit<AcceptedTcp>, AcceptedTcp)>,
 }
 impl TcpEntry {
@@ -53,6 +55,17 @@ impl TcpEntry {
             self.established = true;
             socket.set_timeout(Some(TCP_PEER_SILENCE_TIMEOUT));
         }
+        self.finish_connect(socket);
+        if self.established
+            && let Some((permit, connection)) = self.pending_accept.take()
+        {
+            // Unlike OwnedPermit::send, try_send drops the connection if the receiver is gone.
+            let _ = permit.release().try_send(connection);
+        }
+        pump_tcp(handle, socket, &self.control, now);
+    }
+
+    fn finish_connect(&mut self, socket: &mut TcpSocket<'_>) {
         if let Some((result, _)) = &self.pending_connect {
             if result.is_closed() {
                 self.pending_connect = None;
@@ -65,13 +78,6 @@ impl TcpEntry {
                 let _ = result.send(Err(io::ErrorKind::ConnectionRefused.into()));
             }
         }
-        if self.established
-            && let Some((permit, connection)) = self.pending_accept.take()
-        {
-            // Unlike OwnedPermit::send, try_send drops the connection if the receiver is gone.
-            let _ = permit.release().try_send(connection);
-        }
-        pump_tcp(handle, socket, &self.control, now);
     }
 }
 impl Drop for TcpEntry {
@@ -114,16 +120,7 @@ pub(super) fn allocate_local(
     tcp: &HashMap<SocketHandle, TcpEntry>,
     udp: &HashMap<SocketAddr, UdpEntry>,
 ) -> io::Result<SocketAddr> {
-    let ip = addresses
-        .iter()
-        .find(|ip| ip.is_ipv4() == target.is_ipv4())
-        .copied()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "WireGuard endpoint has no local address for this family",
-            )
-        })?;
+    let ip = local_address(addresses, target)?;
     for _ in FIRST_EPHEMERAL_PORT..=LAST_EPHEMERAL_PORT {
         let port = *next_port;
         *next_port = if port == LAST_EPHEMERAL_PORT {
@@ -140,6 +137,19 @@ pub(super) fn allocate_local(
         io::ErrorKind::AddrNotAvailable,
         "WireGuard ephemeral ports exhausted",
     ))
+}
+
+fn local_address(addresses: &[IpAddr], target: SocketAddr) -> io::Result<IpAddr> {
+    addresses
+        .iter()
+        .find(|ip| ip.is_ipv4() == target.is_ipv4())
+        .copied()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "WireGuard endpoint has no local address for this family",
+            )
+        })
 }
 
 type ConnectResult = oneshot::Sender<io::Result<TcpConnection>>;
@@ -181,13 +191,7 @@ impl FlowTable {
         // Release closed UDP flows before admitting replacements.
         self.udp.retain(|_, entry| !entry.0.lock().closed);
         // Keep the port cursor progressing even if the command was canceled.
-        let local = allocate_local(
-            &self.addresses,
-            target,
-            &mut self.next_port,
-            &self.tcp,
-            &self.udp,
-        );
+        let local = self.allocate(target);
         match command {
             Command::Tcp(_, result) if !result.is_closed() => {
                 self.connect_tcp(iface, target, local, result);
@@ -198,6 +202,16 @@ impl FlowTable {
             }
             _ => {}
         }
+    }
+
+    fn allocate(&mut self, target: SocketAddr) -> io::Result<SocketAddr> {
+        allocate_local(
+            &self.addresses,
+            target,
+            &mut self.next_port,
+            &self.tcp,
+            &self.udp,
+        )
     }
 
     fn connect_tcp(
@@ -223,6 +237,16 @@ impl FlowTable {
             let _ = result.send(Err(io::ErrorKind::InvalidInput.into()));
             return;
         }
+        self.track_connect(socket, target, local, result);
+    }
+
+    fn track_connect(
+        &mut self,
+        socket: TcpSocket<'static>,
+        target: SocketAddr,
+        local: SocketAddr,
+        result: ConnectResult,
+    ) {
         let (control, connection) = self.new_tcp_connection();
         self.tcp.insert(
             self.sockets.add(socket),
@@ -257,16 +281,7 @@ impl FlowTable {
         local: SocketAddr,
         device: &QueueDevice,
     ) -> io::Result<UdpConnection> {
-        if [
-            self.limits.max_udp_sessions,
-            self.limits.max_udp_destinations,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|limit| self.udp.len() >= limit)
-        {
-            return Err(crate::resources::exhausted());
-        }
+        self.check_udp_limit()?;
         let control = Arc::new(Mutex::new(UdpControl {
             local,
             remote,
@@ -285,6 +300,20 @@ impl FlowTable {
         };
         self.udp.insert(local, UdpEntry(control));
         Ok(connection)
+    }
+
+    fn check_udp_limit(&self) -> io::Result<()> {
+        if [
+            self.limits.max_udp_sessions,
+            self.limits.max_udp_destinations,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|limit| self.udp.len() >= limit)
+        {
+            return Err(crate::resources::exhausted());
+        }
+        Ok(())
     }
 
     /// Reports whether the worker should count a drop.
@@ -339,12 +368,7 @@ impl FlowTable {
         device: &mut QueueDevice,
         accepted: &mpsc::Sender<AcceptedTcp>,
     ) {
-        if self
-            .tcp
-            .values()
-            .any(|entry| entry.outbound && entry.local == info.target)
-            || self.tcp_limit_reached()
-        {
+        if self.in_use(info.target) || self.tcp_limit_reached() {
             return;
         }
         let Ok(permit) = accepted.clone().try_reserve_owned() else {
@@ -361,6 +385,19 @@ impl FlowTable {
             self.sockets.remove(handle);
             return;
         }
+        self.track_accept(handle, info, permit);
+    }
+    fn in_use(&self, target: SocketAddr) -> bool {
+        self.tcp
+            .values()
+            .any(|entry| entry.outbound && entry.local == target)
+    }
+    fn track_accept(
+        &mut self,
+        handle: SocketHandle,
+        info: PacketInfo,
+        permit: mpsc::OwnedPermit<AcceptedTcp>,
+    ) {
         let (control, connection) = self.new_tcp_connection();
         let accepted = AcceptedTcp {
             connection,

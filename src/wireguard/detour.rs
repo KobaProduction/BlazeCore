@@ -75,54 +75,28 @@ impl Receiver {
     }
 }
 
+mod relay;
+
+pub(super) struct Settings {
+    pub(super) name: String,
+    pub(super) chain: Arc<ClientProxyChain>,
+    pub(super) resolver: Arc<dyn Resolver>,
+    pub(super) drops: Arc<AtomicU64>,
+    pub(super) network: NetworkRevision,
+}
 pub(super) fn start(
-    name: String,
-    chain: Arc<ClientProxyChain>,
-    resolver: Arc<dyn Resolver>,
+    settings: Settings,
     targets: impl Iterator<Item = SocketAddr>,
-    drops: Arc<AtomicU64>,
-    network: NetworkRevision,
 ) -> (Sender, Receiver, oneshot::Receiver<()>) {
     let cancel = CancellationToken::new();
     let (incoming, received) = mpsc::channel(QUEUE_CAPACITY);
     let (closed, released) = oneshot::channel();
-    let mut destinations = HashMap::new();
-    let mut workers = JoinSet::new();
-    for target in targets {
-        let Entry::Vacant(entry) = destinations.entry(target) else {
-            continue;
-        };
-        let destination = Arc::new(Mutex::new(None));
-        entry.insert(destination.clone());
-        let worker = Worker {
-            name: name.clone(),
-            target,
-            chain: chain.clone(),
-            resolver: resolver.clone(),
-            destination,
-            incoming: incoming.clone(),
-            drops: drops.clone(),
-            network: network.clone(),
-        };
-        workers.spawn(crate::control::url_test::BACKGROUND.scope((), worker.run()));
-    }
-    drop(incoming);
-    let shutdown = cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {},
-            _result = workers.join_next() => {
-                log::error!("WireGuard endpoint {name} outer worker stopped unexpectedly: {_result:?}");
-            }
-        }
-        workers.shutdown().await;
-        let _ = closed.send(());
-    });
+    let (destinations, workers) = spawn_workers(&settings, targets, incoming);
+    tokio::spawn(supervise(settings.name, cancel.clone(), workers, closed));
     (
         Sender {
             destinations: Arc::new(destinations),
-            drops,
+            drops: settings.drops,
         },
         Receiver {
             incoming: received,
@@ -132,6 +106,56 @@ pub(super) fn start(
     )
 }
 
+type Incoming = mpsc::Sender<(Vec<u8>, SocketAddr)>;
+impl Settings {
+    fn worker(&self, target: SocketAddr, destination: Destination, incoming: Incoming) -> Worker {
+        Worker {
+            name: self.name.clone(),
+            target,
+            chain: self.chain.clone(),
+            resolver: self.resolver.clone(),
+            destination,
+            incoming,
+            drops: self.drops.clone(),
+            network: self.network.clone(),
+        }
+    }
+}
+fn spawn_workers(
+    settings: &Settings,
+    targets: impl Iterator<Item = SocketAddr>,
+    incoming: Incoming,
+) -> (HashMap<SocketAddr, Destination>, JoinSet<()>) {
+    let mut destinations = HashMap::new();
+    let mut workers = JoinSet::new();
+    for target in targets {
+        let Entry::Vacant(entry) = destinations.entry(target) else {
+            continue;
+        };
+        let destination = Arc::new(Mutex::new(None));
+        entry.insert(destination.clone());
+        let worker = settings.worker(target, destination, incoming.clone());
+        workers.spawn(crate::control::url_test::BACKGROUND.scope((), worker.run()));
+    }
+    (destinations, workers)
+}
+
+async fn supervise(
+    name: String,
+    shutdown: CancellationToken,
+    mut workers: JoinSet<()>,
+    closed: oneshot::Sender<()>,
+) {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {},
+        _result = workers.join_next() => {
+            log::error!("WireGuard endpoint {name} outer worker stopped unexpectedly: {_result:?}");
+        }
+    }
+    workers.shutdown().await;
+    let _ = closed.send(());
+}
 struct Worker {
     name: String,
     target: SocketAddr,
@@ -148,59 +172,71 @@ impl Worker {
         let mut backoff = MIN_BACKOFF;
         loop {
             let checkpoint = self.network.checkpoint();
-            let mut queue = None;
-            let outcome = tokio::select! {
-                biased;
-                _ = self.network.changed_from(checkpoint) => None,
-                _result = self.run_association(&mut queue) => Some(_result),
-            };
-            // Remove the sender before releasing the queue so new packets cannot enter it.
-            self.destination.lock().take();
-            if let Some(queue) = queue {
-                self.drops.fetch_add(queue.len() as u64, Ordering::Relaxed);
-            }
-            let Some((error, was_stable)) = outcome else {
+            let Some((error, was_stable)) = self.association(checkpoint).await else {
                 backoff = MIN_BACKOFF;
                 continue;
             };
             if was_stable {
                 backoff = MIN_BACKOFF;
             }
-            log::warn!(
-                "WireGuard endpoint {} outer association {} failed: {error}; retry in {backoff:?}",
-                self.name,
-                self.target
-            );
-            tokio::select! {
-                biased;
-                _ = self.network.changed_from(checkpoint) => backoff = MIN_BACKOFF,
-                _ = sleep(backoff) => backoff = (backoff * 2).min(MAX_BACKOFF),
-            }
+            backoff = self.retry(checkpoint, error, backoff).await;
         }
     }
-
-    async fn run_association(
+    async fn association(
         &self,
-        queue: &mut Option<mpsc::Receiver<Vec<u8>>>,
-    ) -> (io::Error, bool) {
+        checkpoint: crate::resources::NetworkCheckpoint,
+    ) -> Option<(io::Error, bool)> {
+        let mut queue = None;
+        let outcome = tokio::select! {
+            biased;
+            _ = self.network.changed_from(checkpoint) => None,
+            _result = self.run_association(&mut queue) => Some(_result),
+        };
+        // Remove the sender before releasing the queue so new packets cannot enter it.
+        self.destination.lock().take();
+        if let Some(queue) = queue {
+            self.drops.fetch_add(queue.len() as u64, Ordering::Relaxed);
+        }
+        outcome
+    }
+    async fn retry(
+        &self,
+        checkpoint: crate::resources::NetworkCheckpoint,
+        error: io::Error,
+        backoff: Duration,
+    ) -> Duration {
+        log::warn!(
+            "WireGuard endpoint {} outer association {} failed: {error}; retry in {backoff:?}",
+            self.name,
+            self.target
+        );
+        tokio::select! {
+            biased;
+            _ = self.network.changed_from(checkpoint) => MIN_BACKOFF,
+            _ = sleep(backoff) => (backoff * 2).min(MAX_BACKOFF),
+        }
+    }
+    async fn connect(&self) -> io::Result<Box<dyn AsyncMessageStream>> {
         let target = NetLocation::from_ip_addr(self.target.ip(), self.target.port()).into();
-        let mut stream = match timeout(
+        timeout(
             IO_TIMEOUT,
             self.chain.connect_udp_bidirectional(&self.resolver, target),
         )
         .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return (error, false),
-            Err(_) => {
-                return (
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "outer association connect timed out",
-                    ),
-                    false,
-                );
-            }
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "outer association connect timed out",
+            )
+        })?
+    }
+    async fn run_association(
+        &self,
+        queue: &mut Option<mpsc::Receiver<Vec<u8>>>,
+    ) -> (io::Error, bool) {
+        let mut stream = match self.connect().await {
+            Ok(stream) => stream,
+            Err(error) => return (error, false),
         };
         log::debug!(
             "WireGuard endpoint {} outer association connected to {}",
@@ -211,111 +247,9 @@ impl Worker {
         let queued = queue.insert(receiver);
         *self.destination.lock() = Some(outgoing);
         let started = Instant::now();
-        let error = self.relay(stream.as_mut(), queued).await;
+        let error = relay::run(self, stream.as_mut(), queued).await;
         (error, started.elapsed() >= STABLE_ASSOCIATION)
     }
-
-    async fn relay(
-        &self,
-        stream: &mut dyn AsyncMessageStream,
-        outgoing: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> io::Error {
-        enum Write {
-            Packet(Vec<u8>),
-            Ping,
-            Flush { packet: bool },
-        }
-        let mut scratch = vec![0; 65536];
-        // Flushes protocol setup buffered while opening the association.
-        let mut pending = Some(Write::Flush { packet: false });
-        let mut deadline = Box::pin(sleep(IO_TIMEOUT));
-        let mut ping = tokio::time::interval(PING_INTERVAL);
-        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::task::consume_budget().await;
-            let result: io::Result<()> = poll_fn(|cx| {
-                let mut progress = false;
-                let mut buffer = ReadBuf::new(&mut scratch);
-                if let Poll::Ready(result) =
-                    Pin::new(&mut *stream).poll_read_message(cx, &mut buffer)
-                {
-                    result?;
-                    let bytes = buffer.filled();
-                    if bytes.is_empty() && stream.read_message_eof_on_empty() {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    if !bytes.is_empty()
-                        && (bytes.len() > MAX_DATAGRAM
-                            || self
-                                .incoming
-                                .try_send((bytes.to_vec(), self.target))
-                                .is_err())
-                    {
-                        self.drops.fetch_add(1, Ordering::Relaxed);
-                    }
-                    progress = true;
-                }
-                if pending.is_none() {
-                    match outgoing.poll_recv(cx) {
-                        Poll::Ready(Some(packet)) => pending = Some(Write::Packet(packet)),
-                        Poll::Ready(None) => {
-                            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-                        }
-                        Poll::Pending => {
-                            if stream.supports_ping() && ping.poll_tick(cx).is_ready() {
-                                pending = Some(Write::Ping);
-                            }
-                        }
-                    }
-                    if pending.is_some() {
-                        deadline.as_mut().reset(Instant::now() + IO_TIMEOUT);
-                    }
-                }
-                if let Some(write) = &pending {
-                    let result = match write {
-                        Write::Packet(packet) => {
-                            Pin::new(&mut *stream).poll_write_message(cx, packet)
-                        }
-                        Write::Ping => Pin::new(&mut *stream)
-                            .poll_write_ping(cx)
-                            .map(|result| result.map(|_| ())),
-                        Write::Flush { .. } => Pin::new(&mut *stream).poll_flush_message(cx),
-                    };
-                    if let Poll::Ready(result) = result {
-                        result?;
-                        pending = match write {
-                            Write::Packet(_) => Some(Write::Flush { packet: true }),
-                            Write::Ping => Some(Write::Flush { packet: false }),
-                            Write::Flush { .. } => None,
-                        };
-                        progress = true;
-                    }
-                    if pending.is_some() && deadline.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "outer association write timed out",
-                        )));
-                    }
-                }
-                if progress {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-            if let Err(error) = result {
-                if matches!(
-                    pending,
-                    Some(Write::Packet(_) | Write::Flush { packet: true })
-                ) {
-                    self.drops.fetch_add(1, Ordering::Relaxed);
-                }
-                return error;
-            }
-        }
-    }
 }
-
 #[cfg(test)]
 mod tests;

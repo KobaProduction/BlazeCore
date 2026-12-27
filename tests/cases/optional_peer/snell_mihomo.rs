@@ -16,15 +16,7 @@ async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
     let (client_ip, client_port) = ports.get_localhost_listener_port();
     let tcp_echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let core = serde_json::json!({
-        "version":1,
-        "inbounds":{"snell":{
-            "listen":format!("{server_ip}:{server_port}"),
-            "protocol":{"type":"snell","cipher":cipher,"password":"snell-peer-test"},
-            "routing":"main"
-        }},
-        "routing":{"main":{"default":{"type":"route","target":"direct"}}}
-    });
+    let core = server_config(&server_ip, server_port, cipher);
     let _server = start_blazecore_server(&core.to_string())?;
     let _client = start_mihomo_server(&format!(
         "mixed-port: {client_port}\nmode: rule\nproxies:\n  - name: snell\n    type: snell\n    server: {server_ip}\n    port: {server_port}\n    psk: snell-peer-test\n    version: {version}\n    udp: {}\nrules:\n  - MATCH,snell\n", version == 3
@@ -32,37 +24,10 @@ async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
     .await?;
     ports.wait_for_all_ports().await?;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut stream =
-            BufReader::new(TcpStream::connect((client_ip.as_str(), client_port)).await?);
-        let destination = tcp_echo.local_addr();
-        stream
-            .write_all(
-                format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n").as_bytes(),
-            )
-            .await?;
-        let mut line = String::new();
-        stream.read_line(&mut line).await?;
-        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
-        loop {
-            line.clear();
-            assert_ne!(stream.read_line(&mut line).await?, 0);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let payload = b"independent Snell framing";
-        stream.write_all(payload).await?;
-        let mut response = vec![0; payload.len()];
-        stream.read_exact(&mut response).await?;
-        assert_eq!(response, payload);
-        if version == 3 {
-            let association = Socks5UdpAssociation::connect(&client_ip, client_port).await?;
-            let response = association.send_to(udp_echo.local_addr(), payload).await?;
-            assert_eq!(response, [payload.as_slice(), b" [ECHO]"].concat());
-        }
-        Ok::<_, Box<dyn Error>>(())
-    })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exchange(client_ip, client_port, &tcp_echo, &udp_echo, version),
+    )
     .await??;
     Ok(())
 }
@@ -80,4 +45,61 @@ async fn aes128_v2_single_request() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn aes128_tcp_and_udp() -> Result<(), Box<dyn Error>> {
     roundtrip(3, "aes-128-gcm").await
+}
+
+async fn connect(
+    stream: &mut BufReader<TcpStream>,
+    destination: std::net::SocketAddr,
+) -> std::io::Result<()> {
+    stream
+        .write_all(
+            format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let mut line = String::new();
+    stream.read_line(&mut line).await?;
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    loop {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await?, 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn server_config(server_ip: &str, server_port: u16, cipher: &str) -> serde_json::Value {
+    serde_json::json!({
+        "version":1,
+        "inbounds":{"snell":{
+            "listen":format!("{server_ip}:{server_port}"),
+            "protocol":{"type":"snell","cipher":cipher,"password":"snell-peer-test"},
+            "routing":"main"
+        }},
+        "routing":{"main":{"default":{"type":"route","target":"direct"}}}
+    })
+}
+
+async fn exchange(
+    client_ip: String,
+    client_port: u16,
+    tcp_echo: &blazecore_test_support::test_servers::TestServer,
+    udp_echo: &blazecore_test_support::test_servers::TestServer,
+    version: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stream = BufReader::new(TcpStream::connect((client_ip.as_str(), client_port)).await?);
+    let destination = tcp_echo.local_addr();
+    connect(&mut stream, destination).await?;
+    let payload = b"independent Snell framing";
+    stream.write_all(payload).await?;
+    let mut response = vec![0; payload.len()];
+    stream.read_exact(&mut response).await?;
+    assert_eq!(response, payload);
+    if version == 3 {
+        let association = Socks5UdpAssociation::connect(&client_ip, client_port).await?;
+        let response = association.send_to(udp_echo.local_addr(), payload).await?;
+        assert_eq!(response, [payload.as_slice(), b" [ECHO]"].concat());
+    }
+    Ok::<_, Box<dyn Error>>(())
 }

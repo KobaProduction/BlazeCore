@@ -16,7 +16,6 @@ use tokio::sync::{Semaphore, oneshot};
 
 use super::{StackConfig, TcpStackDirect, relay_tun};
 use crate::{
-    client_proxy_selector::ClientProxySelector,
     config::ResolvedTunConfig,
     ip_stack::{
         packet::PacketBuffer,
@@ -24,27 +23,22 @@ use crate::{
         wake::{Wake, WakeReceiver},
     },
     packet_router::{self, tun::PacketPump},
-    resolver::Resolver,
-    resources::ResourceScope,
 };
 
 const QUEUE_LIMIT: usize = 64;
 const BATCH_LIMIT: usize = 32;
 
-pub(super) struct FlowClients<'a> {
-    pub(super) selector: Arc<ClientProxySelector>,
-    pub(super) resolver: Arc<dyn Resolver>,
-    pub(super) resources: &'a Arc<ResourceScope>,
+pub(super) struct FlowClients {
+    pub(super) relay: super::runtime::RelayClients,
     pub(super) admission: Option<Arc<Semaphore>>,
 }
 
 pub(super) async fn run(
     config: ResolvedTunConfig,
-    device: impl PacketIo,
-    (wake, mut reader): (Wake, WakeReceiver),
+    (device, (wake, reader)): (impl PacketIo, (Wake, WakeReceiver)),
     shutdown: oneshot::Receiver<()>,
     ready: &mut Option<oneshot::Sender<io::Result<()>>>,
-    clients: FlowClients<'_>,
+    clients: FlowClients,
 ) -> io::Result<()> {
     let handle = config
         .packet_port
@@ -52,43 +46,49 @@ pub(super) async fn run(
         .ok_or_else(|| io::Error::other("hybrid packet port is not prepared"))?;
     let stack = StackConfig::from(&config);
     stack.resource_limits.validate()?;
+    let (worker, flow) = open_stack(&wake, stack.clone(), clients.admission)?;
+    let raw = handle.attach(wake.clone())?;
+    let splitter = Splitter {
+        device,
+        raw,
+        raw_destinations: config.settings.raw_destinations,
+        flow,
+    };
+    let pump = splitter.spawn(wake, reader)?;
+    let relay = relay_tun(worker, stack, clients.relay, shutdown, ready);
+    supervise(pump, relay).await
+}
+
+fn open_stack(
+    wake: &Wake,
+    stack: StackConfig,
+    admission: Option<Arc<Semaphore>>,
+) -> io::Result<(TcpStackDirect, FlowPort)> {
     let (to_stack, stack_input) = mpsc::sync_channel(QUEUE_LIMIT);
     let (from_stack, stack_output) = mpsc::sync_channel(QUEUE_LIMIT);
     let closed = Arc::new(AtomicBool::new(false));
     let (stack_wake, stack_reader) = Wake::new()?;
-    let worker = TcpStackDirect::with_device_and_wake(
-        FlowDevice {
-            input: stack_input,
-            output: from_stack,
-            peer: wake.clone(),
-            closed: closed.clone(),
-        },
-        stack.clone(),
-        clients.admission,
-        (stack_wake.clone(), stack_reader),
-    )?;
-    let raw = handle.attach(wake.clone())?;
-    let mut splitter = Splitter {
-        device,
-        raw,
-        raw_destinations: config.settings.raw_destinations,
-        flow: FlowPort {
-            to_stack,
-            stack_output,
-            stack_wake,
-            closed,
-        },
+    let device = FlowDevice {
+        input: stack_input,
+        output: from_stack,
+        peer: wake.clone(),
+        closed: closed.clone(),
     };
-    let mut pump = PacketPump::spawn(wake, move |running| splitter.pump(&mut reader, running))?;
-    let relay = relay_tun(
-        worker,
-        stack,
-        clients.selector,
-        clients.resolver,
-        shutdown,
-        ready,
-        clients.resources,
-    );
+    let notifier = (stack_wake.clone(), stack_reader);
+    let worker = TcpStackDirect::with_device_and_wake(device, stack, admission, notifier)?;
+    let flow = FlowPort {
+        to_stack,
+        stack_output,
+        stack_wake,
+        closed,
+    };
+    Ok((worker, flow))
+}
+
+async fn supervise(
+    mut pump: PacketPump,
+    relay: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
     tokio::pin!(relay);
     tokio::select! {
         _relay_result = &mut relay => _relay_result,
@@ -170,18 +170,16 @@ struct Splitter<D> {
 }
 
 impl<D: PacketIo> Splitter<D> {
+    fn spawn(mut self, wake: Wake, mut reader: WakeReceiver) -> io::Result<PacketPump> {
+        PacketPump::spawn(wake, move |running| self.pump(&mut reader, running))
+    }
     fn pump(&mut self, wake: &mut WakeReceiver, running: &AtomicBool) -> io::Result<()> {
         while running.load(Ordering::Relaxed) && !self.flow.closed.load(Ordering::Acquire) {
             wake.drain()?;
             if self.raw.input.is_closed() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let progress = self.split_ingress().and_then(|ingress| {
-                Ok(ingress
-                    | self.write_flow()?
-                    | packet_router::tun::send_batch(&self.device, &mut self.raw)?)
-            });
-            match progress {
+            match self.forward_batch() {
                 Ok(false) => {
                     self.device.wait(wake, None)?;
                 }
@@ -196,6 +194,14 @@ impl<D: PacketIo> Splitter<D> {
             }
         }
         Ok(())
+    }
+
+    fn forward_batch(&mut self) -> io::Result<bool> {
+        self.split_ingress().and_then(|ingress| {
+            Ok(ingress
+                | self.write_flow()?
+                | packet_router::tun::send_batch(&self.device, &mut self.raw)?)
+        })
     }
 
     fn split_ingress(&mut self) -> io::Result<bool> {
@@ -278,6 +284,52 @@ mod tests {
 
     #[test]
     fn hybrid_sends_site_packets_and_flow_packets_to_their_own_planes() {
+        let [site, other] = packets();
+        let expected = [site.to_vec(), other.to_vec()];
+        let (raw_input, mut raw_receiver) = tokio::sync::mpsc::channel(2);
+        let (_raw_reply, raw_output) = tokio::sync::mpsc::channel(2);
+        let (to_stack, stack_input) = mpsc::sync_channel(2);
+        let (_from_stack, stack_output) = mpsc::sync_channel(2);
+        let (stack_wake, _stack_reader) = Wake::new().unwrap();
+        let raw = test_raw(raw_input, raw_output);
+        let flow = test_flow(to_stack, stack_output, stack_wake);
+        let mut splitter = Splitter {
+            device: Packets(VecDeque::from([site, other])),
+            raw,
+            flow,
+            raw_destinations: vec!["10.2.0.0/24".parse().unwrap()],
+        };
+        assert!(splitter.split_ingress().unwrap());
+        assert_eq!(&raw_receiver.try_recv().unwrap()[..], &expected[0]);
+        assert_eq!(&stack_input.try_recv().unwrap()[..], &expected[1]);
+        assert!(raw_receiver.try_recv().is_err());
+        assert!(stack_input.try_recv().is_err());
+    }
+    fn test_raw(
+        raw_input: tokio::sync::mpsc::Sender<PacketBuffer>,
+        raw_output: tokio::sync::mpsc::Receiver<PacketBuffer>,
+    ) -> packet_router::Attachment {
+        packet_router::Attachment {
+            input: raw_input,
+            output: raw_output,
+            budget: Arc::new(Semaphore::new(65536)),
+            drops: Arc::new(crate::atomic::AtomicU64::new(0)),
+        }
+    }
+    fn test_flow(
+        to_stack: SyncSender<PacketBuffer>,
+        stack_output: Receiver<PacketBuffer>,
+        stack_wake: Wake,
+    ) -> FlowPort {
+        FlowPort {
+            to_stack,
+            stack_output,
+            stack_wake,
+            closed: Arc::default(),
+        }
+    }
+
+    fn packets() -> [PacketBuffer; 2] {
         let site = build_udp_packet(
             b"site",
             "10.1.0.2:3000".parse().unwrap(),
@@ -290,32 +342,6 @@ mod tests {
             "[2001:db8::2]:53".parse().unwrap(),
         )
         .unwrap();
-        let expected = [site.to_vec(), other.to_vec()];
-        let (raw_input, mut raw_receiver) = tokio::sync::mpsc::channel(2);
-        let (_raw_reply, raw_output) = tokio::sync::mpsc::channel(2);
-        let (to_stack, stack_input) = mpsc::sync_channel(2);
-        let (_from_stack, stack_output) = mpsc::sync_channel(2);
-        let (stack_wake, _stack_reader) = Wake::new().unwrap();
-        let mut splitter = Splitter {
-            device: Packets(VecDeque::from([site, other])),
-            raw: packet_router::Attachment {
-                input: raw_input,
-                output: raw_output,
-                budget: Arc::new(Semaphore::new(65536)),
-                drops: Arc::new(crate::atomic::AtomicU64::new(0)),
-            },
-            raw_destinations: vec!["10.2.0.0/24".parse().unwrap()],
-            flow: FlowPort {
-                to_stack,
-                stack_output,
-                stack_wake,
-                closed: Arc::default(),
-            },
-        };
-        assert!(splitter.split_ingress().unwrap());
-        assert_eq!(&raw_receiver.try_recv().unwrap()[..], &expected[0]);
-        assert_eq!(&stack_input.try_recv().unwrap()[..], &expected[1]);
-        assert!(raw_receiver.try_recv().is_err());
-        assert!(stack_input.try_recv().is_err());
+        [site, other]
     }
 }

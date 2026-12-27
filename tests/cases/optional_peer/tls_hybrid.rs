@@ -36,6 +36,16 @@ pub(super) async fn echo_through_http(port: u16, target_port: u16) -> io::Result
             .as_bytes(),
         )
         .await?;
+    assert_connected(&mut stream).await?;
+    let payload: Vec<_> = (0..65537).map(|i| (i % 251) as u8).collect();
+    stream.write_all(&payload).await?;
+    let mut response = vec![0; payload.len()];
+    stream.read_exact(&mut response).await?;
+    assert_eq!(payload, response);
+    Ok(())
+}
+
+async fn assert_connected(stream: &mut TcpStream) -> io::Result<()> {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         headers.push(stream.read_u8().await?);
@@ -46,11 +56,6 @@ pub(super) async fn echo_through_http(port: u16, target_port: u16) -> io::Result
         "{}",
         String::from_utf8_lossy(&headers)
     );
-    let payload: Vec<_> = (0..65537).map(|i| (i % 251) as u8).collect();
-    stream.write_all(&payload).await?;
-    let mut response = vec![0; payload.len()];
-    stream.read_exact(&mut response).await?;
-    assert_eq!(payload, response);
     Ok(())
 }
 
@@ -58,67 +63,16 @@ pub(super) async fn echo_through_http(port: u16, target_port: u16) -> io::Result
 async fn xray_both_native_hybrids_in_both_directions() -> Result<(), Box<dyn std::error::Error>> {
     let scenario = async {
         let (cert_path, key_path) = generate_test_cert_files()?;
-        let pem = std::fs::read(&cert_path)?;
-        let cert = CertificateDer::from_pem_slice(&pem)?;
-        let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert);
-        let fingerprint: String = fingerprint
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let fingerprint = certificate_pin(&cert_path)?;
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+        let tls = Hybrid {
+            cert: cert_path.to_str().unwrap(),
+            key: key_path.to_str().unwrap(),
+            pin: &fingerprint,
+        };
         for group in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
             for blazecore_is_server in [false, true] {
-                let mut ports = PortHelper::new();
-                let (_, server_port) = ports.get_localhost_listener_port();
-                let (_, client_port) = ports.get_localhost_listener_port();
-                // Xray's "unsafe" fingerprint selects native Go TLS, not a uTLS preset
-                // that can override curve preferences. Certificate pinning stays enabled.
-                let (blazecore_config, xray_config) = if blazecore_is_server {
-                    (
-                        json!([{
-                            "address": format!("0.0.0.0:{server_port}"),
-                            "protocol": {"type": "tls", "default_tls_target": {
-                                "cert": cert_path.to_str().unwrap(), "key": key_path.to_str().unwrap(),
-                                "key_exchange_groups": [group], "protocol": {"type": "http"}
-                            }}
-                        }]),
-                        json!({
-                            "log": {"loglevel": "warning"},
-                            "inbounds": [{"listen": "0.0.0.0", "port": client_port, "protocol": "http", "settings": {}}],
-                            "outbounds": [{"protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": server_port}]},
-                                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
-                                    "serverName": "test.local", "pinnedPeerCertSha256": fingerprint,
-                                    "minVersion": "1.3", "curvePreferences": [group], "fingerprint": "unsafe"
-                                }}}]
-                        }),
-                    )
-                } else {
-                    (
-                        json!([{
-                            "address": format!("0.0.0.0:{client_port}"), "protocol": {"type": "http"},
-                            "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [{
-                                "address": format!("127.0.0.1:{server_port}"),
-                                "protocol": {"type": "tls", "verify": false, "server_fingerprints": [fingerprint], "sni_hostname": "test.local",
-                                    "key_exchange_groups": [group], "protocol": {"type": "http"}}
-                            }]}]
-                        }]),
-                        json!({
-                            "log": {"loglevel": "warning"},
-                            "inbounds": [{"listen": "0.0.0.0", "port": server_port, "protocol": "http", "settings": {},
-                                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
-                                    "minVersion": "1.3", "curvePreferences": [group],
-                                    "certificates": [{"certificateFile": cert_path.to_str().unwrap(), "keyFile": key_path.to_str().unwrap()}]
-                                }}}],
-                            "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
-                        }),
-                    )
-                };
-                let _blazecore =
-                    start_blazecore_server(&serde_json::to_string(&blazecore_config)?)?;
-                let _xray = start_xray(xray_config)?;
-                ports.wait_for_all_ports().await?;
-                echo_through_http(client_port, echo.local_addr().port()).await?;
+                exercise_tls(blazecore_is_server, group, &tls, &echo).await?;
             }
         }
         Ok::<_, Box<dyn std::error::Error>>(())
@@ -135,23 +89,8 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
             let mut ports = PortHelper::new();
             let (_, server_port) = ports.get_quic_listener_port();
             let (_, client_port) = ports.get_localhost_listener_port();
-            let uuid = "550e8400-e29b-41d4-a716-446655440000";
-            let mut inner = json!({"type": protocol, "password": "hybrid-test"});
-            if protocol == "tuic" {
-                inner["uuid"] = uuid.into();
-            }
-            let blazecore = json!([{
-                "address": format!("0.0.0.0:{server_port}"), "transport": "quic", "protocol": inner,
-                "quic_settings": {"cert": cert_path.to_str().unwrap(), "key": key_path.to_str().unwrap(),
-                    "alpn_protocols": ["h3"], "num_endpoints": 1, "key_exchange_groups": ["X25519MLKEM768"]}
-            }]);
-            let mut outbound = json!({"type": protocol, "tag": "peer", "server": "127.0.0.1", "server_port": server_port, "password": "hybrid-test",
-                "tls": {"enabled": true, "insecure": true, "alpn": ["h3"], "curve_preferences": ["X25519MLKEM768"]}});
-            if protocol == "tuic" {
-                outbound["uuid"] = uuid.into();
-            }
-            let singbox = json!({"log": {"level": "warn"}, "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
-                "outbounds": [outbound], "route": {"final": "peer"}});
+            let (blazecore, singbox) =
+                quic_configs(server_port, client_port, protocol, &cert_path, &key_path);
             let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
             let _singbox =
                 blazecore_test_support::test_fixture::start_singbox_server(&singbox.to_string())?;
@@ -161,4 +100,126 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::time::timeout(Duration::from_secs(30), scenario).await?
+}
+
+fn server_configs(
+    server_port: u16,
+    client_port: u16,
+    tls: &Hybrid<'_>,
+    group: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    (
+        json!([{
+            "address": format!("0.0.0.0:{server_port}"),
+            "protocol": {"type": "tls", "default_tls_target": {
+                "cert": tls.cert, "key": tls.key,
+                "key_exchange_groups": [group], "protocol": {"type": "http"}
+            }}
+        }]),
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "0.0.0.0", "port": client_port, "protocol": "http", "settings": {}}],
+            "outbounds": [{"protocol": "http", "settings": {"servers": [{"address": "127.0.0.1", "port": server_port}]},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
+                    "serverName": "test.local", "pinnedPeerCertSha256": tls.pin,
+                    "minVersion": "1.3", "curvePreferences": [group], "fingerprint": "unsafe"
+                }}}]
+        }),
+    )
+}
+
+fn client_configs(
+    server_port: u16,
+    client_port: u16,
+    tls: &Hybrid<'_>,
+    group: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    (
+        json!([{
+            "address": format!("0.0.0.0:{client_port}"), "protocol": {"type": "http"},
+            "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": [{
+                "address": format!("127.0.0.1:{server_port}"),
+                "protocol": {"type": "tls", "verify": false, "server_fingerprints": [tls.pin], "sni_hostname": "test.local",
+                    "key_exchange_groups": [group], "protocol": {"type": "http"}}
+            }]}]
+        }]),
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "0.0.0.0", "port": server_port, "protocol": "http", "settings": {},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
+                    "minVersion": "1.3", "curvePreferences": [group],
+                    "certificates": [{"certificateFile": tls.cert, "keyFile": tls.key}]
+                }}}],
+            "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
+        }),
+    )
+}
+
+struct Hybrid<'a> {
+    cert: &'a str,
+    key: &'a str,
+    pin: &'a str,
+}
+
+fn quic_configs(
+    server_port: u16,
+    client_port: u16,
+    protocol: &str,
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> (serde_json::Value, serde_json::Value) {
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let mut inner = json!({"type": protocol, "password": "hybrid-test"});
+    if protocol == "tuic" {
+        inner["uuid"] = uuid.into();
+    }
+    let blazecore = json!([{
+        "address": format!("0.0.0.0:{server_port}"), "transport": "quic", "protocol": inner,
+        "quic_settings": {"cert": cert_path.to_str().unwrap(), "key": key_path.to_str().unwrap(),
+            "alpn_protocols": ["h3"], "num_endpoints": 1, "key_exchange_groups": ["X25519MLKEM768"]}
+    }]);
+    let mut outbound = json!({"type": protocol, "tag": "peer", "server": "127.0.0.1", "server_port": server_port, "password": "hybrid-test",
+                "tls": {"enabled": true, "insecure": true, "alpn": ["h3"], "curve_preferences": ["X25519MLKEM768"]}});
+    if protocol == "tuic" {
+        outbound["uuid"] = uuid.into();
+    }
+    let singbox = json!({"log": {"level": "warn"}, "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": client_port}],
+                "outbounds": [outbound], "route": {"final": "peer"}});
+    (blazecore, singbox)
+}
+
+async fn exercise_tls(
+    blazecore_is_server: bool,
+    group: &str,
+    tls: &Hybrid<'_>,
+    echo: &blazecore_test_support::test_servers::TestServer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ports = PortHelper::new();
+    let (_, server_port) = ports.get_localhost_listener_port();
+    let (_, client_port) = ports.get_localhost_listener_port();
+    // Xray's "unsafe" fingerprint selects native Go TLS, not a uTLS preset
+    // that can override curve preferences. Certificate pinning stays enabled.
+    let (blazecore_config, xray_config) = if blazecore_is_server {
+        server_configs(server_port, client_port, tls, group)
+    } else {
+        client_configs(server_port, client_port, tls, group)
+    };
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore_config)?)?;
+    let _xray = start_xray(xray_config)?;
+    ports.wait_for_all_ports().await?;
+    echo_through_http(client_port, echo.local_addr().port()).await?;
+
+    Ok(())
+}
+
+fn certificate_pin(cert_path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    let pem = std::fs::read(cert_path)?;
+    let cert = CertificateDer::from_pem_slice(&pem)?;
+    let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert);
+    let fingerprint: String = fingerprint
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(fingerprint)
 }

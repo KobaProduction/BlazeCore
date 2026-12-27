@@ -95,30 +95,16 @@ mod tests {
         sample.set_offset(600_000_000).unwrap();
         let replacement = runtime.publish(sample.clone());
         drop(original);
-        assert!(
-            runtime
-                .unix_seconds()
-                .unwrap()
-                .abs_diff(independent.unix_seconds().unwrap() + 600)
-                <= 1
-        );
-        assert!(
-            provider
-                .current_time()
-                .unwrap()
-                .as_secs()
-                .abs_diff(independent_provider.current_time().unwrap().as_secs() + 600)
-                <= 1
-        );
-
+        let shifted = runtime.unix_seconds().unwrap();
+        assert!(shifted.abs_diff(independent.unix_seconds().unwrap() + 600) <= 1);
+        assert_offset(&*provider, &*independent_provider, 600);
         drop(replacement);
-        assert!(
-            provider
-                .current_time()
-                .unwrap()
-                .as_secs()
-                .abs_diff(independent_provider.current_time().unwrap().as_secs())
-                <= 1
-        );
+        assert_offset(&*provider, &*independent_provider, 0);
+    }
+
+    fn assert_offset(provider: &dyn TimeProvider, independent: &dyn TimeProvider, offset: u64) {
+        let now = provider.current_time().unwrap().as_secs();
+        let base = independent.current_time().unwrap().as_secs();
+        assert!(now.abs_diff(base + offset) <= 1);
     }
 }

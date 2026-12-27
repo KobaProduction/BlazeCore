@@ -44,11 +44,12 @@ impl RouterProfile {
 
     pub fn outgoing_write(
         &self,
-        write_closed: bool,
+        directions: Directions,
         pending_packets: usize,
         competing_sessions: bool,
     ) -> OutgoingWrite {
-        if write_closed || (competing_sessions && pending_packets >= self.remote_writes_per_session)
+        if directions.write_closed()
+            || (competing_sessions && pending_packets >= self.remote_writes_per_session)
         {
             OutgoingWrite::Skip
         } else if pending_packets != 0 {

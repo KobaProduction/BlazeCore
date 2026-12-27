@@ -36,10 +36,8 @@ pub struct MixedTcpServerHandler {
     auth_info: Option<(String, String)>,
     /// Pre-computed HTTP auth token (base64 encoded)
     http_auth_token: Option<String>,
-    /// Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
-    udp_enabled: bool,
-    /// IP address to bind UDP sockets on (same as TCP server)
-    bind_ip: IpAddr,
+    /// Bind address for SOCKS UDP, if enabled.
+    udp_bind_ip: Option<IpAddr>,
     /// TCP capability and separate UDP routing dependency.
     routing: SocksRouting,
     /// DNS resolver
@@ -51,15 +49,13 @@ impl MixedTcpServerHandler {
     ///
     /// # Arguments
     /// * `auth_info` - Optional username/password for authentication (used for both HTTP and SOCKS5)
-    /// * `udp_enabled` - Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
-    /// * `bind_ip` - IP address to bind UDP sockets on (should match TCP server)
+    /// * `udp_bind_ip` - Bind SOCKS UDP to this address, or disable it when absent.
     /// * `proxy_selector` - Proxy selector for outbound connections
     /// * `resolver` - DNS resolver
     #[cfg(test)]
     pub fn new(
         auth_info: Option<(String, String)>,
-        udp_enabled: bool,
-        bind_ip: IpAddr,
+        udp_bind_ip: Option<IpAddr>,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
         resources: &Arc<crate::resources::ResourceScope>,
@@ -73,13 +69,21 @@ impl MixedTcpServerHandler {
             resources,
             &crate::socket_util::EgressSockets::Standalone,
         );
-        Self::for_runtime(auth_info, udp_enabled, bind_ip, routing, resolver)
+        Self::build(auth_info, udp_bind_ip, routing, resolver)
     }
 
     pub(crate) fn for_runtime(
         auth_info: Option<(String, String)>,
         udp_enabled: bool,
         bind_ip: IpAddr,
+        routing: SocksRouting,
+        resolver: Arc<dyn Resolver>,
+    ) -> Self {
+        Self::build(auth_info, udp_enabled.then_some(bind_ip), routing, resolver)
+    }
+    fn build(
+        auth_info: Option<(String, String)>,
+        udp_bind_ip: Option<IpAddr>,
         routing: SocksRouting,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
@@ -90,8 +94,7 @@ impl MixedTcpServerHandler {
         Self {
             auth_info,
             http_auth_token,
-            udp_enabled,
-            bind_ip,
+            udp_bind_ip,
             routing,
             resolver,
         }
@@ -110,44 +113,52 @@ impl TcpServerHandler for MixedTcpServerHandler {
         let first_byte = stream_reader.peek_u8(&mut server_stream).await?;
 
         if first_byte == VER_SOCKS5 {
-            // SOCKS5 protocol
-            log::debug!("Mixed handler: detected SOCKS5 protocol");
-
-            let udp_bind_ip = if self.udp_enabled {
-                Some(self.bind_ip)
-            } else {
-                None
-            };
-
-            setup_socks_server_stream_inner(
-                self.auth_info.as_ref(),
-                udp_bind_ip,
-                &self.routing,
-                &self.resolver,
-                server_stream,
-                stream_reader,
-            )
-            .await
-        } else {
-            // HTTP protocol
-            log::debug!(
-                "Mixed handler: detected HTTP protocol (first byte: 0x{:02x})",
-                first_byte
-            );
-
-            setup_http_server_stream_inner(
-                self.http_auth_token.as_deref(),
-                server_stream,
-                stream_reader,
-                self.routing.tcp(),
-                self.resolver.clone(),
-                self.routing.resource_scope().clone(),
-            )
-            .await
+            return self.socks(server_stream, stream_reader).await;
         }
+        self.http(first_byte, server_stream, stream_reader).await
     }
 }
+impl MixedTcpServerHandler {
+    async fn http(
+        &self,
+        first_byte: u8,
+        server_stream: Box<dyn AsyncStream>,
+        stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        // HTTP protocol
+        log::debug!(
+            "Mixed handler: detected HTTP protocol (first byte: 0x{:02x})",
+            first_byte
+        );
 
+        setup_http_server_stream_inner(
+            self.http_auth_token.as_deref(),
+            crate::http_handler::HttpInput::new(server_stream, stream_reader),
+            self.routing.tcp(),
+            self.resolver.clone(),
+            self.routing.resource_scope().clone(),
+        )
+        .await
+    }
+    async fn socks(
+        &self,
+        server_stream: Box<dyn AsyncStream>,
+        stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        // SOCKS5 protocol
+        log::debug!("Mixed handler: detected SOCKS5 protocol");
+
+        setup_socks_server_stream_inner(
+            self.auth_info.as_ref(),
+            self.udp_bind_ip,
+            &self.routing,
+            &self.resolver,
+            server_stream,
+            stream_reader,
+        )
+        .await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,8 +169,7 @@ mod tests {
     fn handler() -> MixedTcpServerHandler {
         MixedTcpServerHandler::new(
             Some(("user".into(), "password".into())),
-            false,
-            "0.0.0.0".parse().unwrap(),
+            None,
             Arc::new(ClientProxySelector::new(vec![])),
             Arc::new(NativeResolver::new()),
             &crate::resources::test_support::new_scope(Default::default()),
@@ -185,30 +195,38 @@ mod tests {
             (http_request, &b""[..]),
             (socks_request(b"password"), &b"\x05\x02\x01\x00"[..]),
         ] {
-            let (mut client, server) = tokio::io::duplex(1024);
-            client.write_all(&request).await.unwrap();
-            client.shutdown().await.unwrap();
-            let result = handler()
-                .setup_server_stream(Box::new(server))
-                .await
-                .unwrap();
-            let TcpServerSetupResult::TcpForward {
-                remote_location,
-                initial_remote_data,
-                ..
-            } = result
-            else {
-                panic!("expected TCP forwarding");
-            };
-            assert_eq!(
-                remote_location,
-                NetLocation::from_str("example.com:443", None).unwrap()
-            );
-            assert_eq!(initial_remote_data.as_deref(), Some(&b"payload"[..]));
-            let mut response = vec![0; auth_response.len()];
-            client.read_exact(&mut response).await.unwrap();
-            assert_eq!(response, auth_response);
+            check(request, auth_response).await;
         }
+    }
+
+    async fn check(request: Vec<u8>, auth_response: &[u8]) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(&request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let result = handler()
+            .setup_server_stream(Box::new(server))
+            .await
+            .unwrap();
+        assert_forward(result);
+        let mut response = vec![0; auth_response.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, auth_response);
+    }
+
+    fn assert_forward(result: TcpServerSetupResult) {
+        let TcpServerSetupResult::TcpForward {
+            remote_location,
+            initial_remote_data,
+            ..
+        } = result
+        else {
+            panic!("expected TCP forwarding");
+        };
+        assert_eq!(
+            remote_location,
+            NetLocation::from_str("example.com:443", None).unwrap()
+        );
+        assert_eq!(initial_remote_data.as_deref(), Some(&b"payload"[..]));
     }
 
     #[tokio::test]

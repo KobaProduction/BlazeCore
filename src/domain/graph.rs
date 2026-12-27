@@ -18,12 +18,16 @@ pub struct LeafRestrictions {
 }
 
 /// A native datagram carrier opens at the start of a path without a stream wrapper.
-pub fn native_datagram_placement_allowed(
-    initial_hop: bool,
-    native_datagram_transport: bool,
-    has_stream_settings: bool,
-) -> bool {
-    initial_hop && native_datagram_transport && !has_stream_settings
+pub struct DatagramPlacement {
+    pub initial_hop: bool,
+    pub native_datagram_transport: bool,
+    pub has_stream_settings: bool,
+}
+
+impl DatagramPlacement {
+    pub fn allowed(self) -> bool {
+        self.initial_hop && self.native_datagram_transport && !self.has_stream_settings
+    }
 }
 
 pub const MAX_PATH_HOPS: usize = 64;
@@ -79,15 +83,31 @@ pub struct Choice {
     pub static_eligible: Option<[Vec<usize>; 3]>,
 }
 
+#[derive(Clone, Copy)]
+pub struct DatagramPath {
+    pub required: bool,
+    pub prefix_available: bool,
+}
+
 impl Choice {
-    pub fn static_members(&self, require_udp: bool, prefix_udp: bool) -> Option<&[usize]> {
+    pub fn static_members(&self, path: DatagramPath) -> Option<&[usize]> {
         self.static_eligible.as_ref().map(|members| {
-            let index = if require_udp {
-                1 + usize::from(prefix_udp)
+            let index = if path.required {
+                1 + usize::from(path.prefix_available)
             } else {
                 0
             };
             members[index].as_slice()
+        })
+    }
+
+    fn static_requirement(&self, required: bool) -> Option<bool> {
+        [false, true].into_iter().find(|&prefix_available| {
+            self.static_members(DatagramPath {
+                required,
+                prefix_available,
+            })
+            .is_some_and(|members| !members.is_empty())
         })
     }
 
@@ -96,14 +116,8 @@ impl Choice {
         require_udp: bool,
         manual_member: &impl Fn(&Self, usize) -> bool,
     ) -> Option<bool> {
-        if let Some(members) = self.static_members(require_udp, false) {
-            if !members.is_empty() {
-                return Some(false);
-            }
-            return self
-                .static_members(require_udp, true)
-                .filter(|members| !members.is_empty())
-                .map(|_| true);
+        if self.static_eligible.is_some() {
+            return self.static_requirement(require_udp);
         }
         let mut required = None;
         for (index, member) in self.members.iter().enumerate() {

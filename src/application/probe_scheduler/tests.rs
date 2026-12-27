@@ -126,6 +126,9 @@ fn buffered_requests_share_one_deadline_and_mark_later_slots_queued() {
     );
     assert_eq!(successes.len(), members.len());
     assert_eq!(script.permits.load(Ordering::Relaxed), 0);
+    assert_deadlines(&script);
+}
+fn assert_deadlines(script: &Script) {
     for (index, (member, timing)) in script.attempts.lock().unwrap().iter().enumerate() {
         assert_eq!(*member, index);
         assert_eq!(
@@ -158,6 +161,10 @@ fn expiration_after_admission_and_no_admission_differ_from_failed_attempt() {
         assert!(script.attempts.lock().unwrap().is_empty());
         assert_eq!(script.permits.load(Ordering::Relaxed), 0);
     }
+}
+#[test]
+fn failed_attempt_exhausts_request_without_success() {
+    let members = ["member".into()];
     let mut failed = Script::new(Some(1));
     failed.failing = true;
     assert_eq!(
@@ -200,6 +207,14 @@ impl AutomaticGroup for Group {
     }
 }
 
+fn assert_late_timing(script: &Script) {
+    let timing = script.attempts.lock().unwrap()[0].1;
+    assert_eq!(timing.kind, AttemptKind::Automatic);
+    assert_eq!(
+        timing.deadline,
+        script.started_at + Duration::from_millis(24)
+    );
+}
 #[test]
 fn automatic_window_gives_late_admission_full_timeout_and_fences_completion() {
     let mut script = Script::new(Some(19));
@@ -213,12 +228,7 @@ fn automatic_window_gives_late_admission_full_timeout_and_fences_completion() {
     script.current = false;
     let index = ready(run_automatic(round, timeout, &TestWindow, &&script));
     rounds.complete(index);
-    let timing = script.attempts.lock().unwrap()[0].1;
-    assert_eq!(timing.kind, AttemptKind::Automatic);
-    assert_eq!(
-        timing.deadline,
-        script.started_at + Duration::from_millis(24)
-    );
+    assert_late_timing(&script);
     assert_eq!(group.cancelled.load(Ordering::Relaxed), 1);
 
     let round = rounds.due(&groups, script.started_at).next().unwrap();
@@ -244,10 +254,10 @@ fn dropping_unpolled_round_cancels_and_releases_the_due_check() {
     assert!(group.due.load(Ordering::Relaxed));
 }
 
-#[test]
-fn fairness_orders_never_attempted_first_and_is_url_and_status_scoped() {
-    let start = Instant::now();
-    let newer = start + Duration::from_secs(1);
+fn probe_key(url: &str, filtered: bool) -> ProbeKey<'_> {
+    ProbeKey { url, filtered }
+}
+fn attempt_history(start: Instant, newer: Instant) -> FullBudgetLedger {
     let mut ledger = FullBudgetLedger::default();
     ledger.record("a", "configured", FullBudgetKind::Configured, newer);
     ledger.record("b", "configured", FullBudgetKind::Unfiltered, start);
@@ -255,53 +265,25 @@ fn fairness_orders_never_attempted_first_and_is_url_and_status_scoped() {
         ledger.record("a", &index.to_string(), FullBudgetKind::Unfiltered, start);
     }
     ledger.record("a", "configured", FullBudgetKind::Filtered, start);
-    assert_eq!(
-        ledger.last(
-            "a",
-            ProbeKey {
-                url: "configured",
-                filtered: false
-            }
-        ),
-        Some(newer)
-    );
-    assert_eq!(
-        ledger.last(
-            "a",
-            ProbeKey {
-                url: "configured",
-                filtered: true
-            }
-        ),
-        Some(start)
-    );
-    assert_eq!(
-        ledger.last(
-            "a",
-            ProbeKey {
-                url: "1",
-                filtered: false
-            }
-        ),
-        None
-    );
-
+    ledger
+}
+#[test]
+fn fairness_orders_never_attempted_first_and_is_url_and_status_scoped() {
+    let start = Instant::now();
+    let newer = start + Duration::from_secs(1);
+    let ledger = attempt_history(start, newer);
+    let unfiltered = probe_key("configured", false);
+    let filtered = probe_key("configured", true);
+    let evicted = probe_key("1", false);
+    assert_eq!(ledger.last("a", unfiltered), Some(newer));
+    assert_eq!(ledger.last("a", filtered), Some(start));
+    assert_eq!(ledger.last("a", evicted), None);
     let members = ["a".into(), "b".into(), "c".into(), "d".into()];
-    let plan = RequestRound::plan(
-        start,
-        Duration::from_secs(1),
-        &members,
-        ProbeKey {
-            url: "configured",
-            filtered: false,
-        },
-        &ledger,
-    );
+    let plan = RequestRound::plan(start, Duration::from_secs(1), &members, unfiltered, &ledger);
     assert_eq!(plan.members, [2, 3, 1, 0]);
 }
 
-#[test]
-fn history_keeps_oldest_to_newest_samples_and_distinguishes_status_from_reachability() {
+fn history_with_mismatched_status() -> History<u32> {
     let mut history = History::default();
     for url in 0..8 {
         history.record("member", &url.to_string(), 0, Observation::FAILED);
@@ -314,6 +296,11 @@ fn history_keeps_oldest_to_newest_samples_and_distinguishes_status_from_reachabi
         history.record("member", "0", tick, mismatched);
     }
     history.record("member", "8", 13, mismatched);
+    history
+}
+#[test]
+fn history_keeps_oldest_to_newest_samples_and_distinguishes_status_from_reachability() {
+    let history = history_with_mismatched_status();
     let member = history.member("member").unwrap();
     assert_eq!(
         member.urls().map(|(url, _)| url).collect::<Vec<_>>(),

@@ -1,0 +1,19 @@
+[
+  {{
+    "dns_group": "system-dns",
+    "dns_servers": [
+      {{
+        "url": "system"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

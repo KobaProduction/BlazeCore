@@ -1,0 +1,35 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "socks",
+      "tag": "socks-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "naive",
+      "tag": "naive-out",
+      "server": "{}",
+      "server_port": {},
+      "username": "testuser",
+      "password": "testpassword123",
+      "tls": {{
+        "enabled": true,
+        "server_name": "naive.test",
+        "certificate_path": "{}"
+      }},
+      "udp_over_tcp": {{
+        "enabled": true,
+        "version": 2
+      }}
+    }}
+  ],
+  "route": {{
+    "final": "naive-out"
+  }}
+}}

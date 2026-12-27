@@ -1,13 +1,16 @@
 //! Inline fixtures for factory tests that intentionally bypass semantic validation.
 //! Named routing references still go through the real configuration compiler.
 
+use super::lower::{self, rebind_record};
 use super::resolved::*;
+use super::types::{tun::TunRecord, xhttp::XhttpClientRecord};
 use super::{
     ClientChain, ClientChainHop, ClientConfig, ClientProxyConfig, ConfigSelection,
     RuleActionConfig, RuleConfig, ServerProxyConfig,
 };
 use crate::option_util::{NoneOrSome, OneOrSome};
 use serde::de::DeserializeOwned;
+use std::collections::HashMap;
 
 pub(crate) trait Inline: Sized {
     type Source: DeserializeOwned;
@@ -138,186 +141,83 @@ impl Inline for ResolvedServerProxyConfig {
     type Source = ServerProxyConfig;
     fn inline(source: Self::Source) -> Self {
         match source {
-            ServerProxyConfig::SudokuMask(config) => {
-                Self::SudokuMask(crate::sudoku_mask::SudokuMaskConfig {
-                    password: config.password,
-                    ascii: config.ascii,
-                    custom_table: config.custom_table,
-                    custom_tables: config.custom_tables,
-                    padding_min: config.padding_min,
-                    padding_max: config.padding_max,
-                    protocol: Box::new(Self::inline(*config.protocol)),
-                })
-            }
-            ServerProxyConfig::Wireguard(config) => {
-                Self::Wireguard(Box::new(ResolvedWireguardServerConfig {
-                    traffic: config.traffic,
-                    backend: config.backend,
-                    wireguard_name: config.wireguard_name,
-                    private_key: config.private_key,
-                    addresses: config.addresses,
-                    peers: config.peers,
-                    mtu: config.mtu,
-                    resource_limits: config.resource_limits,
-                    bind_interface: config.bind_interface,
-                    peer_client_chain: config.peer_client_chain.map(ResolvedClientChain::inline),
-                    amnezia: config.amnezia,
-                }))
-            }
+            ServerProxyConfig::SudokuMask(config) => Self::SudokuMask(inline_sudoku(config)),
+            ServerProxyConfig::Wireguard(config) => inline_wireguard(*config),
             ServerProxyConfig::Xhttp(config) => {
                 Self::Xhttp(Box::new(ResolvedXhttpServerConfig::inline(*config)))
             }
-            ServerProxyConfig::Tls {
-                tls_targets,
-                default_tls_target,
-                shadowtls_targets,
-                reality_targets,
-                tls_buffer_size,
-            } => Self::Tls {
-                tls_targets: tls_targets
-                    .into_iter()
-                    .map(|(name, config)| (name, ResolvedTlsServerConfig::inline(config)))
-                    .collect(),
-                default_tls_target: default_tls_target
-                    .map(|config| Box::new(ResolvedTlsServerConfig::inline(*config))),
-                shadowtls_targets: shadowtls_targets
-                    .into_iter()
-                    .map(|(name, config)| (name, ResolvedShadowTlsServerConfig::inline(config)))
-                    .collect(),
-                reality_targets: reality_targets
-                    .into_iter()
-                    .map(|(name, config)| (name, ResolvedRealityServerConfig::inline(config)))
-                    .collect(),
-                tls_buffer_size,
-            },
+            source @ ServerProxyConfig::Tls { .. } => inline_tls(source),
             ServerProxyConfig::Websocket { targets } => Self::Websocket {
                 targets: Box::new(one(*targets, ResolvedWebsocketServerConfig::inline)),
             },
-            ServerProxyConfig::Http { username, password } => Self::Http { username, password },
-            ServerProxyConfig::Socks {
-                username,
-                password,
-                udp_enabled,
-            } => Self::Socks {
-                username,
-                password,
-                udp_enabled,
-            },
-            ServerProxyConfig::Shadowsocks {
-                config,
-                udp_enabled,
-            } => Self::Shadowsocks {
-                config,
-                udp_enabled,
-            },
-            ServerProxyConfig::Snell {
-                cipher,
-                password,
-                udp_enabled,
-            } => Self::Snell {
-                cipher,
-                password,
-                udp_enabled,
-            },
-            ServerProxyConfig::Vless {
-                user_id,
-                managed_users,
-                decryption,
-                _invalid_encryption,
-                vision,
-                encryption_limits,
-                udp_enabled,
-                fallback,
-            } => Self::Vless {
-                user_id,
-                managed_users,
-                decryption,
-                _invalid_encryption,
-                vision,
-                encryption_limits,
-                udp_enabled,
-                fallback,
-            },
-            ServerProxyConfig::Trojan {
-                password,
-                managed_users,
-                shadowsocks,
-            } => Self::Trojan {
-                password,
-                managed_users,
-                shadowsocks,
-            },
-            ServerProxyConfig::Vmess {
-                cipher,
-                user_id,
-                managed_users,
-                udp_enabled,
-            } => Self::Vmess {
-                cipher,
-                user_id,
-                managed_users,
-                udp_enabled,
-            },
-            ServerProxyConfig::Anytls {
-                users,
-                managed_users,
-                padding_scheme,
-                udp_enabled,
-                fallback,
-            } => Self::Anytls {
-                users,
-                managed_users,
-                padding_scheme,
-                udp_enabled,
-                fallback,
-            },
-            ServerProxyConfig::PortForward { targets } => Self::PortForward { targets },
-            ServerProxyConfig::Hysteria2 {
-                password,
-                managed_users,
-                udp_enabled,
-            } => Self::Hysteria2 {
-                password,
-                managed_users,
-                udp_enabled,
-            },
-            ServerProxyConfig::TuicV5 {
-                uuid,
-                password,
-                managed_users,
-                zero_rtt_handshake,
-            } => Self::TuicV5 {
-                uuid,
-                password,
-                managed_users,
-                zero_rtt_handshake,
-            },
-            ServerProxyConfig::Mixed {
-                username,
-                password,
-                udp_enabled,
-            } => Self::Mixed {
-                username,
-                password,
-                udp_enabled,
-            },
-            ServerProxyConfig::Naiveproxy {
-                users,
-                managed_users,
-                padding,
-                fallback,
-                udp_enabled,
-            } => Self::Naiveproxy {
-                users,
-                managed_users,
-                padding,
-                fallback,
-                udp_enabled,
-            },
+            leaf => lower::server_leaf(leaf),
         }
     }
 }
 
+fn inline_tls(source: ServerProxyConfig) -> ResolvedServerProxyConfig {
+    let ServerProxyConfig::Tls {
+        tls_targets,
+        default_tls_target,
+        shadowtls_targets,
+        reality_targets,
+        tls_buffer_size,
+    } = source
+    else {
+        unreachable!("TLS variant only")
+    };
+    ResolvedServerProxyConfig::Tls {
+        tls_targets: inline_targets::<ResolvedTlsServerConfig>(tls_targets),
+        default_tls_target: default_tls_target
+            .map(|config| Box::new(ResolvedTlsServerConfig::inline(*config))),
+        shadowtls_targets: inline_targets::<ResolvedShadowTlsServerConfig>(shadowtls_targets),
+        reality_targets: inline_targets::<ResolvedRealityServerConfig>(reality_targets),
+        tls_buffer_size,
+    }
+}
+fn inline_targets<T: Inline>(targets: HashMap<String, T::Source>) -> HashMap<String, T> {
+    targets
+        .into_iter()
+        .map(|(name, config)| (name, T::inline(config)))
+        .collect()
+}
+fn inline_sudoku(
+    config: crate::sudoku_mask::SudokuMaskConfig<ServerProxyConfig>,
+) -> crate::sudoku_mask::SudokuMaskConfig<ResolvedServerProxyConfig> {
+    use crate::sudoku_mask::SudokuMaskConfig;
+    let protocol = Box::new(ResolvedServerProxyConfig::inline(*config.protocol));
+    rebind_record!(
+        SudokuMaskConfig,
+        config,
+        { protocol },
+        password,
+        ascii,
+        custom_table,
+        custom_tables,
+        padding_min,
+        padding_max
+    )
+}
+fn inline_wireguard(
+    config: super::types::wireguard::WireguardServerConfig,
+) -> ResolvedServerProxyConfig {
+    let peer_client_chain = config.peer_client_chain.map(ResolvedClientChain::inline);
+    ResolvedServerProxyConfig::Wireguard(Box::new(rebind_record!(
+        ResolvedWireguardServerConfig,
+        config,
+        { peer_client_chain },
+        traffic,
+        backend,
+        wireguard_name,
+        private_key,
+        addresses,
+        peers,
+        mtu,
+        resource_limits,
+        bind_interface,
+        amnezia
+    )))
+}
 impl Inline for ResolvedServerConfig {
     type Source = super::ServerConfig;
     fn inline(source: Self::Source) -> Self {
@@ -338,43 +238,23 @@ impl Inline for ResolvedServerConfig {
 impl Inline for ResolvedTunConfig {
     type Source = super::TunConfig;
     fn inline(source: Self::Source) -> Self {
+        let packet_rules = rules(source.packet_rules);
+        let rules = rules(source.rules);
+        let dns = source.dns.map(ResolvedDnsConfig::inline);
+        let settings = rebind_record!(TunRecord,source,{rules,packet_rules,dns},
+            stack, icmp_probe, source_prefixes, raw_destinations,
+            auto_route, auto_redirect, auto_dns, addresses, route_address, route_exclude_address,
+            bootstrap_dns, linux, dns_hijack, name, sniff, segmentation_offload, resource_limits,
+            packet_information, device_name, device_fd, address, netmask, destination, mtu,
+            tcp_enabled, udp_enabled, icmp_enabled,
+        );
         Self {
             packet_port: None,
             #[cfg(target_os = "linux")]
             linux_packet_bridge: false,
             #[cfg(windows)]
             windows_packet_bridge: None,
-            settings: super::types::tun::TunRecord {
-                stack: source.stack,
-                source_prefixes: source.source_prefixes,
-                raw_destinations: source.raw_destinations,
-                packet_rules: rules(source.packet_rules),
-                auto_route: source.auto_route,
-                auto_redirect: source.auto_redirect,
-                auto_dns: source.auto_dns,
-                addresses: source.addresses,
-                route_address: source.route_address,
-                route_exclude_address: source.route_exclude_address,
-                bootstrap_dns: source.bootstrap_dns,
-                linux: source.linux,
-                dns_hijack: source.dns_hijack,
-                name: source.name,
-                sniff: source.sniff,
-                segmentation_offload: source.segmentation_offload,
-                resource_limits: source.resource_limits,
-                packet_information: source.packet_information,
-                device_name: source.device_name,
-                device_fd: source.device_fd,
-                address: source.address,
-                netmask: source.netmask,
-                destination: source.destination,
-                mtu: source.mtu,
-                tcp_enabled: source.tcp_enabled,
-                udp_enabled: source.udp_enabled,
-                icmp_enabled: source.icmp_enabled,
-                rules: rules(source.rules),
-                dns: source.dns.map(ResolvedDnsConfig::inline),
-            },
+            settings,
         }
     }
 }
@@ -461,36 +341,20 @@ impl Inline for ResolvedRealityServerConfig {
 impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
+        let protocol = Box::new(ResolvedClientProxyConfig::inline(*source.protocol));
+        let download_settings = source
+            .download_settings
+            .map(|download| download.map_security(ResolvedClientProxyConfig::inline));
+        let settings = rebind_record!(
+            XhttpClientRecord, source, {protocol, download_settings},
+            path, host, mode, http_version, session_id_placement, session_id_key, seq_placement,
+            seq_key, uplink, padding, session_ids, x_padding_bytes, sc_max_each_post_bytes,
+            sc_min_posts_interval_ms, no_grpc_header, download_idle_timeout_secs,
+            packet_pipeline_depth, headers, limits, pool, xmux, quic_params,
+        );
         Self {
             browser: Default::default(),
-            settings: super::xhttp::XhttpClientRecord {
-                path: source.path,
-                host: source.host,
-                mode: source.mode,
-                http_version: source.http_version,
-                session_id_placement: source.session_id_placement,
-                session_id_key: source.session_id_key,
-                seq_placement: source.seq_placement,
-                seq_key: source.seq_key,
-                uplink: source.uplink,
-                padding: source.padding,
-                session_ids: source.session_ids,
-                x_padding_bytes: source.x_padding_bytes,
-                sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-                sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
-                no_grpc_header: source.no_grpc_header,
-                download_idle_timeout_secs: source.download_idle_timeout_secs,
-                download_settings: source
-                    .download_settings
-                    .map(|download| download.map_security(ResolvedClientProxyConfig::inline)),
-                packet_pipeline_depth: source.packet_pipeline_depth,
-                headers: source.headers,
-                limits: source.limits,
-                pool: source.pool,
-                xmux: source.xmux,
-                quic_params: source.quic_params,
-                protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
-            },
+            settings,
         }
     }
 }
@@ -498,30 +362,13 @@ impl Inline for ResolvedXhttpClientConfig {
 impl Inline for ResolvedXhttpServerConfig {
     type Source = super::xhttp::XhttpServerConfig;
     fn inline(source: Self::Source) -> Self {
-        Self {
-            path: source.path,
-            host: source.host,
-            matching_headers: source.matching_headers,
-            mode: source.mode,
-            http_version: source.http_version,
-            session_id_placement: source.session_id_placement,
-            session_id_key: source.session_id_key,
-            seq_placement: source.seq_placement,
-            seq_key: source.seq_key,
-            uplink: source.uplink,
-            padding: source.padding,
-            session_ids: source.session_ids,
-            x_padding_bytes: source.x_padding_bytes,
-            sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-            sc_max_buffered_posts: source.sc_max_buffered_posts,
-            sc_stream_up_server_secs: source.sc_stream_up_server_secs,
-            server_max_header_bytes: source.server_max_header_bytes,
-            no_sse_header: source.no_sse_header,
-            h2_params: source.h2_params,
-            xmux: source.xmux,
-            quic_params: source.quic_params,
-            limits: source.limits,
-            protocol: Box::new(ResolvedServerProxyConfig::inline(*source.protocol)),
+        let protocol = Box::new(ResolvedServerProxyConfig::inline(*source.protocol));
+        rebind_record! {
+            ResolvedXhttpServerConfig, source, {protocol},
+            path, host, matching_headers, mode, http_version, session_id_placement, session_id_key,
+            seq_placement, seq_key, uplink, padding, session_ids, x_padding_bytes, sc_max_each_post_bytes,
+            sc_max_buffered_posts, sc_stream_up_server_secs, server_max_header_bytes, no_sse_header,
+            h2_params, xmux, quic_params, limits,
         }
     }
 }

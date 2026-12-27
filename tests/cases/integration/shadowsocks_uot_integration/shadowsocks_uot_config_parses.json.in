@@ -1,0 +1,10 @@
+[
+  {{
+    "address": "{ip}:{port}",
+    "protocol": {{
+      "type": "shadowsocks",
+      "cipher": "aes-256-gcm",
+      "password": "{TEST_PASSWORD}"
+    }}
+  }}
+]

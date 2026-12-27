@@ -29,10 +29,55 @@ async fn h1_stream_one_reuses_a_live_carrier_for_tcp_and_uot() {
     .expect("AnyTLS-over-XHTTP exchange stalled");
 }
 
+use crate::resources::ResourceScope;
+struct Fixture {
+    dialer: Arc<NetworkDialer>,
+    proxy: ProxyConnectorImpl,
+    accepted: Arc<AtomicUsize>,
+}
+
 async fn check_reuse(disable_reuse: bool) {
     let resources = crate::resources::test_support::new_scope(Default::default());
+    let mut tasks = JoinSet::new();
+    let fixture = fixture(&mut tasks, &resources, disable_reuse).await;
+    let tcp_target = tcp_echo(&mut tasks).await;
+    let udp_target = udp_echo(&mut tasks).await;
+
+    let exchange = fixture.exchange(tcp_target, udp_target, disable_reuse);
+    tokio::select! {
+        () = exchange => {}
+        _result = tasks.join_next() => panic!("fixture ended early: {_result:?}"),
+    }
+    tasks.shutdown().await;
+}
+
+async fn fixture(
+    tasks: &mut JoinSet<()>,
+    resources: &Arc<ResourceScope>,
+    disable_reuse: bool,
+) -> Fixture {
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let selector = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
+
+    let server = server(&resolver, resources);
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let dialer = Arc::new(NetworkDialer {
+        address: address.clone(),
+        calls: AtomicUsize::new(0),
+        key: RouteKey(vec![1]),
+    });
+    let proxy = proxy(&address, disable_reuse, resolver, resources);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tasks.spawn(serve(listener, server, count));
+    Fixture {
+        dialer,
+        proxy,
+        accepted,
+    }
+}
+fn selector() -> Arc<ClientProxySelector> {
+    Arc::new(ClientProxySelector::new(vec![ConnectRule::new(
         vec![NetLocationMask::ANY],
         ConnectAction::new_allow(
             None,
@@ -43,8 +88,14 @@ async fn check_reuse(disable_reuse: bool) {
                 vec![],
             )]),
         ),
-    )]));
-    let server: Arc<dyn TcpServerHandler> = create_tcp_server_handler(
+    )]))
+}
+fn server(
+    resolver: &Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> Arc<dyn TcpServerHandler> {
+    let selector = selector();
+    create_tcp_server_handler(
         crate::config::test_support::from_json(json!({
             "type": "xhttp",
             "http_version": "h1",
@@ -57,19 +108,19 @@ async fn check_reuse(disable_reuse: bool) {
         }))
         .unwrap(),
         &selector,
-        &resolver,
+        resolver,
         None,
-        &resources,
+        resources,
     )
     .unwrap()
-    .into();
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let dialer = Arc::new(NetworkDialer {
-        address: address.clone(),
-        calls: AtomicUsize::new(0),
-        key: RouteKey(vec![1]),
-    });
+    .into()
+}
+fn proxy(
+    address: &str,
+    disable_reuse: bool,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<ResourceScope>,
+) -> ProxyConnectorImpl {
     let config = crate::config::test_support::from_json(json!({
         "address": address,
         "protocol": {
@@ -86,34 +137,34 @@ async fn check_reuse(disable_reuse: bool) {
         }
     }))
     .unwrap();
-    let proxy = ProxyConnectorImpl::from_config(config, resolver, &resources)
+    ProxyConnectorImpl::from_config(config, resolver, resources)
         .unwrap()
-        .unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let count = accepted.clone();
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        let mut sessions = JoinSet::new();
-        loop {
-            tokio::select! {
-                _socket = listener.accept() => {
-                    let (socket, _) = _socket.unwrap();
-                    count.fetch_add(1, Ordering::Relaxed);
-                    let server = server.clone();
-                    sessions.spawn(async move {
-                        let result = server.setup_server_stream(Box::new(socket)).await.unwrap();
-                        let TcpServerSetupResult::Session(run) = result else {
-                            panic!("expected XHTTP session");
-                        };
-                        run.await;
-                    });
-                }
-                _result = sessions.join_next(), if !sessions.is_empty() => {
-                    _result.unwrap().unwrap();
-                }
-            }
-        }
-    });
+        .unwrap()
+}
+async fn serve(listener: TcpListener, server: Arc<dyn TcpServerHandler>, count: Arc<AtomicUsize>) {
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+                        _socket = listener.accept() => {
+                            let (socket, _) = _socket.unwrap();
+                            count.fetch_add(1, Ordering::Relaxed);
+                            let server = server.clone();
+        sessions.spawn(run_session(socket,server));
+                        }
+                        _result = sessions.join_next(), if !sessions.is_empty() => {
+                            _result.unwrap().unwrap();
+                        }
+                    }
+    }
+}
+async fn run_session(socket: tokio::net::TcpStream, server: Arc<dyn TcpServerHandler>) {
+    let result = server.setup_server_stream(Box::new(socket)).await.unwrap();
+    let TcpServerSetupResult::Session(run) = result else {
+        panic!("expected XHTTP session");
+    };
+    run.await;
+}
+async fn tcp_echo(tasks: &mut JoinSet<()>) -> ResolvedLocation {
     let echo = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let tcp_target: ResolvedLocation = NetLocation::from_str(
         &format!("127.0.0.1:{}", echo.local_addr().unwrap().port()),
@@ -121,23 +172,27 @@ async fn check_reuse(disable_reuse: bool) {
     )
     .unwrap()
     .into();
-    tasks.spawn(async move {
-        let mut clients = JoinSet::new();
-        loop {
-            tokio::select! {
-                _socket = echo.accept() => {
-                    let (mut socket, _) = _socket.unwrap();
-                    clients.spawn(async move {
-                        let (mut reader, mut writer) = socket.split();
-                        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
-                    });
-                }
-                _result = clients.join_next(), if !clients.is_empty() => {
-                    _result.unwrap().unwrap();
-                }
+    tasks.spawn(serve_echo(echo));
+    tcp_target
+}
+async fn serve_echo(echo: TcpListener) {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            _socket = echo.accept() => {
+                let (mut socket, _) = _socket.unwrap();
+                clients.spawn(async move {
+                    let (mut reader, mut writer) = socket.split();
+                    tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+                });
+            }
+            _result = clients.join_next(), if !clients.is_empty() => {
+                _result.unwrap().unwrap();
             }
         }
-    });
+    }
+}
+async fn udp_echo(tasks: &mut JoinSet<()>) -> ResolvedLocation {
     let echo = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let udp_target: ResolvedLocation = NetLocation::from_str(
         &format!("127.0.0.1:{}", echo.local_addr().unwrap().port()),
@@ -152,10 +207,30 @@ async fn check_reuse(disable_reuse: bool) {
             assert_eq!(echo.send_to(&buffer[..size], source).await.unwrap(), size);
         }
     });
-    let exchange = async {
+    udp_target
+}
+impl Fixture {
+    async fn exchange(
+        &self,
+        tcp_target: ResolvedLocation,
+        udp_target: ResolvedLocation,
+        disable_reuse: bool,
+    ) {
+        self.exchange_tcp(&tcp_target).await;
+        let mut udp = self.exchange_udp(udp_target).await;
+        let expected = if disable_reuse { 5 } else { 1 };
+        assert_eq!(self.accepted.load(Ordering::Relaxed), expected);
+        assert_eq!(self.dialer.calls.load(Ordering::Relaxed), expected);
+        let mut busy = self.busy(&tcp_target).await;
+        assert_eq!(self.accepted.load(Ordering::Relaxed), expected + 1);
+        udp.shutdown_message().await.unwrap();
+        busy.shutdown().await.unwrap();
+    }
+    async fn exchange_tcp(&self, tcp_target: &ResolvedLocation) {
         for marker in 0..4 {
-            let mut tcp = proxy
-                .connect_tcp_with_dialer(dialer.clone(), &tcp_target)
+            let mut tcp = self
+                .proxy
+                .connect_tcp_with_dialer(self.dialer.clone(), tcp_target)
                 .await
                 .unwrap()
                 .client_stream;
@@ -167,8 +242,11 @@ async fn check_reuse(disable_reuse: bool) {
             assert_eq!(response, payload);
             tcp.shutdown().await.unwrap();
         }
-        let mut udp = proxy
-            .connect_udp_with_dialer(dialer.clone(), udp_target)
+    }
+    async fn exchange_udp(&self, udp_target: ResolvedLocation) -> Box<dyn AsyncMessageStream> {
+        let mut udp = self
+            .proxy
+            .connect_udp_with_dialer(self.dialer.clone(), udp_target)
             .await
             .unwrap();
         for marker in 0..4 {
@@ -176,11 +254,12 @@ async fn check_reuse(disable_reuse: bool) {
             let mut bytes = [0; 64];
             assert_message_echo(&mut *udp, &payload, &mut bytes).await;
         }
-        let expected = if disable_reuse { 5 } else { 1 };
-        assert_eq!(accepted.load(Ordering::Relaxed), expected);
-        assert_eq!(dialer.calls.load(Ordering::Relaxed), expected);
-        let mut busy = proxy
-            .connect_tcp_with_dialer(dialer.clone(), &tcp_target)
+        udp
+    }
+    async fn busy(&self, tcp_target: &ResolvedLocation) -> Box<dyn AsyncStream> {
+        let mut busy = self
+            .proxy
+            .connect_tcp_with_dialer(self.dialer.clone(), tcp_target)
             .await
             .unwrap()
             .client_stream;
@@ -188,13 +267,6 @@ async fn check_reuse(disable_reuse: bool) {
         let mut response = [0; 4];
         busy.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"busy");
-        assert_eq!(accepted.load(Ordering::Relaxed), expected + 1);
-        udp.shutdown_message().await.unwrap();
-        busy.shutdown().await.unwrap();
-    };
-    tokio::select! {
-        () = exchange => {}
-        _result = tasks.join_next() => panic!("fixture ended early: {_result:?}"),
+        busy
     }
-    tasks.shutdown().await;
 }

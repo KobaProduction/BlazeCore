@@ -55,25 +55,10 @@ async fn anti_dpi_discord_discovery_selects_and_retains_socks_udp_route() {
         .unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listener = reservation.local_addr().unwrap();
-    let config = json!([{
-        "address": listener,
-        "protocol": {"type": "socks"},
-        "sniff": false,
-        "rules": [
-            {"conditions": {"protocol": "discord"}, "override_address": discord.local_addr()},
-            {"conditions": {"network": "udp"}, "override_address": fallback.local_addr()},
-        ],
-    }]);
+    let config = discovery_route(listener, &discord, &fallback);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("stand.json");
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    drop(reservation);
-    let mut proxy = Process::start(&path, &["--no-reload"]);
-    proxy.wait_for("Servers ready").await;
+    let _proxy = super::start_stand(&path, &config, reservation).await;
 
     tokio::time::timeout(Duration::from_secs(9), assert_discord_route(listener))
         .await
@@ -125,20 +110,7 @@ async fn assert_discovery_recovers_first_loss(
     let request = voice_ip_discovery_request();
     let origin_addr = origin.local_addr().unwrap();
     let target = SocksDestination::Ip(origin_addr);
-    let ordinary = Socks5UdpAssociation::connect(&baseline.ip().to_string(), baseline.port())
-        .await
-        .unwrap();
-    assert_eq!(ordinary.relay_addr().ip(), baseline.ip());
-    let (ordinary_result, ()) = tokio::join!(
-        ordinary.send_to_with_timeout(target.clone(), &request, Duration::from_secs(1)),
-        async {
-            let peer = receive_voice_datagram(origin, &request).await;
-            assert_eq!(peer.ip(), origin_addr.ip());
-            assert_no_extra_voice_datagrams(origin).await;
-        }
-    );
-    assert_eq!(ordinary_result.unwrap_err().kind(), ErrorKind::TimedOut);
-    drop(ordinary);
+    check_baseline(baseline, origin_addr, origin, &target, request).await;
 
     let selected = Socks5UdpAssociation::connect(&profiled.ip().to_string(), profiled.port())
         .await
@@ -146,33 +118,10 @@ async fn assert_discovery_recovers_first_loss(
     assert_eq!(selected.relay_addr().ip(), profiled.ip());
     let (first_result, (peer, discovery_response)) = tokio::join!(
         selected.send_to_with_timeout(target.clone(), &request, Duration::from_secs(4)),
-        async {
-            // Drop the first request. The client sends exactly once, so only
-            // the profile's second, byte-identical datagram can get a reply.
-            let first_peer = receive_voice_datagram(origin, &request).await;
-            assert_eq!(first_peer.ip(), origin_addr.ip());
-            let repeat_peer = receive_voice_datagram(origin, &request).await;
-            assert_eq!(repeat_peer, first_peer);
-            let response = voice_ip_discovery_response(&request, repeat_peer);
-            origin.send_to(&response, repeat_peer).await.unwrap();
-            (repeat_peer, response)
-        }
+        drop_first(origin, origin_addr, request)
     );
     assert_eq!(first_result.unwrap(), discovery_response);
-
-    let mut rtp = [0xa5; 74];
-    rtp[..12].copy_from_slice(&[0x80, 0x78, 0, 1, 0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
-    for (outgoing, expected_reply) in [(&rtp, &rtp), (&request, &discovery_response)] {
-        let (reply, ()) = tokio::join!(
-            selected.send_to_with_timeout(target.clone(), outgoing, Duration::from_secs(4)),
-            async {
-                assert_eq!(receive_voice_datagram(origin, outgoing).await, peer);
-                origin.send_to(expected_reply, peer).await.unwrap();
-                assert_no_extra_voice_datagrams(origin).await;
-            }
-        );
-        assert_eq!(reply.unwrap(), expected_reply.as_slice());
-    }
+    check_rtp(&selected, origin, peer, request, discovery_response).await;
 }
 
 #[tokio::test]
@@ -215,14 +164,7 @@ async fn check_discovery_loss_on(loopback: IpAddr) {
     let config = discovery_loss_config(baseline, profiled, origin_addr);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("stand.json");
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    drop((ordinary, selected));
-    let mut proxy = Process::start(&path, &["--no-reload"]);
-    proxy.wait_for("Servers ready").await;
+    let _proxy = super::start_stand(&path, &config, (ordinary, selected)).await;
 
     timeout(
         Duration::from_secs(12),
@@ -236,28 +178,142 @@ async fn check_discovery_loss_on(loopback: IpAddr) {
 async fn anti_dpi_probe_discord_discovery_compares_loss_over_socks() {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = origin.local_addr().unwrap();
+    let probe = start_probe(target).await;
+    let controller = probe.controller;
+    let mut command = discovery_command(target, probe.baseline, probe.profiled);
+    let serve = serve_loss(&origin, target);
+    let (output, ()) = timeout(Duration::from_secs(15), async {
+        tokio::join!(command.output(), serve)
+    })
+    .await
+    .expect("Discord IP Discovery comparison did not finish");
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    verify_report(&report);
+    check_traffic(controller).await;
+}
+
+async fn check_baseline(
+    baseline: std::net::SocketAddr,
+    origin_addr: std::net::SocketAddr,
+    origin: &UdpSocket,
+    target: &SocksDestination,
+    request: [u8; 74],
+) {
+    let ordinary = Socks5UdpAssociation::connect(&baseline.ip().to_string(), baseline.port())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.relay_addr().ip(), baseline.ip());
+    let (ordinary_result, ()) = tokio::join!(
+        ordinary.send_to_with_timeout(target.clone(), &request, Duration::from_secs(1)),
+        async {
+            let peer = receive_voice_datagram(origin, &request).await;
+            assert_eq!(peer.ip(), origin_addr.ip());
+            assert_no_extra_voice_datagrams(origin).await;
+        }
+    );
+    assert_eq!(ordinary_result.unwrap_err().kind(), ErrorKind::TimedOut);
+    drop(ordinary);
+}
+
+async fn drop_first(
+    origin: &UdpSocket,
+    origin_addr: std::net::SocketAddr,
+    request: [u8; 74],
+) -> (SocketAddr, [u8; 74]) {
+    // Drop the first request. The client sends exactly once, so only
+    // the profile's second, byte-identical datagram can get a reply.
+    let first_peer = receive_voice_datagram(origin, &request).await;
+    assert_eq!(first_peer.ip(), origin_addr.ip());
+    let repeat_peer = receive_voice_datagram(origin, &request).await;
+    assert_eq!(repeat_peer, first_peer);
+    let response = voice_ip_discovery_response(&request, repeat_peer);
+    origin.send_to(&response, repeat_peer).await.unwrap();
+    (repeat_peer, response)
+}
+
+async fn check_rtp(
+    selected: &Socks5UdpAssociation,
+    origin: &UdpSocket,
+    peer: std::net::SocketAddr,
+    request: [u8; 74],
+    discovery_response: [u8; 74],
+) {
+    let target = SocksDestination::Ip(origin.local_addr().unwrap());
+
+    let mut rtp = [0xa5; 74];
+    rtp[..12].copy_from_slice(&[0x80, 0x78, 0, 1, 0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
+    for (outgoing, expected_reply) in [(&rtp, &rtp), (&request, &discovery_response)] {
+        let (reply, ()) = tokio::join!(
+            selected.send_to_with_timeout(target.clone(), outgoing, Duration::from_secs(4)),
+            async {
+                assert_eq!(receive_voice_datagram(origin, outgoing).await, peer);
+                origin.send_to(expected_reply, peer).await.unwrap();
+                assert_no_extra_voice_datagrams(origin).await;
+            }
+        );
+        assert_eq!(reply.unwrap(), expected_reply.as_slice());
+    }
+}
+
+fn discovery_route(
+    listener: std::net::SocketAddr,
+    discord: &blazecore_test_support::test_servers::TestServer,
+    fallback: &blazecore_test_support::test_servers::TestServer,
+) -> Value {
+    json!([{
+        "address": listener,
+        "protocol": {"type": "socks"},
+        "sniff": false,
+        "rules": [
+            {"conditions": {"protocol": "discord"}, "override_address": discord.local_addr()},
+            {"conditions": {"network": "udp"}, "override_address": fallback.local_addr()},
+        ],
+    }])
+}
+
+async fn start_probe(target: std::net::SocketAddr) -> Probe {
     let ordinary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let selected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let controller_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let baseline = ordinary.local_addr().unwrap();
     let profiled = selected.local_addr().unwrap();
     let controller = controller_reservation.local_addr().unwrap();
+    let config = probe_config(baseline, profiled, target, controller);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stand.json");
+    let proxy =
+        super::start_stand(&path, &config, (ordinary, selected, controller_reservation)).await;
+    Probe {
+        baseline,
+        profiled,
+        controller,
+        _proxy: proxy,
+        _directory: directory,
+    }
+}
+
+fn probe_config(
+    baseline: std::net::SocketAddr,
+    profiled: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+    controller: std::net::SocketAddr,
+) -> Value {
     let mut config = discovery_loss_config(baseline, profiled, target);
     config
         .as_array_mut()
         .unwrap()
         .push(json!({"clash_api_address": controller, "secret": SECRET}));
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("stand.json");
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    drop((ordinary, selected, controller_reservation));
-    let mut proxy = Process::start(&path, &["--no-reload"]);
-    proxy.wait_for("Servers ready").await;
+    config
+}
 
+fn discovery_command(
+    target: std::net::SocketAddr,
+    baseline: std::net::SocketAddr,
+    profiled: std::net::SocketAddr,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"));
     command
         .args([
@@ -269,53 +325,18 @@ async fn anti_dpi_probe_discord_discovery_compares_loss_over_socks() {
             &profiled.to_string(),
         ])
         .kill_on_drop(true);
-    let serve = async {
-        let request = voice_ip_discovery_request();
-        let baseline_peer = receive_voice_datagram(&origin, &request).await;
-        assert_eq!(baseline_peer.ip(), target.ip());
-        // The baseline gets only an unrelated, well-formed reply for another SSRC.
-        let mut stale = voice_ip_discovery_response(&request, baseline_peer);
-        stale[7] ^= 1;
-        origin.send_to(&stale, baseline_peer).await.unwrap();
-        assert_no_extra_voice_datagrams(&origin).await;
+    command
+}
 
-        // The second attempt starts after the baseline's Discovery deadline.
-        let first =
-            receive_voice_datagram_with_timeout(&origin, &request, Duration::from_secs(8)).await;
-        assert_eq!(first.ip(), target.ip());
-        let repeat = receive_voice_datagram(&origin, &request).await;
-        assert_eq!(repeat, first);
-        let response = voice_ip_discovery_response(&request, repeat);
-        origin.send_to(&response, repeat).await.unwrap();
-        assert_no_extra_voice_datagrams(&origin).await;
-    };
-    let (output, ()) = timeout(Duration::from_secs(15), async {
-        tokio::join!(command.output(), serve)
-    })
-    .await
-    .expect("Discord IP Discovery comparison did not finish");
-    let output = output.unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let baseline_error = report["baseline"]["error"].as_str().unwrap();
-    assert!(!baseline_error.is_empty(), "{report}");
-    let baseline_elapsed = report["baseline"]["elapsed_ms"].as_u64().unwrap();
-    assert!(
-        baseline_elapsed >= 4_900,
-        "baseline stopped early: {report}"
-    );
-    let strategy_elapsed = report["strategy"]["elapsed_ms"].as_u64().unwrap();
-    // Both routes receive one framed reply. The baseline's reply is rejected by SSRC,
-    // and the strategy's extra outbound copy is beyond the local SOCKS socket.
-    let socks_traffic = json!({
-        "tcp_sent_bytes": 13,
-        "tcp_received_bytes": 12,
-        "udp_sent_bytes": 84,
-        "udp_received_bytes": 84,
-    });
+fn expected_report(
+    report: &Value,
+    baseline_error: &str,
+    baseline_elapsed: u64,
+    strategy_elapsed: u64,
+    socks_traffic: Value,
+) {
     assert_eq!(
-        report,
+        *report,
         json!({
             "transport": "discord_discovery",
             "baseline": {
@@ -330,7 +351,48 @@ async fn anti_dpi_probe_discord_discovery_compares_loss_over_socks() {
             },
         })
     );
+}
 
+fn verify_report(report: &Value) {
+    let baseline_error = report["baseline"]["error"].as_str().unwrap();
+    assert!(!baseline_error.is_empty(), "{report}");
+    let baseline_elapsed = report["baseline"]["elapsed_ms"].as_u64().unwrap();
+    assert!(
+        baseline_elapsed >= 4_900,
+        "baseline stopped early: {report}"
+    );
+    let strategy_elapsed = report["strategy"]["elapsed_ms"].as_u64().unwrap();
+    let socks_traffic = expected_traffic();
+    expected_report(
+        report,
+        baseline_error,
+        baseline_elapsed,
+        strategy_elapsed,
+        socks_traffic,
+    );
+}
+
+async fn serve_loss(origin: &UdpSocket, target: std::net::SocketAddr) {
+    let request = voice_ip_discovery_request();
+    let baseline_peer = receive_voice_datagram(origin, &request).await;
+    assert_eq!(baseline_peer.ip(), target.ip());
+    // The baseline gets only an unrelated, well-formed reply for another SSRC.
+    let mut stale = voice_ip_discovery_response(&request, baseline_peer);
+    stale[7] ^= 1;
+    origin.send_to(&stale, baseline_peer).await.unwrap();
+    assert_no_extra_voice_datagrams(origin).await;
+
+    // The second attempt starts after the baseline's Discovery deadline.
+    let first = receive_voice_datagram_with_timeout(origin, &request, Duration::from_secs(8)).await;
+    assert_eq!(first.ip(), target.ip());
+    let repeat = receive_voice_datagram(origin, &request).await;
+    assert_eq!(repeat, first);
+    let response = voice_ip_discovery_response(&request, repeat);
+    origin.send_to(&response, repeat).await.unwrap();
+    assert_no_extra_voice_datagrams(origin).await;
+}
+
+async fn check_traffic(controller: std::net::SocketAddr) {
     let outbound = connections_snapshot_after_close(controller).await;
     assert_eq!(outbound["uploadTotal"], 222);
     assert_eq!(outbound["downloadTotal"], 148);
@@ -338,4 +400,23 @@ async fn anti_dpi_probe_discord_discovery_compares_loss_over_socks() {
         outbound["blazecoreUdpRepeats"],
         json!({"datagrams": 1, "payloadBytes": 74})
     );
+}
+
+struct Probe {
+    baseline: SocketAddr,
+    profiled: SocketAddr,
+    controller: SocketAddr,
+    _proxy: Process,
+    _directory: tempfile::TempDir,
+}
+
+fn expected_traffic() -> Value {
+    // Both routes receive one framed reply. The baseline's reply is rejected by SSRC,
+    // and the strategy's extra outbound copy is beyond the local SOCKS socket.
+    json!({
+        "tcp_sent_bytes": 13,
+        "tcp_received_bytes": 12,
+        "udp_sent_bytes": 84,
+        "udp_received_bytes": 84,
+    })
 }

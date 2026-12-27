@@ -1,0 +1,27 @@
+{{
+  "log": {{"level": "debug"}},
+  "inbounds": [{{
+    "type": "tuic",
+    "tag": "tuic-in",
+    "listen": "{}",
+    "listen_port": {},
+    "users": [{{
+      "uuid": "{}",
+      "password": "{}"
+    }}],
+    "congestion_control": "cubic",
+    "tls": {{
+      "enabled": true,
+      "server_name": "test.local",
+      "certificate_path": "{}",
+      "key_path": "{}"
+    }}
+  }}],
+  "outbounds": [{{
+    "type": "direct",
+    "tag": "direct"
+  }}],
+  "route": {{
+    "final": "direct"
+  }}
+}}

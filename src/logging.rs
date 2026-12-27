@@ -68,19 +68,19 @@ impl LogWriter for StderrWriter {
     }
 }
 
+type FileLogSlot = std::sync::OnceLock<parking_lot::Mutex<Option<Arc<FileLogWriter>>>>;
+
 /// Writes to a file that may be set after logger init (FFI use case).
 // Used by iOS/Android FFI targets (ffi/ios.rs, ffi/android.rs).
 #[allow(dead_code)]
 pub struct DynamicFileLogWriter {
-    file: &'static std::sync::OnceLock<parking_lot::Mutex<Option<Arc<FileLogWriter>>>>,
+    file: &'static FileLogSlot,
 }
 
 // Used by iOS/Android FFI targets (ffi/ios.rs, ffi/android.rs).
 #[allow(dead_code)]
 impl DynamicFileLogWriter {
-    pub fn new(
-        file: &'static std::sync::OnceLock<parking_lot::Mutex<Option<Arc<FileLogWriter>>>>,
-    ) -> Self {
+    pub fn new(file: &'static FileLogSlot) -> Self {
         Self { file }
     }
 }
@@ -146,27 +146,13 @@ impl Log for MultiLogger {
             let mut buf = cell.take();
             buf.clear();
 
-            use std::fmt::Write as FmtWrite;
-            let timestamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f");
-            let _ = write!(
-                buf,
-                "[{} {} {}] {}",
-                timestamp,
-                record.level(),
-                record.target(),
-                record.args()
-            );
+            format_record(&mut buf, record);
 
             for writer in &self.writers {
                 writer.write_log(record, &buf);
             }
 
-            // Preserve existing sink formatting without retaining a huge record
-            // on every async worker after an unusually large diagnostic.
-            if buf.capacity() > 16 * 1024 {
-                buf = String::with_capacity(256);
-            }
-            cell.set(buf);
+            return_buffer(cell, buf);
         });
     }
 
@@ -175,6 +161,15 @@ impl Log for MultiLogger {
             writer.flush();
         }
     }
+}
+
+fn return_buffer(cell: &Cell<String>, mut buf: String) {
+    // Preserve existing sink formatting without retaining a huge record
+    // on every async worker after an unusually large diagnostic.
+    if buf.capacity() > 16 * 1024 {
+        buf = String::with_capacity(256);
+    }
+    cell.set(buf);
 }
 
 /// Installs a `MultiLogger` as the global logger.
@@ -218,26 +213,32 @@ pub fn parse_log_level(s: &str) -> Option<LevelFilter> {
     }
 }
 
+fn format_record(buf: &mut String, record: &Record<'_>) {
+    use std::fmt::Write as FmtWrite;
+    let timestamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f");
+    let _ = write!(
+        buf,
+        "[{} {} {}] {}",
+        timestamp,
+        record.level(),
+        record.target(),
+        record.args()
+    );
+}
+fn parse_directive(part: &str) -> Option<Directive> {
+    let (name, level) = match part.trim().split_once('=') {
+        Some((name, level)) => (Some(name.to_owned()), level),
+        None => (None, part.trim()),
+    };
+    Some(Directive {
+        name,
+        level: parse_log_level(level)?,
+    })
+}
 /// Parses a RUST_LOG-style directive string.
 /// Examples: "info", "blazecore=info", "warn,blazecore=debug,quinn=error"
 fn parse_directives(spec: &str) -> Vec<Directive> {
-    let mut directives = Vec::new();
-    for part in spec.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((name, level_str)) = part.split_once('=') {
-            if let Some(level) = parse_log_level(level_str) {
-                directives.push(Directive {
-                    name: Some(name.to_owned()),
-                    level,
-                });
-            }
-        } else if let Some(level) = parse_log_level(part) {
-            directives.push(Directive { name: None, level });
-        }
-    }
+    let mut directives: Vec<_> = spec.split(',').filter_map(parse_directive).collect();
     if directives.is_empty() {
         directives.push(Directive {
             name: None,
@@ -252,24 +253,8 @@ fn parse_directives(spec: &str) -> Vec<Directive> {
 /// 2. `RUST_LOG` environment variable (supports `target=level` syntax)
 /// 3. Default: error only (matches env_logger)
 pub fn resolve_directives() -> Vec<Directive> {
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-    {
-        if dir.join(".blazecore-trace").exists() {
-            eprintln!("Found marker file .blazecore-trace, setting log level to TRACE");
-            return vec![Directive {
-                name: None,
-                level: LevelFilter::Trace,
-            }];
-        }
-        if dir.join(".blazecore-debug").exists() {
-            eprintln!("Found marker file .blazecore-debug, setting log level to DEBUG");
-            return vec![Directive {
-                name: None,
-                level: LevelFilter::Debug,
-            }];
-        }
+    if let Some(marker) = marker_directive() {
+        return vec![marker];
     }
 
     if let Ok(val) = std::env::var("RUST_LOG") {
@@ -281,239 +266,28 @@ pub fn resolve_directives() -> Vec<Directive> {
         level: LevelFilter::Error,
     }]
 }
+fn marker_directive() -> Option<Directive> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if dir.join(".blazecore-trace").exists() {
+        eprintln!("Found marker file .blazecore-trace, setting log level to TRACE");
+        return Some(Directive {
+            name: None,
+            level: LevelFilter::Trace,
+        });
+    }
+    if dir.join(".blazecore-debug").exists() {
+        eprintln!("Found marker file .blazecore-debug, setting log level to DEBUG");
+        return Some(Directive {
+            name: None,
+            level: LevelFilter::Debug,
+        });
+    }
+    None
+}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use log::Level;
-
-    fn check_file_records(writer: &dyn LogWriter, path: &std::path::Path) {
-        let record = Record::builder().args(format_args!("unused")).build();
-        writer.write_log(
-            &record,
-            "peer\r\nforged\t\u{1b}[31m\u{0}\u{7}\u{7f}\u{85}\u{2028}\u{2029}\u{202e}\u{2066} caf\u{e9} \u{65e5}\u{672c}",
-        );
-        writer.write_log(&record, "next record");
-        writer.flush();
-        let contents = std::fs::read_to_string(path).unwrap();
-        assert_eq!(
-            contents,
-            "peer\\r\\nforged\\t\\u{1b}[31m\\u{0}\\u{7}\\u{7f}\\u{85}\\u{2028}\\u{2029}\\u{202e}\\u{2066} caf\u{e9} \u{65e5}\u{672c}\nnext record\n"
-        );
-        assert_eq!(contents.lines().count(), 2);
-        assert!(contents.chars().all(|c| !c.is_control() || c == '\n'));
-    }
-
-    #[test]
-    fn file_writer_escapes_controls_and_preserves_unicode() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("log");
-        let writer = FileLogWriter::new(path.to_str().unwrap()).unwrap();
-        check_file_records(&writer, &path);
-    }
-
-    #[test]
-    fn dynamic_file_writer_escapes_records_after_installation() {
-        static FILE: std::sync::OnceLock<parking_lot::Mutex<Option<Arc<FileLogWriter>>>> =
-            std::sync::OnceLock::new();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("log");
-        let writer = DynamicFileLogWriter::new(&FILE);
-        let record = Record::builder().args(format_args!("unused")).build();
-        writer.write_log(&record, "before initialization");
-        writer.flush();
-        let file = FILE.get_or_init(|| parking_lot::Mutex::new(None));
-        writer.write_log(&record, "before installation");
-        writer.flush();
-        *file.lock() = Some(Arc::new(
-            FileLogWriter::new(path.to_str().unwrap()).unwrap(),
-        ));
-        check_file_records(&writer, &path);
-        *file.lock() = None;
-        writer.write_log(&record, "after removal");
-        writer.flush();
-        assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 2);
-    }
-
-    #[test]
-    fn repeated_logger_init_returns_error_and_drains_rejected_writer() {
-        let _capture = test_capture::Capture::new();
-        let original_default = default_level();
-        let original_max = log::max_level();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("rejected.log");
-        let writer = FileLogWriter::new(path.to_str().unwrap()).unwrap();
-        writer.write_log(&Record::builder().build(), "before rejected init");
-        assert!(
-            init_multi_logger(
-                vec![Box::new(writer)],
-                vec![Directive {
-                    name: None,
-                    level: LevelFilter::Off
-                }],
-            )
-            .is_err()
-        );
-        assert_eq!(default_level(), original_default);
-        assert_eq!(log::max_level(), original_max);
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            "before rejected init\n"
-        );
-    }
-
-    /// Builds a MultiLogger (no writers) from directives for testing matches().
-    fn logger_from(mut directives: Vec<Directive>) -> MultiLogger {
-        directives.sort_by_key(|d| d.name.as_ref().map_or(0, |n| n.len()));
-        MultiLogger {
-            writers: vec![],
-            directives,
-        }
-    }
-
-    #[test]
-    fn parse_log_level_valid() {
-        assert_eq!(parse_log_level("info"), Some(LevelFilter::Info));
-        assert_eq!(parse_log_level("ERROR"), Some(LevelFilter::Error));
-        assert_eq!(parse_log_level("Debug"), Some(LevelFilter::Debug));
-        assert_eq!(parse_log_level("off"), Some(LevelFilter::Off));
-    }
-
-    #[test]
-    fn parse_log_level_invalid() {
-        assert_eq!(parse_log_level(""), None);
-        assert_eq!(parse_log_level("verbose"), None);
-        assert_eq!(parse_log_level("inf"), None);
-    }
-
-    #[test]
-    fn parse_directives_blanket_level() {
-        let dirs = parse_directives("info");
-        assert_eq!(dirs.len(), 1);
-        assert!(dirs[0].name.is_none());
-        assert_eq!(dirs[0].level, LevelFilter::Info);
-    }
-
-    #[test]
-    fn parse_directives_single_target() {
-        let dirs = parse_directives("blazecore=debug");
-        assert_eq!(dirs.len(), 1);
-        assert_eq!(dirs[0].name.as_deref(), Some("blazecore"));
-        assert_eq!(dirs[0].level, LevelFilter::Debug);
-    }
-
-    #[test]
-    fn parse_directives_mixed() {
-        let dirs = parse_directives("warn,blazecore=info,quinn=error");
-        assert_eq!(dirs.len(), 3);
-        // Should contain a blanket warn and two targeted directives
-        let blanket = dirs.iter().find(|d| d.name.is_none()).unwrap();
-        assert_eq!(blanket.level, LevelFilter::Warn);
-        let blazecore = dirs
-            .iter()
-            .find(|d| d.name.as_deref() == Some("blazecore"))
-            .unwrap();
-        assert_eq!(blazecore.level, LevelFilter::Info);
-        let quinn = dirs
-            .iter()
-            .find(|d| d.name.as_deref() == Some("quinn"))
-            .unwrap();
-        assert_eq!(quinn.level, LevelFilter::Error);
-    }
-
-    #[test]
-    fn parse_directives_empty_falls_back_to_error() {
-        let dirs = parse_directives("");
-        assert_eq!(dirs.len(), 1);
-        assert!(dirs[0].name.is_none());
-        assert_eq!(dirs[0].level, LevelFilter::Error);
-    }
-
-    #[test]
-    fn parse_directives_invalid_level_skipped() {
-        let dirs = parse_directives("blazecore=bogus,info");
-        // "blazecore=bogus" is skipped, "info" is kept
-        assert_eq!(dirs.len(), 1);
-        assert!(dirs[0].name.is_none());
-        assert_eq!(dirs[0].level, LevelFilter::Info);
-    }
-
-    #[test]
-    fn matches_blanket_error_default() {
-        let logger = logger_from(vec![Directive {
-            name: None,
-            level: LevelFilter::Error,
-        }]);
-        assert!(logger.matches(Level::Error, "blazecore::tcp"));
-        assert!(!logger.matches(Level::Warn, "blazecore::tcp"));
-        assert!(!logger.matches(Level::Info, "blazecore::tcp"));
-        assert!(logger.matches(Level::Error, "quinn::connection"));
-    }
-
-    #[test]
-    fn matches_blanket_info() {
-        let logger = logger_from(vec![Directive {
-            name: None,
-            level: LevelFilter::Info,
-        }]);
-        assert!(logger.matches(Level::Error, "blazecore"));
-        assert!(logger.matches(Level::Warn, "quinn"));
-        assert!(logger.matches(Level::Info, "blazecore::tcp"));
-        assert!(!logger.matches(Level::Debug, "blazecore::tcp"));
-    }
-
-    #[test]
-    fn matches_targeted_only() {
-        // blazecore=info with no blanket → only blazecore passes, others filtered out
-        let logger = logger_from(vec![Directive {
-            name: Some("blazecore".into()),
-            level: LevelFilter::Info,
-        }]);
-        assert!(logger.matches(Level::Info, "blazecore::tcp"));
-        assert!(logger.matches(Level::Error, "blazecore"));
-        assert!(!logger.matches(Level::Info, "quinn::connection"));
-        assert!(!logger.matches(Level::Error, "rustls"));
-    }
-
-    #[test]
-    fn matches_blanket_plus_override() {
-        // warn,blazecore=debug → blazecore gets debug, everything else gets warn
-        let logger = logger_from(parse_directives("warn,blazecore=debug"));
-        assert!(logger.matches(Level::Debug, "blazecore::tcp"));
-        assert!(logger.matches(Level::Info, "blazecore"));
-        assert!(logger.matches(Level::Warn, "quinn"));
-        assert!(!logger.matches(Level::Info, "quinn"));
-        assert!(!logger.matches(Level::Debug, "rustls"));
-        assert!(logger.matches(Level::Error, "rustls"));
-    }
-
-    #[test]
-    fn matches_longest_prefix_wins() {
-        // blazecore=warn,blazecore::tcp=debug → blazecore::tcp gets debug, blazecore gets warn
-        let logger = logger_from(parse_directives("blazecore=warn,blazecore::tcp=debug"));
-        assert!(logger.matches(Level::Debug, "blazecore::tcp"));
-        assert!(logger.matches(Level::Debug, "blazecore::tcp::handler"));
-        assert!(!logger.matches(Level::Debug, "blazecore::config"));
-        assert!(logger.matches(Level::Warn, "blazecore::config"));
-        assert!(!logger.matches(Level::Info, "blazecore::config"));
-    }
-
-    #[test]
-    fn matches_off_suppresses() {
-        let logger = logger_from(vec![Directive {
-            name: None,
-            level: LevelFilter::Off,
-        }]);
-        assert!(!logger.matches(Level::Error, "blazecore"));
-        assert!(!logger.matches(Level::Error, "anything"));
-    }
-
-    #[test]
-    fn matches_no_directives() {
-        let logger = logger_from(vec![]);
-        assert!(!logger.matches(Level::Error, "blazecore"));
-    }
-}
+mod tests;
 #[cfg(test)]
 pub(crate) mod test_capture {
     use std::cell::RefCell;

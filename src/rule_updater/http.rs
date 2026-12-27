@@ -66,6 +66,9 @@ pub(super) fn validate_literal_endpoints(
             "rule download destination overlaps a synthetic endpoint",
         ));
     }
+    validate_proxy_endpoints(download, dns)
+}
+fn validate_proxy_endpoints(download: &Download, dns: &DnsRegistry) -> io::Result<()> {
     for hop in download.client_chain.hops.iter() {
         for client in crate::config::composition::clients(hop)
             .flat_map(crate::config::resolved_visit::client_tree)
@@ -97,8 +100,24 @@ async fn connect(
         url::Host::Ipv6(ip) => ip.to_string(),
     };
     let resolver = dns.rule_bootstrap(&download.bootstrap_url).await?;
+    let targets = resolve(url, &resolver, dns).await?;
+    let attempt = DownloadAttempt::start(download, dns, global, &resolver, state)?;
+    let tcp = attempt.dial(targets, &resolver).await?;
+    if url.scheme() == "https" {
+        handshake(tcp, dns, host).await
+    } else {
+        Ok(Box::new(tcp))
+    }
+}
+type Resolver = Arc<dyn crate::resolver::Resolver>;
+type Stream = crate::prepend_stream::PrependStream<Box<dyn AsyncStream>>;
+async fn resolve(
+    url: &url::Url,
+    resolver: &Resolver,
+    dns: &DnsRegistry,
+) -> io::Result<Vec<std::net::SocketAddr>> {
     let target = target(url)?;
-    let targets = crate::resolver::resolve_addresses(&resolver, &target)
+    let targets = crate::resolver::resolve_addresses(resolver, &target)
         .await
         .map_err(|_| invalid("rule download bootstrap lookup failed"))?;
     if targets
@@ -109,48 +128,69 @@ async fn connect(
             "rule download destination overlaps a synthetic endpoint",
         ));
     }
-    let mut chain = dns.client_transports().build_chain(
-        download.client_chain.hops.clone(),
-        resolver.clone(),
-        global,
-    )?;
-    if !state.indices.is_empty() {
-        chain.restore_tcp_selection_indices(&state.indices);
+    Ok(targets)
+}
+impl<'a> DownloadAttempt<'a> {
+    fn start(
+        download: &Download,
+        dns: &DnsRegistry,
+        global: GlobalLimits,
+        resolver: &Resolver,
+        state: &'a mut DownloadState,
+    ) -> io::Result<Self> {
+        let mut chain = dns.client_transports().build_chain(
+            download.client_chain.hops.clone(),
+            resolver.clone(),
+            global,
+        )?;
+        if !state.indices.is_empty() {
+            chain.restore_tcp_selection_indices(&state.indices);
+        }
+        Ok(Self { chain, state })
     }
-    let attempt = DownloadAttempt { chain, state };
-    let chain = &attempt.chain;
-    let connected = crate::tcp::socket_connector_impl::connect_tcp_candidates(targets, |target| {
-        let target = crate::address::NetLocation::from_ip_addr(target.ip(), target.port());
-        Ok(chain.connect_tcp_pinned(target.into(), &resolver))
-    })
-    .await
-    .map_err(|_| invalid("configured rule download chain failed"))?;
-    let tcp = crate::prepend_stream::PrependStream::new(
-        connected.client_stream,
-        connected.early_data.map(Vec::into_boxed_slice),
-    );
-    let stream: Box<dyn AsyncStream> = if url.scheme() == "https" {
-        let config = crate::rustls_config_util::create_dns_client_config_at(
-            dns.runtime_clock().time_provider(),
-        );
-        let name = rustls::pki_types::ServerName::try_from(host)
-            .map_err(|_| invalid("invalid TLS server name"))?;
-        let connection = rustls::ClientConnection::new(Arc::new(config), name)
-            .map_err(|_| invalid("TLS setup failed"))?;
-        Box::new(
-            CryptoTlsStream::handshake(
-                tcp,
-                TlsConnection::new(connection),
-                TlsReadMode::Stream,
-                &[],
-            )
+    async fn dial(
+        &self,
+        targets: Vec<std::net::SocketAddr>,
+        resolver: &Resolver,
+    ) -> io::Result<Stream> {
+        let chain = &self.chain;
+        let connected =
+            crate::tcp::socket_connector_impl::connect_tcp_candidates(targets, |target| {
+                let target = crate::address::NetLocation::from_ip_addr(target.ip(), target.port());
+                Ok(chain.connect_tcp_pinned(target.into(), resolver))
+            })
             .await
-            .map_err(|_| invalid("TLS certificate verification or handshake failed"))?,
+            .map_err(|_| invalid("configured rule download chain failed"))?;
+        let tcp = crate::prepend_stream::PrependStream::new(
+            connected.client_stream,
+            connected.early_data.map(Vec::into_boxed_slice),
+        );
+        Ok(tcp)
+    }
+}
+fn tls_connection(dns: &DnsRegistry, host: String) -> io::Result<rustls::ClientConnection> {
+    let config =
+        crate::rustls_config_util::create_dns_client_config_at(dns.runtime_clock().time_provider());
+    let name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|_| invalid("invalid TLS server name"))?;
+    rustls::ClientConnection::new(Arc::new(config), name).map_err(|_| invalid("TLS setup failed"))
+}
+async fn handshake(
+    tcp: Stream,
+    dns: &DnsRegistry,
+    host: String,
+) -> io::Result<Box<dyn AsyncStream>> {
+    let connection = tls_connection(dns, host)?;
+    Ok(Box::new(
+        CryptoTlsStream::handshake(
+            tcp,
+            TlsConnection::new(connection),
+            TlsReadMode::Stream,
+            &[],
         )
-    } else {
-        Box::new(tcp)
-    };
-    Ok(stream)
+        .await
+        .map_err(|_| invalid("TLS certificate verification or handshake failed"))?,
+    ))
 }
 
 pub(super) async fn download(
@@ -171,78 +211,35 @@ pub(super) async fn download(
         .await
         .map_err(|_| invalid("connect/DNS/TLS deadline exceeded"))??;
 
-    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .max_headers(MAX_HEADER_COUNT)
-        .max_buf_size(MAX_HEADER_BYTES)
-        .handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| invalid("HTTP handshake failed"))?;
+    exchange(stream, &url, limits).await
+}
+fn build_request(url: &url::Url) -> io::Result<Request<Empty<Bytes>>> {
     let uri: Uri = url
         .as_str()
         .parse()
         .map_err(|_| invalid("invalid HTTP URL"))?;
-    let request = Request::builder()
+    Request::builder()
         .uri(uri.path_and_query().unwrap().as_str())
         .header(header::HOST, uri.authority().unwrap().as_str())
         .header(header::ACCEPT_ENCODING, "identity")
         .header(header::CONNECTION, "close")
         .body(Empty::<Bytes>::new())
-        .map_err(|_| invalid("invalid HTTP request"))?;
-    let receive = async {
-        let response = timeout(limits.idle, sender.send_request(request))
-            .await
-            .map_err(|_| invalid("HTTP header deadline exceeded"))?
-            .map_err(|_| invalid("invalid or oversized HTTP response headers"))?;
-        if response.status() != StatusCode::OK {
-            return Err(invalid(format!(
-                "HTTP status {} rejected",
-                response.status().as_u16()
-            )));
-        }
-        let headers = response.headers();
-        let header_bytes = headers
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
-            .sum::<usize>();
-        if headers.len() > MAX_HEADER_COUNT || header_bytes > MAX_HEADER_BYTES {
-            return Err(invalid("oversized HTTP response headers"));
-        }
-        if headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| value != "identity")
-        {
-            return Err(invalid("HTTP content encoding unsupported; serve identity"));
-        }
-        let length = response.body().size_hint().exact();
-        if length.is_some_and(|length| length == 0 || length > MAX_BYTES) {
-            return Err(invalid("download size outside permitted range"));
-        }
-        let mut body = response.into_body();
-        let mut output = Vec::new();
-        let mut digest = blake3::Hasher::new();
-        while let Some(frame) = timeout(limits.idle, body.frame())
-            .await
-            .map_err(|_| invalid("HTTP body idle deadline exceeded"))?
-        {
-            let frame = frame.map_err(|_| invalid("invalid or truncated HTTP body"))?;
-            let data = frame
-                .into_data()
-                .map_err(|_| invalid("HTTP trailers unsupported"))?;
-            let bytes = (output.len() as u64)
-                .checked_add(data.len() as u64)
-                .ok_or_else(|| invalid("body size overflow"))?;
-            if bytes > MAX_BYTES || length.is_some_and(|length| bytes > length) {
-                return Err(invalid("download exceeds byte limit"));
-            }
-            output.extend_from_slice(&data);
-            digest.update(&data);
-        }
-        if output.is_empty() || length.is_some_and(|length| output.len() as u64 != length) {
-            return Err(invalid("truncated HTTP body"));
-        }
-        Ok((output, digest.finalize()))
-    };
+        .map_err(|_| invalid("invalid HTTP request"))
+}
+type Response = http::Response<hyper::body::Incoming>;
+type Sender = hyper::client::conn::http1::SendRequest<Empty<Bytes>>;
+async fn exchange(
+    stream: Box<dyn AsyncStream>,
+    url: &url::Url,
+    limits: Limits,
+) -> io::Result<(Vec<u8>, blake3::Hash)> {
+    let (sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_headers(MAX_HEADER_COUNT)
+        .max_buf_size(MAX_HEADER_BYTES)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| invalid("HTTP handshake failed"))?;
+    let receive = receive(sender, build_request(url)?, limits);
     // Drive HTTP in this future, so timeout/cancellation drops the socket too.
     tokio::pin!(receive);
     tokio::select! {
@@ -250,6 +247,87 @@ pub(super) async fn download(
         _received = &mut receive => _received,
         _ = connection => receive.await,
     }
+}
+async fn receive(
+    mut sender: Sender,
+    request: Request<Empty<Bytes>>,
+    limits: Limits,
+) -> io::Result<(Vec<u8>, blake3::Hash)> {
+    let response = timeout(limits.idle, sender.send_request(request))
+        .await
+        .map_err(|_| invalid("HTTP header deadline exceeded"))?
+        .map_err(|_| invalid("invalid or oversized HTTP response headers"))?;
+    if response.status() != StatusCode::OK {
+        return Err(invalid(format!(
+            "HTTP status {} rejected",
+            response.status().as_u16()
+        )));
+    }
+    validate_headers(&response)?;
+    read_body(response, limits).await
+}
+fn validate_headers(response: &Response) -> io::Result<()> {
+    let headers = response.headers();
+    let header_bytes = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
+        .sum::<usize>();
+    if headers.len() > MAX_HEADER_COUNT || header_bytes > MAX_HEADER_BYTES {
+        return Err(invalid("oversized HTTP response headers"));
+    }
+    if headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| value != "identity")
+    {
+        return Err(invalid("HTTP content encoding unsupported; serve identity"));
+    }
+    Ok(())
+}
+fn check_length(current: usize, added: usize, length: Option<u64>) -> io::Result<()> {
+    let bytes = (current as u64)
+        .checked_add(added as u64)
+        .ok_or_else(|| invalid("body size overflow"))?;
+    if bytes > MAX_BYTES || length.is_some_and(|length| bytes > length) {
+        return Err(invalid("download exceeds byte limit"));
+    }
+    Ok(())
+}
+async fn read_body(response: Response, limits: Limits) -> io::Result<(Vec<u8>, blake3::Hash)> {
+    let length = checked_size(&response)?;
+
+    let mut body = response.into_body();
+    let mut output = Vec::new();
+    let mut digest = blake3::Hasher::new();
+    while let Some(data) = next_data(&mut body, limits).await? {
+        check_length(output.len(), data.len(), length)?;
+        output.extend_from_slice(&data);
+        digest.update(&data);
+    }
+    if output.is_empty() || length.is_some_and(|length| output.len() as u64 != length) {
+        return Err(invalid("truncated HTTP body"));
+    }
+    Ok((output, digest.finalize()))
+}
+async fn next_data(body: &mut hyper::body::Incoming, limits: Limits) -> io::Result<Option<Bytes>> {
+    let Some(frame) = timeout(limits.idle, body.frame())
+        .await
+        .map_err(|_| invalid("HTTP body idle deadline exceeded"))?
+    else {
+        return Ok(None);
+    };
+    frame
+        .map_err(|_| invalid("invalid or truncated HTTP body"))?
+        .into_data()
+        .map(Some)
+        .map_err(|_| invalid("HTTP trailers unsupported"))
+}
+fn checked_size(response: &Response) -> io::Result<Option<u64>> {
+    let length = response.body().size_hint().exact();
+    if length.is_some_and(|length| length == 0 || length > MAX_BYTES) {
+        return Err(invalid("download size outside permitted range"));
+    }
+    Ok(length)
 }
 
 #[cfg(test)]

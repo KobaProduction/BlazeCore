@@ -64,22 +64,7 @@ where
     let mut received = vec![0; size];
     let (mut reader, mut writer) = tokio::io::split(stream);
     let start = Instant::now();
-
-    tokio::time::timeout(TRANSFER_TIMEOUT, async {
-        tokio::try_join!(
-            async {
-                writer.write_all(&expected).await?;
-                writer.flush().await?;
-                writer.shutdown().await
-            },
-            async {
-                reader.read_exact(&mut received).await?;
-                Ok::<_, io::Error>(())
-            }
-        )
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS transfer timed out"))??;
+    transfer(&mut reader, &mut writer, &expected, &mut received).await?;
 
     assert_eq!(received, expected);
     Ok(BenchmarkResult {
@@ -88,33 +73,42 @@ where
     })
 }
 
+async fn transfer(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    expected: &[u8],
+    received: &mut [u8],
+) -> TestResult {
+    tokio::time::timeout(TRANSFER_TIMEOUT, async {
+        tokio::try_join!(
+            async {
+                writer.write_all(expected).await?;
+                writer.flush().await?;
+                writer.shutdown().await
+            },
+            async {
+                reader.read_exact(received).await?;
+                Ok::<_, io::Error>(())
+            }
+        )
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS transfer timed out"))??;
+    Ok(())
+}
+
 async fn benchmark_blazecore(size: usize) -> TestResult<BenchmarkResult> {
     let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let (cert_path, key_path) = generate_test_cert()?;
     let mut ports = common::port_helper::PortHelper::new();
     let (proxy_ip, proxy_port) = ports.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{proxy_ip}:{proxy_port}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "portforward",
-            "target": "{}"
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
+        include_str!("tls_throughput_benchmark/benchmark_blazecore.json.in"),
         serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
         serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
         echo.local_addr(),
+        proxy_ip = proxy_ip,
+        proxy_port = proxy_port,
     );
     let (_blazecore, _config) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;

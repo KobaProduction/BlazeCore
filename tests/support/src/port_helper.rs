@@ -115,41 +115,26 @@ impl PortHelper {
         bind: impl Fn(u16) -> io::Result<(S, SocketAddr)>,
         probe: impl Fn(SocketAddr) -> io::Result<()>,
     ) -> io::Result<SocketAddr> {
-        let mut last_error = io::Error::new(
+        let last_error = io::Error::new(
             io::ErrorKind::AddrInUse,
             "could not find a test port distinct from this fixture's allocated ports",
         );
-        let mut held = Vec::new();
+        let mut attempts = PortAttempts {
+            last_error,
+            held: Vec::new(),
+        };
         for port in candidates {
             if self.allocated_ports.contains(&port) {
                 continue;
             }
-            let (socket, address) = match bind(port) {
-                Ok(bound) => bound,
-                Err(error) if port != 0 && port_unavailable(&error) => {
-                    last_error = error;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if self.allocated_ports.contains(&address.port()) {
-                // Keep the socket bound so port zero cannot return this port again.
-                held.push(socket);
+            let Some(bound) = attempts.bind(port, &bind)? else {
                 continue;
-            }
-            match probe(address) {
-                Ok(()) => {
-                    self.allocated_ports.insert(address.port());
-                    return Ok(address);
-                }
-                Err(error) if port_unavailable(&error) => {
-                    last_error = error;
-                    held.push(socket);
-                }
-                Err(error) => return Err(error),
+            };
+            if let Some(address) = attempts.probe(&mut self.allocated_ports, bound, &probe)? {
+                return Ok(address);
             }
         }
-        Err(last_error)
+        Err(attempts.last_error)
     }
 
     /// Wait for all tracked listener addresses to be ready for connections.
@@ -230,10 +215,7 @@ async fn wait_for_addr(addr: SocketAddr, wait_timeout: Duration) -> std::io::Res
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Address {addr} did not become ready within {wait_timeout:?}"),
-            ));
+            return Err(readiness_timeout(addr, wait_timeout));
         }
 
         let remaining = deadline - now;
@@ -247,6 +229,58 @@ async fn wait_for_addr(addr: SocketAddr, wait_timeout: Duration) -> std::io::Res
         // Wait a bit before retrying
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+struct PortAttempts<S> {
+    held: Vec<S>,
+    last_error: io::Error,
+}
+impl<S> PortAttempts<S> {
+    fn bind(
+        &mut self,
+        port: u16,
+        bind: &impl Fn(u16) -> io::Result<(S, SocketAddr)>,
+    ) -> io::Result<Option<(S, SocketAddr)>> {
+        match bind(port) {
+            Ok(bound) => Ok(Some(bound)),
+            Err(error) if port != 0 && port_unavailable(&error) => {
+                self.last_error = error;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn probe(
+        &mut self,
+        allocated: &mut HashSet<u16>,
+        (socket, address): (S, SocketAddr),
+        probe: &impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<Option<SocketAddr>> {
+        if allocated.contains(&address.port()) {
+            // Keep the socket bound so port zero cannot return this port again.
+            self.held.push(socket);
+            return Ok(None);
+        }
+        match probe(address) {
+            Ok(()) => {
+                allocated.insert(address.port());
+                Ok(Some(address))
+            }
+            Err(error) if port_unavailable(&error) => {
+                self.last_error = error;
+                self.held.push(socket);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn readiness_timeout(addr: SocketAddr, wait_timeout: Duration) -> io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("Address {addr} did not become ready within {wait_timeout:?}"),
+    )
 }
 
 #[cfg(test)]

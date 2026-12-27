@@ -1,0 +1,10 @@
+[
+  {{
+    "address": "0.0.0.0:{proxy_port}",
+    "protocol": {{
+      "type": "vless",
+      "user_id": "{TEST_UUID}",
+      "udp_enabled": true
+    }}
+  }}
+]

@@ -16,7 +16,7 @@ fn identities_and_short_circuit_preserve_lazy_evaluation() {
 }
 
 #[test]
-fn unavailable_truth_is_not_false_and_resolution_permission_combines_with_or() {
+fn unavailable_truth_is_not_false() {
     use Outcome::*;
     for unknown in [
         Unknown { may_resolve: false },
@@ -28,6 +28,11 @@ fn unavailable_truth_is_not_false_and_resolution_permission_combines_with_or() {
         assert_eq!(Outcome::all([unknown, Match].into_iter()), unknown);
         assert_eq!(Outcome::any([unknown, Miss].into_iter()), unknown);
     }
+}
+
+#[test]
+fn resolution_permission_combines_with_or() {
+    use Outcome::*;
     for and in [false, true] {
         assert_eq!(
             Outcome::combine(
@@ -47,46 +52,20 @@ fn unavailable_truth_is_not_false_and_resolution_permission_combines_with_or() {
 
 #[test]
 fn rule_steps_resolve_only_permitted_unknown_and_select_only_matches() {
+    let step = |outcome, no_resolve| {
+        RuleEvaluation {
+            outcome,
+            no_resolve,
+        }
+        .step()
+    };
+    let blocked = Outcome::Unknown { may_resolve: false };
+    let allowed = Outcome::Unknown { may_resolve: true };
     for no_resolve in [false, true] {
-        assert_eq!(
-            RuleEvaluation {
-                outcome: Outcome::Match,
-                no_resolve
-            }
-            .step(),
-            RuleStep::Select
-        );
-        assert_eq!(
-            RuleEvaluation {
-                outcome: Outcome::Miss,
-                no_resolve
-            }
-            .step(),
-            RuleStep::Skip
-        );
-        assert_eq!(
-            RuleEvaluation {
-                outcome: Outcome::Unknown { may_resolve: false },
-                no_resolve
-            }
-            .step(),
-            RuleStep::Skip
-        );
+        assert_eq!(step(Outcome::Match, no_resolve), RuleStep::Select);
+        assert_eq!(step(Outcome::Miss, no_resolve), RuleStep::Skip);
+        assert_eq!(step(blocked, no_resolve), RuleStep::Skip);
     }
-    assert_eq!(
-        RuleEvaluation {
-            outcome: Outcome::Unknown { may_resolve: true },
-            no_resolve: true
-        }
-        .step(),
-        RuleStep::Skip
-    );
-    assert_eq!(
-        RuleEvaluation {
-            outcome: Outcome::Unknown { may_resolve: true },
-            no_resolve: false
-        }
-        .step(),
-        RuleStep::ResolveSameRule
-    );
+    assert_eq!(step(allowed, true), RuleStep::Skip);
+    assert_eq!(step(allowed, false), RuleStep::ResolveSameRule);
 }

@@ -44,13 +44,9 @@ impl SocketConnector for SlowDial {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn packet_tcp_dial_and_prefix_replay_share_one_fresh_setup_deadline() {
-    let resources = crate::resources::test_support::new_scope(crate::config::GlobalLimits {
-        max_streams: Some(1),
-        ..Default::default()
-    });
-    let (outbound, mut target_peer) = tokio::io::duplex(1);
+use crate::{client_proxy_selector::ClientProxySelector, resolver::Resolver};
+const SNIFF_DELAY: Duration = Duration::from_millis(200);
+fn slow_route(outbound: DuplexStream, resources: &Arc<ResourceScope>) -> PacketRoute {
     let group = ClientChainGroup::new(vec![ClientProxyChain::new(
         vec![InitialHopEntry::Direct(Arc::new(SlowDial {
             outbound: Mutex::new(Some(outbound)),
@@ -68,24 +64,23 @@ async fn packet_tcp_dial_and_prefix_replay_share_one_fresh_setup_deadline() {
         )])
         .with_sniff(true),
     );
-    let (inbound, mut source_peer) = tokio::io::duplex(256);
-    const SNIFF_DELAY: Duration = Duration::from_millis(200);
-    let sender = tokio::spawn(async move {
-        sleep(SNIFF_DELAY).await;
-        source_peer
-            .write_all(b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n")
-            .await
-            .unwrap();
-    });
-
+    PacketRoute::new(selector, Arc::new(crate::resolver::NativeResolver::new()))
+}
+async fn send_request(mut source_peer: DuplexStream) {
+    sleep(SNIFF_DELAY).await;
+    source_peer
+        .write_all(b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n")
+        .await
+        .unwrap();
+}
+async fn check_timeout(inbound: DuplexStream, route: PacketRoute, resources: &Arc<ResourceScope>) {
     let started = Instant::now();
     let error = handle_tcp_connection(
         inbound,
         NetLocation::from_str("192.0.2.1:80", None).unwrap(),
-        selector,
-        Arc::new(crate::resolver::NativeResolver::new()),
+        route,
         None,
-        &resources,
+        resources,
     )
     .await
     .unwrap_err();
@@ -93,6 +88,19 @@ async fn packet_tcp_dial_and_prefix_replay_share_one_fresh_setup_deadline() {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(error.to_string(), "TUN TCP setup timed out");
     assert_eq!(resources.snapshot().streams.active, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn packet_tcp_dial_and_prefix_replay_share_one_fresh_setup_deadline() {
+    let resources = crate::resources::test_support::new_scope(crate::config::GlobalLimits {
+        max_streams: Some(1),
+        ..Default::default()
+    });
+    let (outbound, mut target_peer) = tokio::io::duplex(1);
+    let route = slow_route(outbound, &resources);
+    let (inbound, source_peer) = tokio::io::duplex(256);
+    let sender = tokio::spawn(send_request(source_peer));
+    check_timeout(inbound, route, &resources).await;
     sender.await.unwrap();
 
     let mut prefix = Vec::new();

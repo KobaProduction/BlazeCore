@@ -147,12 +147,9 @@ impl<T: Resolver> Resolver for TimeoutResolver<T> {
     }
 
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-        // Fast path: if already an IP address, no resolution needed
-        if location.to_socket_addr_nonblocking().is_some() {
-            let loc = location.clone();
-            return Box::pin(async move { Ok(vec![loc.to_socket_addr_nonblocking().unwrap()]) });
+        if let Some(address) = location.to_socket_addr_nonblocking() {
+            return Box::pin(async move { Ok(vec![address]) });
         }
-
         let inner_future = self.inner.resolve_location(location);
         let timeout_duration = self.timeout;
         let location_str = location.to_string();
@@ -243,156 +240,8 @@ impl RefreshingResolver {
                 | std::io::ErrorKind::NotConnected
         )
     }
-
-    fn execute<T: Send + 'static>(
-        &self,
-        deadline: Option<tokio::time::Instant>,
-        operation: impl Fn(
-            Arc<dyn Resolver>,
-        ) -> Pin<Box<dyn Future<Output = std::io::Result<T>> + Send>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<T>> + Send>> {
-        let inner = self.inner.clone();
-        let refresh_lock = self.refresh_lock.clone();
-        let factory = self.factory.clone();
-        let refresh_state = self.refresh_state.clone();
-        let policy = self.policy;
-        let description = self.description.clone();
-
-        Box::pin(async move {
-            // Refreshes if idle too long using double-checked locking.
-            if matches!(refresh_state.lock().last_activity_at, Some(last) if last.elapsed() > policy.max_idle)
-            {
-                let _guard = Self::refresh_wait(deadline, refresh_lock.lock()).await?;
-                if matches!(refresh_state.lock().last_activity_at, Some(last) if last.elapsed() > policy.max_idle)
-                {
-                    log::info!(
-                        "RefreshingResolver ({}): rebuilding after idle timeout ({:?})",
-                        description,
-                        policy.max_idle
-                    );
-                    match Self::refresh_wait(deadline, factory()).await? {
-                        Ok(fresh) => {
-                            *Self::refresh_wait(deadline, inner.write()).await? = fresh;
-                            let mut state = refresh_state.lock();
-                            state.last_activity_at = Some(Instant::now());
-                            state.generation = state.generation.wrapping_add(1);
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "RefreshingResolver ({}): idle refresh failed: {}",
-                                description,
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-
-            let current_generation = refresh_state.lock().generation;
-            let current = Self::refresh_wait(deadline, inner.read()).await?.clone();
-            let mut result = operation(current.clone()).await;
-            let retried_setup = policy.retry_once_after_refresh
-                && result.as_ref().is_err_and(dns_setup_pending)
-                && deadline.is_none_or(|limit| tokio::time::Instant::now() < limit);
-            if retried_setup {
-                result = operation(current).await;
-            }
-            let error = match result {
-                Ok(value) => {
-                    refresh_state.lock().last_activity_at = Some(Instant::now());
-                    return Ok(value);
-                }
-                Err(error) => error,
-            };
-            if !policy.retry_once_after_refresh
-                || !Self::should_refresh_for_error(&error)
-                || deadline.is_some_and(|limit| tokio::time::Instant::now() >= limit)
-            {
-                return Err(error);
-            }
-
-            let _guard = Self::refresh_wait(deadline, refresh_lock.lock()).await?;
-            let retry_resolver = if refresh_state.lock().generation != current_generation {
-                if retried_setup {
-                    return Err(error);
-                }
-                Self::refresh_wait(deadline, inner.read()).await?.clone()
-            } else {
-                log::info!(
-                    "RefreshingResolver ({}): refresh-on-error ({})",
-                    description,
-                    error.kind()
-                );
-                let fresh = match Self::refresh_wait(deadline, factory()).await? {
-                    Ok(fresh) => fresh,
-                    Err(factory_err) => {
-                        log::warn!(
-                            "RefreshingResolver ({}): error-refresh factory failed: {}",
-                            description,
-                            factory_err
-                        );
-                        return Err(error);
-                    }
-                };
-                *Self::refresh_wait(deadline, inner.write()).await? = fresh.clone();
-                {
-                    let mut state = refresh_state.lock();
-                    state.generation = state.generation.wrapping_add(1);
-                }
-                // A retained setup gets one retry, then refreshes only for future calls.
-                if retried_setup {
-                    return Err(error);
-                }
-                fresh
-            };
-            let value = operation(retry_resolver).await?;
-            refresh_state.lock().last_activity_at = Some(Instant::now());
-            Ok(value)
-        })
-    }
-
-    async fn refresh_wait<T>(
-        deadline: Option<tokio::time::Instant>,
-        future: impl Future<Output = T>,
-    ) -> std::io::Result<T> {
-        match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, future)
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS exchange timed out")
-                }),
-            None => Ok(future.await),
-        }
-    }
 }
-
-impl Resolver for RefreshingResolver {
-    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-        if let Some(socket_addr) = location.to_socket_addr_nonblocking() {
-            return Box::pin(async move { Ok(vec![socket_addr]) });
-        }
-        let location = location.clone();
-        self.execute(None, move |resolver| resolver.resolve_location(&location))
-    }
-
-    fn exchange(&self, request: Vec<u8>) -> DnsExchangeFuture {
-        self.execute(None, move |resolver| resolver.exchange(request.clone()))
-    }
-
-    fn exchange_with_deadline(
-        &self,
-        request: Vec<u8>,
-        deadline: tokio::time::Instant,
-    ) -> DnsExchangeFuture {
-        // A second timer around the operation could beat its retained reply's timer wake.
-        self.execute(Some(deadline), move |resolver| {
-            resolver.exchange_with_deadline(request.clone(), deadline)
-        })
-    }
-}
+mod refresh;
 
 #[derive(Debug, Default)]
 pub struct NativeResolver;
@@ -505,65 +354,7 @@ struct CachedResolveResult {
     addrs: Arc<[SocketAddr]>,
 }
 
-impl NativeResolverState {
-    fn cached(&mut self, address: &Address, max_age: Duration) -> Option<Arc<[SocketAddr]>> {
-        if max_age.is_zero() {
-            return None;
-        }
-        if let Some(cached) = self.cache.get(address)
-            && cached.completed_at.elapsed() < max_age
-        {
-            return Some(cached.addrs.clone());
-        }
-        self.cache.pop(address);
-        None
-    }
-}
-
-struct NativeLookupOwner {
-    state: Arc<Mutex<NativeResolverState>>,
-    address: Address,
-    registered: bool,
-}
-
-enum NativeLookupRole {
-    Owner(NativeLookupOwner),
-    Subscriber(broadcast::Receiver<NativeLookupResult>),
-}
-
-impl NativeLookupOwner {
-    fn publish(mut self, result: &NativeLookupResult, cache_enabled: bool) {
-        let mut state = self.state.lock();
-        if cache_enabled && let Ok(addrs) = result {
-            state.cache.put(
-                self.address.clone(),
-                CachedResolveResult {
-                    completed_at: tokio::time::Instant::now(),
-                    addrs: addrs.clone(),
-                },
-            );
-        }
-        // Cache insertion and flight removal are atomic with subscription.
-        if self.registered {
-            let sender = state.inflight.remove(&self.address).unwrap();
-            // A panicking waker must not let Drop remove a replacement flight.
-            self.registered = false;
-            drop(state);
-            let _ = sender.send(result.clone());
-        }
-    }
-}
-
-impl Drop for NativeLookupOwner {
-    fn drop(&mut self) {
-        if self.registered {
-            // Closing outside the lock wakes subscribers to elect a replacement owner.
-            let sender = self.state.lock().inflight.remove(&self.address);
-            drop(sender);
-        }
-    }
-}
-
+mod native;
 fn native_addrs_with_port(addrs: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
     addrs
         .iter()
@@ -573,138 +364,6 @@ fn native_addrs_with_port(addrs: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
             addr
         })
         .collect()
-}
-
-fn native_lookup_error(error: Arc<std::io::Error>) -> std::io::Error {
-    match error.raw_os_error() {
-        Some(errno) => std::io::Error::from_raw_os_error(errno),
-        None => std::io::Error::new(error.kind(), error),
-    }
-}
-
-impl std::fmt::Debug for CachingNativeResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachingNativeResolver")
-            .field("result_timeout_secs", &self.result_timeout_secs)
-            .finish()
-    }
-}
-
-impl CachingNativeResolver {
-    /// Conservative application result age, not an authoritative DNS record TTL.
-    pub const DEFAULT_RESULT_TIMEOUT_SECS: u64 = 60;
-
-    pub fn new() -> Self {
-        Self::with_timeout(Self::DEFAULT_RESULT_TIMEOUT_SECS)
-    }
-
-    /// Sets the maximum successful result age, not a lookup deadline or DNS TTL.
-    /// Zero disables completed-result caching but still coalesces concurrent misses.
-    pub fn with_timeout(result_timeout_secs: u64) -> Self {
-        Self::with_lookup(Arc::new(NativeResolver::new()), result_timeout_secs)
-    }
-
-    pub(crate) fn with_lookup(lookup: Arc<dyn Resolver>, result_timeout_secs: u64) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(NativeResolverState {
-                cache: bounded_lru(CACHING_NATIVE_RESOLVER_CACHE_CAPACITY),
-                inflight: HashMap::new(),
-            })),
-            participants: Arc::new(Semaphore::new(CACHING_NATIVE_RESOLVER_MAX_PARTICIPANTS)),
-            lookup,
-            result_timeout_secs,
-        }
-    }
-}
-
-impl Default for CachingNativeResolver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Resolver for CachingNativeResolver {
-    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-        let max_age = Duration::from_secs(self.result_timeout_secs);
-        let cache_enabled = self.result_timeout_secs > 0;
-        let caller_port = location.port();
-        if let Some(addrs) = self.state.lock().cached(location.address(), max_age) {
-            let addrs = native_addrs_with_port(&addrs, caller_port);
-            return Box::pin(async move { Ok(addrs) });
-        }
-
-        // Tokio's (host, u16) lookup delegates to std, which passes a null service
-        // to getaddrinfo and sets ports afterward. Only the exact host is a key;
-        // socket candidates retain order, duplicates, IPv6 scope IDs and flowinfo.
-        let query_location = NetLocation::new(location.address().clone(), 0);
-        let state = self.state.clone();
-        let participants = self.participants.clone();
-        let lookup = self.lookup.clone();
-
-        Box::pin(async move {
-            let permit = participants.try_acquire().ok();
-            loop {
-                let role = {
-                    let mut locked = state.lock();
-                    // Rechecks after future creation or cancellation of an owner.
-                    if let Some(addrs) = locked.cached(query_location.address(), max_age) {
-                        return Ok(native_addrs_with_port(&addrs, caller_port));
-                    }
-                    if let Some(sender) = locked.inflight.get(query_location.address())
-                        && permit.is_some()
-                    {
-                        NativeLookupRole::Subscriber(sender.subscribe())
-                    } else {
-                        let registered = permit.is_some();
-                        if registered {
-                            let (sender, _) = broadcast::channel(1);
-                            locked
-                                .inflight
-                                .insert(query_location.address().clone(), sender);
-                        }
-                        NativeLookupRole::Owner(NativeLookupOwner {
-                            state: state.clone(),
-                            address: query_location.address().clone(),
-                            registered,
-                        })
-                    }
-                };
-
-                let result = match role {
-                    NativeLookupRole::Subscriber(mut subscriber) => match subscriber.recv().await {
-                        Ok(result) => result,
-                        Err(_) => continue,
-                    },
-                    NativeLookupRole::Owner(owner) => {
-                        let result = lookup
-                            .resolve_location(&query_location)
-                            .await
-                            .and_then(|mut addrs| {
-                                addrs.retain(|addr| !addr.ip().is_unspecified());
-                                if addrs.is_empty() {
-                                    Err(std::io::Error::other(format!(
-                                        "DNS lookup returned no addresses for {}",
-                                        query_location.address()
-                                    )))
-                                } else {
-                                    Ok(Arc::from(addrs))
-                                }
-                            })
-                            .map_err(Arc::new);
-                        owner.publish(&result, cache_enabled);
-                        result
-                    }
-                };
-                let addrs = result.map_err(native_lookup_error)?;
-                let addrs = native_addrs_with_port(&addrs, caller_port);
-                debug!(
-                    "CachingNativeResolver resolved {}:{caller_port} -> {addrs:?}",
-                    query_location.address()
-                );
-                return Ok(addrs);
-            }
-        })
-    }
 }
 
 #[cfg(test)]
@@ -745,21 +404,28 @@ impl ResolverCache {
     pub async fn resolve_location(&mut self, target: &NetLocation) -> std::io::Result<SocketAddr> {
         self.pending = None;
 
-        // Fast path: IP address
-        if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
-            return Ok(socket_addr);
+        if let Some(address) = self.cached(target) {
+            return Ok(address);
         }
-
-        // Check cache
-        if let Some((ts, addr)) = self.cache.get(target) {
-            if Instant::now().duration_since(*ts) <= Duration::from_secs(self.result_timeout_secs) {
-                return Ok(*addr);
-            }
-            self.cache.pop(target);
-        }
-
-        // Resolve
         let addrs = self.resolver.resolve_location(target).await?;
+        self.complete(target, addrs)
+    }
+    fn cached(&mut self, target: &NetLocation) -> Option<SocketAddr> {
+        if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
+            return Some(socket_addr);
+        }
+        let (ts, addr) = self.cache.get(target)?;
+        if ts.elapsed() <= Duration::from_secs(self.result_timeout_secs) {
+            return Some(*addr);
+        }
+        self.cache.pop(target);
+        None
+    }
+    fn complete(
+        &mut self,
+        target: &NetLocation,
+        addrs: Vec<SocketAddr>,
+    ) -> std::io::Result<SocketAddr> {
         if addrs.is_empty() {
             return Err(std::io::Error::other(format!(
                 "DNS lookup returned no addresses for {target}"
@@ -784,42 +450,16 @@ impl ResolverCache {
             self.pending = None;
         }
 
-        // Fast path: IP address
-        if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
-            return Poll::Ready(Ok(socket_addr));
+        if let Some(address) = self.cached(target) {
+            return Poll::Ready(Ok(address));
         }
-
-        // Check completed cache
-        if let Some((ts, addr)) = self.cache.get(target) {
-            if Instant::now().duration_since(*ts) <= Duration::from_secs(self.result_timeout_secs) {
-                return Poll::Ready(Ok(*addr));
-            }
-            self.cache.pop(target);
-        }
-
         if self.pending.is_none() {
             self.pending = Some((target.clone(), self.resolver.resolve_location(target)));
         }
 
-        let result = self.pending.as_mut().unwrap().1.as_mut().poll(cx);
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(addrs)) => {
-                self.pending = None;
-                if addrs.is_empty() {
-                    return Poll::Ready(Err(std::io::Error::other(format!(
-                        "DNS lookup returned no addresses for {target}"
-                    ))));
-                }
-                let addr = addrs[0];
-                self.cache.put(target.clone(), (Instant::now(), addr));
-                Poll::Ready(Ok(addr))
-            }
-            Poll::Ready(Err(e)) => {
-                self.pending = None;
-                Poll::Ready(Err(e))
-            }
-        }
+        let result = std::task::ready!(self.pending.as_mut().unwrap().1.as_mut().poll(cx));
+        self.pending = None;
+        Poll::Ready(result.and_then(|addrs| self.complete(target, addrs)))
     }
 }
 

@@ -1,0 +1,43 @@
+{{
+  "version": 1,
+  "outbounds": {{
+    "default": {{
+      "protocol": {{
+        "type": "tls",
+        "sni_hostname": "test.local",
+        "verify": false,
+        "vision": true,
+        "protocol": {{
+          "type": "vless",
+          "user_id": "{2}"
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "default"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{3}:{4}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

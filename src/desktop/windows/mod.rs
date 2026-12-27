@@ -145,11 +145,36 @@ impl Session {
         clock: &Arc<crate::clock::RuntimeClock>,
     ) -> io::Result<Self> {
         let events = NetworkEvents::new(resources.network_revision().clone(), true)?;
+        let policy = Self::policy(&spec)?;
+        let egress = EgressSockets::ManagedWindows(policy.clone());
+        let factory = ClientTransportFactory::new(resources, workers, clock, &egress);
+        let bootstrap = crate::dns::controlled_bootstrap_for(&spec.bootstrap, &factory)?;
+        policy.set_bootstrap(&bootstrap)?;
+        Ok(Self {
+            spec,
+            events,
+            capture: None,
+            active: false,
+            policy,
+            _bootstrap: bootstrap,
+        })
+    }
+
+    fn policy(spec: &Spec) -> io::Result<Arc<WindowsSocketPolicy>> {
         let defaults = routes::default_interfaces(None)?;
         let loopback = [
             routes::best_interface(Ipv4Addr::LOCALHOST.into()).ok(),
             routes::best_interface(Ipv6Addr::LOCALHOST.into()).ok(),
         ];
+        Self::validate_bootstrap(spec, loopback)?;
+        Ok(Arc::new(WindowsSocketPolicy::new(
+            defaults,
+            loopback,
+            spec.device.networks.clone(),
+            spec.bootstrap.clone(),
+        )?))
+    }
+    fn validate_bootstrap(spec: &Spec, loopback: [Option<NonZeroU32>; 2]) -> io::Result<()> {
         for endpoint in &spec.bootstrap {
             if routes::best_interface(endpoint.ip())
                 .ok()
@@ -163,24 +188,7 @@ impl Session {
                 ));
             }
         }
-        let policy = Arc::new(WindowsSocketPolicy::new(
-            defaults,
-            loopback,
-            spec.device.networks.clone(),
-            spec.bootstrap.clone(),
-        )?);
-        let egress = EgressSockets::ManagedWindows(policy.clone());
-        let factory = ClientTransportFactory::new(resources, workers, clock, &egress);
-        let bootstrap = crate::dns::controlled_bootstrap_for(&spec.bootstrap, &factory)?;
-        policy.set_bootstrap(&bootstrap)?;
-        Ok(Self {
-            spec,
-            events,
-            capture: None,
-            active: false,
-            policy,
-            _bootstrap: bootstrap,
-        })
+        Ok(())
     }
 
     pub(super) fn egress(&self) -> EgressSockets {

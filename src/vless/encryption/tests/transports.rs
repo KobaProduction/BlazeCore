@@ -54,59 +54,114 @@ pub(super) async fn echo() -> (u16, Tasks) {
     (port, Tasks(vec![task]))
 }
 
-#[tokio::test]
-async fn native_vision_rejects_h2mux_before_opening_a_stream() {
-    use crate::{
-        client_proxy_selector::ClientProxySelector,
-        h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
-        tcp::tcp_handler::TcpServerHandler,
-        vless::{
-            encryption::ServerEncryption,
-            vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
-        },
-    };
-    use blazecore_test_support::vless::{VlessDestination, encode_vless_udp_request, parse_uuid};
-
-    let (encryption, decryption) = fixture_settings("random", true, &[32]);
-    let handler = VlessTcpServerHandler::new(
+mod addresses;
+mod datagrams;
+mod mux;
+use crate::async_stream::AsyncStream;
+use crate::{
+    client_proxy_selector::ClientProxySelector,
+    h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
+    tcp::tcp_handler::TcpServerHandler,
+    vless::{
+        encryption::ServerEncryption,
+        vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
+    },
+};
+use blazecore_test_support::vless::{VlessDestination, encode_vless_udp_request, parse_uuid};
+async fn port() -> u16 {
+    TcpListener::bind("0.0.0.0:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+async fn listen(config: serde_json::Value) -> Tasks {
+    let config = compiled_server(config);
+    Tasks(
+        crate::tcp::tcp_server::start_servers(
+            crate::config::ResolvedConfig::Server(config),
+            Arc::new(NativeResolver::new()),
+            &crate::resources::test_support::new_scope(Default::default()),
+        )
+        .await
+        .unwrap(),
+    )
+}
+fn server(encryption: Option<Arc<ServerEncryption>>, vision: bool) -> VlessTcpServerHandler {
+    VlessTcpServerHandler::new(
         UUID,
         true,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(NativeResolver::new()),
+        (
+            Arc::new(ClientProxySelector::new(Vec::new())),
+            Arc::new(NativeResolver::new()),
+        ),
         None,
-        VlessSecurity {
-            encryption: Some(Arc::new(
-                ServerEncryption::new(&decryption, Default::default()).unwrap(),
-            )),
-            vision: true,
-        },
+        VlessSecurity { encryption, vision },
         &crate::resources::test_support::new_scope(Default::default()),
     )
+    .unwrap()
+}
+fn mux_request() -> Vec<u8> {
+    let mut request = encode_vless_udp_request(
+        parse_uuid(UUID).unwrap(),
+        &VlessDestination::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT),
+    )
     .unwrap();
-    let (a, b) = tokio::io::duplex(8192);
-    let (result, _client) = timeout(LIMIT, async {
-        tokio::join!(handler.setup_server_stream(Box::new(b)), async {
-            let mut client = ClientEncryption::new(&encryption)
+    request[18] = 1;
+    request[17] = 18;
+    request.splice(18..18, b"\x0a\x10xtls-rprx-vision".iter().copied());
+    request
+}
+async fn send_request(
+    client: tokio::io::DuplexStream,
+    encryption: Option<&str>,
+    request: Vec<u8>,
+) -> Box<dyn AsyncStream> {
+    let mut client: Box<dyn AsyncStream> = if let Some(encryption) = encryption {
+        Box::new(
+            ClientEncryption::new(encryption)
                 .unwrap()
-                .handshake(a)
+                .handshake(client)
                 .await
-                .unwrap();
-            let mut request = encode_vless_udp_request(
-                parse_uuid(UUID).unwrap(),
-                &VlessDestination::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT),
-            )
-            .unwrap();
-            request[18] = 1;
-            request[17] = 18;
-            request.splice(18..18, b"\x0a\x10xtls-rprx-vision".iter().copied());
-            client.write_all(&request).await.unwrap();
-            client.flush().await.unwrap();
-            client
-        })
+                .unwrap(),
+        )
+    } else {
+        Box::new(client)
+    };
+    client.write_all(&request).await.unwrap();
+    client.flush().await.unwrap();
+    client
+}
+async fn rejected(
+    handler: VlessTcpServerHandler,
+    encryption: Option<&str>,
+    request: Vec<u8>,
+    reason: &str,
+) -> std::io::Error {
+    let (client, server) = tokio::io::duplex(8192);
+    let (result, _client) = timeout(LIMIT, async {
+        tokio::join!(
+            handler.setup_server_stream(Box::new(server)),
+            send_request(client, encryption, request)
+        )
     })
     .await
     .unwrap();
-    let error = result.err().expect("native Vision accepted H2MUX");
+    result.err().expect(reason)
+}
+#[tokio::test]
+async fn native_vision_rejects_h2mux_before_opening_a_stream() {
+    let (encryption, decryption) = fixture_settings("random", true, &[32]);
+    let encryption_server = ServerEncryption::new(&decryption, Default::default()).unwrap();
+    let handler = server(Some(Arc::new(encryption_server)), true);
+    let error = rejected(
+        handler,
+        Some(&encryption),
+        mux_request(),
+        "native Vision accepted H2MUX",
+    )
+    .await;
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(
         error.to_string(),
@@ -116,148 +171,7 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
 
 #[tokio::test]
 async fn legacy_and_native_address_forms_and_empty_udp_responses() {
-    use crate::async_stream::AsyncStream;
-    use blazecore_test_support::{
-        test_servers::{start_tcp_stream_echo_server, start_udp_response_server},
-        vless::{
-            VlessDestination, VlessUdpClient, XUDP_OPTION_DATA, XUDP_STATUS_NEW, XudpClient,
-            XudpFrame, encode_vless_udp_request, parse_uuid,
-        },
-    };
-
-    let udp_response = |payload: &[u8], _| {
-        if payload == b"empty reply" {
-            vec![]
-        } else {
-            payload.to_vec()
-        }
-    };
-    let udp = start_udp_response_server("0.0.0.0", 0, udp_response)
-        .await
-        .unwrap();
-    let (tcp_port, mut target) = echo().await;
-    // Separate listeners serve either localhost address without requiring dual-stack sockets.
-    let ipv6_targets = match TcpListener::bind("[::1]:0").await {
-        Ok(_probe) => Some((
-            start_tcp_stream_echo_server("::1", tcp_port).await.unwrap(),
-            start_udp_response_server("::1", udp.local_addr().port(), udp_response)
-                .await
-                .unwrap(),
-        )),
-        Err(error) => {
-            eprintln!("IPv6 loopback unavailable; skipping IPv6 cases: {error}");
-            None
-        }
-    };
-    for (native, vision) in [(false, false), (true, false), (true, true)] {
-        let (encryption, decryption) = fixture_settings("random", true, &[32]);
-        let client = ClientEncryption::new(&encryption).unwrap();
-        let port = TcpListener::bind("0.0.0.0:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let config = compiled_server(json!({
-            "address":format!("0.0.0.0:{port}"),
-            "protocol":{"type":"vless","user_id":UUID,"udp_enabled":true,
-                "decryption":if native {decryption.as_str()} else {"none"},"vision":vision}
-        }));
-        let mut listeners = Tasks(
-            crate::tcp::tcp_server::start_servers(
-                crate::config::ResolvedConfig::Server(config),
-                Arc::new(NativeResolver::new()),
-                &crate::resources::test_support::new_scope(Default::default()),
-            )
-            .await
-            .unwrap(),
-        );
-        let connect = || async {
-            let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let stream: Box<dyn AsyncStream> = if native {
-                Box::new(client.handshake(socket).await.unwrap())
-            } else {
-                Box::new(socket)
-            };
-            stream
-        };
-        timeout(LIMIT, async {
-            let destinations = |port, ipv6: Option<SocketAddr>| {
-                let mut destinations = vec![
-                    VlessDestination::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
-                    VlessDestination::Domain("localhost".into(), port),
-                ];
-                if let Some(address) = ipv6 {
-                    destinations.push(VlessDestination::Ip(address));
-                }
-                destinations
-            };
-            for _ in 0..2 {
-                if !vision {
-                    for destination in destinations(
-                        tcp_port,
-                        ipv6_targets.as_ref().map(|(tcp, _)| tcp.local_addr()),
-                    ) {
-                        let mut stream = connect().await;
-                        let mut request =
-                            encode_vless_udp_request(parse_uuid(UUID).unwrap(), &destination)
-                                .unwrap();
-                        request[18] = 1;
-                        stream.write_all(&request).await.unwrap();
-                        stream.write_all(b"address roundtrip").await.unwrap();
-                        stream.flush().await.unwrap();
-                        let mut reply = [0; 19];
-                        stream.read_exact(&mut reply).await.unwrap();
-                        assert_eq!(&reply[..2], &[0, 0]);
-                        assert_eq!(&reply[2..], b"address roundtrip");
-                    }
-                }
-                for destination in destinations(
-                    udp.local_addr().port(),
-                    ipv6_targets.as_ref().map(|(_, udp)| udp.local_addr()),
-                ) {
-                    let stream = connect().await;
-                    let mut udp = VlessUdpClient::connect(
-                        stream,
-                        parse_uuid(UUID).unwrap(),
-                        destination.clone(),
-                    )
-                    .await
-                    .unwrap();
-                    for (payload, expected) in [
-                        (b"empty reply".as_slice(), b"".as_slice()),
-                        (
-                            b"nonempty after empty".as_slice(),
-                            b"nonempty after empty".as_slice(),
-                        ),
-                    ] {
-                        udp.send_packet(payload).await.unwrap();
-                        let reply = udp.recv_packet(LIMIT).await.unwrap();
-                        assert_eq!(reply, expected);
-                    }
-                    let mut xudp = XudpClient::connect(connect().await, parse_uuid(UUID).unwrap())
-                        .await
-                        .unwrap();
-                    xudp.send_frame(&XudpFrame {
-                        session_id: 17,
-                        status: XUDP_STATUS_NEW,
-                        options: XUDP_OPTION_DATA,
-                        destination: Some(destination),
-                        payload: Some(b"xudp address".to_vec()),
-                    })
-                    .await
-                    .unwrap();
-                    let reply = xudp.recv_frame(LIMIT).await.unwrap();
-                    assert_eq!(reply.session_id, 17);
-                    assert_eq!(reply.payload.unwrap(), b"xudp address");
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|e| panic!("native={native}, vision={vision}: {e}"));
-        listeners.stop().await;
-    }
-    target.stop().await;
+    addresses::exercise().await;
 }
 
 pub(super) fn request(port: u16, command: u8, flow: bool) -> Vec<u8> {
@@ -277,55 +191,18 @@ pub(super) fn request(port: u16, command: u8, flow: bool) -> Vec<u8> {
 
 #[tokio::test]
 async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
-    use crate::{
-        async_stream::AsyncStream,
-        client_proxy_selector::ClientProxySelector,
-        tcp::tcp_handler::TcpServerHandler,
-        vless::{
-            encryption::ServerEncryption,
-            vless_server_handler::{VlessSecurity, VlessTcpServerHandler},
-        },
-    };
-
     for native in [false, true] {
         let (encryption, decryption) = fixture_settings("native", false, &[32]);
         let server_encryption = native
             .then(|| Arc::new(ServerEncryption::new(&decryption, Default::default()).unwrap()));
-        let handler = VlessTcpServerHandler::new(
-            UUID,
-            true,
-            Arc::new(ClientProxySelector::new(Vec::new())),
-            Arc::new(NativeResolver::new()),
-            None,
-            VlessSecurity {
-                encryption: server_encryption,
-                vision: false,
-            },
-            &crate::resources::test_support::new_scope(Default::default()),
+        let handler = server(server_encryption, false);
+        let error = rejected(
+            handler,
+            native.then_some(encryption.as_str()),
+            request(443, 1, true),
+            "non-Vision server accepted a flow",
         )
-        .unwrap();
-        let (client, server) = tokio::io::duplex(8192);
-        let (result, _client) = timeout(LIMIT, async {
-            tokio::join!(handler.setup_server_stream(Box::new(server)), async {
-                let mut client: Box<dyn AsyncStream> = if native {
-                    Box::new(
-                        ClientEncryption::new(&encryption)
-                            .unwrap()
-                            .handshake(client)
-                            .await
-                            .unwrap(),
-                    )
-                } else {
-                    Box::new(client)
-                };
-                client.write_all(&request(443, 1, true)).await.unwrap();
-                client.flush().await.unwrap();
-                client
-            })
-        })
-        .await
-        .unwrap();
-        let error = result.err().expect("non-Vision server accepted a flow");
+        .await;
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         let guidance = if native {
             "set vision: true on this VLESS server"
@@ -338,121 +215,34 @@ async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
 
 #[tokio::test]
 async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
-    use crate::{
-        address::{Address, NetLocation, ResolvedLocation},
-        h2mux::{H2MuxClientSession, H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
-        tcp::tcp_handler::TcpClientHandler,
-        vless::vless_client_handler::VlessTcpClientHandler,
-    };
-
     for mode in ["native", "xorpub", "random"] {
-        let (encryption, decryption) = fixture_settings(mode, true, &[64]);
-        let client = VlessTcpClientHandler::new(
-            UUID,
-            true,
-            Some(ClientEncryption::new(&encryption).unwrap()),
-            false,
-        )
-        .unwrap();
-        let port = TcpListener::bind("0.0.0.0:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let config = compiled_server(json!({
-            "address": format!("0.0.0.0:{port}"),
-            "protocol": {"type": "vless", "user_id": UUID, "decryption": decryption},
-        }));
-        let mut listeners = Tasks(
-            crate::tcp::tcp_server::start_servers(
-                crate::config::ResolvedConfig::Server(config),
-                Arc::new(NativeResolver::new()),
-                &crate::resources::test_support::new_scope(Default::default()),
-            )
-            .await
-            .unwrap(),
-        );
-        let (target, mut target_task) = echo().await;
-        let target = NetLocation::new(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST), target);
-        for padding in [false, true] {
-            timeout(LIMIT, async {
-                let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-                let carrier = client
-                    .setup_client_tcp_stream(
-                        Box::new(socket),
-                        ResolvedLocation::new(NetLocation::new(
-                            Address::Hostname(MUX_DESTINATION_HOST.into()),
-                            MUX_DESTINATION_PORT,
-                        )),
-                    )
-                    .await
-                    .unwrap()
-                    .client_stream;
-                let mut session = H2MuxClientSession::new(
-                    carrier,
-                    &H2MuxOptions {
-                        padding,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-                let mut streams = Vec::new();
-                for _ in 0..16 {
-                    streams.push(session.open_tcp(&target).await.unwrap());
-                }
-                assert_eq!(session.active_streams(), 16);
-                let mut tasks = JoinSet::new();
-                for (id, mut stream) in streams.into_iter().enumerate() {
-                    tasks.spawn(async move {
-                        let data: Vec<_> = (0..131072).map(|n| ((n + id) % 251) as u8).collect();
-                        let (mut read, mut write) = tokio::io::split(&mut stream);
-                        let mut reply = vec![0; data.len()];
-                        let ((), ()) = tokio::join!(
-                            async {
-                                for chunk in data.chunks(8192) {
-                                    write.write_all(chunk).await.unwrap();
-                                }
-                                write.flush().await.unwrap();
-                            },
-                            async {
-                                read.read_exact(&mut reply).await.unwrap();
-                            },
-                        );
-                        assert_eq!(reply, data);
-                        stream.shutdown().await.unwrap();
-                    });
-                }
-                while let Some(result) = tasks.join_next().await {
-                    result.unwrap();
-                }
-                assert_eq!(session.active_streams(), 0);
-            })
-            .await
-            .unwrap_or_else(|error| panic!("{mode}, padding={padding}: {error}"));
-        }
-        listeners.stop().await;
-        target_task.stop().await;
+        mux::multiplex(mode).await;
     }
 }
 
-#[tokio::test]
-async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
-    let (encryption, decryption) = fixture_settings("random", true, &[32]);
-    let client = ClientEncryption::new(&encryption).unwrap();
+async fn quic(decryption: String) -> (quinn::Endpoint, Tasks, u16) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
-    let config = compiled_server(json!({
+    let listeners=quic_listeners(    json!({
         "addresses": [format!("127.0.0.1:{port}"), format!("127.0.0.2:{port}")],
         "transport": "quic",
         "quic_settings": {"cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(), "num_endpoints": 1},
         "protocol": {"type": "vless", "user_id": UUID, "decryption": decryption,
             "encryption_limits": {"max_sessions": 100, "max_replays": 100, "max_replays_per_session": 1}},
-    }));
-    let mut listeners = Tasks(
+    })).await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(
+        quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+    );
+    (endpoint, listeners, port)
+}
+async fn quic_listeners(config: serde_json::Value) -> Tasks {
+    let config = compiled_server(config);
+    Tasks(
         crate::quic_server::start_quic_servers(
             config,
             Arc::new(NativeResolver::new()),
@@ -460,50 +250,64 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
         )
         .await
         .unwrap(),
-    );
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.cert.der().clone()).unwrap();
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(
-        quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
-    );
+    )
+}
+async fn check_response(stream: &mut impl AsyncStream, target: u16, rejected: bool) {
+    stream.write_all(&request(target, 1, false)).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = [0; 2];
+    // Even a silent destination receives the native VLESS response immediately.
+    let result = stream.read_exact(&mut response).await;
+    if rejected {
+        assert!(result.is_err());
+    } else {
+        result.unwrap();
+        assert_eq!(response, [0, 0]);
+        stream.write_all(b"shared ticket").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0; 13];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"shared ticket");
+    }
+}
+struct QuicAttempt(u8, bool, bool);
+async fn quic_attempt(
+    endpoint: &quinn::Endpoint,
+    client: &ClientEncryption,
+    port: u16,
+    target: u16,
+    case: QuicAttempt,
+) {
+    let QuicAttempt(ip, resumed, rejected) = case;
+    let connection = endpoint
+        .connect(SocketAddr::from(([127, 0, 0, ip], port)), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (send, recv) = connection.open_bi().await.unwrap();
+    let mut stream = client
+        .handshake(QuicStream::from(send, recv))
+        .await
+        .unwrap();
+    assert_eq!(stream.is_resumed(), resumed);
+    check_response(&mut stream, target, rejected).await;
+    drop(stream);
+    connection.close(0u32.into(), b"done");
+}
+#[tokio::test]
+async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
+    let (encryption, decryption) = fixture_settings("random", true, &[32]);
+    let client = ClientEncryption::new(&encryption).unwrap();
+    let (endpoint, mut listeners, port) = quic(decryption).await;
     let (target, mut echo) = echo().await;
     timeout(LIMIT, async {
-        for (ip, resumed, rejected) in [
-            (1, false, false),
-            (2, true, false),
-            (1, true, true),
-            (2, false, false),
+        for case in [
+            QuicAttempt(1, false, false),
+            QuicAttempt(2, true, false),
+            QuicAttempt(1, true, true),
+            QuicAttempt(2, false, false),
         ] {
-            let connection = endpoint
-                .connect(SocketAddr::from(([127, 0, 0, ip], port)), "localhost")
-                .unwrap()
-                .await
-                .unwrap();
-            let (send, recv) = connection.open_bi().await.unwrap();
-            let mut stream = client
-                .handshake(QuicStream::from(send, recv))
-                .await
-                .unwrap();
-            assert_eq!(stream.is_resumed(), resumed);
-            stream.write_all(&request(target, 1, false)).await.unwrap();
-            stream.flush().await.unwrap();
-            let mut response = [0; 2];
-            // Even a silent destination receives the native VLESS response immediately.
-            let result = stream.read_exact(&mut response).await;
-            if rejected {
-                assert!(result.is_err());
-            } else {
-                result.unwrap();
-                assert_eq!(response, [0, 0]);
-                stream.write_all(b"shared ticket").await.unwrap();
-                stream.flush().await.unwrap();
-                let mut reply = [0; 13];
-                stream.read_exact(&mut reply).await.unwrap();
-                assert_eq!(&reply, b"shared ticket");
-            }
-            drop(stream);
-            connection.close(0u32.into(), b"done");
+            quic_attempt(&endpoint, &client, port, target, case).await;
         }
     })
     .await
@@ -516,135 +320,5 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
 
 #[tokio::test]
 async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejection() {
-    use blazecore_test_support::{
-        test_servers::start_udp_echo_server_with_suffix,
-        vless::{
-            VlessDestination, XUDP_OPTION_DATA, XUDP_STATUS_END, XUDP_STATUS_KEEPALIVE,
-            XUDP_STATUS_NEW, XudpClient, XudpFrame,
-        },
-    };
-    let (encryption, decryption) = fixture_settings("random", true, &[64]);
-    let client = ClientEncryption::new(&encryption).unwrap();
-    let port = TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let config = compiled_server(json!({
-        "address": format!("0.0.0.0:{port}"),
-        "protocol": {"type": "vless", "user_id": UUID, "decryption": decryption, "vision": true},
-    }));
-    let mut listeners = Tasks(
-        crate::tcp::tcp_server::start_servers(
-            crate::config::ResolvedConfig::Server(config),
-            Arc::new(NativeResolver::new()),
-            &crate::resources::test_support::new_scope(Default::default()),
-        )
-        .await
-        .unwrap(),
-    );
-    let target = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"reply")
-        .await
-        .unwrap();
-    let destination = SocketAddr::from(([127, 0, 0, 1], target.local_addr().port()));
-    timeout(LIMIT, async {
-        for _ in 0..2 {
-            let stream = client
-                .handshake(TcpStream::connect(("127.0.0.1", port)).await.unwrap())
-                .await
-                .unwrap();
-            let uuid = blazecore_test_support::vless::parse_uuid(UUID).unwrap();
-            let mut xudp = XudpClient::connect(stream, uuid).await.unwrap();
-            for session_id in [1, 2, 3] {
-                for payload in [vec![], vec![42; 16384]] {
-                    xudp.send_frame(&XudpFrame {
-                        session_id,
-                        status: XUDP_STATUS_NEW,
-                        options: XUDP_OPTION_DATA,
-                        destination: Some(VlessDestination::Ip(destination)),
-                        payload: Some(payload.clone()),
-                    })
-                    .await
-                    .unwrap();
-                    if payload.is_empty() {
-                        // Shared XUDP semantics ignore empty DATA without treating it as EOF.
-                        assert!(xudp.recv_frame(Duration::from_millis(50)).await.is_err());
-                    } else {
-                        let reply = xudp.recv_frame(LIMIT).await.unwrap();
-                        assert_eq!(reply.session_id, session_id);
-                        assert_eq!(
-                            reply.payload.unwrap(),
-                            [payload, b"reply".to_vec()].concat()
-                        );
-                    }
-                    for status in [XUDP_STATUS_KEEPALIVE, XUDP_STATUS_END] {
-                        xudp.send_frame(&XudpFrame {
-                            session_id,
-                            status,
-                            options: 0,
-                            destination: None,
-                            payload: None,
-                        })
-                        .await
-                        .unwrap();
-                    }
-                }
-            }
-        }
-        use crate::tcp::tcp_handler::TcpClientHandler;
-        use std::{future::poll_fn, pin::Pin};
-        let vision = crate::vless::vless_client_handler::VlessTcpClientHandler::new(
-            UUID,
-            true,
-            Some(ClientEncryption::new(&encryption).unwrap()),
-            true,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            let mut stream = vision
-                .setup_client_udp_bidirectional(
-                    Box::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap()),
-                    crate::address::NetLocation::from_ip_addr(destination.ip(), destination.port())
-                        .into(),
-                )
-                .await
-                .unwrap();
-            for payload in [b"native\x16".as_slice(), b"native\x16\x03\x03"] {
-                poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, payload))
-                    .await
-                    .unwrap();
-                poll_fn(|cx| Pin::new(&mut *stream).poll_flush_message(cx))
-                    .await
-                    .unwrap();
-                let mut bytes = [0; 1024];
-                let mut buf = tokio::io::ReadBuf::new(&mut bytes);
-                poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut buf))
-                    .await
-                    .unwrap();
-                assert_eq!(buf.filled(), [payload, b"reply"].concat());
-            }
-            poll_fn(|cx| Pin::new(&mut *stream).poll_shutdown_message(cx))
-                .await
-                .unwrap();
-        }
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let mut stream = client
-            .handshake(TcpStream::connect(("127.0.0.1", port)).await.unwrap())
-            .await
-            .unwrap();
-        let mut bytes = request(socket.local_addr().unwrap().port(), 2, true);
-        bytes.extend_from_slice(b"\x00\x03bad");
-        stream.write_all(&bytes).await.unwrap();
-        stream.flush().await.unwrap();
-        assert!(stream.read_exact(&mut [0; 2]).await.is_err());
-        assert!(
-            timeout(Duration::from_millis(50), socket.recv(&mut [0; 8]))
-                .await
-                .is_err()
-        );
-    })
-    .await
-    .unwrap();
-    listeners.stop().await;
+    datagrams::exercise().await;
 }

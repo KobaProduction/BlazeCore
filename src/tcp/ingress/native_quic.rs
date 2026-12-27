@@ -14,6 +14,12 @@ use tokio::{
     time::{Instant, error::Elapsed, timeout, timeout_at},
 };
 
+#[derive(Clone)]
+pub(crate) struct Routes {
+    pub tcp_ingress: IngressService,
+    pub open_udp: crate::routing::udp_relay::OpenUdpAssociation,
+}
+
 pub(crate) type StatusFrame = fn(bool, &str) -> Vec<u8>;
 
 #[derive(Clone, Copy)]
@@ -35,12 +41,7 @@ pub(crate) async fn setup(
     prefix: Vec<u8>,
     reply: Reply,
 ) -> io::Result<Option<Established>> {
-    let mut wire = Wire {
-        stream,
-        reply,
-        established: false,
-        final_prelude_sent: false,
-    };
+    let mut wire = Wire::new(stream, reply);
     let acquired = ingress::acquire_route(&mut Routing {
         service: &service,
         wire: &mut wire,
@@ -55,17 +56,27 @@ pub(crate) async fn setup(
     let result = ingress::finish(&mut wire, acquired)
         .await
         .map_err(|failure| reply.setup_error(destination, failure))?;
-    let Some(routed) = result else {
-        return Ok(None);
-    };
-    Ok(Some(Established {
-        inbound: wire.stream,
-        outbound: routed
-            .setup
-            .expect("acquired routes have a stream")
-            .client_stream,
-        prefix: routed.prefix,
-    }))
+    Ok(result.map(|route| wire.establish(route)))
+}
+impl Wire {
+    fn new(stream: Box<dyn AsyncStream>, reply: Reply) -> Self {
+        Self {
+            stream,
+            reply,
+            established: false,
+            final_prelude_sent: false,
+        }
+    }
+    fn establish(self, routed: RoutedTcp) -> Established {
+        Established {
+            inbound: self.stream,
+            outbound: routed
+                .setup
+                .expect("acquired routes have a stream")
+                .client_stream,
+            prefix: routed.prefix,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -110,25 +121,28 @@ impl Reply {
                     format!("TCP setup for {destination} failed: {error}"),
                 )
             }
-            Self::Tuic => match failure.error {
-                SetupFailure::Deadline(elapsed) => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("client setup to {destination} timed out: {elapsed}"),
-                ),
-                SetupFailure::Io(error)
-                    if matches!(
-                        failure.stage,
-                        SetupStage::FinalAck | SetupStage::InitialData
-                    ) =>
-                {
-                    error
-                }
-                SetupFailure::Io(error) => io::Error::new(
-                    error.kind(),
-                    format!("failed to setup client stream to {destination}: {error}"),
-                ),
-            },
+            Self::Tuic => tuic_setup_error(destination, failure),
         }
+    }
+}
+fn tuic_setup_error(
+    destination: &NetLocation,
+    failure: ingress::SetupError<SetupFailure>,
+) -> io::Error {
+    let prelude = matches!(
+        failure.stage,
+        SetupStage::FinalAck | SetupStage::InitialData
+    );
+    match failure.error {
+        SetupFailure::Deadline(elapsed) => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("client setup to {destination} timed out: {elapsed}"),
+        ),
+        SetupFailure::Io(error) if prelude => error,
+        SetupFailure::Io(error) => io::Error::new(
+            error.kind(),
+            format!("failed to setup client stream to {destination}: {error}"),
+        ),
     }
 }
 

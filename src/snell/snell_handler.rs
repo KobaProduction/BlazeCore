@@ -97,8 +97,7 @@ impl SnellServerHandler {
         cipher: ShadowsocksCipher,
         password: &str,
         udp_enabled: bool,
-        proxy_selector: Arc<ClientProxySelector>,
-        targeted_udp: TargetedUdpIngress,
+        (proxy_selector, targeted_udp): (Arc<ClientProxySelector>, TargetedUdpIngress),
         resolver: Arc<dyn Resolver>,
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
@@ -127,142 +126,166 @@ impl TcpServerHandler for SnellServerHandler {
         &self,
         server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        let mut server_stream = ShadowsocksStream::new(
-            server_stream,
-            ShadowsocksStreamType::Aead,
-            self.cipher.algorithm(),
-            SNELL_SALT_LEN,
-            self.key.clone(),
-            None,
-        );
-
-        let mut stream_reader = StreamReader::new_with_buffer_size(400);
-        let mut header_stream = HeaderReader(&mut server_stream);
-
-        let version = stream_reader.read_u8(&mut header_stream).await?;
-        if version != 1 {
-            return Err(std::io::Error::other(format!(
-                "unexpected snell version: {version}"
-            )));
+        let mut stream = wrap(server_stream, self.cipher, self.key.clone());
+        let mut reader = StreamReader::new_with_buffer_size(400);
+        let command = read_command(&mut reader, &mut stream).await?;
+        let udp = self.is_udp(command, &mut stream).await?;
+        skip_id(&mut reader, &mut stream).await?;
+        if udp {
+            return self.udp(stream).await;
         }
+        let remote_location = destination(&mut reader, &mut stream).await?;
+        self.tcp(stream, reader, remote_location).await
+    }
+}
+fn wrap(
+    stream: Box<dyn AsyncStream>,
+    cipher: ShadowsocksCipher,
+    key: Arc<Box<dyn ShadowsocksKey>>,
+) -> ShadowsocksStream {
+    ShadowsocksStream::new(
+        stream,
+        ShadowsocksStreamType::Aead,
+        cipher.algorithm(),
+        SNELL_SALT_LEN,
+        key,
+        None,
+    )
+}
+async fn read_command(
+    stream_reader: &mut StreamReader,
+    stream: &mut ShadowsocksStream,
+) -> std::io::Result<u8> {
+    let mut header_stream = HeaderReader(stream);
+    let version = stream_reader.read_u8(&mut header_stream).await?;
+    if version != 1 {
+        return Err(std::io::Error::other(format!(
+            "unexpected snell version: {version}"
+        )));
+    }
+    stream_reader.read_u8(&mut header_stream).await
+}
+async fn skip_id(
+    stream_reader: &mut StreamReader,
+    stream: &mut ShadowsocksStream,
+) -> std::io::Result<()> {
+    let mut header_stream = HeaderReader(stream);
+    let client_id_len = stream_reader.read_u8(&mut header_stream).await?;
+    if client_id_len > 0 {
+        stream_reader
+            .read_slice(&mut header_stream, client_id_len as usize)
+            .await?;
+    }
+    Ok(())
+}
+async fn destination(
+    stream_reader: &mut StreamReader,
+    stream: &mut ShadowsocksStream,
+) -> std::io::Result<NetLocation> {
+    let mut header_stream = HeaderReader(stream);
+    let hostname_len = stream_reader.read_u8(&mut header_stream).await? as usize;
 
-        let command_type = stream_reader.read_u8(&mut header_stream).await?;
-        let is_udp = match command_type {
-            0 => {
-                // Ping command
-                write_all(&mut server_stream, &[0x01]).await?;
-                server_stream.flush().await?;
-                return Err(std::io::Error::other("responded to ping"));
-            }
-            1 | 5 => {
-                // 1 is Connect, used by Snell v3
-                // 5 is Connect v2, used by Snell v2
-                false
-            }
-            6 => {
-                // UDP command
-                if !self.udp_enabled {
-                    return Err(std::io::Error::other("snell UDP requested but not enabled"));
-                }
-                true
-            }
-            unknown_command => {
-                return Err(std::io::Error::other(format!(
-                    "Got unknown command: {unknown_command}"
-                )));
-            }
-        };
-
-        let client_id_len = stream_reader.read_u8(&mut header_stream).await?;
-        if client_id_len > 0 {
-            stream_reader
-                .read_slice(&mut header_stream, client_id_len as usize)
-                .await?;
-        }
-
-        if !is_udp {
-            let hostname_len = stream_reader.read_u8(&mut header_stream).await? as usize;
-
-            let hostname_and_port_bytes = stream_reader
-                .read_slice(&mut header_stream, hostname_len + 2)
-                .await?;
-
-            let hostname_str = match std::str::from_utf8(&hostname_and_port_bytes[0..hostname_len])
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Failed to decode hostname: {e}"),
-                    ));
-                }
-            };
-
-            let port =
-                u16::from_be_bytes(hostname_and_port_bytes[hostname_len..].try_into().unwrap());
-
-            let remote_location =
-                NetLocation::new(crate::address::parse_address(hostname_str)?, port);
-
-            // Checks for h2mux magic destination
-            if let Address::Hostname(host) = remote_location.address()
-                && host == MUX_DESTINATION_HOST
-                && remote_location.port() == MUX_DESTINATION_PORT
-            {
-                // Send Snell success response before spawning h2mux session
-                write_all(&mut server_stream, TCP_TUNNEL_RESPONSE).await?;
-                server_stream.flush().await?;
-
-                let proxy_selector = self.proxy_selector.clone();
-                let resolver = self.resolver.clone();
-                let udp_enabled = self.udp_enabled;
-                let resources = self.resources.clone();
-
-                let initial_data = stream_reader.unparsed_data_owned();
-
-                return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                    if let Err(e) = handle_h2mux_session(
-                        server_stream,
-                        initial_data,
-                        udp_enabled,
-                        proxy_selector,
-                        resolver,
-                        &resources,
-                    )
-                    .await
-                    {
-                        debug!("Snell h2mux session ended: {}", e);
-                    }
-                })));
-            }
-
-            Ok(TcpServerSetupResult::TcpForward {
-                remote_location,
-                stream: Box::new(server_stream),
-
-                // flush the tunnel response
-                need_initial_flush: true,
-                connection_success_response: Some(TCP_TUNNEL_RESPONSE.to_vec().into_boxed_slice()),
-                connection_failure_response: None,
-                initial_remote_data: stream_reader.unparsed_data_owned(),
-                ingress: (self.proxy_selector.clone()).into(),
-            })
-        } else {
-            write_all(&mut server_stream, UDP_READY_RESPONSE).await?;
-
-            let peer = server_stream.peer_addr();
-            let udp_stream = SnellUdpStream::new(
-                Box::new(server_stream),
-                ShadowsocksStreamType::Aead.max_payload_len(),
+    let hostname_and_port_bytes = stream_reader
+        .read_slice(&mut header_stream, hostname_len + 2)
+        .await?;
+    let hostname_str =
+        std::str::from_utf8(&hostname_and_port_bytes[..hostname_len]).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Failed to decode hostname: {e}"),
             )
-            .with_peer(peer);
+        })?;
+    let port = u16::from_be_bytes(hostname_and_port_bytes[hostname_len..].try_into().unwrap());
 
-            Ok(TcpServerSetupResult::MultiDirectionalUdp {
-                stream: Box::new(udp_stream),
-                need_initial_flush: true,
-                ingress: self.targeted_udp.clone(),
-            })
+    let remote_location = NetLocation::new(crate::address::parse_address(hostname_str)?, port);
+    Ok(remote_location)
+}
+impl SnellServerHandler {
+    async fn is_udp(
+        &self,
+        command_type: u8,
+        server_stream: &mut ShadowsocksStream,
+    ) -> std::io::Result<bool> {
+        match command_type {
+            0 => {
+                write_all(server_stream, &[0x01]).await?;
+                server_stream.flush().await?;
+                Err(std::io::Error::other("responded to ping"))
+            }
+            1 | 5 => Ok(false),
+            6 if self.udp_enabled => Ok(true),
+            6 => Err(std::io::Error::other("snell UDP requested but not enabled")),
+            unknown_command => Err(std::io::Error::other(format!(
+                "Got unknown command: {unknown_command}"
+            ))),
         }
+    }
+    async fn tcp(
+        &self,
+        server_stream: ShadowsocksStream,
+        stream_reader: StreamReader,
+        remote_location: NetLocation,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        if let Address::Hostname(host) = remote_location.address()
+            && host == MUX_DESTINATION_HOST
+            && remote_location.port() == MUX_DESTINATION_PORT
+        {
+            return self.mux(server_stream, stream_reader).await;
+        }
+        Ok(TcpServerSetupResult::TcpForward {
+            remote_location,
+            stream: Box::new(server_stream),
+
+            // flush the tunnel response
+            need_initial_flush: true,
+            connection_success_response: Some(TCP_TUNNEL_RESPONSE.to_vec().into_boxed_slice()),
+            connection_failure_response: None,
+            initial_remote_data: stream_reader.unparsed_data_owned(),
+            ingress: (self.proxy_selector.clone()).into(),
+        })
+    }
+    async fn mux(
+        &self,
+        mut server_stream: ShadowsocksStream,
+        stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        // Send Snell success response before spawning h2mux session
+        write_all(&mut server_stream, TCP_TUNNEL_RESPONSE).await?;
+        server_stream.flush().await?;
+        let input = crate::prepend_stream::PrependStream::new(
+            server_stream,
+            stream_reader.unparsed_data_owned(),
+        );
+        let proxy_selector = self.proxy_selector.clone();
+        let resolver = self.resolver.clone();
+        let udp_enabled = self.udp_enabled;
+        let resources = self.resources.clone();
+        Ok(TcpServerSetupResult::Session(Box::pin(async move {
+            if let Err(e) =
+                handle_h2mux_session(input, udp_enabled, proxy_selector, resolver, &resources).await
+            {
+                debug!("Snell h2mux session ended: {}", e);
+            }
+        })))
+    }
+    async fn udp(
+        &self,
+        mut server_stream: ShadowsocksStream,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        write_all(&mut server_stream, UDP_READY_RESPONSE).await?;
+
+        let peer = server_stream.peer_addr();
+        let udp_stream = SnellUdpStream::new(
+            Box::new(server_stream),
+            ShadowsocksStreamType::Aead.max_payload_len(),
+        )
+        .with_peer(peer);
+
+        Ok(TcpServerSetupResult::MultiDirectionalUdp {
+            stream: Box::new(udp_stream),
+            need_initial_flush: true,
+            ingress: self.targeted_udp.clone(),
+        })
     }
 }
 
@@ -294,59 +317,10 @@ impl TcpClientHandler for SnellClientHandler {
         client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        let mut client_stream: Box<dyn AsyncStream> = Box::new(ShadowsocksStream::new(
-            client_stream,
-            ShadowsocksStreamType::Aead,
-            self.cipher.algorithm(),
-            SNELL_SALT_LEN,
-            self.key.clone(),
-            None,
-        ));
-
-        let hostname_bytes = remote_location.address().to_string().into_bytes();
-
-        if hostname_bytes.len() > 255 {
-            return Err(std::io::Error::other("hostname is too long"));
-        }
-
-        write_all(
-            &mut client_stream,
-            &[
-                1, // snell version,
-                1, // connect command,
-                0, // client id length,
-                hostname_bytes.len() as u8,
-            ],
-        )
-        .await?;
-
-        write_all(&mut client_stream, &hostname_bytes).await?;
-
-        let port = remote_location.location().port();
-
-        write_all(
-            &mut client_stream,
-            &[(port >> 8) as u8, (port & 0xff) as u8],
-        )
-        .await?;
-
-        client_stream.flush().await?;
-
-        let mut response = [0u8; 1];
-        let n = client_stream.read(&mut response).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF when reading tunnel response",
-            ));
-        }
-
-        if response[0] != 0 {
-            return Err(std::io::Error::other(format!(
-                "Got non-tunnel response ({})",
-                response[0]
-            )));
-        }
+        let mut client_stream: Box<dyn AsyncStream> =
+            Box::new(wrap(client_stream, self.cipher, self.key.clone()));
+        write_connect(&mut client_stream, remote_location).await?;
+        read_ready(&mut client_stream, "tunnel", "tunnel").await?;
 
         Ok(TcpClientSetupResult {
             client_stream,
@@ -363,41 +337,10 @@ impl TcpClientHandler for SnellClientHandler {
         client_stream: Box<dyn AsyncStream>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let mut ss_stream = ShadowsocksStream::new(
-            client_stream,
-            ShadowsocksStreamType::Aead,
-            self.cipher.algorithm(),
-            SNELL_SALT_LEN,
-            self.key.clone(),
-            None,
-        );
-
-        write_all(
-            &mut ss_stream,
-            &[
-                1, // snell version
-                6, // UDP command
-                0, // client id length
-            ],
-        )
-        .await?;
+        let mut ss_stream = wrap(client_stream, self.cipher, self.key.clone());
+        write_all(&mut ss_stream, &[1, 6, 0]).await?;
         ss_stream.flush().await?;
-
-        let mut response = [0u8; 1];
-        let n = ss_stream.read(&mut response).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF when reading UDP ready response",
-            ));
-        }
-
-        if response[0] != 0 {
-            return Err(std::io::Error::other(format!(
-                "Got non-UDP-ready response ({})",
-                response[0]
-            )));
-        }
+        read_ready(&mut ss_stream, "UDP ready", "UDP-ready").await?;
 
         // Wraps multi-directional Snell UDP with a fixed target adapter for single-target mode.
         let max_payload_size = ShadowsocksStreamType::Aead.max_payload_len();
@@ -409,126 +352,46 @@ impl TcpClientHandler for SnellClientHandler {
         Ok(Box::new(fixed_target_stream))
     }
 }
+async fn write_connect(
+    client_stream: &mut Box<dyn AsyncStream>,
+    remote_location: ResolvedLocation,
+) -> std::io::Result<()> {
+    let hostname_bytes = remote_location.address().to_string().into_bytes();
+
+    if hostname_bytes.len() > 255 {
+        return Err(std::io::Error::other("hostname is too long"));
+    }
+    write_all(client_stream, &[1, 1, 0, hostname_bytes.len() as u8]).await?;
+    write_all(client_stream, &hostname_bytes).await?;
+    write_all(
+        client_stream,
+        &remote_location.location().port().to_be_bytes(),
+    )
+    .await?;
+    client_stream.flush().await
+}
+async fn read_ready(
+    stream: &mut (impl AsyncRead + Unpin),
+    expected: &str,
+    kind: &str,
+) -> std::io::Result<()> {
+    let mut response = [0u8; 1];
+    let n = stream.read(&mut response).await?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("unexpected EOF when reading {expected} response"),
+        ));
+    }
+
+    if response[0] != 0 {
+        return Err(std::io::Error::other(format!(
+            "Got non-{kind} response ({})",
+            response[0]
+        )));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::async_stream::{AsyncTargetedMessageStream, test_streams::FlushGatedStream};
-    use crate::resolver::NativeResolver;
-    use crate::resources::ResourceScope;
-    use crate::routing::ingress::targeted::{TargetedUdpIngress, TargetedUdpSetup};
-    use parking_lot::Mutex;
-    use std::{future::poll_fn, io, net::SocketAddr, time::Duration};
-    use tokio::sync::{Notify, oneshot};
-    use tokio_util::task::AbortOnDropHandle;
-
-    const DESTINATION: &str = "192.0.2.10:5353";
-
-    struct TestTargetedUdpSetup {
-        resolver: Arc<dyn Resolver>,
-        resources: Arc<ResourceScope>,
-        source: SocketAddr,
-        received: Notify,
-        lifetime: Mutex<Option<oneshot::Sender<()>>>,
-    }
-
-    #[async_trait]
-    impl TargetedUdpSetup for TestTargetedUdpSetup {
-        async fn run(
-            self: Arc<Self>,
-            mut stream: Box<dyn AsyncTargetedMessageStream>,
-            resolver: Arc<dyn Resolver>,
-            need_initial_flush: bool,
-            resources: &Arc<ResourceScope>,
-        ) -> io::Result<()> {
-            assert!(need_initial_flush, "Snell UDP_READY is still buffered");
-            assert!(Arc::ptr_eq(&resolver, &self.resolver));
-            assert!(Arc::ptr_eq(resources, &self.resources));
-            assert_eq!(stream.peer_addr(), Some(self.source));
-            let lifetime = self.lifetime.lock().take().expect("one targeted relay");
-
-            poll_fn(|cx| Pin::new(&mut *stream).poll_flush_message(cx)).await?;
-            let mut bytes = [0; 32];
-            let mut packet = ReadBuf::new(&mut bytes);
-            let destination =
-                poll_fn(|cx| Pin::new(&mut *stream).poll_read_targeted_message(cx, &mut packet))
-                    .await?;
-            assert_eq!(
-                destination,
-                NetLocation::from_str(DESTINATION, None).unwrap()
-            );
-            assert_eq!(packet.filled(), b"first datagram");
-            self.received.notify_one();
-            let result = std::future::pending().await;
-            drop(lifetime);
-            result
-        }
-    }
-
-    #[tokio::test]
-    async fn udp_ready_flushes_through_targeted_ingress() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let resources =
-                crate::resources::test_support::new_scope(crate::config::GlobalLimits {
-                    max_streams: Some(1),
-                    ..Default::default()
-                });
-            let handler_resources = crate::resources::test_support::new_scope(Default::default());
-            let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-            let source = "198.51.100.7:24000".parse().unwrap();
-            let (lifetime, dropped) = oneshot::channel();
-            let setup = Arc::new(TestTargetedUdpSetup {
-                resolver: resolver.clone(),
-                resources: resources.clone(),
-                source,
-                received: Notify::new(),
-                lifetime: Mutex::new(Some(lifetime)),
-            });
-            let cipher = ShadowsocksCipher::try_from("aes-256-gcm").unwrap();
-            let handler = SnellServerHandler::new(
-                cipher,
-                "test password",
-                true,
-                Arc::new(ClientProxySelector::new(Vec::new())),
-                TargetedUdpIngress::new(setup.clone()),
-                Arc::new(NativeResolver::new()),
-                &handler_resources,
-            );
-            let (client, server) = tokio::io::duplex(4096);
-            let driver_resources = resources.clone();
-            let driver = AbortOnDropHandle::new(tokio::spawn(async move {
-                crate::tcp::tcp_server::process_stream(
-                    FlushGatedStream::new(server).with_peer_addr(source),
-                    Arc::new(handler),
-                    resolver,
-                    &driver_resources,
-                )
-                .await
-            }));
-            let client_handler = SnellClientHandler::new(cipher, "test password", true);
-            let destination = NetLocation::from_str(DESTINATION, None).unwrap();
-            // The real client won't return until it reads the encrypted UDP_READY response.
-            let mut client = client_handler
-                .setup_client_udp_bidirectional(Box::new(client), destination.into())
-                .await
-                .unwrap();
-            poll_fn(|cx| Pin::new(&mut *client).poll_write_message(cx, b"first datagram"))
-                .await
-                .unwrap();
-            poll_fn(|cx| Pin::new(&mut *client).poll_flush_message(cx))
-                .await
-                .unwrap();
-            setup.received.notified().await;
-            assert_eq!(resources.snapshot().streams.active, 1);
-            assert!(!driver.is_finished());
-
-            driver.abort();
-            assert!(driver.await.unwrap_err().is_cancelled());
-            assert!(dropped.await.is_err());
-            assert_eq!(resources.snapshot().streams.active, 0);
-            drop(client);
-        })
-        .await
-        .expect("Snell UDP_READY must flush and the driver must own targeted routing");
-    }
-}
+mod tests;

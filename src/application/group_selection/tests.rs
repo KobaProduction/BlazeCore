@@ -42,12 +42,12 @@ impl PathEffects for Paths {
         self.events.lock().unwrap().push(Event::Touch);
     }
 }
-fn fixture(direct_only: bool, udp: bool) -> (GroupPlan, Cursors, Paths) {
+fn fixture(direct_udp: bool) -> (GroupPlan, Cursors, Paths) {
     let events = Events::default();
     let plan = GroupPlan::new((0..3).map(|_| ChainCapabilities {
-        udp,
-        direct_only,
-        may_direct: direct_only,
+        udp: direct_udp,
+        direct_only: direct_udp,
+        may_direct: direct_udp,
     }))
     .unwrap();
     (
@@ -64,7 +64,7 @@ fn fixture(direct_only: bool, udp: bool) -> (GroupPlan, Cursors, Paths) {
 }
 #[test]
 fn tcp_is_independent_and_dns_shares_udp_cursor() {
-    let (plan, mut cursors, mut paths) = fixture(true, true);
+    let (plan, mut cursors, mut paths) = fixture(true);
     for (purpose, expected) in [
         (Purpose::Udp, (0, true)),
         (Purpose::Tcp, (0, false)),
@@ -77,6 +77,9 @@ fn tcp_is_independent_and_dns_shares_udp_cursor() {
             Ok(expected)
         );
     }
+    assert_cursor_events(&paths);
+}
+fn assert_cursor_events(paths: &Paths) {
     assert_eq!(
         *paths.events.lock().unwrap(),
         [
@@ -96,7 +99,7 @@ fn tcp_is_independent_and_dns_shares_udp_cursor() {
 }
 #[test]
 fn rejected_preflight_has_no_effects() {
-    let (plan, mut cursors, mut paths) = fixture(false, false);
+    let (plan, mut cursors, mut paths) = fixture(false);
     for (purpose, error) in [
         (Purpose::Udp, GroupError::UnsupportedUdp),
         (Purpose::DnsDirectInterface, GroupError::DnsRequiresDirect),
@@ -111,7 +114,7 @@ fn rejected_preflight_has_no_effects() {
 }
 #[test]
 fn failed_inner_path_consumes_ticket_without_automatic_touch() {
-    let (plan, mut cursors, mut paths) = fixture(true, true);
+    let (plan, mut cursors, mut paths) = fixture(true);
     paths.fail = true;
     assert_eq!(
         select(&plan, Purpose::DnsDirectInterface, &mut cursors, &mut paths),
@@ -134,7 +137,7 @@ fn failed_inner_path_consumes_ticket_without_automatic_touch() {
 }
 #[test]
 fn cursor_wrap_keeps_u32_ticket_semantics() {
-    let (plan, mut cursors, mut paths) = fixture(true, true);
+    let (plan, mut cursors, mut paths) = fixture(true);
     cursors.values[1] = u32::MAX;
     assert_eq!(
         select(&plan, Purpose::Udp, &mut cursors, &mut paths),

@@ -32,6 +32,27 @@ impl AmneziaConfig {
         mtu: u16,
         keepalive: u16,
     ) -> io::Result<NativeAwgProfile> {
+        self.validate_native_packets(mtu)?;
+        let padding = self.native_padding()?;
+        let reject_after = self.native_reject_after()?;
+        let fields = &self.0;
+        let [h1, h2, h3, h4] = [&fields.h1, &fields.h2, &fields.h3, &fields.h4];
+        let profile_keepalive = packed_range(&fields.persistent_keepalive_interval)?;
+        Ok(NativeAwgProfile {
+            junk: [
+                fields.jc,
+                fields.jmin,
+                junk_max(fields.jc, fields.jmin, fields.jmax)?,
+            ],
+            padding,
+            headers: [header(h1)?, header(h2)?, header(h3)?, header(h4)?],
+            ranges: self.native_ranges(reject_after)?,
+            keepalive: packed_keepalive(profile_keepalive, keepalive),
+            random_trailers: fields.random_trailers,
+            disable_cookies: fields.disable_cookies,
+        })
+    }
+    fn validate_native_packets(&self, mtu: u16) -> io::Result<()> {
         let fields = &self.0;
         if [&fields.i1, &fields.i2, &fields.i3, &fields.i4, &fields.i5]
             .into_iter()
@@ -43,47 +64,47 @@ impl AmneziaConfig {
         }
         let mut provider = self.provider_config(mtu)?;
         provider.header_protection_key.zeroize();
+        Ok(())
+    }
+    fn native_padding(&self) -> io::Result<[u16; 4]> {
+        let fields = &self.0;
         let padding = [fields.s1, fields.s2, fields.s3, fields.s4];
         if fields.random_trailers && padding.iter().any(|offset| *offset != padding[0]) {
             return Err(unsupported(
                 "native AmneziaWG random trailers require equal padding offsets",
             ));
         }
+        Ok(padding)
+    }
+    fn native_reject_after(&self) -> io::Result<u32> {
+        let fields = &self.0;
         let reject_after = packed_range(&fields.reject_after_time)?;
         if reject_after != 0 && reject_after != (180 << 16 | 180) {
             return Err(unsupported(
                 "native AmneziaWG requires the standard reject-after time",
             ));
         }
-        let [h1, h2, h3, h4] = [&fields.h1, &fields.h2, &fields.h3, &fields.h4];
-        let profile_keepalive = packed_range(&fields.persistent_keepalive_interval)?;
-        Ok(NativeAwgProfile {
-            junk: [
-                fields.jc,
-                fields.jmin,
-                junk_max(fields.jc, fields.jmin, fields.jmax)?,
-            ],
-            padding,
-            headers: [header(h1)?, header(h2)?, header(h3)?, header(h4)?],
-            ranges: [
-                packed_range(&fields.content_padding_addition)?,
-                packed_range(&fields.rekey_after_time)?,
-                packed_range(&fields.rekey_timeout)?,
-                reject_after,
-                packed_range(&fields.keepalive_timeout)?,
-                packed_range(&fields.max_handshake_attempts)?,
-            ],
-            keepalive: if profile_keepalive == 0 {
-                u32::from(keepalive) << 16 | u32::from(keepalive)
-            } else {
-                profile_keepalive
-            },
-            random_trailers: fields.random_trailers,
-            disable_cookies: fields.disable_cookies,
-        })
+        Ok(reject_after)
+    }
+    fn native_ranges(&self, reject_after: u32) -> io::Result<[u32; 6]> {
+        let fields = &self.0;
+        Ok([
+            packed_range(&fields.content_padding_addition)?,
+            packed_range(&fields.rekey_after_time)?,
+            packed_range(&fields.rekey_timeout)?,
+            reject_after,
+            packed_range(&fields.keepalive_timeout)?,
+            packed_range(&fields.max_handshake_attempts)?,
+        ])
     }
 }
-
+fn packed_keepalive(profile_keepalive: u32, keepalive: u16) -> u32 {
+    if profile_keepalive == 0 {
+        u32::from(keepalive) << 16 | u32::from(keepalive)
+    } else {
+        profile_keepalive
+    }
+}
 fn junk_max(count: u16, min: u16, max: u16) -> io::Result<u16> {
     // The Rust provider draws from [min, max), the Linux module from [min, max].
     let inclusive = if count != 0 && min < max {

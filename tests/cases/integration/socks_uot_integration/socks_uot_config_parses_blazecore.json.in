@@ -1,0 +1,8 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]

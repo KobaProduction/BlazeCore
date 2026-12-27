@@ -59,43 +59,49 @@ fn ipv6_unavailable(error: &std::io::Error) -> bool {
 
 fn bind_udp_interface(
     socket: &Socket,
-    ipv6: bool,
+    domain: Domain,
     interface: Option<&str>,
     egress: Option<bool>,
     owner: &EgressSockets,
 ) -> std::io::Result<()> {
     #[cfg(not(windows))]
-    let _ = (ipv6, egress, owner);
+    let _ = (domain, egress, owner);
     #[cfg(windows)]
     if egress.is_some() || interface.is_some() {
         return windows::bind_udp(
             socket,
-            ipv6,
+            domain,
             interface,
             egress.unwrap_or(false),
             owner.windows_policy(),
         );
     }
+    #[cfg(not(windows))]
     if let Some(interface) = interface {
-        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-        socket.bind_device(Some(interface.as_bytes()))?;
-        #[cfg(windows)]
-        let _ = (socket, interface);
-        #[cfg(not(any(
-            windows,
-            target_os = "android",
-            target_os = "fuchsia",
-            target_os = "linux"
-        )))]
-        {
-            let _ = (socket, interface);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "binding UDP sockets to an interface is unsupported",
-            ));
-        }
+        bind_device(socket, interface)?;
     }
     Ok(())
+}
+#[cfg(not(windows))]
+fn bind_device(socket: &Socket, interface: &str) -> std::io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    {
+        socket.bind_device(Some(interface.as_bytes()))
+    }
+
+    #[cfg(not(any(
+        windows,
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux"
+    )))]
+    {
+        let _ = (socket, interface);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "binding UDP sockets to an interface is unsupported",
+        ))
+    }
 }
 
 fn get_unspecified_socket_addr(is_ipv6: bool) -> SocketAddr {
@@ -106,77 +112,48 @@ fn get_unspecified_socket_addr(is_ipv6: bool) -> SocketAddr {
     }
 }
 
-#[cfg(test)]
-pub fn new_socket2_udp_socket(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-    reuse_port: bool,
-) -> std::io::Result<socket2::Socket> {
-    new_socket2_udp_socket_with_buffer_size(is_ipv6, bind_interface, bind_address, reuse_port, None)
+fn domain(ipv6: bool) -> Domain {
+    if ipv6 { Domain::IPV6 } else { Domain::IPV4 }
 }
 
-#[cfg(test)]
-pub fn new_socket2_udp_socket_with_buffer_size(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-    reuse_port: bool,
-    buffer_size: Option<usize>,
-) -> std::io::Result<socket2::Socket> {
-    new_udp_listener(
-        is_ipv6,
-        bind_interface,
-        bind_address,
-        reuse_port,
-        buffer_size,
-        &EgressSockets::Standalone,
-    )
-}
-
-pub(crate) fn new_udp_listener(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-    reuse_port: bool,
-    buffer_size: Option<usize>,
-    owner: &EgressSockets,
-) -> std::io::Result<socket2::Socket> {
-    new_udp_socket_inner(
-        is_ipv6,
-        bind_interface,
-        bind_address,
-        reuse_port,
-        buffer_size,
-        None,
-        owner,
-    )
-}
-
-fn new_udp_socket_inner(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
+#[derive(Default)]
+struct UdpOptions {
     reuse_port: bool,
     buffer_size: Option<usize>,
     egress: Option<bool>,
+}
+fn new_udp_socket_inner(
+    domain: Domain,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    options: UdpOptions,
     owner: &EgressSockets,
-) -> std::io::Result<socket2::Socket> {
-    let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+) -> std::io::Result<Socket> {
+    let egress = options.egress;
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     owner.apply_mark(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
-    if is_ipv6 {
+    if domain == Domain::IPV6 {
         socket.set_only_v6(false)?;
     }
 
     socket.set_nonblocking(true)?;
 
-    if let Some(size) = buffer_size {
-        set_udp_socket_buffers(socket2::SockRef::from(&socket), size);
+    configure_udp(&socket, options)?;
+    bind_udp_interface(&socket, domain, bind_interface.as_deref(), egress, owner)?;
+
+    if let Some(bind_address) = bind_address {
+        socket.bind(&SockAddr::from(bind_address))?;
     }
 
-    if reuse_port {
+    Ok(socket)
+}
+fn configure_udp(socket: &Socket, options: UdpOptions) -> std::io::Result<()> {
+    if let Some(size) = options.buffer_size {
+        set_udp_socket_buffers(socket2::SockRef::from(socket), size);
+    }
+
+    if options.reuse_port {
         #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
         socket.set_reuse_port(true)?;
 
@@ -186,14 +163,7 @@ fn new_udp_socket_inner(
             "UDP port reuse is unsupported on this platform",
         ));
     }
-
-    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref(), egress, owner)?;
-
-    if let Some(bind_address) = bind_address {
-        socket.bind(&SockAddr::from(bind_address))?;
-    }
-
-    Ok(socket)
+    Ok(())
 }
 
 pub(crate) fn set_udp_socket_buffers(socket: socket2::SockRef<'_>, size: usize) {
@@ -209,19 +179,28 @@ pub(crate) fn set_udp_socket_buffers(socket: socket2::SockRef<'_>, size: usize) 
         ("receive", receive_result, receive_actual, &RECEIVE_WARNING),
         ("send", send_result, send_actual, &SEND_WARNING),
     ] {
-        // Linux reports twice the requested capacity for kernel accounting.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let actual = actual.map(|bytes| bytes / 2);
-        if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= size) {
-            continue;
-        }
-        if !warned.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                "UDP {direction} buffer request of {size} bytes was not satisfied \
+        check_buffer(direction, size, result, actual, warned);
+    }
+}
+fn check_buffer(
+    direction: &str,
+    size: usize,
+    result: std::io::Result<()>,
+    actual: std::io::Result<usize>,
+    warned: &AtomicBool,
+) {
+    // Linux reports twice the requested capacity for kernel accounting.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let actual = actual.map(|bytes| bytes / 2);
+    if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= size) {
+        return;
+    }
+    if !warned.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "UDP {direction} buffer request of {size} bytes was not satisfied \
                  (set: {result:?}, effective bytes: {actual:?}); \
                  continuing with OS buffers (further {direction} buffer warnings suppressed)"
-            );
-        }
+        );
     }
 }
 
@@ -244,16 +223,21 @@ pub fn new_tcp_socket(
     bind_interface: Option<String>,
     is_ipv6: bool,
 ) -> std::io::Result<tokio::net::TcpSocket> {
-    new_tcp_socket_inner(bind_interface, is_ipv6, false, &EgressSockets::Standalone)
+    new_tcp_socket_inner(
+        bind_interface,
+        domain(is_ipv6),
+        false,
+        &EgressSockets::Standalone,
+    )
 }
 
 fn new_tcp_socket_inner(
     bind_interface: Option<String>,
-    is_ipv6: bool,
+    domain: Domain,
     local: bool,
     egress: &EgressSockets,
 ) -> std::io::Result<tokio::net::TcpSocket> {
-    let tcp_socket = if is_ipv6 {
+    let tcp_socket = if domain == Domain::IPV6 {
         tokio::net::TcpSocket::new_v6()?
     } else {
         tokio::net::TcpSocket::new_v4()?
@@ -264,17 +248,34 @@ fn new_tcp_socket_inner(
     )?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     egress.protect(tcp_socket.as_raw_fd())?;
-    #[cfg(windows)]
+    bind_tcp_interface(&tcp_socket, domain, bind_interface, local, egress)?;
+
+    Ok(tcp_socket)
+}
+#[cfg(windows)]
+fn bind_tcp_interface(
+    tcp_socket: &tokio::net::TcpSocket,
+    domain: Domain,
+    bind_interface: Option<String>,
+    local: bool,
+    egress: &EgressSockets,
+) -> std::io::Result<()> {
     windows::bind_tcp(
-        &tcp_socket,
-        is_ipv6,
+        tcp_socket,
+        domain,
         bind_interface.as_deref(),
         local,
         egress.windows_policy(),
-    )?;
-    #[cfg(not(windows))]
-    let _ = local;
-    #[cfg(not(windows))]
+    )
+}
+#[cfg(not(windows))]
+fn bind_tcp_interface(
+    tcp_socket: &tokio::net::TcpSocket,
+    _domain: Domain,
+    bind_interface: Option<String>,
+    _local: bool,
+    _egress: &EgressSockets,
+) -> std::io::Result<()> {
     if let Some(interface) = bind_interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         tcp_socket.bind_device(Some(interface.as_bytes()))?;
@@ -286,10 +287,12 @@ fn new_tcp_socket_inner(
             target_os = "fuchsia",
             target_os = "linux"
         )))]
-        panic!("Could not bind to device {interface}, unsupported platform.")
+        {
+            let _ = tcp_socket;
+            panic!("Could not bind to device {interface}, unsupported platform.")
+        }
     }
-
-    Ok(tcp_socket)
+    Ok(())
 }
 
 pub fn set_tcp_keepalive(
@@ -341,11 +344,7 @@ pub(crate) fn new_tcp_listener_with_egress(
     bind_interface: Option<String>,
     owner: &EgressSockets,
 ) -> std::io::Result<tokio::net::TcpListener> {
-    let domain = if bind_address.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
+    let domain = domain(bind_address.is_ipv6());
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     owner.apply_mark(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
@@ -353,17 +352,7 @@ pub(crate) fn new_tcp_listener_with_egress(
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
 
-    if let Some(ref interface) = bind_interface {
-        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-        socket.bind_device(Some(interface.as_bytes()))?;
-
-        // This should be handled during config validation.
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
-        {
-            let _ = interface;
-            panic!("Could not bind to device, unsupported platform.");
-        }
-    }
+    bind_listener(&socket, bind_interface)?;
 
     socket.bind(&SockAddr::from(bind_address))?;
 
@@ -372,6 +361,21 @@ pub(crate) fn new_tcp_listener_with_egress(
 
     let std_listener: std::net::TcpListener = socket.into();
     tokio::net::TcpListener::from_std(std_listener)
+}
+
+fn bind_listener(socket: &Socket, bind_interface: Option<String>) -> std::io::Result<()> {
+    if let Some(ref interface) = bind_interface {
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        socket.bind_device(Some(interface.as_bytes()))?;
+
+        // This should be handled during config validation.
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        {
+            let _ = (socket, interface);
+            panic!("Could not bind to device, unsupported platform.");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_family = "unix")]
@@ -395,158 +399,7 @@ pub fn new_unix_listener<P: AsRef<Path>>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn udp_buffer_requests_match_os_supported_sizes() {
-        for size in [65536, 8 << 20] {
-            let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-            let _ = reference.set_recv_buffer_size(size);
-            let _ = reference.set_send_buffer_size(size);
-            let socket = new_socket2_udp_socket_with_buffer_size(
-                false,
-                None,
-                Some("0.0.0.0:0".parse().unwrap()),
-                false,
-                Some(size),
-            )
-            .unwrap();
-            assert_eq!(
-                socket.recv_buffer_size().unwrap(),
-                reference.recv_buffer_size().unwrap()
-            );
-            assert_eq!(
-                socket.send_buffer_size().unwrap(),
-                reference.send_buffer_size().unwrap()
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn capped_udp_buffers_do_not_prevent_socket_use() {
-        let receive_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let send_max: usize = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let cap = receive_max.max(send_max);
-        if cap >= 16 << 20 {
-            // No allowed QUIC buffer request exceeds both of this host's ceilings.
-            return;
-        }
-        let request = (cap + 1).max(8 << 20);
-        let socket = new_socket2_udp_socket_with_buffer_size(
-            false,
-            None,
-            Some("0.0.0.0:0".parse().unwrap()),
-            false,
-            Some(request),
-        )
-        .unwrap();
-        assert_eq!(socket.recv_buffer_size().unwrap(), receive_max * 2);
-        assert_eq!(socket.send_buffer_size().unwrap(), send_max * 2);
-        socket.set_nonblocking(false).unwrap();
-        let server: std::net::UdpSocket = socket.into();
-        let client = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let timeout = Some(std::time::Duration::from_secs(2));
-        server.set_read_timeout(timeout).unwrap();
-        client.set_read_timeout(timeout).unwrap();
-        let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
-        client.send_to(b"ping", address).unwrap();
-        let mut buffer = [0; 16];
-        let (len, peer) = server.recv_from(&mut buffer).unwrap();
-        assert_eq!(&buffer[..len], b"ping");
-        server.send_to(b"pong", peer).unwrap();
-        let (len, _) = client.recv_from(&mut buffer).unwrap();
-        assert_eq!(&buffer[..len], b"pong");
-    }
-
-    #[test]
-    fn hostname_socket_fallback_is_limited_to_family_errors() {
-        #[cfg(unix)]
-        let unavailable = libc::EAFNOSUPPORT;
-        #[cfg(windows)]
-        let unavailable = 10047;
-        let mut attempts = Vec::new();
-        let socket = prefer_ipv6_socket(|ipv6| {
-            attempts.push(ipv6);
-            if ipv6 {
-                Err(std::io::Error::from_raw_os_error(unavailable))
-            } else {
-                new_socket2_udp_socket(false, None, Some("0.0.0.0:0".parse().unwrap()), false)
-            }
-        })
-        .unwrap();
-        assert_eq!(attempts, [true, false]);
-        assert!(socket.local_addr().unwrap().as_socket().unwrap().is_ipv4());
-
-        attempts.clear();
-        let error = prefer_ipv6_socket(|ipv6| {
-            attempts.push(ipv6);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "denied",
-            ))
-        })
-        .unwrap_err();
-        assert_eq!(attempts, [true]);
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    #[tokio::test]
-    async fn hostname_socket_prefers_dual_stack_and_enforces_interface_binding() {
-        let ipv6_available =
-            match new_socket2_udp_socket(true, None, Some("[::]:0".parse().unwrap()), false) {
-                Ok(_) => true,
-                Err(error) if ipv6_unavailable(&error) => false,
-                Err(error) => panic!("IPv6 socket probe failed: {error}"),
-            };
-        let socket = new_hostname_udp_socket(None).unwrap();
-        assert_eq!(socket.local_addr().unwrap().is_ipv6(), ipv6_available);
-        assert!(new_hostname_udp_socket(Some("blazecore-missing-interface".into())).is_err());
-    }
-
-    #[tokio::test]
-    async fn ipv6_udp_listener_accepts_both_address_families() {
-        let socket =
-            match new_socket2_udp_socket(true, None, Some("[::]:0".parse().unwrap()), false) {
-                Ok(socket) => socket,
-                Err(error) if ipv6_unavailable(&error) => return,
-                Err(error) => panic!("IPv6 socket creation failed: {error}"),
-            };
-        assert!(!socket.only_v6().unwrap());
-        let socket = into_tokio_udp_socket(socket).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        for (bind, destination) in [
-            ("127.0.0.1:0", format!("127.0.0.1:{port}")),
-            ("[::1]:0", format!("[::1]:{port}")),
-        ] {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let peer = match tokio::net::UdpSocket::bind(bind).await {
-                    Ok(peer) => peer,
-                    Err(error) if bind == "[::1]:0" && ipv6_unavailable(&error) => return,
-                    Err(error) => panic!("UDP peer bind failed: {error}"),
-                };
-                peer.send_to(b"request", destination).await.unwrap();
-                let mut buf = [0; 16];
-                let (len, sender) = socket.recv_from(&mut buf).await.unwrap();
-                assert_eq!(&buf[..len], b"request");
-                socket.send_to(b"reply", sender).await.unwrap();
-                let len = peer.recv(&mut buf).await.unwrap();
-                assert_eq!(&buf[..len], b"reply");
-            })
-            .await
-            .unwrap();
-        }
-    }
-}
+mod tests;
 
 #[cfg(all(test, unix, feature = "ffi"))]
 mod protection_tests {
@@ -555,12 +408,7 @@ mod protection_tests {
 
     #[tokio::test]
     async fn outbound_protection_fails_closed_without_affecting_listeners() {
-        let denied = EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "protection denied",
-            ))
-        })));
+        let denied = denied_sockets();
         assert!(
             denied
                 .tcp_for(None, "127.0.0.1:9".parse().unwrap())
@@ -575,7 +423,17 @@ mod protection_tests {
         );
         assert!(new_tcp_listener("0.0.0.0:0".parse().unwrap(), 10, None).is_ok());
         assert!(
-            new_socket2_udp_socket(false, None, Some("0.0.0.0:0".parse().unwrap()), false).is_ok()
+            EgressSockets::Standalone
+                .udp_listener("0.0.0.0:0".parse().unwrap(), false, None)
+                .is_ok()
         );
+    }
+    fn denied_sockets() -> EgressSockets {
+        EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "protection denied",
+            ))
+        })))
     }
 }

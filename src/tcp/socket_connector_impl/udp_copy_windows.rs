@@ -63,7 +63,15 @@ pub(super) fn send(
         return send_ipv6(socket, &destination, bytes, hop_limit)
             .map(|()| UdpCopyOutcome::Accepted);
     }
+    send_ipv4(socket, &destination, bytes, hop_limit)
+}
 
+fn send_ipv4(
+    socket: &UdpSocket,
+    destination: &SockAddr,
+    bytes: &[u8],
+    hop_limit: NonZeroU8,
+) -> io::Result<UdpCopyOutcome> {
     // Winsock rejects IP_TTL ancillary for both native and mapped IPv4.
     // Keep the original destination and use IP_TTL for that one send.
     let socket = SockRef::from(socket);
@@ -78,7 +86,7 @@ pub(super) fn send(
         original,
         u32::from(hop_limit.get()),
         |ttl| socket.set_ttl_v4(ttl),
-        || require_full_send(socket.send_to(bytes, &destination)?, bytes.len()),
+        || require_full_send(socket.send_to(bytes, destination)?, bytes.len()),
     )
 }
 
@@ -120,13 +128,21 @@ fn send_ipv6(
         Control: control.buffer(),
         dwFlags: 0,
     };
+    // SAFETY: destination, payload and control remain live for this synchronous send.
+    let sent = unsafe { send_message(socket, &message) }?;
+    require_full_send(sent, bytes.len())
+}
+
+/// # Safety
+/// All buffers in the message must be valid until the synchronous send returns.
+unsafe fn send_message(socket: &UdpSocket, message: &WSAMSG) -> io::Result<usize> {
     let mut sent = 0;
     // This is a synchronous call on the existing nonblocking socket.
     // Winsock reads the valid sockaddr, payload and control storage during the call.
     let result = unsafe {
         WSASendMsg(
             socket.as_raw_socket() as SOCKET,
-            &message,
+            message,
             0,
             &mut sent,
             null_mut(),
@@ -136,7 +152,7 @@ fn send_ipv6(
     if result == SOCKET_ERROR {
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
-    require_full_send(sent as usize, bytes.len())
+    Ok(sent as usize)
 }
 
 fn require_full_send(sent: usize, expected: usize) -> io::Result<()> {
@@ -170,27 +186,23 @@ mod tests {
         assert_eq!(values, [37, 128]);
     }
 
+    fn reject_restore(value: u32) -> io::Result<()> {
+        if value == 128 {
+            Err(io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    }
     #[test]
     fn scoped_ipv4_hop_limit_restore_failure_distinguishes_accepted_copy() {
         for accepted in [false, true] {
-            let result = send_scoped_ipv4(
-                128,
-                37,
-                |value| {
-                    if value == 128 {
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    } else {
-                        Ok(())
-                    }
-                },
-                || {
-                    if accepted {
-                        Ok(())
-                    } else {
-                        Err(io::ErrorKind::WouldBlock.into())
-                    }
-                },
-            );
+            let result = send_scoped_ipv4(128, 37, reject_restore, || {
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            });
             assert!(matches!(
                 result,
                 Ok(UdpCopyOutcome::SocketUnusable { accepted: sent, error })

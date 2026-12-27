@@ -43,8 +43,10 @@ impl Replay {
     }
 }
 
+type ReplayKey = ([u8; 16], [u8; 16]);
+
 struct ReplayCache {
-    expires: HashMap<([u8; 16], [u8; 16]), u64>,
+    expires: HashMap<ReplayKey, u64>,
     last_now: u64,
     capacity: usize,
 }
@@ -65,16 +67,7 @@ impl ReplayCache {
         timestamp: u64,
         now: u64,
     ) -> io::Result<()> {
-        // Expired IDs must not become admissible again after a local clock rollback.
-        if now < self.last_now {
-            return Err(io::Error::other(
-                "VMess authentication paused after clock rollback",
-            ));
-        }
-        if now > self.last_now {
-            self.expires.retain(|_, expires| *expires >= now);
-            self.last_now = now;
-        }
+        self.advance(now)?;
         if timestamp.abs_diff(now) > AUTH_ID_TIME_WINDOW_SECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -90,6 +83,20 @@ impl ReplayCache {
         }
         self.expires
             .insert(key, timestamp.saturating_add(AUTH_ID_TIME_WINDOW_SECS));
+        Ok(())
+    }
+
+    fn advance(&mut self, now: u64) -> io::Result<()> {
+        // Expired IDs must not become admissible again after a local clock rollback.
+        if now < self.last_now {
+            return Err(io::Error::other(
+                "VMess authentication paused after clock rollback",
+            ));
+        }
+        if now > self.last_now {
+            self.expires.retain(|_, expires| *expires >= now);
+            self.last_now = now;
+        }
         Ok(())
     }
 }

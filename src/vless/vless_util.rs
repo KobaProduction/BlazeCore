@@ -35,67 +35,73 @@ fn parse_addons(addon_bytes: &[u8]) -> std::io::Result<String> {
     let mut flow_string = String::new();
 
     while addon_cursor < addon_bytes.len() {
-        // Read field tag
-        let (field_tag, bytes_used) = read_varint(&addon_bytes[addon_cursor..])?;
-        addon_cursor += bytes_used;
-
-        let field_number = field_tag >> 3;
-        let wire_type = field_tag & 0x07;
-
-        if wire_type != 2 || field_number == 0 || field_number > 0x1fff_ffff {
-            return Err(std::io::Error::other(format!(
-                "Unexpected wire type {} for field {}",
-                wire_type, field_number
-            )));
-        }
-
-        // Read length
-        if addon_cursor >= addon_bytes.len() {
-            return Err(std::io::Error::other(
-                "Unexpected end of addon data reading length",
-            ));
-        }
-        let (field_length, bytes_used) = read_varint(&addon_bytes[addon_cursor..])?;
-        addon_cursor += bytes_used;
-
-        // Validate field_length is within bounds
-        if field_length > (addon_bytes.len() - addon_cursor) as u64 {
-            return Err(std::io::Error::other(format!(
-                "Field {} length {} exceeds remaining addon bytes (cursor: {}, total: {})",
-                field_number,
-                field_length,
-                addon_cursor,
-                addon_bytes.len()
-            )));
-        }
-
-        // Read field data
-        let field_data = &addon_bytes[addon_cursor..addon_cursor + field_length as usize];
-        addon_cursor += field_length as usize;
-
-        match field_number {
+        let (tag, used) = read_varint(&addon_bytes[addon_cursor..])?;
+        addon_cursor += used;
+        let number = addon_number(tag)?;
+        let data = addon_data(addon_bytes, &mut addon_cursor, number)?;
+        match number {
             1 => {
-                // Flow field
-                flow_string = std::str::from_utf8(field_data)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-                    .to_string();
+                flow_string = decode_flow(data)?;
                 log::debug!("Parsed flow: {}", flow_string);
             }
-            2 => {
-                // Seed field (ignored for now)
-                log::debug!("Parsed seed: {} bytes", field_data.len());
-            }
-            _ => {
-                log::debug!(
-                    "Unknown field {}, skipping {} bytes",
-                    field_number,
-                    field_data.len()
-                );
-            }
+            2 => log::debug!("Parsed seed: {} bytes", data.len()),
+            _ => log::debug!("Unknown field {}, skipping {} bytes", number, data.len()),
         }
     }
 
     Ok(flow_string)
+}
+
+fn decode_flow(data: &[u8]) -> std::io::Result<String> {
+    std::str::from_utf8(data)
+        .map(str::to_owned)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+fn addon_number(field_tag: u64) -> std::io::Result<u64> {
+    let field_number = field_tag >> 3;
+    let wire_type = field_tag & 0x07;
+
+    if wire_type != 2 || field_number == 0 || field_number > 0x1fff_ffff {
+        return Err(std::io::Error::other(format!(
+            "Unexpected wire type {} for field {}",
+            wire_type, field_number
+        )));
+    }
+    Ok(field_number)
+}
+fn addon_data<'a>(
+    addon_bytes: &'a [u8],
+    cursor: &mut usize,
+    field_number: u64,
+) -> std::io::Result<&'a [u8]> {
+    let mut addon_cursor = *cursor;
+    if addon_cursor >= addon_bytes.len() {
+        return Err(std::io::Error::other(
+            "Unexpected end of addon data reading length",
+        ));
+    }
+    let (field_length, bytes_used) = read_varint(&addon_bytes[addon_cursor..])?;
+    addon_cursor += bytes_used;
+    let len = checked_length(field_length, field_number, addon_cursor, addon_bytes)?;
+    *cursor = addon_cursor + len;
+    Ok(&addon_bytes[addon_cursor..*cursor])
+}
+fn checked_length(
+    field_length: u64,
+    field_number: u64,
+    addon_cursor: usize,
+    addon_bytes: &[u8],
+) -> std::io::Result<usize> {
+    if field_length > (addon_bytes.len() - addon_cursor) as u64 {
+        return Err(std::io::Error::other(format!(
+            "Field {} length {} exceeds remaining addon bytes (cursor: {}, total: {})",
+            field_number,
+            field_length,
+            addon_cursor,
+            addon_bytes.len()
+        )));
+    }
+    Ok(field_length as usize)
 }
 
 /// Parse VLESS remote location from stream
@@ -104,60 +110,45 @@ pub async fn parse_remote_location_from_reader<S: AsyncReadExt + Unpin>(
     stream: &mut S,
 ) -> std::io::Result<NetLocation> {
     let port = stream_reader.read_u16_be(stream).await?;
-    let address_type = stream_reader.read_u8(stream).await?;
-
-    match address_type {
+    match stream_reader.read_u8(stream).await? {
         1 => {
-            // 4 byte ipv4 address
-            let address_bytes = stream_reader.read_slice(stream, 4).await?;
-            let v4addr = Ipv4Addr::new(
-                address_bytes[0],
-                address_bytes[1],
-                address_bytes[2],
-                address_bytes[3],
-            );
-            Ok(NetLocation::new(Address::Ipv4(v4addr), port))
+            let mut buf = [0; 4];
+            stream_reader.read_slice_into(stream, &mut buf).await?;
+            Ok(NetLocation::new(Address::Ipv4(Ipv4Addr::from(buf)), port))
         }
-        2 => {
-            // domain name
-            let domain_name_len = stream_reader.read_u8(stream).await?;
-            let domain_name_bytes = stream_reader
-                .read_slice(stream, domain_name_len as usize)
-                .await?;
-
-            let address_str = std::str::from_utf8(domain_name_bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Failed to decode address: {e}"),
-                )
-            })?;
-
-            Ok(NetLocation::new(
-                crate::address::parse_address(address_str)?,
-                port,
-            ))
-        }
+        2 => read_domain(stream_reader, stream, port).await,
         3 => {
-            // 16 byte ipv6 address
-            let address_bytes = stream_reader.read_slice(stream, 16).await?;
-            let v6addr = Ipv6Addr::new(
-                ((address_bytes[0] as u16) << 8) | (address_bytes[1] as u16),
-                ((address_bytes[2] as u16) << 8) | (address_bytes[3] as u16),
-                ((address_bytes[4] as u16) << 8) | (address_bytes[5] as u16),
-                ((address_bytes[6] as u16) << 8) | (address_bytes[7] as u16),
-                ((address_bytes[8] as u16) << 8) | (address_bytes[9] as u16),
-                ((address_bytes[10] as u16) << 8) | (address_bytes[11] as u16),
-                ((address_bytes[12] as u16) << 8) | (address_bytes[13] as u16),
-                ((address_bytes[14] as u16) << 8) | (address_bytes[15] as u16),
-            );
-
-            Ok(NetLocation::new(Address::Ipv6(v6addr), port))
+            let mut buf = [0; 16];
+            stream_reader.read_slice_into(stream, &mut buf).await?;
+            Ok(NetLocation::new(Address::Ipv6(Ipv6Addr::from(buf)), port))
         }
         invalid_type => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Invalid address type: {invalid_type}"),
         )),
     }
+}
+async fn read_domain<S: AsyncReadExt + Unpin>(
+    stream_reader: &mut StreamReader,
+    stream: &mut S,
+    port: u16,
+) -> std::io::Result<NetLocation> {
+    let domain_name_len = stream_reader.read_u8(stream).await?;
+    let domain_name_bytes = stream_reader
+        .read_slice(stream, domain_name_len as usize)
+        .await?;
+
+    let address_str = std::str::from_utf8(domain_name_bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Failed to decode address: {e}"),
+        )
+    })?;
+
+    Ok(NetLocation::new(
+        crate::address::parse_address(address_str)?,
+        port,
+    ))
 }
 
 pub fn vision_flow_addon_data() -> &'static [u8] {
@@ -202,15 +193,8 @@ fn encode_flow_addon(flow: &str) -> std::io::Result<Vec<u8>> {
         ));
     }
 
-    let mut result = Vec::new();
-
-    // Field 1, wire type 2 (0x0a = (1 << 3) | 2)
-    result.push(0x0a);
-
-    // Length as varint (simple case: < 128)
-    result.push(flow_len as u8);
-
-    // Flow string data
+    // Field 1, wire type 2, followed by the single-byte length.
+    let mut result = vec![0x0a, flow_len as u8];
     result.extend_from_slice(flow_bytes);
 
     Ok(result)

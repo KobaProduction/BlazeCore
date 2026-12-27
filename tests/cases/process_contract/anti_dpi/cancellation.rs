@@ -10,7 +10,7 @@ use blazecore_test_support::test_servers::start_udp_echo_server_with_suffix;
 use serde_json::{Value, json};
 use tokio::{net::UdpSocket, process::Command, time::timeout};
 
-use super::{PROTECTED, Process};
+use super::PROTECTED;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -55,24 +55,7 @@ async fn cancel_during_quic_handshake(
     listeners: [SocketAddr; 2],
     silent: &UdpSocket,
 ) -> SocketAddr {
-    let target = format!(
-        "https://{PROTECTED}:{}/cancel",
-        silent.local_addr().unwrap().port()
-    );
-    let mut probe = Command::new(env!("CARGO_BIN_EXE_blazecore"))
-        .args([
-            "probe-anti-dpi",
-            "--http3",
-            "--get",
-            &target,
-            &listeners[0].to_string(),
-            &listeners[1].to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut probe = start_probe(listeners, silent);
 
     let peer = timeout(STEP_TIMEOUT, observe_initial_repeat(silent))
         .await
@@ -141,16 +124,30 @@ async fn anti_dpi_cancelling_http3_probe_releases_socks_outbound_socket() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stand.json");
     let config = stand(listeners, silent.local_addr().unwrap(), echo.local_addr());
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    drop(reservations);
-    let mut proxy = Process::start(&path, &["--no-reload"]);
-    proxy.wait_for("Servers ready").await;
+    let _proxy = super::start_stand(&path, &config, reservations).await;
 
     let bind_address = cancel_during_quic_handshake(listeners, &silent).await;
     let _released = bind_after_release(bind_address).await;
     confirm_healthy_association(listeners[0], echo.local_addr()).await;
+}
+
+fn start_probe(listeners: [SocketAddr; 2], silent: &UdpSocket) -> tokio::process::Child {
+    let target = format!(
+        "https://{PROTECTED}:{}/cancel",
+        silent.local_addr().unwrap().port()
+    );
+    Command::new(env!("CARGO_BIN_EXE_blazecore"))
+        .args([
+            "probe-anti-dpi",
+            "--http3",
+            "--get",
+            &target,
+            &listeners[0].to_string(),
+            &listeners[1].to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }

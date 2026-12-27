@@ -1,0 +1,45 @@
+{{
+  "version": 1,
+  "chains": {{
+    "fixture-route-2": {{
+      "chain": [
+        {{
+          "protocol": {{
+            "type": "direct"
+          }}
+        }}
+      ]
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "fixture-route-2",
+            "override_address": "{2}:{3}"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "tun": {{
+        "device_name": "{0}",
+        "address": "{1}",
+        "netmask": "255.255.255.0",
+        "mtu": 1500,
+        "tcp_enabled": true,
+        "udp_enabled": true,
+        "icmp_enabled": true
+      }},
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

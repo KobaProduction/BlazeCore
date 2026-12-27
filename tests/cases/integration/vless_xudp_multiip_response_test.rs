@@ -18,6 +18,60 @@ async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dy
     let (blazecore_ip, blazecore_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
     let (primary_ip, primary_port) = ports.get_port();
+    let (_echo, primary_address) = start_echo(&mut ports, primary_ip, primary_port).await?;
+
+    let (certificate, key) = generate_test_cert_files()?;
+    let blazecore_config = core_config(&blazecore_ip, blazecore_port, &certificate, &key);
+    let singbox_config = peer_config(&blazecore_ip, blazecore_port, &singbox_ip, singbox_port);
+
+    let (_blazecore_guard, _blazecore_config) = start_blazecore_server(&blazecore_config)?;
+    let (_singbox_guard, _singbox_config) = start_singbox_server(&singbox_config)?;
+    ports.wait_for_all_ports().await?;
+    check_response(singbox_ip, singbox_port, primary_address).await
+}
+
+fn core_config(
+    blazecore_ip: &str,
+    blazecore_port: u16,
+    certificate: &tempfile::TempPath,
+    key: &tempfile::TempPath,
+) -> String {
+    format!(
+        include_str!("vless_xudp_hostname_test/xudp_tls_blazecore.json.in"),
+        serde_json::json!(AsRef::<Path>::as_ref(certificate)),
+        serde_json::json!(AsRef::<Path>::as_ref(key)),
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+        TEST_UUID = TEST_UUID,
+    )
+}
+
+fn peer_config(
+    blazecore_ip: &str,
+    blazecore_port: u16,
+    singbox_ip: &str,
+    singbox_port: u16,
+) -> String {
+    format!(
+        include_str!(
+            "vless_xudp_multiip_response_test/xudp_accepts_response_from_alternate_source_singbox.json.in"
+        ),
+        singbox_ip = singbox_ip,
+        singbox_port = singbox_port,
+        TEST_UUID = TEST_UUID,
+        blazecore_ip = blazecore_ip,
+        blazecore_port = blazecore_port,
+    )
+}
+
+async fn start_echo(
+    ports: &mut PortHelper,
+    primary_ip: String,
+    primary_port: u16,
+) -> blazecore_test_support::TestResult<(
+    blazecore_test_support::test_servers::TestServer,
+    SocketAddr,
+)> {
     let (response_ip, response_port) = loop {
         let candidate = ports.get_port();
         if candidate.0 != primary_ip {
@@ -35,64 +89,14 @@ async fn test_xudp_accepts_response_from_alternate_source() -> Result<(), Box<dy
     .await?;
     assert_eq!(echo_server.local_addr(), primary_address);
     assert_ne!(response_address.ip(), primary_address.ip());
+    Ok((echo_server, primary_address))
+}
 
-    let (certificate, key) = generate_test_cert_files()?;
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{blazecore_ip}:{blazecore_port}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{TEST_UUID}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        serde_json::json!(AsRef::<Path>::as_ref(&certificate)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key)),
-    );
-    let singbox_config = format!(
-        r#"{{
-  "log": {{"level": "warn"}},
-  "inbounds": [{{
-    "type": "vless",
-    "tag": "vless-in",
-    "listen": "{singbox_ip}",
-    "listen_port": {singbox_port},
-    "users": [{{"uuid": "{TEST_UUID}"}}]
-  }}],
-  "outbounds": [{{
-    "type": "vless",
-    "tag": "vless-out",
-    "server": "{blazecore_ip}",
-    "server_port": {blazecore_port},
-    "uuid": "{TEST_UUID}",
-    "flow": "xtls-rprx-vision",
-    "tls": {{
-      "enabled": true,
-      "server_name": "test.local",
-      "insecure": true
-    }},
-    "packet_encoding": "xudp"
-  }}],
-  "route": {{"final": "vless-out"}}
-}}"#,
-    );
-
-    let (_blazecore_guard, _blazecore_config) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config) = start_singbox_server(&singbox_config)?;
-    ports.wait_for_all_ports().await?;
-
+async fn check_response(
+    singbox_ip: String,
+    singbox_port: u16,
+    primary_address: std::net::SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
     let stream = TcpStream::connect((singbox_ip.as_str(), singbox_port)).await?;
     let mut client = VlessUdpClient::connect(
         stream,

@@ -47,32 +47,17 @@ impl ShadowsocksConfig {
         if !cipher.starts_with("2022-blake3-") || !password.contains(':') {
             return Self::from_fields(cipher, password);
         }
-        if !matches!(
-            cipher,
-            "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm"
-        ) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Shadowsocks 2022 identity keys require an AES-GCM cipher",
-            ));
-        }
+        validate_identity_cipher(cipher)?;
         let mut parts = password.split(':');
         let mut config = Self::from_fields(cipher, parts.next_back().unwrap())?;
         let Self::Aead2022 { identity_keys, .. } = &mut config else {
             unreachable!()
         };
         for part in parts {
-            identity_keys.push(
-                BASE64
-                    .decode(part)
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "Invalid base64 Shadowsocks 2022 identity key",
-                        )
-                    })?
-                    .into_boxed_slice(),
-            );
+            identity_keys.push(decode_key(
+                part,
+                "Invalid base64 Shadowsocks 2022 identity key",
+            )?);
         }
         config.validate_keys()?;
         Ok(config)
@@ -82,22 +67,7 @@ impl ShadowsocksConfig {
     /// Handles both legacy ciphers and 2022-blake3-* ciphers.
     pub fn from_fields(cipher: &str, password: &str) -> std::io::Result<Self> {
         match cipher.strip_prefix("2022-blake3-") {
-            Some(stripped) => {
-                let cipher: ShadowsocksCipher = stripped.try_into()?;
-                let key_bytes = BASE64.decode(password).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid base64 Shadowsocks 2022 password",
-                    )
-                })?;
-                let config = ShadowsocksConfig::Aead2022 {
-                    cipher,
-                    key_bytes: key_bytes.into_boxed_slice(),
-                    identity_keys: Vec::new(),
-                };
-                config.validate_keys()?;
-                Ok(config)
-            }
+            Some(stripped) => Self::aead2022(stripped, password),
             None => {
                 let cipher: ShadowsocksCipher = cipher.try_into()?;
                 Ok(ShadowsocksConfig::Legacy {
@@ -106,6 +76,17 @@ impl ShadowsocksConfig {
                 })
             }
         }
+    }
+    fn aead2022(stripped: &str, password: &str) -> std::io::Result<Self> {
+        let cipher: ShadowsocksCipher = stripped.try_into()?;
+        let key_bytes = decode_key(password, "Invalid base64 Shadowsocks 2022 password")?;
+        let config = ShadowsocksConfig::Aead2022 {
+            cipher,
+            key_bytes,
+            identity_keys: Vec::new(),
+        };
+        config.validate_keys()?;
+        Ok(config)
     }
 
     pub(crate) fn validate_keys(&self) -> std::io::Result<()> {
@@ -117,13 +98,7 @@ impl ShadowsocksConfig {
         else {
             return Ok(());
         };
-        let key_len = cipher.key_len();
-        if key_bytes.len() != key_len || identity_keys.iter().any(|key| key.len() != key_len) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Shadowsocks 2022 keys must each decode to exactly {key_len} bytes"),
-            ));
-        }
+        check_key_length(cipher.key_len(), key_bytes, identity_keys)?;
         if !identity_keys.is_empty() && !matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm") {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -162,12 +137,7 @@ impl ShadowsocksConfig {
             } => {
                 let cipher_name = format!("2022-blake3-{}", cipher.name());
                 state.serialize_field("cipher", &cipher_name)?;
-                let password = identity_keys
-                    .iter()
-                    .chain(std::iter::once(key_bytes))
-                    .map(|key| BASE64.encode(key))
-                    .collect::<Vec<_>>()
-                    .join(":");
+                let password = encode_keys(identity_keys, key_bytes);
                 state.serialize_field("password", &password)?;
             }
         }
@@ -175,6 +145,48 @@ impl ShadowsocksConfig {
     }
 }
 
+fn validate_identity_cipher(cipher: &str) -> std::io::Result<()> {
+    if !matches!(
+        cipher,
+        "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm"
+    ) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Shadowsocks 2022 identity keys require an AES-GCM cipher",
+        ));
+    }
+    Ok(())
+}
+fn decode_key(encoded: &str, message: &'static str) -> std::io::Result<Box<[u8]>> {
+    BASE64
+        .decode(encoded)
+        .map(Vec::into_boxed_slice)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, message))
+}
+
+fn check_key_length(
+    key_len: usize,
+    key_bytes: &[u8],
+    identity_keys: &[Box<[u8]>],
+) -> std::io::Result<()> {
+    if key_bytes.len() != key_len || identity_keys.iter().any(|key| key.len() != key_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Shadowsocks 2022 keys must each decode to exactly {key_len} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_keys(identity_keys: &[Box<[u8]>], key_bytes: &[u8]) -> String {
+    identity_keys
+        .iter()
+        .map(AsRef::as_ref)
+        .chain(std::iter::once(key_bytes))
+        .map(|key| BASE64.encode(key))
+        .collect::<Vec<_>>()
+        .join(":")
+}
 impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -210,77 +222,76 @@ mod tests {
     use super::*;
     use crate::config::{ClientProxyConfig, ServerProxyConfig};
 
+    const AES: [(&str, usize); 2] = [
+        ("2022-blake3-aes-128-gcm", 16),
+        ("2022-blake3-aes-256-gcm", 32),
+    ];
+
     #[test]
     fn client_identity_keys_round_trip_in_order() {
-        for (cipher, len) in [
-            ("2022-blake3-aes-128-gcm", 16),
-            ("2022-blake3-aes-256-gcm", 32),
-        ] {
+        for (cipher, len) in AES {
             for count in [1, 2, 3] {
-                let keys: Vec<_> = (1..=count)
-                    .map(|value| vec![value; len].into_boxed_slice())
-                    .collect();
-                let password = keys
-                    .iter()
-                    .map(|key| BASE64.encode(key))
-                    .collect::<Vec<_>>()
-                    .join(":");
-                let input = serde_json::json!({"type":"shadowsocks", "cipher":cipher, "password":password, "udp_enabled":false});
-                let client: ClientProxyConfig = serde_json::from_value(input.clone()).unwrap();
-                let ClientProxyConfig::Shadowsocks { config, .. } = &client else {
-                    unreachable!()
-                };
-                let ShadowsocksConfig::Aead2022 {
-                    key_bytes,
-                    identity_keys,
-                    ..
-                } = config
-                else {
-                    unreachable!()
-                };
-                assert_eq!(key_bytes, keys.last().unwrap());
-                assert_eq!(identity_keys, &keys[..keys.len() - 1]);
-                assert_eq!(serde_json::to_value(&client).unwrap(), input);
-                let yaml = serde_json::to_string(&client).unwrap();
-                let from_yaml: ClientProxyConfig = serde_json::from_str(&yaml).unwrap();
-                assert_eq!(serde_json::to_value(from_yaml).unwrap(), input);
-                assert_eq!(
-                    serde_json::from_value::<ServerProxyConfig>(input).is_ok(),
-                    count == 1
-                );
-                assert_eq!(config.validate_server_key().is_ok(), count == 1);
-                let debug = format!("{config:?}");
-                for key in &keys {
-                    assert!(!debug.contains(&BASE64.encode(key)));
-                    assert!(!debug.contains(&format!("{key:?}")));
-                }
+                check_client_keys(cipher, len, count);
             }
         }
     }
+    fn check_client_keys(cipher: &str, len: usize, count: u8) {
+        let keys: Vec<_> = (1..=count)
+            .map(|value| vec![value; len].into_boxed_slice())
+            .collect();
+        let password = fixture_password(&keys);
+        let input = serde_json::json!({"type":"shadowsocks", "cipher":cipher, "password":password, "udp_enabled":false});
+        let client: ClientProxyConfig = serde_json::from_value(input.clone()).unwrap();
+        let ClientProxyConfig::Shadowsocks { config, .. } = &client else {
+            unreachable!()
+        };
+        check_key_order(config, &keys);
+        check_serialization(&client, &input);
+        check_debug(config, &keys);
 
+        assert_eq!(
+            serde_json::from_value::<ServerProxyConfig>(input).is_ok(),
+            count == 1
+        );
+        assert_eq!(config.validate_server_key().is_ok(), count == 1);
+    }
+
+    fn fixture_password(keys: &[Box<[u8]>]) -> String {
+        keys.iter()
+            .map(|key| BASE64.encode(key))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+    fn check_serialization(client: &ClientProxyConfig, input: &serde_json::Value) {
+        assert_eq!(serde_json::to_value(client).unwrap(), *input);
+        let json = serde_json::to_string(client).unwrap();
+        let decoded: ClientProxyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *input);
+    }
+    fn check_key_order(config: &ShadowsocksConfig, keys: &[Box<[u8]>]) {
+        let ShadowsocksConfig::Aead2022 {
+            key_bytes,
+            identity_keys,
+            ..
+        } = config
+        else {
+            unreachable!()
+        };
+        assert_eq!(key_bytes, keys.last().unwrap());
+        assert_eq!(identity_keys, &keys[..keys.len() - 1]);
+    }
+
+    fn check_debug(config: &ShadowsocksConfig, keys: &[Box<[u8]>]) {
+        let debug = format!("{config:?}");
+        for key in keys {
+            assert!(!debug.contains(&BASE64.encode(key)));
+            assert!(!debug.contains(&format!("{key:?}")));
+        }
+    }
     #[test]
     fn client_identity_keys_reject_invalid_components_and_ciphers() {
-        for (cipher, len) in [
-            ("2022-blake3-aes-128-gcm", 16),
-            ("2022-blake3-aes-256-gcm", 32),
-        ] {
-            let valid = BASE64.encode(vec![0x42; len]);
-            for invalid in [
-                String::new(),
-                "not-base64!".into(),
-                BASE64.encode(vec![0; len - 1]),
-                BASE64.encode(vec![0; len + 1]),
-            ] {
-                for password in [
-                    format!("{invalid}:{valid}"),
-                    format!("{valid}:{invalid}"),
-                    format!("{valid}:{invalid}:{valid}"),
-                ] {
-                    let error =
-                        ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
-                    assert!(!error.to_string().contains(&valid));
-                }
-            }
+        for (cipher, len) in AES {
+            check_bad_parts(cipher, len);
         }
         let password = format!("{0}:{0}", BASE64.encode([0x42; 32]));
         assert!(
@@ -299,34 +310,31 @@ mod tests {
         let client: ClientProxyConfig = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(serde_json::to_value(client).unwrap(), input);
     }
-
+    fn check_bad_parts(cipher: &str, len: usize) {
+        let valid = BASE64.encode(vec![0x42; len]);
+        for invalid in [
+            String::new(),
+            "not-base64!".into(),
+            BASE64.encode(vec![0; len - 1]),
+            BASE64.encode(vec![0; len + 1]),
+        ] {
+            for password in [
+                format!("{invalid}:{valid}"),
+                format!("{valid}:{invalid}"),
+                format!("{valid}:{invalid}:{valid}"),
+            ] {
+                let error = ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
+                assert!(!error.to_string().contains(&valid));
+            }
+        }
+    }
     #[test]
     fn client_identity_key_errors_preserve_precedence() {
-        for (cipher, len) in [
-            ("2022-blake3-aes-128-gcm", 16),
-            ("2022-blake3-aes-256-gcm", 32),
-        ] {
+        for (cipher, len) in AES {
             let valid = BASE64.encode(vec![0x42; len]);
             let short = BASE64.encode(vec![0x42; len - 1]);
-            for user_key in ["not-base64!", "", short.as_str()] {
-                let expected = ShadowsocksConfig::from_fields(cipher, user_key).unwrap_err();
-                let password = format!("not-base64!:{user_key}");
-                let error = ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
-                assert_eq!(error.kind(), expected.kind());
-                assert_eq!(error.to_string(), expected.to_string());
-            }
-            for identities in [
-                format!("not-base64!:{short}"),
-                format!("{short}:not-base64!"),
-            ] {
-                let password = format!("{identities}:{valid}");
-                let error = ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-                assert_eq!(
-                    error.to_string(),
-                    "Invalid base64 Shadowsocks 2022 identity key"
-                );
-            }
+            check_user_errors(cipher, &short);
+            check_identity_errors(cipher, &short, &valid);
         }
         for cipher in ["2022-blake3-chacha20-poly1305", "2022-blake3-unknown"] {
             let error =
@@ -338,7 +346,29 @@ mod tests {
             );
         }
     }
-
+    fn check_user_errors(cipher: &str, short: &str) {
+        for user_key in ["not-base64!", "", short] {
+            let expected = ShadowsocksConfig::from_fields(cipher, user_key).unwrap_err();
+            let password = format!("not-base64!:{user_key}");
+            let error = ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
+    fn check_identity_errors(cipher: &str, short: &str, valid: &str) {
+        for identities in [
+            format!("not-base64!:{short}"),
+            format!("{short}:not-base64!"),
+        ] {
+            let password = format!("{identities}:{valid}");
+            let error = ShadowsocksConfig::from_client_fields(cipher, &password).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "Invalid base64 Shadowsocks 2022 identity key"
+            );
+        }
+    }
     #[test]
     fn aead2022_requires_exact_key_length() {
         for (cipher, required) in [
@@ -347,17 +377,20 @@ mod tests {
             ("2022-blake3-chacha20-poly1305", 32),
         ] {
             for len in [0, 1, 15, 16, 17, 31, 32, 33] {
-                let password = BASE64.encode(vec![b'x'; len]);
-                let result = ShadowsocksConfig::from_fields(cipher, &password);
-                assert_eq!(result.is_ok(), len == required, "{cipher}: {len}");
-                if let Err(error) = result {
-                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-                    if !password.is_empty() {
-                        assert!(!error.to_string().contains(&password));
-                    }
-                }
+                check_length(cipher, required, len);
             }
         }
         assert!(ShadowsocksConfig::from_fields("aes-128-gcm", "").is_ok());
+    }
+    fn check_length(cipher: &str, required: usize, len: usize) {
+        let password = BASE64.encode(vec![b'x'; len]);
+        let result = ShadowsocksConfig::from_fields(cipher, &password);
+        assert_eq!(result.is_ok(), len == required, "{cipher}: {len}");
+        if let Err(error) = result {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            if !password.is_empty() {
+                assert!(!error.to_string().contains(&password));
+            }
+        }
     }
 }

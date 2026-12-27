@@ -48,6 +48,15 @@ fn message(tag: u32, bytes: &[u8]) -> Vec<u8> {
 // library tests. Inputs are allocated before measuring compiler-owned memory.
 #[test]
 fn adversarial_inputs_stay_within_their_compilation_reserves() {
+    check_yaml();
+    check_json_string();
+    check_json_trees();
+    check_dat();
+    check_regex();
+    check_compressed_rules();
+}
+
+fn check_yaml() {
     for yaml in [
         format!("payload: [{}]", "[],".repeat(350_000)),
         format!("{{[{}]: a}}", "a,".repeat(350_000)),
@@ -61,12 +70,17 @@ fn adversarial_inputs_stay_within_their_compilation_reserves() {
         );
         println!("YAML bytes={}, peak={used}", yaml.len());
     }
+}
+
+fn check_json_string() {
     let json = format!(r#"{{"{}\n":0}}"#, "a".repeat(1024 * 1024));
     let (result, used) = load_peak(json.as_bytes(), Format::SingboxJson, 0);
     assert!(result.is_err());
     assert!(used < json.len() * 4 + 4096, "JSON peak: {used}");
     println!("JSON bytes={}, peak={used}", json.len());
+}
 
+fn check_json_trees() {
     let available = 16 * 1024 * 1024;
     for json in [
         format!("[{}]", vec!["[]"; 200_000].join(",")),
@@ -76,23 +90,11 @@ fn adversarial_inputs_stay_within_their_compilation_reserves() {
             vec![r#""a.example""#; 200_000].join(",")
         ),
     ] {
-        let (result, used) = load_peak(
-            json.as_bytes(),
-            Format::SingboxJson,
-            512 * 1024 * 1024 - available,
-        );
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("budget"), "{error}");
-        assert!(
-            used < available,
-            "JSON peak: {used}, available: {available}"
-        );
-        println!(
-            "JSON tree bytes={}, peak={used}, available={available}",
-            json.len()
-        );
+        check_json_tree(json, available);
     }
+}
 
+fn check_dat() {
     let count = 100_000;
     let mut domain = message(2, b"example.com");
     domain.extend_from_slice(&[0x1a, 0].repeat(count));
@@ -106,14 +108,18 @@ fn adversarial_inputs_stay_within_their_compilation_reserves() {
         "DAT peak: {used}"
     );
     println!("DAT attributes={count}, peak={used}");
+}
 
+fn check_regex() {
     let patterns = vec![format!("(?i){}", "a".repeat(60_000)); 8];
     let bytes: usize = patterns.iter().map(String::len).sum();
     let (_, used) = peak(|| Compiler::default().compile(Expression::DomainRegex(patterns)));
     let reserve = bytes * 512 + 64 * 1024 * 1024;
     assert!(used < reserve, "regex peak: {used}, reserve: {reserve}");
     println!("regex bytes={bytes}, peak={used}, reserve={reserve}");
+}
 
+fn check_compressed_rules() {
     let inflated = vec![0; 8 * 1024 * 1024 + 1];
     let mut zlib =
         flate2::write::ZlibEncoder::new(b"SRS\x02".to_vec(), flate2::Compression::fast());
@@ -126,13 +132,35 @@ fn adversarial_inputs_stay_within_their_compilation_reserves() {
         (Format::Srs, zlib.finish().unwrap(), 20 * 1024 * 1024),
         (Format::Mrs, zstd, 44 * 1024 * 1024),
     ] {
-        let (result, used) = load_peak(&input, format, 512 * 1024 * 1024 - available);
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("budget"), "{format:?}: {error}");
-        assert!(
-            used < available,
-            "{format:?} peak: {used}, available: {available}"
-        );
-        println!("{format:?} growth rejection peak={used}, available={available}");
+        check_compressed(format, input, available);
     }
+}
+
+fn check_json_tree(json: String, available: usize) {
+    let (result, used) = load_peak(
+        json.as_bytes(),
+        Format::SingboxJson,
+        512 * 1024 * 1024 - available,
+    );
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("budget"), "{error}");
+    assert!(
+        used < available,
+        "JSON peak: {used}, available: {available}"
+    );
+    println!(
+        "JSON tree bytes={}, peak={used}, available={available}",
+        json.len()
+    );
+}
+
+fn check_compressed(format: Format, input: Vec<u8>, available: usize) {
+    let (result, used) = load_peak(&input, format, 512 * 1024 * 1024 - available);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("budget"), "{format:?}: {error}");
+    assert!(
+        used < available,
+        "{format:?} peak: {used}, available: {available}"
+    );
+    println!("{format:?} growth rejection peak={used}, available={available}");
 }

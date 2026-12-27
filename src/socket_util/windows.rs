@@ -14,16 +14,17 @@ use windows_sys::Win32::{
     },
 };
 
+use socket2::Domain;
 pub(super) fn bind_tcp(
     socket: &tokio::net::TcpSocket,
-    ipv6: bool,
+    domain: Domain,
     interface: Option<&str>,
     local: bool,
     policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
     bind_selected(
         socket,
-        ipv6,
+        domain,
         interface.map(interface_index).transpose()?,
         local,
         policy,
@@ -32,32 +33,32 @@ pub(super) fn bind_tcp(
 
 pub(super) fn bind_udp(
     socket: &socket2::Socket,
-    ipv6: bool,
+    domain: Domain,
     interface: Option<&str>,
     local: bool,
     policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
     let index = interface.map(interface_index).transpose()?;
-    if ipv6 {
-        bind_selected(socket, true, index, local, policy)?;
+    if domain == Domain::IPV6 {
+        bind_selected(socket, Domain::IPV6, index, local, policy)?;
     }
     // Every IPv6 UDP socket from socket_util is dual-stack.
-    bind_selected(socket, false, index, local, policy)
+    bind_selected(socket, Domain::IPV4, index, local, policy)
 }
 
 fn bind_selected(
     socket: &impl AsRawSocket,
-    ipv6: bool,
+    domain: Domain,
     explicit: Option<NonZeroU32>,
     local: bool,
     policy: Option<&WindowsSocketPolicy>,
 ) -> io::Result<()> {
     let index = match policy {
-        Some(policy) => Some(policy.socket_index(explicit, ipv6, local)?),
+        Some(policy) => Some(policy.socket_index(explicit, domain, local)?),
         None => explicit,
     };
     if let Some(index) = index {
-        bind_unicast(socket, ipv6, index)?;
+        bind_unicast(socket, domain == Domain::IPV6, index)?;
     }
     Ok(())
 }

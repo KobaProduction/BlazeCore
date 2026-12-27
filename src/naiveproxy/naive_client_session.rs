@@ -55,22 +55,37 @@ impl NaiveClientSession {
     ///
     /// Performs H2 handshake and spawns the connection driver.
     pub async fn new(stream: Box<dyn AsyncStream>) -> io::Result<Self> {
-        // H2 settings tuned for reasonable throughput without excessive memory
-        // Reference naiveproxy uses ~64KB default, we use 256 KB for better throughput
-        const WINDOW_SIZE: u32 = 256 * 1024; // 256 KB (was 16 MB)
-        const MAX_FRAME_SIZE: u32 = 16 * 1024;
-
         let errors = TransportErrors::default();
-        let (send_request, mut connection) = h2::client::Builder::new()
-            .initial_window_size(WINDOW_SIZE)
-            .initial_connection_window_size(WINDOW_SIZE)
-            .max_frame_size(MAX_FRAME_SIZE)
-            .max_concurrent_streams(1024)
+        let (send_request, connection) = Self::builder()
             .handshake(errors.wrap(stream))
             .await
             .map_err(|e| errors.map_with("H2 client handshake failed", e))?;
         errors.start_driver();
 
+        let driver_handle = Self::spawn(connection);
+        debug!("NaiveClientSession: H2 handshake complete, session ready for multiplexing");
+        Ok(Self {
+            errors,
+            send_request,
+            driver_handle,
+        })
+    }
+    fn builder() -> h2::client::Builder {
+        // H2 settings tuned for reasonable throughput without excessive memory
+        // Reference naiveproxy uses ~64KB default, we use 256 KB for better throughput
+        const WINDOW_SIZE: u32 = 256 * 1024; // 256 KB (was 16 MB)
+        const MAX_FRAME_SIZE: u32 = 16 * 1024;
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(WINDOW_SIZE)
+            .initial_connection_window_size(WINDOW_SIZE)
+            .max_frame_size(MAX_FRAME_SIZE)
+            .max_concurrent_streams(1024);
+        builder
+    }
+    fn spawn<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        mut connection: h2::client::Connection<IO, Bytes>,
+    ) -> Arc<DriverHandle> {
         let (drain_tx, drain_rx) = oneshot::channel();
         let abort_handle = tokio::spawn(async move {
             // Retired sessions must flush queued DATA and END_STREAM before teardown.
@@ -83,16 +98,9 @@ impl NaiveClientSession {
             }
         })
         .abort_handle();
-
-        debug!("NaiveClientSession: H2 handshake complete, session ready for multiplexing");
-
-        Ok(Self {
-            errors,
-            send_request,
-            driver_handle: Arc::new(DriverHandle {
-                driver: abort_handle,
-                _drain: drain_tx,
-            }),
+        Arc::new(DriverHandle {
+            driver: abort_handle,
+            _drain: drain_tx,
         })
     }
 
@@ -114,6 +122,20 @@ impl NaiveClientSession {
         auth_header: &str,
         padding_enabled: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
+        let request = Self::request(target, auth_header, padding_enabled)?;
+        let (response, send_stream) = self.send(request).await?;
+        Self::check_status(&response)?;
+        let padding_type = Self::padding(&response, padding_enabled);
+        let mut stream = H2MultiStream::new(send_stream, response.into_body());
+        stream.set_session_owner(self.clone());
+        debug!("NaiveClientSession: opened stream to {}", target);
+        Ok(Self::wrap(stream, padding_type))
+    }
+    fn request(
+        target: &NetLocation,
+        auth_header: &str,
+        padding_enabled: bool,
+    ) -> io::Result<Request<()>> {
         let authority = format_authority(target);
         let mut auth = HeaderValue::from_str(auth_header)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -131,10 +153,14 @@ impl NaiveClientSession {
             request = request.header("padding-type-request", "1, 0");
         }
 
-        let request = request
+        request
             .body(())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+    async fn send(
+        &mut self,
+        request: Request<()>,
+    ) -> io::Result<(http::Response<h2::RecvStream>, h2::SendStream<Bytes>)> {
         std::future::poll_fn(|cx| self.send_request.poll_ready(cx))
             .await
             .map_err(|e| self.errors.map_with("H2 session closed", e))?;
@@ -146,7 +172,9 @@ impl NaiveClientSession {
         let response = response_future
             .await
             .map_err(|e| self.errors.map_with("CONNECT response error", e))?;
-
+        Ok((response, send_stream))
+    }
+    fn check_status(response: &http::Response<h2::RecvStream>) -> io::Result<()> {
         debug!(
             "NaiveClientSession: CONNECT response status={}",
             response.status()
@@ -158,31 +186,29 @@ impl NaiveClientSession {
                 response.status()
             )));
         }
-
-        let padding_type = if padding_enabled {
-            if let Some(reply) = response.headers().get("padding-type-reply") {
-                let reply_str = reply.to_str().unwrap_or("1");
-                reply_str
-                    .trim()
-                    .parse::<u8>()
-                    .ok()
-                    .and_then(PaddingType::from_u8)
-                    .unwrap_or(PaddingType::Variant1)
-            } else if response.headers().contains_key("padding") {
-                // Backward compat: padding header without type means Variant1
-                PaddingType::Variant1
-            } else {
-                PaddingType::None
-            }
+        Ok(())
+    }
+    fn padding(response: &http::Response<h2::RecvStream>, padding_enabled: bool) -> PaddingType {
+        if !padding_enabled {
+            return PaddingType::None;
+        }
+        if let Some(reply) = response.headers().get("padding-type-reply") {
+            let reply_str = reply.to_str().unwrap_or("1");
+            reply_str
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .and_then(PaddingType::from_u8)
+                .unwrap_or(PaddingType::Variant1)
+        } else if response.headers().contains_key("padding") {
+            // Backward compat: padding header without type means Variant1
+            PaddingType::Variant1
         } else {
             PaddingType::None
-        };
-
-        let recv_stream = response.into_body();
-        let mut h2_stream = H2MultiStream::new(send_stream, recv_stream);
-        h2_stream.set_session_owner(self.clone());
-
-        let client_stream: Box<dyn AsyncStream> = if padding_type != PaddingType::None {
+        }
+    }
+    fn wrap(h2_stream: H2MultiStream, padding_type: PaddingType) -> Box<dyn AsyncStream> {
+        if padding_type != PaddingType::None {
             Box::new(NaivePaddingStream::new(
                 h2_stream,
                 PaddingDirection::Client,
@@ -190,11 +216,7 @@ impl NaiveClientSession {
             ))
         } else {
             Box::new(h2_stream)
-        };
-
-        debug!("NaiveClientSession: opened stream to {}", target);
-
-        Ok(client_stream)
+        }
     }
 }
 
@@ -217,34 +239,37 @@ mod transport_tests {
     async fn established_stream_preserves_transport_causes() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for (make_error, local) in cases() {
-                let (client, fault, mut sends, driver) = peer(make_error);
-                let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
-                let mut stream = session
-                    .open_stream(
-                        &NetLocation::from_str("example.com:80", None).unwrap(),
-                        "Basic test",
-                        false,
-                    )
-                    .await
-                    .unwrap();
-                let _send = sends.recv().await.unwrap();
-                assert_eq!(stream.read_u8().await.unwrap(), b'x');
-                fault.inject();
-                let error = stream.read_u8().await.unwrap_err();
-                assert!(error.to_string().starts_with("H2 recv error: "));
-                assert_eq!(
-                    crate::clash_api::probes::local_failure(&error),
-                    local,
-                    "{error:?}"
-                );
-                drop(stream);
-                drop(session);
-                driver.abort();
-                let _ = driver.await;
+                exercise(make_error, local).await;
             }
         })
         .await
         .unwrap();
+    }
+    async fn exercise(make_error: fn() -> io::Error, local: bool) {
+        let (client, fault, mut sends, driver) = peer(make_error);
+        let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
+        let target = NetLocation::from_str("example.com:80", None).unwrap();
+        let mut stream = session
+            .open_stream(&target, "Basic test", false)
+            .await
+            .unwrap();
+        let _send = sends.recv().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'x');
+        fault.inject();
+        let error = stream.read_u8().await.unwrap_err();
+        assert!(error.to_string().starts_with("H2 recv error: "));
+        assert_failure(error, local);
+        drop(stream);
+        drop(session);
+        driver.abort();
+        let _ = driver.await;
+    }
+    fn assert_failure(error: io::Error, local: bool) {
+        assert_eq!(
+            crate::clash_api::probes::local_failure(&error),
+            local,
+            "{error:?}"
+        );
     }
 }
 
@@ -271,39 +296,49 @@ mod tests {
         assert!(driver.is_finished());
     }
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[tokio::test]
     async fn active_stream_keeps_driver_after_session_slot_is_dropped() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, peer) = tokio::io::duplex(8192);
-        let server = tokio::spawn(async move {
-            let mut conn = h2::server::handshake(peer).await.unwrap();
-            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
-            let mut stream = H2MultiStream::new(send, req.into_body());
-            let echo = async {
-                let mut data = [0; 4];
-                stream.read_exact(&mut data).await.unwrap();
-                stream.write_all(&data).await.unwrap();
-                stream.shutdown().await.unwrap();
-            };
-            tokio::select! { _ = echo => {}, _ = conn.accept() => {} }
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(100), conn.accept()).await;
-        });
+        let server = tokio::spawn(serve(peer));
         let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
         let weak = Arc::downgrade(&session.driver_handle);
-        let mut stream = session
+        let mut stream = open(&mut session).await;
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        exchange(&mut stream).await;
+        drop(stream);
+        assert!(weak.upgrade().is_none());
+        server.abort();
+        let _ = server.await;
+    }
+    async fn serve(peer: tokio::io::DuplexStream) {
+        let mut conn = h2::server::handshake(peer).await.unwrap();
+        let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let mut stream = H2MultiStream::new(send, req.into_body());
+        let echo = async {
+            let mut data = [0; 4];
+            stream.read_exact(&mut data).await.unwrap();
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        tokio::select! { _ = echo => {}, _ = conn.accept() => {} }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), conn.accept()).await;
+    }
+    async fn open(session: &mut NaiveClientSession) -> Box<dyn AsyncStream> {
+        session
             .open_stream(
                 &NetLocation::from_str("example.com:443", None).unwrap(),
                 "Basic dTpw",
                 false,
             )
             .await
-            .unwrap();
-        drop(session);
-        assert!(weak.upgrade().is_some());
+            .unwrap()
+    }
+    async fn exchange(stream: &mut Box<dyn AsyncStream>) {
         stream.write_all(b"test").await.unwrap();
         let mut data = [0; 4];
         tokio::time::timeout(
@@ -314,10 +349,6 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&data, b"test");
-        drop(stream);
-        assert!(weak.upgrade().is_none());
-        server.abort();
-        let _ = server.await;
     }
 
     #[test]

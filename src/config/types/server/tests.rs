@@ -1,48 +1,48 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use serde_json::{Value, from_value, json, to_value};
 
-#[test]
-fn sniff_config_defaults_and_round_trips() {
-    use serde_json::{Value, from_value, json, to_value};
+mod protocols;
+mod shadowtls;
 
-    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(base: Value) {
-        let config: T = from_value(base.clone()).unwrap();
-        assert!(to_value(config).unwrap().get("sniff").is_none());
-        for enabled in [false, true] {
-            let mut input = base.clone();
-            input["sniff"] = json!(enabled);
-            let config: T = from_value(input).unwrap();
-            let value = to_value(config).unwrap();
-            assert_eq!(
-                value.get("sniff").and_then(Value::as_bool),
-                enabled.then_some(true)
-            );
-            let round_trip: T = from_value(value).unwrap();
-            assert_eq!(
-                to_value(round_trip)
-                    .unwrap()
-                    .get("sniff")
-                    .and_then(Value::as_bool),
-                enabled.then_some(true)
-            );
-        }
-        for value in [
-            Value::Null,
-            json!(1),
-            json!({}),
-            json!(["tls"]),
-            json!("true"),
-        ] {
-            let mut input = base.clone();
-            input["sniff"] = value;
-            assert!(from_value::<T>(input).is_err());
-        }
-        let mut input = base;
-        input["snif"] = json!(true);
+fn assert_sniff(value: &Value, enabled: bool) {
+    assert_eq!(
+        value.get("sniff").and_then(Value::as_bool),
+        enabled.then_some(true)
+    );
+}
+
+fn check<T: serde::de::DeserializeOwned + serde::Serialize>(base: Value) {
+    let config: T = from_value(base.clone()).unwrap();
+    assert!(to_value(config).unwrap().get("sniff").is_none());
+    for enabled in [false, true] {
+        let mut input = base.clone();
+        input["sniff"] = json!(enabled);
+        let config: T = from_value(input).unwrap();
+        let value = to_value(config).unwrap();
+        assert_sniff(&value, enabled);
+        let round_trip: T = from_value(value).unwrap();
+        assert_sniff(&to_value(round_trip).unwrap(), enabled);
+    }
+    reject_invalid_sniff::<T>(base);
+}
+fn reject_invalid_sniff<T: serde::de::DeserializeOwned>(base: Value) {
+    for value in [
+        Value::Null,
+        json!(1),
+        json!({}),
+        json!(["tls"]),
+        json!("true"),
+    ] {
+        let mut input = base.clone();
+        input["sniff"] = value;
         assert!(from_value::<T>(input).is_err());
     }
-
+    let mut input = base;
+    input["snif"] = json!(true);
+    assert!(from_value::<T>(input).is_err());
+}
+#[test]
+fn sniff_config_defaults_and_round_trips() {
     check::<ServerConfig>(json!({"address": "127.0.0.1:1080", "protocol": {"type": "socks"}}));
     check::<super::super::tun::TunConfig>(json!({"mtu": 1500}));
     check::<ServerConfig>(json!({
@@ -55,6 +55,9 @@ fn sniff_config_defaults_and_round_trips() {
         },
         "rules": []
     }));
+    verify_sniff_examples();
+}
+fn verify_sniff_examples() {
     for example in [
         include_str!("../../../../examples/sni_sniffing.json"),
         include_str!("../../../../examples/http_host_sniffing.json"),
@@ -63,459 +66,19 @@ fn sniff_config_defaults_and_round_trips() {
             .unwrap();
     }
 }
-
-fn create_test_server_config_http() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
-            .into(),
-        protocol: ServerProxyConfig::Http {
-            username: Some("user".to_string()),
-            password: Some("pass".to_string()),
-        },
-        transport: Transport::Tcp,
-        tcp_settings: Some(TcpConfig { no_delay: true }),
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
+fn bind_addresses(config: &ServerConfig) -> Vec<String> {
+    let BindLocation::Address(addresses) = &config.bind_location else {
+        panic!("expected address bind location");
+    };
+    addresses
+        .iter()
+        .flat_map(|address| address.to_socket_addrs().unwrap())
+        .map(|address| address.to_string())
+        .collect()
 }
-
-fn create_test_server_config_socks() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1080)
-            .into(),
-        protocol: ServerProxyConfig::Socks {
-            username: None,
-            password: None,
-            udp_enabled: false,
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_shadowsocks() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: BindLocation::Path(PathBuf::from("/tmp/ss.sock")),
-        protocol: ServerProxyConfig::Shadowsocks {
-            config: ShadowsocksConfig::Legacy {
-                cipher: "aes-256-gcm".try_into().unwrap(),
-                password: "secret123".to_string(),
-            },
-            udp_enabled: true,
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_vless() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(
-            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
-            443,
-        )
-        .into(),
-        protocol: ServerProxyConfig::Vless {
-            user_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
-            managed_users: false,
-            decryption: Default::default(),
-            _invalid_encryption: (),
-            vision: false,
-            encryption_limits: None,
-            udp_enabled: true,
-            fallback: None,
-        },
-        transport: Transport::Quic,
-        tcp_settings: None,
-        quic_settings: Some(ServerQuicConfig {
-            certificate_source: None,
-            certificate_binding: None,
-            key_exchange_groups: Default::default(),
-            cert: "server.crt".to_string(),
-            key: "server.key".to_string(),
-            alpn_protocols: NoneOrSome::Some(vec!["h3".to_string()]),
-            client_ca_certs: NoneOrSome::None,
-            client_fingerprints: NoneOrSome::None,
-            num_endpoints: 1,
-        }),
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_trojan() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443)
-            .into(),
-        protocol: ServerProxyConfig::Trojan {
-            password: Some("trojan_password".to_string()),
-            managed_users: false,
-            shadowsocks: Some(ShadowsocksConfig::Legacy {
-                cipher: "chacha20-poly1305".try_into().unwrap(),
-                password: "ss_password".to_string(),
-            }),
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_tls() -> ServerConfig {
-    let mut tls_targets = HashMap::new();
-    tls_targets.insert(
-        "example.com".to_string(),
-        TlsServerConfig {
-            certificate_source: None,
-            certificate_binding: None,
-            key_exchange_groups: Default::default(),
-            allow_legacy_tls12_cbc: false,
-            cert: "example.crt".to_string(),
-            key: "example.key".to_string(),
-            alpn_protocols: NoneOrSome::Some(vec!["h2".to_string(), "http/1.1".to_string()]),
-            client_ca_certs: NoneOrSome::One("ca.crt".to_string()),
-            client_fingerprints: NoneOrSome::One("abc123".to_string()),
-            vision: false,
-            protocol: ServerProxyConfig::Http {
-                username: None,
-                password: None,
-            },
-            override_rules: NoneOrSome::None,
-        },
-    );
-
-    ServerConfig {
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8443)
-            .into(),
-        name: None,
-        sniff: false,
-        protocol: ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target: Some(Box::new(TlsServerConfig {
-                certificate_source: None,
-                certificate_binding: None,
-                key_exchange_groups: Default::default(),
-                allow_legacy_tls12_cbc: false,
-                cert: "default.crt".to_string(),
-                key: "default.key".to_string(),
-                alpn_protocols: NoneOrSome::None,
-                client_ca_certs: NoneOrSome::None,
-                client_fingerprints: NoneOrSome::None,
-                vision: false,
-                protocol: ServerProxyConfig::Http {
-                    username: None,
-                    password: None,
-                },
-                override_rules: NoneOrSome::None,
-            })),
-            shadowtls_targets: HashMap::new(),
-            reality_targets: HashMap::new(),
-            tls_buffer_size: Some(8192),
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_vmess() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 10086)
-            .into(),
-        protocol: ServerProxyConfig::Vmess {
-            cipher: "aes-128-gcm".to_string(),
-            user_id: Some("b831381d-6324-4d53-ad4f-8cda48b30811".to_string()),
-            managed_users: false,
-            udp_enabled: false,
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_websocket() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
-            .into(),
-        protocol: ServerProxyConfig::Websocket {
-            targets: Box::new(OneOrSome::One(WebsocketServerConfig {
-                max_early_data: 0,
-                early_data_header_name: None,
-                matching_path: Some("/ws".to_string()),
-                matching_headers: None,
-                protocol: ServerProxyConfig::Http {
-                    username: None,
-                    password: None,
-                },
-                ping_type: WebsocketPingType::PingFrame,
-                override_rules: NoneOrSome::None,
-            })),
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_port_forward() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090)
-            .into(),
-        protocol: ServerProxyConfig::PortForward {
-            targets: OneOrSome::Some(vec![
-                NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80),
-                NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 80),
-            ]),
-        },
-        transport: Transport::Tcp,
-        tcp_settings: None,
-        quic_settings: None,
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_hysteria2() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443)
-            .into(),
-        protocol: ServerProxyConfig::Hysteria2 {
-            password: Some("hysteria_pass".to_string()),
-            managed_users: false,
-            udp_enabled: true,
-        },
-        transport: Transport::Quic,
-        tcp_settings: None,
-        quic_settings: Some(ServerQuicConfig {
-            certificate_source: None,
-            certificate_binding: None,
-            key_exchange_groups: Default::default(),
-            cert: "hysteria.crt".to_string(),
-            key: "hysteria.key".to_string(),
-            alpn_protocols: NoneOrSome::One("hysteria".to_string()),
-            client_ca_certs: NoneOrSome::None,
-            client_fingerprints: NoneOrSome::None,
-            num_endpoints: 1,
-        }),
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-fn create_test_server_config_tuic() -> ServerConfig {
-    ServerConfig {
-        name: None,
-        sniff: false,
-        bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443)
-            .into(),
-        protocol: ServerProxyConfig::TuicV5 {
-            uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()),
-            password: Some("tuic_password".into()),
-            managed_users: false,
-            zero_rtt_handshake: false,
-        },
-        transport: Transport::Quic,
-        tcp_settings: None,
-        quic_settings: Some(ServerQuicConfig {
-            certificate_source: None,
-            certificate_binding: None,
-            key_exchange_groups: Default::default(),
-            cert: "tuic.crt".to_string(),
-            key: "tuic.key".to_string(),
-            alpn_protocols: NoneOrSome::None,
-            client_ca_certs: NoneOrSome::None,
-            client_fingerprints: NoneOrSome::None,
-            num_endpoints: 1,
-        }),
-        rules: NoneOrSome::None,
-        dns: None,
-    }
-}
-
-// Test individual server config variants
-#[test]
-fn test_server_config_http() {
-    let original = create_test_server_config_http();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    println!("HTTP config JSON:\n{json_str}");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Http { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_socks() {
-    let original = create_test_server_config_socks();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Socks { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_shadowsocks() {
-    let original = create_test_server_config_shadowsocks();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    println!("Shadowsocks JSON: {json_str}");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Shadowsocks { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_vless() {
-    let original = create_test_server_config_vless();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Vless { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_trojan() {
-    let original = create_test_server_config_trojan();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Trojan { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_tls() {
-    let original = create_test_server_config_tls();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Tls { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_vmess() {
-    let original = create_test_server_config_vmess();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Vmess { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_websocket() {
-    let original = create_test_server_config_websocket();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Websocket { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_port_forward() {
-    let original = create_test_server_config_port_forward();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::PortForward { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_hysteria2() {
-    let original = create_test_server_config_hysteria2();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::Hysteria2 { .. }
-    ));
-}
-
-#[test]
-fn test_server_config_tuic() {
-    let original = create_test_server_config_tuic();
-    let json_str = serde_json::to_string(&original).expect("Failed to serialize");
-    let deserialized: ServerConfig =
-        serde_json::from_str(&json_str).expect("Failed to deserialize");
-    assert!(matches!(
-        deserialized.protocol,
-        ServerProxyConfig::TuicV5 { .. }
-    ));
-}
-
 #[test]
 fn test_rejects_invalid_upstream_field() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "http"
-  },
-  "upstream": {
-    "address": "127.0.0.1:443",
-    "protocol": {
-      "type": "vless",
-      "user_id": "test-uuid"
-    }
-  }
-}"#;
+    let json = REJECTS_INVALID_UPSTREAM_FIELD_JSON;
 
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
@@ -531,12 +94,7 @@ fn test_rejects_invalid_upstream_field() {
 
 #[test]
 fn test_rejects_typo_in_field_name() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocl": {
-    "type": "http"
-  }
-}"#;
+    let json = REJECTS_TYPO_IN_FIELD_NAME_JSON;
 
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_err(), "Should reject config with typo 'protocl'");
@@ -549,18 +107,7 @@ fn test_rejects_typo_in_field_name() {
 
 #[test]
 fn test_accepts_valid_server_config() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "http"
-  },
-  "rules": [
-    {
-      "mask": "0.0.0.0/0",
-      "action": "allow"
-    }
-  ]
-}"#;
+    let json = ACCEPTS_VALID_SERVER_CONFIG_JSON;
 
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
@@ -572,12 +119,7 @@ fn test_accepts_valid_server_config() {
 
 #[test]
 fn test_scalar_bind_address_remains_scalar() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "http"
-  }
-}"#;
+    let json = SCALAR_BIND_ADDRESS_REMAINS_SCALAR_JSON;
 
     let config: ServerConfig = serde_json::from_str(json).unwrap();
     assert!(matches!(
@@ -592,25 +134,10 @@ fn test_scalar_bind_address_remains_scalar() {
 
 #[test]
 fn test_accepts_multiple_bind_addresses() {
-    let json = r#"{
-  "address": [
-    "127.0.0.1:22223",
-    "172.17.0.1:22223-22225"
-  ],
-  "protocol": {
-    "type": "http"
-  }
-}"#;
+    let json = ACCEPTS_MULTIPLE_BIND_ADDRESSES_JSON;
 
     let config: ServerConfig = serde_json::from_str(json).unwrap();
-    let BindLocation::Address(addresses) = &config.bind_location else {
-        panic!("expected address bind location");
-    };
-    let socket_addrs: Vec<String> = addresses
-        .iter()
-        .flat_map(|address| address.to_socket_addrs().unwrap())
-        .map(|address| address.to_string())
-        .collect();
+    let socket_addrs = bind_addresses(&config);
     assert_eq!(
         socket_addrs,
         vec![
@@ -628,15 +155,7 @@ fn test_accepts_multiple_bind_addresses() {
 
 #[test]
 fn test_address_precedes_addresses_alias() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "addresses": [
-    "172.17.0.1:8080"
-  ],
-  "protocol": {
-    "type": "http"
-  }
-}"#;
+    let json = ADDRESS_PRECEDES_ADDRESSES_ALIAS_JSON;
 
     let config: ServerConfig = serde_json::from_str(json).unwrap();
     assert_eq!(config.bind_location.to_string(), "127.0.0.1:8080");
@@ -644,34 +163,14 @@ fn test_address_precedes_addresses_alias() {
 
 #[test]
 fn test_rejects_empty_bind_address_list() {
-    let json = r#"{
-  "address": [],
-  "protocol": {
-    "type": "http"
-  }
-}"#;
+    let json = REJECTS_EMPTY_BIND_ADDRESS_LIST_JSON;
 
     assert!(serde_json::from_str::<ServerConfig>(json).is_err());
 }
 
 #[test]
 fn test_accepts_valid_server_config_with_all_fields() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "http"
-  },
-  "transport": "tcp",
-  "tcp_settings": {
-    "no_delay": true
-  },
-  "rules": [
-    {
-      "mask": "0.0.0.0/0",
-      "action": "allow"
-    }
-  ]
-}"#;
+    let json = ACCEPTS_VALID_SERVER_CONFIG_WITH_ALL_FIELDS_JSON;
 
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(
@@ -683,15 +182,7 @@ fn test_accepts_valid_server_config_with_all_fields() {
 
 #[test]
 fn test_rejects_unknown_field_in_vmess_server() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "vmess",
-    "cipher": "aes-128-gcm",
-    "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
-    "typo_field": "should fail"
-  }
-}"#;
+    let json = REJECTS_UNKNOWN_FIELD_IN_VMESS_SERVER_JSON;
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
@@ -709,15 +200,7 @@ fn test_rejects_unknown_field_in_vmess_server() {
 // The test is kept here but modified to verify that the known fields work correctly.
 #[test]
 fn test_shadowsocks_with_udp_enabled() {
-    let json = r#"{
-  "address": "127.0.0.1:8080",
-  "protocol": {
-    "type": "shadowsocks",
-    "cipher": "aes-256-gcm",
-    "password": "secret",
-    "udp_enabled": false
-  }
-}"#;
+    let json = SHADOWSOCKS_WITH_UDP_ENABLED_JSON;
     let result: Result<ServerConfig, _> = serde_json::from_str(json);
     assert!(result.is_ok(), "Valid Shadowsocks config should parse");
     let config = result.unwrap();
@@ -727,271 +210,107 @@ fn test_shadowsocks_with_udp_enabled() {
         panic!("Expected Shadowsocks protocol");
     }
 }
-
-#[test]
-fn test_shadowtls_handshake_serialization() {
-    // Test local handshake with minimal fields
-    let local = ShadowTlsLocalHandshake {
-        cert: "server.crt".to_string(),
-        key: "server.key".to_string(),
-        alpn_protocols: NoneOrSome::Unspecified,
-        client_ca_certs: NoneOrSome::Unspecified,
-        client_fingerprints: NoneOrSome::Unspecified,
-    };
-
-    let json = serde_json::to_string(&local).unwrap();
-    println!("Local handshake (minimal):\n{json}");
-
-    // Should only contain cert and key
-    assert!(json.contains(r#""cert":"#));
-    assert!(json.contains(r#""key":"#));
-    assert!(!json.contains(r#""alpn_protocols":"#));
-    assert!(!json.contains(r#""client_ca_certs":"#));
-    assert!(!json.contains(r#""client_fingerprints":"#));
-
-    // Test remote handshake
-    let remote = ShadowTlsRemoteHandshake {
-        address: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
-        client_chain: OneOrSome::One(ClientChainHop::Single(ConfigSelection::Config(
-            super::super::client::ClientConfig::default(),
-        ))),
-    };
-
-    let json = serde_json::to_string(&remote).unwrap();
-    println!("Remote handshake (minimal):\n{json}");
-
-    // Should contain address and client_chain
-    assert!(json.contains(r#""address":"#));
-    assert!(json.contains(r#""client_chain":"#));
-}
-
-#[test]
-fn test_rejects_shadowtls_local_handshake_without_key() {
-    // Test invalid handshake config with cert but missing key
-    let invalid_missing_key = r#"{"cert": "server.crt"}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> =
-        serde_json::from_str(invalid_missing_key);
-    assert!(result.is_err());
-    let error_msg = result.unwrap_err().to_string();
-    println!("Error for missing key: {error_msg}");
-    assert!(error_msg.contains("Failed to parse local ShadowTLS handshake config"));
-    assert!(error_msg.contains("missing field `key`"));
-    assert!(error_msg.contains("Local handshake requires 'cert' and 'key' fields"));
-}
-
-#[test]
-fn test_rejects_shadowtls_mixed_handshake_fields() {
-    // Test invalid handshake config with mixed fields (cert + address)
-    let invalid_mixed = r#"{
-  "cert": "server.crt",
-  "address": "example.com:443"
-}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(invalid_mixed);
-    assert!(result.is_err());
-    let error_msg = result.unwrap_err().to_string();
-    println!("Error for mixed handshake fields: {error_msg}");
-    // Since it has cert, it will try to parse as Local and reject the unknown 'address' field
-    assert!(error_msg.contains("Failed to parse local ShadowTLS handshake config"));
-    assert!(error_msg.contains("unknown field `address`"));
-}
-
-#[test]
-fn test_rejects_shadowtls_unknown_handshake_fields() {
-    // Test invalid handshake with unknown fields only
-    let invalid_unknown = r#"{
-  "unknown_field": "value",
-  "another_field": 123
-}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(invalid_unknown);
-    assert!(result.is_err());
-    let error_msg = result.unwrap_err().to_string();
-    println!("Error for unknown handshake fields: {error_msg}");
-    assert!(error_msg.contains("Unable to determine ShadowTLS handshake type"));
-    assert!(error_msg.contains("Found fields:"));
-    assert!(error_msg.contains("unknown_field"));
-    assert!(error_msg.contains("another_field"));
-}
-
-#[test]
-fn test_parses_shadowtls_local_and_remote_handshakes() {
-    // Test valid local handshake
-    let valid_local = r#"{
-  "cert": "server.crt",
-  "key": "server.key"
-}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(valid_local);
-    assert!(result.is_ok());
-    assert!(matches!(
-        result.unwrap(),
-        ShadowTlsServerHandshakeConfig::Local(_)
-    ));
-
-    // Test valid remote handshake
-    let valid_remote = r#"{"address": "example.com:443"}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(valid_remote);
-    assert!(result.is_ok());
-    assert!(matches!(
-        result.unwrap(),
-        ShadowTlsServerHandshakeConfig::Remote(_)
-    ));
-}
-
-#[test]
-fn test_rejects_shadowtls_remote_handshake_without_address_value() {
-    // Test invalid remote with missing address value
-    let invalid_remote_syntax = r#"{"address": null}"#;
-
-    let result: Result<ShadowTlsServerHandshakeConfig, _> =
-        serde_json::from_str(invalid_remote_syntax);
-    assert!(result.is_err());
-    let error_msg = result.unwrap_err().to_string();
-    println!("Error for invalid remote syntax: {error_msg}");
-    // This will generate a parse error for NetLocation
-    assert!(error_msg.contains("Failed to parse remote ShadowTLS handshake config"));
-}
-
-#[test]
-fn test_rejects_unknown_field_in_shadowtls_local_handshake() {
-    // Test ShadowTlsServerHandshakeConfig directly
-    let json = r#"{
-  "cert": "server.crt",
-  "key": "server.key",
-  "bad_option": "value"
-}"#;
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(json);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("unknown field `bad_option`"),
-        "Error should mention unknown field: {err}"
-    );
-}
-
-#[test]
-fn test_rejects_unknown_field_in_shadowtls_remote_handshake() {
-    // Test ShadowTlsServerHandshakeConfig directly
-    let json = r#"{
-  "address": "example.com:443",
-  "misspelled": true
-}"#;
-    let result: Result<ShadowTlsServerHandshakeConfig, _> = serde_json::from_str(json);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("unknown field `misspelled`"),
-        "Error should mention unknown field: {err}"
-    );
-}
-
-#[test]
-fn test_shadowtls_remote_handshake_defaults_to_direct() {
-    // When no client_chain or client_proxies is specified, should default to direct
-    let json = r#"{"address": "example.com:443"}"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
-    // Check it's a direct config
-    if let super::super::rules::ClientChainHop::Single(
-        super::super::selection::ConfigSelection::Config(config),
-    ) = handshake.client_chain.iter().next().unwrap()
-    {
-        assert!(config.protocol.is_direct());
-    } else {
-        panic!("Expected Single hop with direct Config");
+const REJECTS_INVALID_UPSTREAM_FIELD_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "upstream": {
+    "address": "127.0.0.1:443",
+    "protocol": {
+      "type": "vless",
+      "user_id": "test-uuid"
     }
-}
+  }
+}"#;
 
-#[test]
-fn test_shadowtls_remote_handshake_with_client_chain() {
-    let json = r#"{
-  "address": "example.com:443",
-  "client_chain": [
+const REJECTS_TYPO_IN_FIELD_NAME_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocl": {
+    "type": "http"
+  }
+}"#;
+
+const ACCEPTS_VALID_SERVER_CONFIG_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "rules": [
     {
-      "address": "proxy.example.com:1080",
-      "protocol": {
-        "type": "socks"
-      }
+      "mask": "0.0.0.0/0",
+      "action": "allow"
     }
   ]
 }"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
-}
 
-#[test]
-fn test_shadowtls_remote_handshake_with_deprecated_client_proxies() {
-    // Should still work with deprecated client_proxies field
-    let json = r#"{
-  "address": "example.com:443",
-  "client_proxies": [
-    {
-      "address": "proxy.example.com:1080",
-      "protocol": {
-        "type": "socks"
-      }
-    }
-  ]
+const SCALAR_BIND_ADDRESS_REMAINS_SCALAR_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  }
 }"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
-}
 
-#[test]
-fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
-    let json = r#"{
-  "address": "example.com:443",
-  "client_proxies": [
-    {
-      "address": "proxy1.example.com:1080",
-      "protocol": {
-        "type": "socks"
-      }
-    }
+const ACCEPTS_MULTIPLE_BIND_ADDRESSES_JSON: &str = r#"{
+  "address": [
+    "127.0.0.1:22223",
+    "172.17.0.1:22223-22225"
   ],
-  "client_chain": [
-    {
-      "address": "proxy2.example.com:1080",
-      "protocol": {
-        "type": "socks"
-      }
-    }
-  ]
+  "protocol": {
+    "type": "http"
+  }
 }"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_json::from_str(json);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("cannot specify both"),
-        "Error should mention cannot specify both: {err}"
-    );
-}
 
-#[test]
-fn test_shadowtls_remote_handshake_serialization_roundtrip() {
-    let json = r#"{
-  "address": "example.com:443",
-  "client_chain": [
+const ADDRESS_PRECEDES_ADDRESSES_ALIAS_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "addresses": [
+    "172.17.0.1:8080"
+  ],
+  "protocol": {
+    "type": "http"
+  }
+}"#;
+
+const REJECTS_EMPTY_BIND_ADDRESS_LIST_JSON: &str = r#"{
+  "address": [],
+  "protocol": {
+    "type": "http"
+  }
+}"#;
+
+const ACCEPTS_VALID_SERVER_CONFIG_WITH_ALL_FIELDS_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "http"
+  },
+  "transport": "tcp",
+  "tcp_settings": {
+    "no_delay": true
+  },
+  "rules": [
     {
-      "address": "proxy.example.com:1080",
-      "protocol": {
-        "type": "socks"
-      }
+      "mask": "0.0.0.0/0",
+      "action": "allow"
     }
   ]
 }"#;
-    let original: ShadowTlsRemoteHandshake = serde_json::from_str(json).unwrap();
-    let serialized = serde_json::to_string(&original).unwrap();
-    println!("Serialized:\n{serialized}");
-    let deserialized: ShadowTlsRemoteHandshake = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(deserialized.client_chain.len(), original.client_chain.len());
-}
+
+const REJECTS_UNKNOWN_FIELD_IN_VMESS_SERVER_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "vmess",
+    "cipher": "aes-128-gcm",
+    "user_id": "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+    "typo_field": "should fail"
+  }
+}"#;
+
+const SHADOWSOCKS_WITH_UDP_ENABLED_JSON: &str = r#"{
+  "address": "127.0.0.1:8080",
+  "protocol": {
+    "type": "shadowsocks",
+    "cipher": "aes-256-gcm",
+    "password": "secret",
+    "udp_enabled": false
+  }
+}"#;

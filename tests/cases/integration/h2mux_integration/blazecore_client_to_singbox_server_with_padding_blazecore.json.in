@@ -1,0 +1,31 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_chains": [
+          {{
+            "address": "{}:{}",
+            "protocol": {{
+              "type": "tls",
+              "verify": false,
+              "sni_hostname": "test.local",
+              "protocol": {{
+                "type": "vless",
+                "user_id": "{}",
+                "h2mux": {{
+                  "padding": true
+                }}
+              }}
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]

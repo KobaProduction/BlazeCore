@@ -88,7 +88,17 @@ mod tests {
 
     #[test]
     fn ntp_rejects_invalid_config_without_network_access() {
-        for fields in [
+        for fields in invalid_settings() {
+            assert!(validate(json!({"ntp":fields})).is_err(), "{fields}");
+        }
+        for (interval_secs, timeout_secs) in [(60, 1), (86400, 30)] {
+            validate(json!({
+                "ntp":{"server":"unresolvable.invalid:123","interval_secs":interval_secs,"timeout_secs":timeout_secs}
+            })).unwrap();
+        }
+    }
+    fn invalid_settings() -> [Value; 17] {
+        [
             json!({}),
             json!({"server":":123"}),
             json!({"server":"time.example"}),
@@ -106,13 +116,6 @@ mod tests {
             json!({"server":"127.0.0.1:123", "timeout_secs":0}),
             json!({"server":"127.0.0.1:123", "timeout_secs":31}),
             json!({"server":"127.0.0.1:123", "timeout_secs":"5s"}),
-        ] {
-            assert!(validate(json!({"ntp":fields})).is_err(), "{fields}");
-        }
-        for (interval_secs, timeout_secs) in [(60, 1), (86400, 30)] {
-            validate(json!({
-                "ntp":{"server":"unresolvable.invalid:123","interval_secs":interval_secs,"timeout_secs":timeout_secs}
-            })).unwrap();
-        }
+        ]
     }
 }

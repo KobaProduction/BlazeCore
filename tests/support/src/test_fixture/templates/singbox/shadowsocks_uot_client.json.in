@@ -1,0 +1,32 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "tun-ss-uot-{}",
+      "inet4_address": "172.19.{}.1/30",
+      "auto_route": false,
+      "stack": "system"
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "shadowsocks",
+      "tag": "ss-out",
+      "server": "{}",
+      "server_port": {},
+      "method": "{}",
+      "password": "{}",
+      "udp_over_tcp": {{
+        "enabled": true,
+        "version": {}
+      }}
+    }}
+  ],
+  "route": {{
+    "final": "ss-out"
+  }}
+}}

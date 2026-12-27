@@ -4,7 +4,16 @@ use std::io;
 
 use super::{TunConfig, tun::TunResourceLimits, wireguard::invalid};
 
-pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result<()> {
+pub(super) fn validate_source(config: &TunConfig) -> io::Result<()> {
+    check_platform()?;
+    if config.stack == super::tun::TunStack::Hybrid {
+        return validate_hybrid(config);
+    }
+    validate_capture(config)?;
+    validate_flows(config)
+}
+
+fn check_platform() -> io::Result<()> {
     if !cfg!(any(unix, windows)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -17,9 +26,10 @@ pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result
             "stack: raw_ip requires a WireGuard or AmneziaWG backend",
         ));
     }
-    if config.stack == super::tun::TunStack::Hybrid {
-        return validate_hybrid(config);
-    }
+    Ok(())
+}
+
+fn validate_capture(config: &TunConfig) -> io::Result<()> {
     if config.auto_redirect
         || config.sniff
         || config.dns.is_some()
@@ -31,6 +41,10 @@ pub(super) fn validate_source(config: &TunConfig, _attached: bool) -> io::Result
             "stack: raw_ip does not support offload, sniffing or DNS interception",
         ));
     }
+    Ok(())
+}
+
+fn validate_flows(config: &TunConfig) -> io::Result<()> {
     if !config.tcp_enabled
         || !config.udp_enabled
         || !config.icmp_enabled
@@ -55,6 +69,10 @@ fn validate_hybrid(config: &TunConfig) -> io::Result<()> {
             "hybrid TUN requires explicit flow rules and packet_rules",
         ));
     }
+    validate_prefixes(config)
+}
+
+fn validate_prefixes(config: &TunConfig) -> io::Result<()> {
     if config.raw_destinations.is_empty() || config.raw_destinations.len() > 1024 {
         return Err(invalid(
             "hybrid TUN requires a bounded nonempty set of raw_destinations",

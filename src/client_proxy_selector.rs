@@ -4,7 +4,8 @@ use blazecore_application::route_preparation::{
 use blazecore_domain::anti_dpi::TcpInspectionSettings;
 use blazecore_domain::endpoint::DirectIpFamily;
 use blazecore_domain::route_preparation::{
-    CachePolicy, DestinationError, DestinationOrigin, RuleAction, RuleKey,
+    CachePolicy, CacheRules, DestinationError, DestinationOrigin, HostInspection, RuleAction,
+    RuleKey,
 };
 use blazecore_domain::routing::{Outcome, RuleEvaluation, RuleStep};
 use log::debug;
@@ -32,104 +33,14 @@ use crate::resolver::{Resolver, resolve_single_address};
 use crate::rules::Compiler;
 use crate::rules::{Predicate, Protocol, Traffic, domain};
 
-/// Cache key for routing decisions.
-/// We cache based on the destination address and port.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RoutingCacheKey {
-    /// Hostname destination (e.g., "example.com:443")
-    Hostname { hostname: String, port: u16 },
-    /// IPv4 destination
-    Ipv4 { addr: Ipv4Addr, port: u16 },
-    /// IPv6 destination
-    Ipv6 { addr: Ipv6Addr, port: u16 },
-}
-
-impl RoutingCacheKey {
-    fn from_location(location: &NetLocation) -> Self {
-        match location.address() {
-            Address::Hostname(hostname) => RoutingCacheKey::Hostname {
-                hostname: domain::normalize(hostname)
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| hostname.clone()),
-                port: location.port(),
-            },
-            Address::Ipv4(addr) => RoutingCacheKey::Ipv4 {
-                addr: *addr,
-                port: location.port(),
-            },
-            Address::Ipv6(addr) => match addr.to_ipv4_mapped() {
-                Some(addr) => RoutingCacheKey::Ipv4 {
-                    addr,
-                    port: location.port(),
-                },
-                None => RoutingCacheKey::Ipv6 {
-                    addr: *addr,
-                    port: location.port(),
-                },
-            },
-        }
-    }
-}
-
-/// LRU cache for routing decisions.
-/// Uses RwLock for concurrent access - reads use peek() which doesn't require mutable access.
-pub struct RoutingCache {
-    inner: RwLock<LruCache<RoutingCacheKey, RuleKey>>,
-}
-
-impl std::fmt::Debug for RoutingCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let cache = self.inner.read();
-        f.debug_struct("RoutingCache")
-            .field("len", &cache.len())
-            .field("cap", &cache.cap())
-            .finish()
-    }
-}
-
-impl RoutingCache {
-    /// Default cache capacity
-    pub const DEFAULT_CAPACITY: usize = 10_000;
-
-    /// Create a new routing cache with the specified capacity.
-    pub fn new(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).unwrap());
-        Self {
-            inner: RwLock::new(LruCache::new(cap)),
-        }
-    }
-
-    /// Look up a cached decision.
-    /// Uses peek() which doesn't update LRU order (avoids write lock).
-    #[inline]
-    pub fn get(&self, location: &NetLocation) -> Option<RuleKey> {
-        let key = RoutingCacheKey::from_location(location);
-        self.inner.read().peek(&key).copied()
-    }
-
-    /// Insert a decision into the cache.
-    #[inline]
-    pub fn insert(&self, location: &NetLocation, decision: RuleKey) {
-        let key = RoutingCacheKey::from_location(location);
-        self.inner.write().put(key, decision);
-    }
-
-    #[cfg(test)]
-    fn clear(&self) {
-        self.inner.write().clear();
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.inner.read().len()
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.inner.read().is_empty()
-    }
-}
-
+mod cache;
+mod effects;
+mod inspection;
+mod preparation;
+pub use cache::RoutingCache;
+#[cfg(test)]
+use cache::RoutingCacheKey;
+use inspection::Inspection;
 #[derive(Debug)]
 pub struct ConnectRule {
     pub predicate: Arc<Predicate>,
@@ -245,61 +156,23 @@ impl ConnectAction {
 
 #[derive(Debug)]
 pub struct ClientProxySelector {
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) live_route: Option<crate::routing::live::Route>,
     egress: crate::socket_util::EgressSockets,
     rules: Vec<ConnectRule>,
     /// LRU cache for routing decisions. Speeds up repeated lookups for the same destination.
     /// Traffic-dependent rules disable it; DNS-dependent and sniffed routes bypass it.
     cache: Option<RoutingCache>,
     cache_policy: CachePolicy,
-    has_hostname_rules: bool,
-    has_udp_protocol_rules: bool,
-    auto_quic_targets: AutoQuicTargets,
-    has_tcp_protocol_rules: bool,
-    has_tcp_inspection_profiles: bool,
-    has_rejecting_udp_profiles: bool,
+    inspection: Inspection,
     sniff_enabled: bool,
     tracks_flows: bool,
     notes_registry: Option<Arc<FlowRegistry>>,
     fake_dns: Option<Arc<DnsContext>>,
     dns_interception: Option<Arc<DnsContext>>,
-}
-
-#[derive(Debug, Default)]
-struct AutoQuicTargets {
-    literal: HashSet<NetLocation>,
-    named: HashMap<u16, HashSet<String>>,
-}
-
-impl AutoQuicTargets {
-    fn new(rules: &[ConnectRule]) -> Self {
-        let mut targets = Self::default();
-        for endpoint in rules.iter().filter_map(ConnectRule::auto_quic_target) {
-            if let Some(hostname) = endpoint.address().hostname() {
-                targets
-                    .named
-                    .entry(endpoint.port())
-                    .or_default()
-                    .insert(hostname.to_owned());
-            } else {
-                targets.literal.insert(endpoint.clone());
-            }
-        }
-        targets
-    }
-
-    fn authority(&self, endpoint: &NetLocation) -> Option<crate::sniff::udp::AutoAuthority> {
-        use crate::sniff::udp::AutoAuthority;
-        if let Some(hostname) = endpoint.address().hostname() {
-            let authorized = self.named.get(&endpoint.port())?;
-            let name = domain::normalize(hostname).ok()?;
-            return authorized
-                .contains(name.as_ref())
-                .then_some(AutoAuthority::Named);
-        }
-        self.literal
-            .contains(endpoint)
-            .then_some(AutoAuthority::Literal)
-    }
 }
 
 #[derive(Debug)]
@@ -311,7 +184,7 @@ pub(crate) enum IngressTarget {
     Forward(PreparedDestination),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedDestination {
     destination: route_preparation::PreparedDestination<NetLocation>,
     pub(crate) traffic: Traffic,
@@ -328,6 +201,7 @@ impl PreparedDestination {
     pub(crate) fn flow_info(&self) -> crate::control::flows::FlowInfo {
         crate::control::flows::FlowInfo {
             original: Some(self.destination.wire_destination().clone()),
+            route_input: Some(Box::new(self.clone())),
             restored_host: self
                 .destination
                 .connection_target()
@@ -378,69 +252,49 @@ impl ClientProxySelector {
         force_cache: bool,
         cache_capacity: usize,
     ) -> Self {
-        let auto_quic_targets = AutoQuicTargets::new(&rules);
-        let has_udp_protocol_rules = rules
-            .iter()
-            .any(|rule| rule.predicate.dependencies.udp_protocol);
-        let has_tcp_protocol_rules = rules
-            .iter()
-            .any(|rule| rule.predicate.dependencies.tcp_protocol);
-        let has_tcp_inspection_profiles =
-            rules.iter().any(ConnectRule::profile_needs_tcp_inspection);
-        let has_rejecting_udp_profiles = rules.iter().any(|rule| {
-            matches!(&rule.action, ConnectAction::Allow { chain_group, .. }
-                if chain_group.can_reject_buffered_udp())
-        });
-        let traffic_dependent = rules.iter().any(|rule| {
-            let dependencies = rule.predicate.dependencies;
-            dependencies.protocol || dependencies.network
-        });
-        let has_ip_rules = rules.iter().any(|rule| rule.predicate.dependencies.ip);
-        let cache_policy = CachePolicy::new(
-            rules.len(),
-            cache_capacity,
-            force_cache,
-            traffic_dependent,
-            has_ip_rules,
-        );
-        let cache = cache_policy
-            .capacity()
-            .map(|capacity| RoutingCache::new(capacity.get()));
-
-        let tracks_flows = rules.iter().any(|rule| match &rule.action {
-            ConnectAction::Allow { chain_group, .. } => chain_group.tracks_flows(),
-            ConnectAction::Block => false,
-        });
-        let notes_registry = rules.iter().find_map(|rule| match &rule.action {
-            ConnectAction::Allow { chain_group, .. } => {
-                let (_, context) = chain_group.tracking()?;
-                context
-                    .registry
-                    .notes_enabled()
-                    .then(|| context.registry.clone())
-            }
-            ConnectAction::Block => None,
-        });
-        let has_hostname_rules = rules
-            .iter()
-            .any(|rule| rule.predicate.dependencies.hostname);
+        let cache_policy = cache::policy(&rules, force_cache, cache_capacity);
         Self {
+            inspection: Inspection::new(&rules),
+            tracks_flows: rules.iter().any(ConnectRule::tracks_flows),
+            notes_registry: rules.iter().find_map(ConnectRule::notes_registry),
+            cache: cache_policy.capacity().map(|n| RoutingCache::new(n.get())),
+            cache_policy,
             egress: crate::socket_util::EgressSockets::Standalone,
             rules,
-            cache,
-            cache_policy,
-            has_hostname_rules,
-            has_udp_protocol_rules,
-            auto_quic_targets,
-            has_tcp_protocol_rules,
-            has_tcp_inspection_profiles,
-            has_rejecting_udp_profiles,
             sniff_enabled: false,
-            tracks_flows,
-            notes_registry,
+            #[cfg(all(
+                any(unix, windows),
+                any(feature = "flow-stack", not(target_os = "linux"))
+            ))]
+            live_route: None,
             fake_dns: None,
             dns_interception: None,
         }
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn with_live_route(
+        mut self,
+        factory: &crate::tcp::chain_builder::ClientTransportFactory<'_>,
+        name: Option<&str>,
+    ) -> Self {
+        self.live_route = factory
+            .routes
+            .as_ref()
+            .zip(name)
+            .map(|(table, name)| table.route(name));
+        self
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        any(feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(crate) fn current_route(&self) -> Option<crate::routing::live::Snapshot> {
+        self.live_route.as_ref()?.current()
     }
 
     pub(crate) fn with_egress(mut self, egress: &crate::socket_util::EgressSockets) -> Self {
@@ -521,204 +375,6 @@ impl ClientProxySelector {
         Ok(self)
     }
 
-    pub(crate) fn prepare(&self, location: ResolvedLocation) -> std::io::Result<IngressTarget> {
-        let effects = SelectorEffects {
-            selector: self,
-            resolver: (),
-        };
-        Ok(
-            match route_preparation::prepare(&effects, location.into())? {
-                route_preparation::IngressTarget::LocalDns { wire_destination } => {
-                    let context = self
-                        .dns_interception
-                        .as_ref()
-                        .expect("local DNS route requires an interception context")
-                        .clone();
-                    IngressTarget::LocalDns {
-                        wire_destination,
-                        context,
-                    }
-                }
-                route_preparation::IngressTarget::Forward(destination) => {
-                    IngressTarget::Forward(PreparedDestination {
-                        destination,
-                        traffic: Traffic::TCP,
-                    })
-                }
-            },
-        )
-    }
-
-    pub(crate) fn should_sniff(&self, target: &PreparedDestination) -> bool {
-        target
-            .destination
-            .should_sniff(self.sniff_enabled, self.has_hostname_rules)
-    }
-
-    pub(crate) fn wants_hostname_hint(&self) -> bool {
-        self.sniff_enabled && self.has_hostname_rules
-    }
-
-    pub(crate) fn has_protocol_rules(&self) -> bool {
-        self.has_udp_protocol_rules
-    }
-
-    pub(crate) fn quic_auto_authority(
-        &self,
-        target: &PreparedDestination,
-    ) -> Option<crate::sniff::udp::AutoAuthority> {
-        self.auto_quic_targets
-            .authority(target.destination.connection_target().endpoint())
-    }
-
-    pub(crate) fn can_reject_buffered_udp(&self) -> bool {
-        self.has_rejecting_udp_profiles
-    }
-
-    pub(crate) fn tcp_inspection(&self, target: &PreparedDestination) -> TcpInspection {
-        if !self.has_tcp_protocol_rules && !self.has_tcp_inspection_profiles {
-            return TcpInspection::Unneeded;
-        }
-        let target = target.destination.connection_target();
-        let endpoint = target.endpoint();
-        let Ok(hostname) = endpoint
-            .address()
-            .hostname()
-            .map(domain::normalize)
-            .transpose()
-        else {
-            return TcpInspection::BeforeRoute;
-        };
-        let ip = target
-            .resolved_addr()
-            .or_else(|| endpoint.socket_addr())
-            .map(|address| address.ip().to_canonical());
-        let port = endpoint.port();
-        // This precheck only decides whether to inspect the prefix. The ordered
-        // routing pass still owns DNS, applying the action and cache updates.
-        for rule in &self.rules {
-            let Some(step) = rule.tcp_preflight_step(hostname.as_deref(), ip, port) else {
-                return TcpInspection::BeforeRoute;
-            };
-            match step {
-                RuleStep::Select => {
-                    return rule
-                        .profile_tcp_inspection_settings()
-                        .map_or(TcpInspection::Unneeded, TcpInspection::SelectedProfile);
-                }
-                RuleStep::Skip => {}
-                RuleStep::ResolveSameRule => return TcpInspection::BeforeRoute,
-            }
-        }
-        TcpInspection::Unneeded
-    }
-
-    pub(crate) fn fake_dns_enabled(&self) -> bool {
-        self.fake_dns.is_some()
-    }
-
-    pub(crate) async fn judge_prepared<'a>(
-        &'a self,
-        target: PreparedDestination,
-        hostname: Option<&str>,
-        resolver: &Arc<dyn Resolver>,
-    ) -> std::io::Result<RoutedDestination<'a>> {
-        self.route_target(target, hostname, resolver, self.cache_policy)
-            .await
-    }
-
-    async fn route_target<'a>(
-        &'a self,
-        target: PreparedDestination,
-        hostname: Option<&str>,
-        resolver: &Arc<dyn Resolver>,
-        cache: CachePolicy,
-    ) -> std::io::Result<RoutedDestination<'a>> {
-        let effects = SelectorEffects {
-            selector: self,
-            resolver,
-        };
-        let route = route_preparation::route(
-            &effects,
-            cache,
-            target.destination,
-            hostname,
-            target.traffic,
-        )
-        .await?;
-        let decision = match route.decision {
-            RoutingDecision::Block => ConnectDecision::Block,
-            RoutingDecision::Forward { rule_index, target } => {
-                let ConnectAction::Allow { chain_group, .. } = &self.rules[rule_index].action
-                else {
-                    unreachable!("route action changed during lookup");
-                };
-                ConnectDecision::Allow {
-                    chain_group,
-                    remote_location: target.into(),
-                }
-            }
-        };
-        Ok(RoutedDestination {
-            wire_destination: route.wire_destination,
-            decision,
-        })
-    }
-
-    pub(crate) async fn judge_prepared_with_notes<'a>(
-        &'a self,
-        target: PreparedDestination,
-        hostname: Option<&str>,
-        resolver: &Arc<dyn Resolver>,
-        notes: Option<&ConnectionNotes>,
-    ) -> std::io::Result<RoutedDestination<'a>> {
-        if let Some(notes) = notes {
-            notes.event(
-                Phase::Routing,
-                format_args!(
-                    "target {}; fake-ip {}",
-                    target.destination.connection_target().endpoint(),
-                    target.is_fake_dns()
-                ),
-            );
-            if let Some(hostname) = hostname {
-                notes.event(Phase::Routing, format_args!("sniff hint {hostname}"));
-            }
-            if self.has_udp_protocol_rules && target.traffic.network == crate::rules::Network::Udp {
-                notes.event(
-                    Phase::Routing,
-                    format_args!(
-                        "UDP protocol {}",
-                        target.traffic.protocol.map_or("unknown", |p| p.as_str())
-                    ),
-                );
-            }
-        }
-        let routed = self.judge_prepared(target, hostname, resolver).await?;
-        if let Some(notes) = notes
-            && let ConnectDecision::Allow {
-                chain_group,
-                remote_location,
-            } = &routed.decision
-        {
-            if let Some((description, _)) = chain_group.tracking() {
-                notes.event(
-                    Phase::Routing,
-                    format_args!("selected rule: {}", description.payload),
-                );
-            }
-            notes.event(
-                Phase::Routing,
-                format_args!(
-                    "effective target {}; pinned {:?}",
-                    remote_location.location(),
-                    remote_location.resolved_addr()
-                ),
-            );
-        }
-        Ok(routed)
-    }
-
     /// Judge a connection request, using the cache for faster repeated lookups.
     ///
     /// Takes ownership of `location` because:
@@ -789,96 +445,6 @@ pub(crate) fn matches_domain(base_domain: &str, hostname: &str) -> bool {
 struct SelectorEffects<'a, R> {
     selector: &'a ClientProxySelector,
     resolver: R,
-}
-
-impl<R> TargetEffects for SelectorEffects<'_, R> {
-    type Error = std::io::Error;
-
-    fn normalize<'a>(&self, hostname: &'a str) -> std::io::Result<impl AsRef<str> + Send + 'a> {
-        domain::normalize(hostname)
-    }
-
-    fn check_outbound(&self, address: IpAddr) -> std::io::Result<()> {
-        self.selector.egress.check_outbound_address(address)
-    }
-
-    fn is_synthetic(&self, address: IpAddr) -> bool {
-        self.selector
-            .fake_dns
-            .as_ref()
-            .is_some_and(|context| context.contains(address))
-    }
-
-    fn destination_error(&self, error: DestinationError) -> std::io::Error {
-        let message = match error {
-            DestinationError::SyntheticOutbound => "synthetic address cannot be an outbound target",
-            DestinationError::SniffedHostnameRequiresIpOrigin => {
-                "sniffed hostname requires a prepared IP-origin destination"
-            }
-        };
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
-    }
-}
-
-impl PrepareEffects for SelectorEffects<'_, ()> {
-    fn intercepts_dns(&self) -> bool {
-        self.selector.dns_interception.is_some()
-    }
-
-    fn restore_fake(&self, address: IpAddr) -> std::io::Result<Option<String>> {
-        self.selector
-            .fake_dns
-            .as_ref()
-            .map_or(Ok(None), |context| context.restore(address))
-    }
-}
-
-impl RouteEffects<NetLocation, Traffic> for SelectorEffects<'_, &Arc<dyn Resolver + '_>> {
-    fn rule_count(&self) -> usize {
-        self.selector.rules.len()
-    }
-
-    fn evaluate_rule(&self, index: usize, facts: MatchFacts<'_, Traffic>) -> RuleEvaluation {
-        let rule = &self.selector.rules[index];
-        let evaluation = rule.evaluate(
-            facts.hostname,
-            facts.ip,
-            facts.connection_target.port(),
-            facts.traffic,
-        );
-        if evaluation.outcome == Outcome::Match {
-            debug!(
-                "Matched routing rule {index} for {}",
-                facts.connection_target
-            );
-        }
-        evaluation
-    }
-
-    async fn resolve_target(&self, target: &NetLocation) -> std::io::Result<SocketAddr> {
-        resolve_single_address(self.resolver, target).await
-    }
-
-    fn cached_rule(&self, endpoint: &NetLocation) -> Option<RuleKey> {
-        self.selector.cache.as_ref()?.get(endpoint)
-    }
-
-    fn remember_rule(&self, endpoint: &NetLocation, key: RuleKey) {
-        if let Some(cache) = &self.selector.cache {
-            cache.insert(endpoint, key);
-        }
-    }
-
-    fn action(&self, rule_index: usize) -> RuleAction<'_> {
-        match &self.selector.rules[rule_index].action {
-            ConnectAction::Allow {
-                override_address, ..
-            } => RuleAction::Forward {
-                override_target: override_address.as_deref(),
-            },
-            ConnectAction::Block => RuleAction::Block,
-        }
-    }
 }
 
 // Helper function for testing - exposed for unit tests

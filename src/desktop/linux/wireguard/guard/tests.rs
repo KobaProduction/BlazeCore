@@ -46,18 +46,8 @@ fn protected_rules_require_local_protected_then_main() {
         main.header.family = family;
         let mut marked = rule(0, Some(MARK));
         marked.header.family = family;
-        assert!(
-            check_unmarked_rules(
-                &[
-                    marked.clone(),
-                    local.clone(),
-                    protected.clone(),
-                    main.clone()
-                ],
-                176
-            )
-            .is_ok()
-        );
+        let rules = [marked, local.clone(), protected.clone(), main.clone()];
+        assert!(check_unmarked_rules(&rules, 176).is_ok());
         assert!(check_unmarked_rules(&[local.clone(), main.clone()], 176).is_err());
         protected
             .attributes
@@ -110,23 +100,7 @@ fn linux_wireguard_guard_accepts_only_disabled_prefix_suppression() {
 
 #[test]
 fn linux_wireguard_guard_rejects_throw_and_mismatched_underlay_routes() {
-    let mut route = RouteMessage::default();
-    route.header.kind = RouteType::Throw;
-    assert!(guard_route(&route, &[], 4).is_err());
-    route.header.kind = RouteType::Unreachable;
-    route.attributes.push(RouteAttribute::Priority(32760));
-    assert!(matches!(
-        guard_route(&route, &[], 4),
-        Ok(GuardRoute::Unreachable)
-    ));
-
-    route.header.kind = RouteType::Unicast;
-    route.header.destination_prefix_length = 30;
-    route.attributes = vec![
-        RouteAttribute::Destination(RouteAddress::Inet("192.0.2.0".parse().unwrap())),
-        RouteAttribute::Oif(4),
-        RouteAttribute::Priority(100),
-    ];
+    let mut route = underlay_route();
     let prefix = [
         crate::config::linux_wireguard::LinuxWireguardUnderlayRoute {
             prefix: "192.0.2.0/30".parse().unwrap(),
@@ -142,12 +116,37 @@ fn linux_wireguard_guard_rejects_throw_and_mismatched_underlay_routes() {
     assert!(guard_route(&route, &prefix, 4).is_err());
 }
 
+fn underlay_route() -> RouteMessage {
+    let mut route = unreachable_route();
+
+    route.header.kind = RouteType::Unicast;
+    route.header.destination_prefix_length = 30;
+    route.attributes = vec![
+        RouteAttribute::Destination(RouteAddress::Inet("192.0.2.0".parse().unwrap())),
+        RouteAttribute::Oif(4),
+        RouteAttribute::Priority(100),
+    ];
+    route
+}
+
+fn unreachable_route() -> RouteMessage {
+    let mut route = RouteMessage::default();
+    route.header.kind = RouteType::Throw;
+    assert!(guard_route(&route, &[], 4).is_err());
+    route.header.kind = RouteType::Unreachable;
+    route.attributes.push(RouteAttribute::Priority(32760));
+    assert!(matches!(
+        guard_route(&route, &[], 4),
+        Ok(GuardRoute::Unreachable)
+    ));
+    route
+}
+
 #[test]
 fn linux_wireguard_guard_accepts_only_passive_route_cache_info() {
     let mut route = RouteMessage::default();
     route.header.address_family = AddressFamily::Inet6;
     route.header.kind = RouteType::Unreachable;
-    route.attributes.push(RouteAttribute::Priority(32760));
     let mut cache = RouteCacheInfo::parse(&[0; 32]).unwrap();
     route.attributes = vec![
         RouteAttribute::CacheInfo(cache),
@@ -157,11 +156,9 @@ fn linux_wireguard_guard_accepts_only_passive_route_cache_info() {
         guard_route(&route, &[], 4),
         Ok(GuardRoute::Unreachable)
     ));
-
     cache.expires = 1;
     route.attributes[0] = RouteAttribute::CacheInfo(cache);
     assert!(guard_route(&route, &[], 4).is_err());
-
     cache.expires = 0;
     cache.error = 1;
     route.attributes[0] = RouteAttribute::CacheInfo(cache);

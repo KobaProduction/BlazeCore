@@ -1,0 +1,30 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "tls",
+        "tls_targets": {{
+          "localhost": {{
+            "cert": "-----BEGIN CERTIFICATE-----bad",
+            "key": "-----BEGIN PRIVATE KEY-----bad",
+            "protocol": {{
+              "type": "http"
+            }}
+          }}
+        }}
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

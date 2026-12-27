@@ -12,6 +12,9 @@ use super::reality_fixtures::{
 use crate::reality::reality_hello::{RealityGroup, extract_client_key_shares};
 use crate::reality::{CipherSuite, DEFAULT_CIPHER_SUITES, reality_rustls_adapter};
 
+mod metadata;
+mod records;
+use records::mutate_record;
 #[derive(Debug, Default)]
 struct Secrets(Mutex<std::collections::HashMap<String, Vec<u8>>>);
 
@@ -25,21 +28,25 @@ fn provider_preserves_cipher_defaults_order_and_duplicates() {
         ],
         vec![CipherSuite::AES_128_GCM_SHA256; 2],
     ] {
-        let provider = reality_rustls_adapter::provider(&suites);
-        let expected = if suites.is_empty() {
-            DEFAULT_CIPHER_SUITES
-        } else {
-            &suites
-        };
-        assert_eq!(
-            provider
-                .cipher_suites
-                .iter()
-                .map(|suite| u16::from(suite.suite()))
-                .collect::<Vec<_>>(),
-            expected.iter().map(CipherSuite::id).collect::<Vec<_>>()
-        );
+        check_suites(&suites);
     }
+}
+
+fn check_suites(suites: &[CipherSuite]) {
+    let provider = reality_rustls_adapter::provider(suites);
+    let expected = if suites.is_empty() {
+        DEFAULT_CIPHER_SUITES
+    } else {
+        suites
+    };
+    assert_eq!(
+        provider
+            .cipher_suites
+            .iter()
+            .map(|suite| u16::from(suite.suite()))
+            .collect::<Vec<_>>(),
+        expected.iter().map(CipherSuite::id).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -57,15 +64,7 @@ fn interleaved_connections_do_not_share_authentication_state() {
 #[test]
 fn real_target_certificate_never_authenticates_reality() {
     let (cc, _) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let cert = rcgen::generate_simple_self_signed(vec!["cover.test".into()]).unwrap();
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-    let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+    let mut server = ordinary_server();
     let mut client = cc.create_connection().unwrap();
     let mut wire = Vec::new();
     client.write_tls(&mut wire).unwrap();
@@ -83,46 +82,21 @@ fn real_target_certificate_never_authenticates_reality() {
     assert!(client.is_handshaking() && !client.wants_write());
 }
 
+fn ordinary_server() -> rustls::ServerConnection {
+    let cert = rcgen::generate_simple_self_signed(vec!["cover.test".into()]).unwrap();
+    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    rustls::ServerConnection::new(Arc::new(config)).unwrap()
+}
+
 #[test]
 fn authenticated_hellos_longer_than_one_record_reach_rustls() {
-    use crate::reality::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
-    let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let mut client = cc.create_connection().unwrap();
-    let mut records = Vec::new();
-    client.write_tls(&mut records).unwrap();
-    // Pad the hello past 16 KiB, as a client could after reassembly, and authenticate it again.
-    let mut padding = vec![0xff, 0xa5, 0x45, 0x00];
-    padding.resize(4 + 0x4500, 0);
-    let records = crate::sniff::tests::extend_hello(records, &padding);
-    // Rejoin the records into the single record that reassembly produces.
-    let mut hello = crate::sniff::tests::records(&records, u16::MAX.into());
-    let message_len = usize::from(u16::from_be_bytes([hello[3], hello[4]]));
-    assert_eq!(hello.len(), 5 + message_len);
-    assert!(message_len > 16384);
-    let shares = extract_client_key_shares(&hello).unwrap();
-    let shared =
-        perform_ecdh(&sc.private_key, shares.authentication_public_key().unwrap()).unwrap();
-    let auth = derive_auth_key(&shared, &hello[11..31], b"REALITY").unwrap();
-    let mut aad = hello[5..].to_vec();
-    aad[39..71].fill(0);
-    let mut payload = [0; 16];
-    payload[..3].copy_from_slice(&[1, 8, 0]);
-    payload[8..].fill(1);
-    let session = encrypt_session_id(&payload, &auth, &hello[31..43], &aad).unwrap();
-    hello[44..76].copy_from_slice(&session);
-
-    let mut server = sc
-        .authenticate_client_hello(&hello)
-        .unwrap()
-        .into_connection(&target_records(
-            RealityGroup::X25519MlKem768,
-            CipherSuite::AES_128_GCM_SHA256,
-            &hello[44..76],
-        ))
-        .unwrap();
-    let mut flight = Vec::new();
-    server.write_tls(&mut flight).unwrap();
-    assert!(!flight.is_empty());
+    metadata::padded();
 }
 
 #[test]
@@ -160,14 +134,7 @@ fn pending_pair(
     omit_ed25519: bool,
 ) -> (TlsConnection, TlsConnection, Vec<Bytes>) {
     let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let crypto = reality_rustls_adapter::provider(&cc.cipher_suites);
-    let mut schemes = crypto.signature_verification_algorithms.supported_schemes();
-    if omit_ed25519 {
-        schemes.retain(|scheme| *scheme != rustls::SignatureScheme::ED25519);
-    }
-    let mut client = cc
-        .create_connection_with_options(crypto, schemes, secrets)
-        .unwrap();
+    let mut client = logged_client(cc, secrets, omit_ed25519);
     let mut hello = Vec::new();
     client.write_tls(&mut hello).unwrap();
     let authenticated = sc.authenticate_client_hello(&hello).unwrap();
@@ -182,62 +149,18 @@ fn pending_pair(
     (client, server, records(&wire))
 }
 
-fn mutate_record(
-    record: &Bytes,
-    secret: &[u8],
-    seq: u64,
-    change: impl FnOnce(&mut Vec<u8>),
-) -> Vec<u8> {
-    use aws_lc_rs::{aead, hkdf};
-    struct Length(usize);
-    impl hkdf::KeyType for Length {
-        fn len(&self) -> usize {
-            self.0
-        }
+fn logged_client(
+    cc: crate::reality::RealityClientConfig,
+    secrets: Arc<Secrets>,
+    omit_ed25519: bool,
+) -> TlsConnection {
+    let crypto = reality_rustls_adapter::provider(&cc.cipher_suites);
+    let mut schemes = crypto.signature_verification_algorithms.supported_schemes();
+    if omit_ed25519 {
+        schemes.retain(|scheme| *scheme != rustls::SignatureScheme::ED25519);
     }
-    let expand = |label: &[u8], len: usize| {
-        let mut info = (len as u16).to_be_bytes().to_vec();
-        info.push((6 + label.len()) as u8);
-        info.extend_from_slice(b"tls13 ");
-        info.extend_from_slice(label);
-        info.push(0);
-        let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, secret);
-        let mut output = vec![0; len];
-        prk.expand(&[&info], Length(len))
-            .unwrap()
-            .fill(&mut output)
-            .unwrap();
-        output
-    };
-    let key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_128_GCM, &expand(b"key", 16)).unwrap(),
-    );
-    let mut nonce: [u8; 12] = expand(b"iv", 12).try_into().unwrap();
-    for (byte, sequence) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
-        *byte ^= sequence;
-    }
-    let mut plaintext = record[5..].to_vec();
-    let len = key
-        .open_in_place(
-            aead::Nonce::assume_unique_for_key(nonce),
-            aead::Aad::from(&record[..5]),
-            &mut plaintext,
-        )
+    cc.create_connection_with_options(crypto, schemes, secrets)
         .unwrap()
-        .len();
-    plaintext.truncate(len);
-    let original_len = plaintext.len();
-    change(&mut plaintext);
-    assert_eq!(plaintext.len(), original_len);
-    let mut output = record[..5].to_vec();
-    key.seal_in_place_append_tag(
-        aead::Nonce::assume_unique_for_key(nonce),
-        aead::Aad::from(&record[..5]),
-        &mut plaintext,
-    )
-    .unwrap();
-    output.extend_from_slice(&plaintext);
-    output
 }
 
 #[test]
@@ -267,22 +190,26 @@ fn authenticated_unadvertised_ed25519_and_key_updates() {
     server.feed(&wire).unwrap();
     assert!(!client.is_handshaking() && !server.is_handshaking());
     for _ in 0..3 {
-        client.refresh_traffic_keys().unwrap();
-        client.writer().write_all(b"updated client").unwrap();
-        wire.clear();
-        client.write_tls(&mut wire).unwrap();
-        server.feed(&wire).unwrap();
-        let mut data = [0; 14];
-        server.reader().read_exact(&mut data).unwrap();
-        assert_eq!(&data, b"updated client");
-        server.refresh_traffic_keys().unwrap();
-        server.writer().write_all(b"updated server").unwrap();
-        wire.clear();
-        server.write_tls(&mut wire).unwrap();
-        client.feed(&wire).unwrap();
-        client.reader().read_exact(&mut data).unwrap();
-        assert_eq!(&data, b"updated server");
+        key_update(&mut client, &mut server, &mut wire);
     }
+}
+
+fn key_update(client: &mut TlsConnection, server: &mut TlsConnection, wire: &mut Vec<u8>) {
+    client.refresh_traffic_keys().unwrap();
+    client.writer().write_all(b"updated client").unwrap();
+    wire.clear();
+    client.write_tls(wire).unwrap();
+    server.feed(wire).unwrap();
+    let mut data = [0; 14];
+    server.reader().read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"updated client");
+    server.refresh_traffic_keys().unwrap();
+    server.writer().write_all(b"updated server").unwrap();
+    wire.clear();
+    server.write_tls(wire).unwrap();
+    client.feed(wire).unwrap();
+    client.reader().read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"updated server");
 }
 
 #[test]
@@ -293,32 +220,7 @@ fn certificate_verify_and_server_finished_must_verify() {
         (4, io::ErrorKind::PermissionDenied),
         (5, io::ErrorKind::InvalidData),
     ] {
-        let secrets = Arc::new(Secrets::default());
-        let (mut client, _, flight) = pending_pair(secrets.clone(), true);
-        for record in &flight[..index] {
-            client.feed(record).unwrap();
-        }
-        let secret = secrets.0.lock()["SERVER_HANDSHAKE_TRAFFIC_SECRET"].clone();
-        let bad = mutate_record(&flight[index], &secret, (index - 2) as u64, |plaintext| {
-            let offset = if index == 3 {
-                let len =
-                    u32::from_be_bytes([0, plaintext[8], plaintext[9], plaintext[10]]) as usize;
-                11 + len - 1
-            } else {
-                8
-            };
-            plaintext[offset] ^= 1;
-        });
-        let mutated_flight = [bad, flight[index + 1..].concat()].concat();
-        let error = client.feed(&mutated_flight).unwrap_err();
-        assert_eq!(error.kind(), kind);
-        assert!(client.is_handshaking());
-        assert!(client.reader().fill_buf().is_err());
-        assert!(client.writer().write(b"forbidden").is_err());
-        let mut output = Vec::new();
-        assert_eq!(client.write_tls(&mut output).unwrap(), 0);
-        assert!(output.is_empty());
-        assert!(client.process_new_packets().is_err());
+        records::check_corruption(index, kind);
     }
 }
 
@@ -338,39 +240,7 @@ fn firefox_fingerprint_authenticates_reality() {
 
 #[test]
 fn client_hello_carries_authenticated_reality_metadata() {
-    use crate::reality::reality_auth::{decrypt_session_id, derive_auth_key, perform_ecdh};
-
-    let (mut cc, mut sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let short_id = [1, 2, 3, 4, 5, 6, 7, 8];
-    cc.short_id = short_id;
-    sc.short_ids = vec![[0; 8], short_id, [255; 8]];
-    sc.min_client_version = Some([1, 8, 0]);
-    sc.max_client_version = Some([1, 8, 0]);
-    sc.max_time_diff = Some(60_000);
-
-    let mut client = cc.create_connection().unwrap();
-    let mut hello = Vec::new();
-    client.write_tls(&mut hello).unwrap();
-    let shares = extract_client_key_shares(&hello).unwrap();
-    let shared =
-        perform_ecdh(&sc.private_key, shares.authentication_public_key().unwrap()).unwrap();
-    let auth = derive_auth_key(&shared, &hello[11..31], b"REALITY").unwrap();
-    assert_eq!(hello[43], 32);
-    let session = hello[44..76].try_into().unwrap();
-    let mut aad = hello[5..].to_vec();
-    aad[39..71].fill(0);
-    let metadata = decrypt_session_id(session, &auth, &hello[31..43], &aad).unwrap();
-    assert_eq!(metadata[..4], [1, 8, 0, 0]);
-    let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
-    assert!(
-        timestamp.abs_diff(
-            crate::clock::RuntimeClock::default()
-                .unix_seconds()
-                .unwrap()
-        ) <= 1
-    );
-    assert_eq!(metadata[8..], short_id);
-    sc.authenticate_client_hello(&hello).unwrap();
+    metadata::wire();
 }
 
 #[test]
@@ -384,49 +254,7 @@ fn corrected_clock_reaches_authenticated_wire_timestamp_and_server_policy() {
         );
         return;
     }
-    use crate::reality::reality_auth::{decrypt_session_id, derive_auth_key, perform_ecdh};
-    let clock = Arc::new(crate::clock::RuntimeClock::default());
-    let raw = clock.unix_seconds().unwrap();
-    let (cc, mut sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    sc.max_time_diff = crate::config::common::default_reality_time_diff();
-    assert_eq!(sc.max_time_diff, Some(60_000));
-    let mut uncorrected = Vec::new();
-    cc.clone()
-        .create_connection()
-        .unwrap()
-        .write_tls(&mut uncorrected)
-        .unwrap();
-    let corrected = crate::clock::test_offset(&clock, 600_000_000);
-    let mut hello = Vec::new();
-    cc.create_connection_at(&clock)
-        .unwrap()
-        .write_tls(&mut hello)
-        .unwrap();
-    let shares = extract_client_key_shares(&hello).unwrap();
-    let shared =
-        perform_ecdh(&sc.private_key, shares.authentication_public_key().unwrap()).unwrap();
-    let auth = derive_auth_key(&shared, &hello[11..31], b"REALITY").unwrap();
-    let mut aad = hello[5..].to_vec();
-    aad[39..71].fill(0);
-    let metadata = decrypt_session_id(
-        hello[44..76].try_into().unwrap(),
-        &auth,
-        &hello[31..43],
-        &aad,
-    )
-    .unwrap();
-    let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
-    assert!(timestamp.abs_diff(raw + 600) <= 1);
-    sc.clone()
-        .authenticate_client_hello_at(&hello, &clock)
-        .unwrap();
-    assert!(
-        sc.clone()
-            .authenticate_client_hello_at(&uncorrected, &clock)
-            .is_err()
-    );
-    drop(corrected);
-    assert!(sc.authenticate_client_hello(&hello).is_err());
+    metadata::corrected_clock();
 }
 
 #[test]
@@ -442,74 +270,7 @@ fn authentication_policy_and_client_share_variants() {
         "timestamp",
         "tampered-hello",
     ] {
-        let (mut cc, mut sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-        match case {
-            "short-id" => cc.short_id = [2; 8],
-            "static-key" => sc.private_key = [43; 32],
-            "minimum" => sc.min_client_version = Some([1, 8, 1]),
-            "maximum" => sc.max_client_version = Some([1, 7, 9]),
-            _ => {}
-        }
-        let mut crypto = reality_rustls_adapter::provider(&cc.cipher_suites);
-        if case == "plain-only" {
-            crypto.kx_groups.remove(0);
-        }
-        if case == "hybrid-only" {
-            crypto.kx_groups.pop();
-        }
-        let schemes = crypto.signature_verification_algorithms.supported_schemes();
-        let mut client = cc
-            .create_connection_with_options(crypto, schemes, Arc::new(rustls::NoKeyLog {}))
-            .unwrap();
-        let mut hello = Vec::new();
-        client.write_tls(&mut hello).unwrap();
-        if case == "tampered-hello" {
-            hello[11] ^= 1;
-        }
-        if case == "timestamp" {
-            use crate::reality::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
-            let shares = extract_client_key_shares(&hello).unwrap();
-            let shared =
-                perform_ecdh(&sc.private_key, shares.authentication_public_key().unwrap()).unwrap();
-            let auth = derive_auth_key(&shared, &hello[11..31], b"REALITY").unwrap();
-            let mut aad = hello[5..].to_vec();
-            aad[39..71].fill(0);
-            let mut payload = [0; 16];
-            payload[..3].copy_from_slice(&[1, 8, 0]);
-            payload[8..].fill(1);
-            let session = encrypt_session_id(&payload, &auth, &hello[31..43], &aad).unwrap();
-            hello[44..76].copy_from_slice(&session);
-            sc.max_time_diff = Some(60_000);
-        }
-        let result = sc.authenticate_client_hello(&hello);
-        if matches!(case, "valid" | "plain-only" | "hybrid-only") {
-            let authenticated = result.unwrap();
-            let group = if case == "plain-only" {
-                RealityGroup::X25519
-            } else {
-                RealityGroup::X25519MlKem768
-            };
-            let mut server = authenticated
-                .into_connection(&target_records(
-                    group,
-                    CipherSuite::AES_128_GCM_SHA256,
-                    &hello[44..76],
-                ))
-                .unwrap();
-            let mut flight = Vec::new();
-            server.write_tls(&mut flight).unwrap();
-            client.feed(&flight).unwrap();
-            flight.clear();
-            client.write_tls(&mut flight).unwrap();
-            server.feed(&flight).unwrap();
-            assert!(!server.is_handshaking());
-        } else {
-            assert_eq!(
-                result.unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied,
-                "{case}"
-            );
-        }
+        metadata::policy(case);
     }
 }
 
@@ -566,17 +327,26 @@ fn target_selection_is_an_allowlist_not_local_preference() {
             &hello[44..76],
         );
         let result = authenticated.into_connection(&target);
-        if allowed {
-            let mut server = result.unwrap();
-            let mut wire = Vec::new();
-            server.write_tls(&mut wire).unwrap();
-            // This fixture has supported_versions before key_share; preserve every byte preceding the share.
-            assert_eq!(&wire[..90], &target[0][..90]);
-            client.feed(&wire).unwrap();
-            assert!(!client.is_handshaking());
-        } else {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
-        }
+        check_selection(result, allowed, client, &target);
+    }
+}
+
+fn check_selection(
+    result: io::Result<TlsConnection>,
+    allowed: bool,
+    mut client: TlsConnection,
+    target: &[Bytes],
+) {
+    if allowed {
+        let mut server = result.unwrap();
+        let mut wire = Vec::new();
+        server.write_tls(&mut wire).unwrap();
+        // This fixture has supported_versions before key_share; preserve every byte preceding the share.
+        assert_eq!(&wire[..90], &target[0][..90]);
+        client.feed(&wire).unwrap();
+        assert!(!client.is_handshaking());
+    } else {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 }
 
@@ -593,95 +363,13 @@ fn rejected_templates_never_queue_synthetic_output() {
         "session",
         "unknown-extension",
     ] {
-        let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-        let mut client = cc.create_connection().unwrap();
-        let mut hello = Vec::new();
-        client.write_tls(&mut hello).unwrap();
-        let authenticated = sc.authenticate_client_hello(&hello).unwrap();
-        let mut target = separate_target_records(
-            RealityGroup::X25519,
-            CipherSuite::AES_128_GCM_SHA256,
-            &hello[44..76],
-        );
-        let mutation = match case {
-            "ccs" => Some((1, 5)),
-            "version" => Some((2, 2)),
-            "type" => Some((2, 0)),
-            "length" => Some((3, 4)),
-            "session" => Some((0, 44)),
-            "unknown-extension" => {
-                target[0] = target_with_unknown_extension(&target[0]);
-                None
-            }
-            "short" => {
-                target[3] = Bytes::from_static(&[
-                    23, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                ]);
-                Some((3, 5))
-            }
-            "short-extensions" => {
-                let mut record = write_record_header(23, 22);
-                record.resize(27, 0);
-                target[2] = record.into();
-                None
-            }
-            "extra" => {
-                target.extend([target[5].clone(), target[5].clone()]);
-                Some((7, 5))
-            }
-            _ => unreachable!(),
-        };
-        if let Some((index, offset)) = mutation {
-            let mut bad = target[index].to_vec();
-            bad[offset] ^= 1;
-            target[index] = bad.into();
-        }
-        assert_eq!(
-            authenticated.into_connection(&target).unwrap_err().kind(),
-            io::ErrorKind::Unsupported,
-            "{case}"
-        );
+        records::check_template(case);
     }
 }
 
 #[test]
 fn authenticated_invalid_tls_shares_forward_before_commit() {
-    use crate::reality::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
-    let (cc, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let mut client = cc.create_connection().unwrap();
-    let mut hello = Vec::new();
-    client.write_tls(&mut hello).unwrap();
-    let shares = extract_client_key_shares(&hello).unwrap();
-    let shared =
-        perform_ecdh(&sc.private_key, shares.authentication_public_key().unwrap()).unwrap();
-    let auth = derive_auth_key(&shared, &hello[11..31], b"REALITY").unwrap();
-    let hybrid = shares.hybrid.unwrap();
-    let position = hello
-        .windows(hybrid.len())
-        .position(|bytes| bytes == hybrid.as_slice())
-        .unwrap();
-    for invalid_mlkem in [false, true] {
-        let mut hello = hello.clone();
-        if invalid_mlkem {
-            hello[position..position + 1184].fill(255);
-        } else {
-            hello[position + 1184..position + 1216].fill(0);
-        }
-        let mut aad = hello[5..].to_vec();
-        aad[39..71].fill(0);
-        let mut payload = [0; 16];
-        payload[..3].copy_from_slice(&[1, 8, 0]);
-        payload[8..].fill(1);
-        let session = encrypt_session_id(&payload, &auth, &hello[31..43], &aad).unwrap();
-        hello[44..76].copy_from_slice(&session);
-        let authenticated = sc.clone().authenticate_client_hello(&hello).unwrap();
-        let result = authenticated.into_connection(&target_records(
-            RealityGroup::X25519MlKem768,
-            CipherSuite::AES_128_GCM_SHA256,
-            &session,
-        ));
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
-    }
+    metadata::invalid_shares();
 }
 
 #[test]
@@ -703,12 +391,13 @@ fn tcp_eof_without_close_notify_is_not_clean_tls_eof() {
     let mut request = [0; 7];
     server.reader().read_exact(&mut request).unwrap();
     assert_eq!(&request, b"request");
+    unexpected_eof(client, &mut response);
+    unexpected_eof(server, &mut request);
+}
+
+fn unexpected_eof(mut client: TlsConnection, response: &mut [u8]) {
     assert_eq!(
-        client.reader().read(&mut response).unwrap_err().kind(),
-        io::ErrorKind::UnexpectedEof
-    );
-    assert_eq!(
-        server.reader().read(&mut request).unwrap_err().kind(),
+        client.reader().read(response).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
 }

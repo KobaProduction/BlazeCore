@@ -29,6 +29,18 @@ pub(super) struct AdapterDns {
 
 impl AdapterDns {
     pub(super) fn new(luid: NET_LUID_LH) -> io::Result<Self> {
+        let set = Self::load_set_dns()?;
+        let mut guid = GUID::default();
+        check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) })?;
+        Ok(Self {
+            set,
+            luid,
+            guid,
+            installed: [false; 2],
+        })
+    }
+
+    fn load_set_dns() -> io::Result<SetDns> {
         // IP Helper is already linked by the route and interface calls.
         let name: Vec<u16> = "iphlpapi.dll".encode_utf16().chain([0]).collect();
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
@@ -45,14 +57,7 @@ impl AdapterDns {
         // The function uses the documented IP Helper ABI and the module remains loaded.
         let set =
             unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, SetDns>(export) };
-        let mut guid = GUID::default();
-        check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) })?;
-        Ok(Self {
-            set,
-            luid,
-            guid,
-            installed: [false; 2],
-        })
+        Ok(set)
     }
 
     pub(super) fn install(&mut self, servers: &[IpAddr]) -> io::Result<()> {

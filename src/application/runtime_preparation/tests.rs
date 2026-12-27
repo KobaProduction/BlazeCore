@@ -177,6 +177,15 @@ struct SourceEffects {
     memory: Vec<u8>,
 }
 
+impl SourceEffects {
+    fn with_memory(memory: Vec<u8>) -> Self {
+        Self {
+            events: Vec::new(),
+            retained_lease: false,
+            memory,
+        }
+    }
+}
 impl CandidateSources for SourceEffects {
     type Configs = Vec<u8>;
     type Memory = Vec<u8>;
@@ -212,11 +221,7 @@ impl CandidateSources for SourceEffects {
 
 #[test]
 fn check_embeds_certificates_without_acquiring_cache_or_bootstrapping() {
-    let mut effects = SourceEffects {
-        events: Vec::new(),
-        retained_lease: false,
-        memory: vec![4],
-    };
+    let mut effects = SourceEffects::with_memory(vec![4]);
     let prepared = run(prepare_candidate_sources(
         &mut effects,
         CandidateMode::Check,
@@ -233,11 +238,7 @@ fn check_embeds_certificates_without_acquiring_cache_or_bootstrapping() {
 
 #[test]
 fn runtime_leases_then_embeds_then_bootstraps_and_supplies_memory_to_compiler() {
-    let mut effects = SourceEffects {
-        events: Vec::new(),
-        retained_lease: false,
-        memory: vec![4],
-    };
+    let mut effects = SourceEffects::with_memory(vec![4]);
     let prepared = run(prepare_candidate_sources(
         &mut effects,
         CandidateMode::Runtime,
@@ -312,55 +313,51 @@ fn process_prepares_candidate_without_changing_live_admission() {
 
 #[test]
 fn process_dns_failure_releases_wireguard_and_adds_only_a_live_cap_advisory() {
-    let cases = [
-        (
-            None,
-            Error::Dns,
-            &[Event::MemoryLimits, Event::ReleaseWireGuard][..],
-        ),
-        (
-            Some(64),
-            Error::Advisory(DnsMemoryLimits {
-                live: None,
-                candidate: Some(64),
-            }),
-            &[
-                Event::MemoryLimits,
-                Event::Advisory,
-                Event::ReleaseWireGuard,
-            ][..],
-        ),
-    ];
-    for (quic_cap, expected, tail) in cases {
-        let mut effects = Effects {
-            dns_fails: true,
-            ..Effects::default()
-        };
-        let mut config = Candidate {
-            quic_cap,
-            ..Candidate::default()
-        };
-        assert_eq!(
-            run(prepare_process(&mut effects, &mut config)).err(),
-            Some(expected)
-        );
-        assert_eq!(
-            effects.trace.lock().unwrap().as_slice(),
-            &[PROCESS_DNS_PREFIX.as_slice(), tail].concat()
-        );
-    }
+    assert_dns_failure(
+        None,
+        Error::Dns,
+        &[Event::MemoryLimits, Event::ReleaseWireGuard],
+    );
+    let limits = DnsMemoryLimits {
+        live: None,
+        candidate: Some(64),
+    };
+    assert_dns_failure(
+        Some(64),
+        Error::Advisory(limits),
+        &[
+            Event::MemoryLimits,
+            Event::Advisory,
+            Event::ReleaseWireGuard,
+        ],
+    );
+}
+fn dns_failure_fixture(quic_cap: Option<usize>) -> (Effects, Candidate) {
+    let effects = Effects {
+        dns_fails: true,
+        ..Effects::default()
+    };
+    let config = Candidate {
+        quic_cap,
+        ..Candidate::default()
+    };
+    (effects, config)
+}
+fn assert_dns_failure(quic_cap: Option<usize>, expected: Error, tail: &[Event]) {
+    let (mut effects, mut config) = dns_failure_fixture(quic_cap);
+    assert_eq!(
+        run(prepare_process(&mut effects, &mut config)).err(),
+        Some(expected)
+    );
+    assert_eq!(
+        effects.trace.lock().unwrap().as_slice(),
+        &[PROCESS_DNS_PREFIX.as_slice(), tail].concat()
+    );
 }
 
 #[test]
 fn mobile_dns_failure_drops_reporter_before_wireguard_and_certificates() {
-    let mut effects = Effects {
-        dns_fails: true,
-        ..Effects::default()
-    };
-    let mut config = Candidate {
-        quic_cap: Some(64),
-        ..Candidate::default()
-    };
+    let (mut effects, mut config) = dns_failure_fixture(Some(64));
     assert_eq!(
         run(prepare_mobile(&mut effects, &mut config)).err(),
         Some(Error::Dns)

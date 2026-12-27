@@ -1,0 +1,9 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": false
+    }}
+  }}
+]

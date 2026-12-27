@@ -1,0 +1,21 @@
+{{
+  "log": {{"level": "debug"}},
+  "inbounds": [{{
+    "type": "naive",
+    "tag": "naive-in",
+    "listen": "{}",
+    "listen_port": {},
+    "users": [{{"username": "{}", "password": "{}"}}],
+    "tls": {{
+      "enabled": true,
+      "server_name": "{}",
+      "alpn": ["h2"],
+      "certificate_path": "{}",
+      "key_path": "{}"
+    }}
+  }}],
+  "outbounds": [{{
+    "type": "direct",
+    "tag": "direct"
+  }}]
+}}

@@ -20,7 +20,6 @@ pub(crate) use tests::reality_fixtures::{default_target_records, established_pai
 
 pub use reality_cipher_suite::{CipherSuite, DEFAULT_CIPHER_SUITES};
 pub(crate) use reality_config::parse_server_name;
-#[allow(unused_imports)]
 pub use reality_mldsa::{
     VerifyKey as Mldsa65VerifyKey, decode_mldsa65_seed, decode_mldsa65_verify,
     generate_mldsa65_keypair, mldsa65_signing_key,
@@ -33,6 +32,7 @@ pub use reality_config::{
 
 pub use reality_client::RealityClientConfig;
 pub use reality_client_handler::RealityClientHandler;
+pub(crate) use reality_client_handler::RealityInnerClientHandler;
 pub use reality_server::RealityServerConfig;
 pub use reality_server_handler::RealityServerTarget;
 pub(crate) use reality_server_handler::setup_reality_server_stream_at;

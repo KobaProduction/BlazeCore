@@ -24,6 +24,16 @@ struct Memory {
 }
 
 struct Recorder(Arc<Mutex<Memory>>);
+impl Recorder {
+    fn attempt(
+        &self,
+        kind: AttemptKind,
+        executor: &Executor,
+        boundary: Boundary,
+    ) -> Result<u16, Error> {
+        complete(run_attempt(request(kind, &[]), executor, &boundary, self))
+    }
+}
 impl AttemptRecorder<Error> for Recorder {
     type Tickets = u64;
     fn begin(&self, full: bool) -> Result<(), Error> {
@@ -65,14 +75,16 @@ enum Effect {
     ChangeRevision,
 }
 
+type ProbeResult = Result<Observation, Failure<Error>>;
+
 struct Executor {
     memory: Arc<Mutex<Memory>>,
-    result: Mutex<Option<Result<Observation, Failure<Error>>>>,
+    result: Mutex<Option<ProbeResult>>,
     effect: Effect,
 }
 impl ProbeExecutor for Executor {
     type Error = Error;
-    fn execute(&self) -> impl Future<Output = Result<Observation, Failure<Error>>> + Send {
+    fn execute(&self) -> impl Future<Output = ProbeResult> + Send {
         self.memory.lock().unwrap().events.push("execute");
         let result = self.result.lock().unwrap().take().unwrap();
         async move {
@@ -94,7 +106,7 @@ enum Boundary {
 impl AttemptBoundary<Error> for Boundary {
     async fn wait<F>(&self, _deadline: Instant, operation: F) -> ExecutionOutcome<Error>
     where
-        F: Future<Output = Result<Observation, Failure<Error>>> + Send,
+        F: Future<Output = ProbeResult> + Send,
     {
         match self {
             Self::Complete => ExecutionOutcome::Completed(operation.await),
@@ -118,7 +130,7 @@ fn request(kind: AttemptKind, ranges: &[(u16, u16)]) -> AttemptRequest<'_> {
     }
 }
 
-fn executor(memory: &Arc<Mutex<Memory>>, result: Result<Observation, Failure<Error>>) -> Executor {
+fn executor(memory: &Arc<Mutex<Memory>>, result: ProbeResult) -> Executor {
     Executor {
         memory: memory.clone(),
         result: Mutex::new(Some(result)),
@@ -153,22 +165,15 @@ fn queued_expiry_is_not_evidence_but_full_budget_expiry_records_dead() {
         let executor = executor(&memory, Ok(healthy()));
         let recorder = Recorder(memory.clone());
         assert_eq!(
-            complete(run_attempt(
-                request(kind, &[]),
-                &executor,
-                &Boundary::Expire,
-                &recorder
-            )),
+            recorder.attempt(kind, &executor, Boundary::Expire),
             Err(Error::Timeout)
         );
         let memory = memory.lock().unwrap();
         let queued = kind == AttemptKind::Request { queued: true };
         assert_eq!(memory.history.len(), usize::from(!queued));
         assert_eq!(memory.samples.len(), usize::from(!queued));
-        assert_eq!(
-            memory.begun,
-            [kind == AttemptKind::Request { queued: false }]
-        );
+        let full = kind == AttemptKind::Request { queued: false };
+        assert_eq!(memory.begun, [full]);
     }
 }
 
@@ -184,12 +189,7 @@ fn local_failures_skip_history_and_automatic_health_but_retain_the_error() {
     );
     let recorder = Recorder(memory.clone());
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Complete),
         Err(Error::Local)
     );
     let memory = memory.lock().unwrap();
@@ -210,12 +210,7 @@ fn remote_failure_records_dead_and_retains_the_original_error() {
     );
     let recorder = Recorder(memory.clone());
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Complete),
         Err(Error::Remote)
     );
     let memory = memory.lock().unwrap();
@@ -253,23 +248,13 @@ fn preflight_and_cancelled_boundaries_never_publish() {
     let executor = executor(&memory, Ok(healthy()));
     let recorder = Recorder(memory.clone());
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Complete),
         Err(Error::Epoch)
     );
     assert_eq!(memory.lock().unwrap().events, ["begin"]);
     memory.lock().unwrap().invalid = false;
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Cancel,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Cancel),
         Err(Error::Shutdown)
     );
     assert!(memory.lock().unwrap().history.is_empty());
@@ -283,12 +268,7 @@ fn publication_fence_rejects_generation_changed_during_execution() {
     executor.effect = Effect::Invalidate;
     let recorder = Recorder(memory.clone());
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Complete),
         Err(Error::Epoch)
     );
     assert!(memory.lock().unwrap().history.is_empty());
@@ -301,12 +281,7 @@ fn changed_revision_discards_automatic_sample_but_keeps_history() {
     executor.effect = Effect::ChangeRevision;
     let recorder = Recorder(memory.clone());
     assert_eq!(
-        complete(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        )),
+        recorder.attempt(AttemptKind::Automatic, &executor, Boundary::Complete),
         Ok(7)
     );
     let memory = memory.lock().unwrap();
@@ -316,7 +291,7 @@ fn changed_revision_discards_automatic_sample_but_keeps_history() {
 
 struct PendingOperation(Arc<Mutex<Memory>>);
 impl Future for PendingOperation {
-    type Output = Result<Observation, Failure<Error>>;
+    type Output = ProbeResult;
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Pending
     }
@@ -329,7 +304,7 @@ impl Drop for PendingOperation {
 struct PendingExecutor(Arc<Mutex<Memory>>);
 impl ProbeExecutor for PendingExecutor {
     type Error = Error;
-    fn execute(&self) -> impl Future<Output = Result<Observation, Failure<Error>>> + Send {
+    fn execute(&self) -> impl Future<Output = ProbeResult> + Send {
         PendingOperation(self.0.clone())
     }
 }
@@ -339,16 +314,7 @@ fn cancellation_drops_inline_operation_before_caller_releases_admission() {
     let memory = Arc::new(Mutex::new(Memory::default()));
     let executor = PendingExecutor(memory.clone());
     let recorder = Recorder(memory.clone());
-    {
-        let mut future = std::pin::pin!(run_attempt(
-            request(AttemptKind::Automatic, &[]),
-            &executor,
-            &Boundary::Complete,
-            &recorder
-        ));
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(future.as_mut().poll(&mut context).is_pending());
-    }
+    poll_pending(&executor, &recorder);
     memory.lock().unwrap().events.push("admission released");
     let memory = memory.lock().unwrap();
     assert!(memory.history.is_empty());
@@ -376,4 +342,15 @@ fn successful_attempt_returns_delay_after_fenced_publication() {
     let memory = memory.lock().unwrap();
     assert_eq!(memory.history, [healthy()]);
     assert_eq!(memory.samples, [Some(7)]);
+}
+
+fn poll_pending(executor: &PendingExecutor, recorder: &Recorder) {
+    let mut future = std::pin::pin!(run_attempt(
+        request(AttemptKind::Automatic, &[]),
+        executor,
+        &Boundary::Complete,
+        recorder
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
 }

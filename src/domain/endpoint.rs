@@ -298,24 +298,12 @@ impl From<Endpoint> for PortRange {
 impl fmt::Display for PortRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:", self.address)?;
-        let mut remaining = self.ports.as_slice();
-        let mut separator = "";
-        while let Some((&start, rest)) = remaining.split_first() {
-            let consecutive = rest
-                .iter()
-                .scan(start, |previous, &port| {
-                    if previous.checked_add(1) != Some(port) {
-                        return None;
-                    }
-                    *previous = port;
-                    Some(port)
-                })
-                .count();
-            let end = remaining[consecutive];
-            f.write_str(separator)?;
-            write_port_span(f, start, end)?;
-            remaining = &remaining[consecutive + 1..];
-            separator = ",";
+        let runs = self.ports.chunk_by(|a, b| a.checked_add(1) == Some(*b));
+        for (index, run) in runs.enumerate() {
+            if index != 0 {
+                f.write_str(",")?;
+            }
+            write_port_span(f, run[0], run[run.len() - 1])?;
         }
         Ok(())
     }
@@ -353,19 +341,9 @@ impl AddressMask {
     pub fn new(address: Address, prefix: Option<u8>) -> Result<Self, MaskError> {
         let keep_bits = match &address {
             Address::Ipv4(_) => ipv4_keep_bits(prefix.unwrap_or(32))?,
-            Address::Ipv6(_) => {
-                let bits = prefix.unwrap_or(128);
-                if bits > 128 {
-                    return Err(MaskError::Ipv6Prefix(bits));
-                }
-                bits
-            }
-            Address::Hostname(_) => {
-                if prefix.is_some() {
-                    return Err(MaskError::HostnamePrefix);
-                }
-                128
-            }
+            Address::Ipv6(_) => ipv6_keep_bits(prefix.unwrap_or(128))?,
+            Address::Hostname(_) if prefix.is_some() => return Err(MaskError::HostnamePrefix),
+            Address::Hostname(_) => 128,
         };
         let netmask = if keep_bits == 0 {
             0
@@ -374,6 +352,13 @@ impl AddressMask {
         };
         Ok(Self { address, netmask })
     }
+}
+
+fn ipv6_keep_bits(bits: u8) -> Result<u8, MaskError> {
+    if bits > 128 {
+        return Err(MaskError::Ipv6Prefix(bits));
+    }
+    Ok(bits)
 }
 
 fn ipv4_keep_bits(bits: u8) -> Result<u8, MaskError> {

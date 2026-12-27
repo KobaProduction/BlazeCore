@@ -21,17 +21,15 @@ pub enum IpRangeError {
 
 impl fmt::Display for IpRangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LENGTH: &str = "IP range endpoints must have equal length, 4 or 16 bytes";
+        const MAPPED: &str = "explicit mapped IPv6 predicate: use its IPv4 spelling";
         match self {
             Self::ReversedV4 => f.write_str("reversed IPv4 range"),
             Self::ReversedV6 => f.write_str("reversed IPv6 range"),
-            Self::ExplicitMappedV6 => {
-                f.write_str("explicit mapped IPv6 predicate: use its IPv4 spelling")
-            }
+            Self::ExplicitMappedV6 => f.write_str(MAPPED),
             Self::InvalidCidr { cidr, cause } => write!(f, "invalid CIDR {cidr:?}: {cause}"),
             Self::MixedFamilies => f.write_str("mixed-family range endpoints"),
-            Self::InvalidEndpointLength => {
-                f.write_str("IP range endpoints must have equal length, 4 or 16 bytes")
-            }
+            Self::InvalidEndpointLength => f.write_str(LENGTH),
         }
     }
 }
@@ -94,18 +92,19 @@ impl IpRanges {
                 self.v4.push((start, start | !bits));
                 None
             }
-            IpAddr::V6(ip) => {
-                let start = u128::from(ip) & netmask;
-                let end = start | !netmask;
-                if start >= MAPPED_START && end <= MAPPED_END {
-                    self.v4.push((start as u32, end as u32));
-                    Some(LegacyIpNotice::MappedV6NormalizedToV4)
-                } else {
-                    self.v6.push((start, end));
-                    (start <= MAPPED_START && end >= MAPPED_END).then_some(LegacyIpNotice::V6Only)
-                }
-            }
+            IpAddr::V6(ip) => self.add_legacy_v6(ip, netmask),
         }
+    }
+
+    fn add_legacy_v6(&mut self, ip: Ipv6Addr, mask: u128) -> Option<LegacyIpNotice> {
+        let start = u128::from(ip) & mask;
+        let end = start | !mask;
+        if start >= MAPPED_START && end <= MAPPED_END {
+            self.v4.push((start as u32, end as u32));
+            return Some(LegacyIpNotice::MappedV6NormalizedToV4);
+        }
+        self.v6.push((start, end));
+        (start <= MAPPED_START && end >= MAPPED_END).then_some(LegacyIpNotice::V6Only)
     }
 
     pub fn append(&mut self, mut other: Self) {
@@ -154,19 +153,28 @@ impl IpRanges {
                 u32::from_be_bytes(from.try_into().unwrap()),
                 u32::from_be_bytes(to.try_into().unwrap()),
             ),
-            (16, 16) => {
-                let from = Ipv6Addr::from(<[u8; 16]>::try_from(from).unwrap());
-                let to = Ipv6Addr::from(<[u8; 16]>::try_from(to).unwrap());
-                if mapped_encoding {
-                    match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
-                        (Some(a), Some(b)) => return self.add_v4(a.into(), b.into()),
-                        (None, None) => {}
-                        _ => return Err(IpRangeError::MixedFamilies),
-                    }
-                }
-                self.add_v6(from.into(), to.into())
-            }
+            (16, 16) => self.add_encoded_v6(
+                Ipv6Addr::from(<[u8; 16]>::try_from(from).unwrap()),
+                Ipv6Addr::from(<[u8; 16]>::try_from(to).unwrap()),
+                mapped_encoding,
+            ),
             _ => Err(IpRangeError::InvalidEndpointLength),
+        }
+    }
+
+    fn add_encoded_v6(
+        &mut self,
+        from: Ipv6Addr,
+        to: Ipv6Addr,
+        mapped: bool,
+    ) -> Result<(), IpRangeError> {
+        if !mapped {
+            return self.add_v6(from.into(), to.into());
+        }
+        match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
+            (Some(a), Some(b)) => self.add_v4(a.into(), b.into()),
+            (None, None) => self.add_v6(from.into(), to.into()),
+            _ => Err(IpRangeError::MixedFamilies),
         }
     }
 }

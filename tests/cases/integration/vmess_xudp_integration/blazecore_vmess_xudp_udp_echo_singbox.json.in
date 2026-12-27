@@ -1,0 +1,28 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "mixed",
+      "tag": "socks-in",
+      "listen": "{}",
+      "listen_port": {},
+      "users": []
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "vmess",
+      "tag": "vmess-out",
+      "server": "{}",
+      "server_port": {},
+      "uuid": "{}",
+      "security": "chacha20-poly1305",
+      "packet_encoding": "xudp"
+    }}
+  ],
+  "route": {{
+    "final": "vmess-out"
+  }}
+}}

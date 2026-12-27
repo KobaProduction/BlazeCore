@@ -84,21 +84,25 @@ async fn binds_tcp_and_udp_to_the_named_interface() {
         .unwrap()
         .unwrap();
 
-        let peer = UdpSocket::bind(bind).await.unwrap();
-        let socket = crate::socket_util::new_udp_socket(bind.is_ipv6(), Some(alias)).unwrap();
-        assert_eq!(selected_index(&socket, bind.is_ipv6()), index);
-        assert_eq!(selected_index(&socket, false), index);
-        socket
-            .send_to(b"test", peer.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut received = [0; 4];
-        let (size, _) = timeout(Duration::from_secs(2), peer.recv_from(&mut received))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&received[..size], b"test");
+        exchange_udp(bind, alias, index).await;
     }
+}
+
+async fn exchange_udp(bind: SocketAddr, alias: String, index: u32) {
+    let peer = UdpSocket::bind(bind).await.unwrap();
+    let socket = crate::socket_util::new_udp_socket(bind.is_ipv6(), Some(alias)).unwrap();
+    assert_eq!(selected_index(&socket, bind.is_ipv6()), index);
+    assert_eq!(selected_index(&socket, false), index);
+    socket
+        .send_to(b"test", peer.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut received = [0; 4];
+    let (size, _) = timeout(Duration::from_secs(2), peer.recv_from(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received[..size], b"test");
 }
 
 #[tokio::test]
@@ -106,15 +110,7 @@ async fn managed_egress_applies_its_own_windows_socket_selection() {
     let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let (_, index) = interface_for(local);
     let loopback = NonZeroU32::new(index).unwrap();
-    let policy = Arc::new(
-        WindowsSocketPolicy::new(
-            [Some(loopback), None],
-            [Some(loopback), None],
-            Vec::new(),
-            vec!["192.0.2.53:53".parse().unwrap()],
-        )
-        .unwrap(),
-    );
+    let policy = loopback_policy(loopback);
     let managed = EgressSockets::ManagedWindows(policy.clone());
     let tcp = managed.tcp_for(None, local).unwrap();
     let udp = managed.udp_for(local, None).unwrap();
@@ -131,6 +127,18 @@ async fn managed_egress_applies_its_own_windows_socket_selection() {
         managed.udp_for(local, None).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
+}
+
+fn loopback_policy(loopback: NonZeroU32) -> Arc<WindowsSocketPolicy> {
+    Arc::new(
+        WindowsSocketPolicy::new(
+            [Some(loopback), None],
+            [Some(loopback), None],
+            Vec::new(),
+            vec!["192.0.2.53:53".parse().unwrap()],
+        )
+        .unwrap(),
+    )
 }
 
 #[derive(Debug)]
@@ -192,15 +200,7 @@ async fn managed_egress_denies_late_resolved_tcp_udp_and_first_lazy_write() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = origin.local_addr().unwrap();
     let protected = managed_loopback_with_protected_network("127.0.0.1/32");
-    let bad_interface = Some("blazecore-missing-interface-9c43661c".to_owned());
-    let mapped = SocketAddr::new(
-        std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
-        peer.port(),
-    );
-    for candidate in [peer, mapped] {
-        assert_managed_target_denied(protected.tcp_for(bad_interface.clone(), candidate));
-        assert_managed_target_denied(protected.udp_for(candidate, bad_interface.clone()));
-    }
+    check_candidates(&protected, peer);
 
     let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let tcp_resolver: Arc<dyn Resolver> = Arc::new(LoopbackCandidates(vec![peer]));
@@ -211,49 +211,110 @@ async fn managed_egress_denies_late_resolved_tcp_udp_and_first_lazy_write() {
         .into();
     let connector = direct_connector(&protected);
     timeout(Duration::from_secs(3), async {
-        assert_managed_target_denied(connector.connect(&tcp_resolver, &target).await);
-        assert_managed_target_denied(
-            connector
-                .connect_udp_bidirectional(&udp_resolver, target.clone())
-                .await,
-        );
-        assert_managed_target_denied(
-            connector
-                .connect_udp_peer_only(&udp_resolver, target, true)
-                .await,
-        );
-
-        let allowed = NetLocation::from_ip_addr(std::net::Ipv6Addr::LOCALHOST.into(), peer.port());
-        let mut lazy = connector
-            .connect_udp_peer_only(&udp_resolver, allowed.into(), true)
-            .await
-            .unwrap();
-        let EgressSockets::ManagedWindows(policy) = &protected else {
-            unreachable!();
-        };
-        policy.retire();
-        let error = poll_fn(|cx| Pin::new(&mut *lazy).poll_write_message(cx, b"local UDP"))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        check_denial(&connector, &tcp_resolver, &udp_resolver, target).await;
+        check_lazy(&connector, &udp_resolver, &protected, peer).await;
     })
     .await
     .expect("managed denial did not complete locally");
+}
+fn check_candidates(protected: &EgressSockets, peer: SocketAddr) {
+    let bad_interface = Some("blazecore-missing-interface-9c43661c".to_owned());
+    let mapped = SocketAddr::new(
+        std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+        peer.port(),
+    );
+    for candidate in [peer, mapped] {
+        assert_managed_target_denied(protected.tcp_for(bad_interface.clone(), candidate));
+        assert_managed_target_denied(protected.udp_for(candidate, bad_interface.clone()));
+    }
+}
+async fn check_denial(
+    connector: &SocketConnectorImpl,
+    tcp_resolver: &Arc<dyn Resolver>,
+    udp_resolver: &Arc<dyn Resolver>,
+    target: ResolvedLocation,
+) {
+    assert_managed_target_denied(connector.connect(tcp_resolver, &target).await);
+    assert_managed_target_denied(
+        connector
+            .connect_udp_bidirectional(udp_resolver, target.clone())
+            .await,
+    );
+    assert_managed_target_denied(
+        connector
+            .connect_udp_peer_only(udp_resolver, target, true)
+            .await,
+    );
+}
+async fn check_lazy(
+    connector: &SocketConnectorImpl,
+    udp_resolver: &Arc<dyn Resolver>,
+    protected: &EgressSockets,
+    peer: SocketAddr,
+) {
+    let allowed = NetLocation::from_ip_addr(std::net::Ipv6Addr::LOCALHOST.into(), peer.port());
+    let mut lazy = connector
+        .connect_udp_peer_only(udp_resolver, allowed.into(), true)
+        .await
+        .unwrap();
+    let EgressSockets::ManagedWindows(policy) = protected else {
+        unreachable!();
+    };
+    policy.retire();
+    let error = poll_fn(|cx| Pin::new(&mut *lazy).poll_write_message(cx, b"local UDP"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
 
 #[tokio::test]
 async fn managed_egress_uses_allowed_late_candidates_and_standalone_still_exchanges() {
     let tcp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let allowed_peer = tcp_origin.local_addr().unwrap();
-    let denied_peer = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), allowed_peer.port());
     let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let udp_peer = udp_origin.local_addr().unwrap();
-    let denied_udp_peer = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), udp_peer.port());
-    let target: ResolvedLocation = NetLocation::from_str("final-peer.test:443", None)
+    let tcp = tcp_origin.local_addr().unwrap();
+    let udp = udp_origin.local_addr().unwrap();
+    let target = NetLocation::from_str("final-peer.test:443", None)
         .unwrap()
         .into();
-
-    for (egress, tcp_candidates, udp_candidates) in [
+    for (egress, tcp_candidates, udp_candidates) in candidates(tcp, udp) {
+        let tcp_resolver: Arc<dyn Resolver> = Arc::new(LoopbackCandidates(tcp_candidates));
+        let udp_resolver: Arc<dyn Resolver> = Arc::new(LoopbackCandidates(udp_candidates));
+        let connector = direct_connector(&egress);
+        timeout(Duration::from_secs(3), async {
+            let (stream, upstream) =
+                exchange_tcp(&connector, &tcp_resolver, &target, &tcp_origin).await;
+            exchange_datagrams(&connector, &egress, &udp_resolver, &target, &udp_origin).await;
+            drop((stream, upstream));
+        })
+        .await
+        .expect("permitted loopback exchange did not complete");
+    }
+}
+async fn exchange_tcp(
+    connector: &SocketConnectorImpl,
+    resolver: &Arc<dyn Resolver>,
+    target: &ResolvedLocation,
+    origin: &TcpListener,
+) -> (
+    Box<dyn crate::async_stream::AsyncStream>,
+    tokio::net::TcpStream,
+) {
+    let mut stream = connector.connect(resolver, target).await.unwrap();
+    let (mut upstream, _) = origin.accept().await.unwrap();
+    stream.write_all(b"tcp").await.unwrap();
+    let mut tcp = [0; 3];
+    upstream.read_exact(&mut tcp).await.unwrap();
+    assert_eq!(&tcp, b"tcp");
+    upstream.write_all(b"ack").await.unwrap();
+    stream.read_exact(&mut tcp).await.unwrap();
+    assert_eq!(&tcp, b"ack");
+    (stream, upstream)
+}
+type Candidates = (EgressSockets, Vec<SocketAddr>, Vec<SocketAddr>);
+fn candidates(allowed_peer: SocketAddr, udp_peer: SocketAddr) -> [Candidates; 2] {
+    let denied_peer = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), allowed_peer.port());
+    let denied_udp_peer = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), udp_peer.port());
+    [
         (
             managed_loopback_with_protected_network("::1/128"),
             vec![denied_peer, allowed_peer],
@@ -264,36 +325,26 @@ async fn managed_egress_uses_allowed_late_candidates_and_standalone_still_exchan
             vec![allowed_peer],
             vec![udp_peer],
         ),
-    ] {
-        let tcp_resolver: Arc<dyn Resolver> = Arc::new(LoopbackCandidates(tcp_candidates));
-        let udp_resolver: Arc<dyn Resolver> = Arc::new(LoopbackCandidates(udp_candidates));
-        let connector = direct_connector(&egress);
-        timeout(Duration::from_secs(3), async {
-            let mut stream = connector.connect(&tcp_resolver, &target).await.unwrap();
-            let (mut upstream, _) = tcp_origin.accept().await.unwrap();
-            stream.write_all(b"tcp").await.unwrap();
-            let mut tcp = [0; 3];
-            upstream.read_exact(&mut tcp).await.unwrap();
-            assert_eq!(&tcp, b"tcp");
-            upstream.write_all(b"ack").await.unwrap();
-            stream.read_exact(&mut tcp).await.unwrap();
-            assert_eq!(&tcp, b"ack");
-
-            let datagrams = if matches!(egress, EgressSockets::Standalone) {
-                connector
-                    .connect_udp_bidirectional(&udp_resolver, target.clone())
-                    .await
-            } else {
-                connector
-                    .connect_udp_peer_only(&udp_resolver, target.clone(), true)
-                    .await
-            }
-            .unwrap();
-            assert_loopback_udp_exchange(&udp_origin, datagrams, b"udp", 1).await;
-        })
-        .await
-        .expect("permitted loopback exchange did not complete");
+    ]
+}
+async fn exchange_datagrams(
+    connector: &SocketConnectorImpl,
+    egress: &EgressSockets,
+    udp_resolver: &Arc<dyn Resolver>,
+    target: &ResolvedLocation,
+    udp_origin: &UdpSocket,
+) {
+    let datagrams = if matches!(egress, EgressSockets::Standalone) {
+        connector
+            .connect_udp_bidirectional(udp_resolver, target.clone())
+            .await
+    } else {
+        connector
+            .connect_udp_peer_only(udp_resolver, target.clone(), true)
+            .await
     }
+    .unwrap();
+    assert_loopback_udp_exchange(udp_origin, datagrams, b"udp", 1).await;
 }
 
 async fn assert_loopback_udp_exchange(
@@ -321,65 +372,67 @@ async fn assert_loopback_udp_exchange(
     assert_eq!(reply.filled(), b"ack");
 }
 
-#[tokio::test]
-async fn managed_addressed_direct_udp_pins_the_reply_to_the_permitted_dns_candidate() {
-    use crate::{
-        address::NetLocationMask,
-        client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry},
-        client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule},
-        routing::ingress::DatagramCapability,
-    };
-    use blazecore_domain::anti_dpi::{DatagramStrategy, ProfileStrategies, Strategy};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::{
+    address::NetLocationMask,
+    client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry},
+    client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule},
+    routing::ingress::DatagramCapability,
+};
+use blazecore_domain::anti_dpi::{DatagramStrategy, ProfileStrategies, Strategy};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[derive(Debug)]
-    struct CountedCandidates {
-        fixed: LoopbackCandidates,
-        calls: AtomicUsize,
+#[derive(Debug)]
+struct CountedCandidates {
+    fixed: LoopbackCandidates,
+    calls: AtomicUsize,
+}
+impl Resolver for CountedCandidates {
+    fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.fixed.resolve_location(location)
     }
-    impl Resolver for CountedCandidates {
-        fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            self.fixed.resolve_location(location)
-        }
-    }
-
-    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let allowed = origin.local_addr().unwrap();
+}
+fn counted(allowed: SocketAddr) -> Arc<CountedCandidates> {
     let denied = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), allowed.port());
-    let resolver = Arc::new(CountedCandidates {
+    Arc::new(CountedCandidates {
         fixed: LoopbackCandidates(vec![denied, allowed]),
         calls: AtomicUsize::new(0),
-    });
-    let dns: Arc<dyn Resolver> = resolver.clone();
-    let egress = managed_loopback_with_protected_network("::1/128");
+    })
+}
+fn direct_selector(egress: &EgressSockets) -> ClientProxySelector {
     let group = ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(direct_connector(&egress)))],
+        vec![InitialHopEntry::Direct(Arc::new(direct_connector(egress)))],
         Vec::new(),
     )])
     .with_anti_dpi(Some(ProfileStrategies::single(Strategy::Datagram(
         DatagramStrategy::DiscordDiscoveryRepeat(Default::default()),
     ))));
-    let selector = ClientProxySelector::new(vec![ConnectRule::new(
+    ClientProxySelector::new(vec![ConnectRule::new(
         vec![NetLocationMask::ANY],
         ConnectAction::new_allow(None, group),
     )])
-    .with_egress(&egress);
+    .with_egress(egress)
+}
+#[tokio::test]
+async fn managed_addressed_direct_udp_pins_the_reply_to_the_permitted_dns_candidate() {
+    let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let allowed = origin.local_addr().unwrap();
+    let resolver = counted(allowed);
+    let dns: Arc<dyn Resolver> = resolver.clone();
+    let egress = managed_loopback_with_protected_network("::1/128");
+    let selector = direct_selector(&egress);
     let capability = DatagramCapability::new(&selector, &dns);
     let target = NetLocation::from_str("final-peer.test", Some(allowed.port())).unwrap();
     let mut request = [0; 74];
     request[..8].copy_from_slice(&[0, 1, 0, 70, 0x12, 0x34, 0x56, 0x78]);
     let prepared = capability.prepare(target, &request).unwrap();
-    timeout(Duration::from_secs(3), async {
+    let exchange = async {
         let setup = capability.connect(prepared, true, None).await.unwrap();
-        assert_eq!(
-            setup.reply_identity.to_socket_addr_nonblocking(),
-            Some(allowed)
-        );
+        let reply = setup.reply_identity.to_socket_addr_nonblocking();
+        assert_eq!(reply, Some(allowed));
         assert_loopback_udp_exchange(&origin, setup.stream, &request, 2).await;
-    })
-    .await
-    .unwrap();
+    };
+    timeout(Duration::from_secs(3), exchange).await.unwrap();
     assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
 }
 

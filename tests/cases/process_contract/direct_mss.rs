@@ -24,7 +24,20 @@ fn effective_mss(stream: &TcpStream) -> u32 {
 
 #[cfg(any(target_env = "gnu", target_env = "musl"))]
 fn peer_receive_window(stream: &TcpStream) -> u32 {
-    use std::mem::{MaybeUninit, offset_of, size_of};
+    use std::mem::{offset_of, size_of};
+    let (info, len) = read_info(stream);
+    assert!(
+        len as usize >= offset_of!(libc::tcp_info, tcpi_snd_wnd) + size_of::<u32>(),
+        "the running kernel did not return TCP_INFO tcpi_snd_wnd ({len} bytes)"
+    );
+    // The kernel returned the peer's advertised receive window in bytes,
+    // after applying window scaling. The unreturned tail remains zeroed.
+    unsafe { info.assume_init() }.tcpi_snd_wnd
+}
+
+#[cfg(any(target_env = "gnu", target_env = "musl"))]
+fn read_info(stream: &TcpStream) -> (std::mem::MaybeUninit<libc::tcp_info>, libc::socklen_t) {
+    use std::mem::{MaybeUninit, size_of};
     use std::os::fd::AsRawFd;
 
     let mut info = MaybeUninit::<libc::tcp_info>::zeroed();
@@ -40,13 +53,7 @@ fn peer_receive_window(stream: &TcpStream) -> u32 {
         )
     };
     assert_eq!(result, 0, "TCP_INFO: {}", std::io::Error::last_os_error());
-    assert!(
-        len as usize >= offset_of!(libc::tcp_info, tcpi_snd_wnd) + size_of::<u32>(),
-        "the running kernel did not return TCP_INFO tcpi_snd_wnd ({len} bytes)"
-    );
-    // The kernel returned the peer's advertised receive window in bytes,
-    // after applying window scaling. The unreturned tail remains zeroed.
-    unsafe { info.assume_init() }.tcpi_snd_wnd
+    (info, len)
 }
 
 async fn exchange<T>(
@@ -68,27 +75,7 @@ async fn exchange<T>(
         // on the SOCKS ingress and on the accepted native Direct connection.
         let client_metric = measure(&client);
         let origin_metric = measure(&server);
-
-        let request: Vec<_> = (0..2210).map(|index| (index % 251) as u8).collect();
-        let response: Vec<_> = (0..response_len)
-            .rev()
-            .map(|index| (index % 239) as u8)
-            .collect();
-        let request_reply = async {
-            client.write_all(&request).await.unwrap();
-            client.shutdown().await.unwrap();
-            let mut received = Vec::new();
-            client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, response);
-        };
-        let serve = async {
-            let mut received = Vec::new();
-            server.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, request);
-            server.write_all(&response).await.unwrap();
-            server.shutdown().await.unwrap();
-        };
-        tokio::join!(request_reply, serve);
+        exchange_payload(&mut client, &mut server, response_len).await;
 
         (client_metric, origin_metric)
     })
@@ -104,10 +91,11 @@ async fn named_direct_max_segment_size_caps_only_the_outbound_handshake() {
     assert_outbound_handshake(
         origin,
         capped_target,
-        json!({"ip_cidr": ["127.0.0.2/32"]}),
-        json!({"ip_cidr": ["127.0.0.1/32"]}),
-        "max_segment_size",
-        MAX_SEGMENT_SIZE,
+        (
+            json!({"ip_cidr": ["127.0.0.2/32"]}),
+            json!({"ip_cidr": ["127.0.0.1/32"]}),
+        ),
+        ("max_segment_size", MAX_SEGMENT_SIZE),
         effective_mss,
     )
     .await;
@@ -126,10 +114,11 @@ async fn named_direct_receive_window_clamp_caps_only_the_outbound_window() {
     assert_outbound_handshake(
         origin,
         capped_target,
-        json!({"ip_cidr": ["127.0.0.2/32"]}),
-        json!({"ip_cidr": ["127.0.0.1/32"]}),
-        "receive_window_clamp",
-        RECEIVE_WINDOW_CLAMP,
+        (
+            json!({"ip_cidr": ["127.0.0.2/32"]}),
+            json!({"ip_cidr": ["127.0.0.1/32"]}),
+        ),
+        ("receive_window_clamp", RECEIVE_WINDOW_CLAMP),
         peer_receive_window,
     )
     .await;
@@ -157,58 +146,34 @@ async fn named_direct_applies_mss_and_window_clamp_to_one_ipv6_outbound() {
     let both_target = both_alias.local_addr().unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = reservation.local_addr().unwrap();
-    let config = json!([
-        {
-            "client_group": "mss-direct",
-            "client_chain": "direct",
-            "max_segment_size": MAX_SEGMENT_SIZE,
-        },
-        {
-            "client_group": "both-direct",
-            "client_chain": "direct",
-            "max_segment_size": MAX_SEGMENT_SIZE,
-            "receive_window_clamp": RECEIVE_WINDOW_CLAMP,
-        },
-        {
-            "address": proxy_addr,
-            "protocol": {"type": "socks"},
-            "sniff": false,
-            "rules": [
-                {
-                    "conditions": ipv6_destination(mss_target.port()),
-                    "client_chain": "mss-direct",
-                    "override_address": origin_addr,
-                },
-                {
-                    "conditions": ipv6_destination(both_target.port()),
-                    "client_chain": "both-direct",
-                    "override_address": origin_addr,
-                },
-                {"conditions": ipv6_destination(origin_addr.port()), "client_chain": "direct"},
-                {"conditions": {"any_destination": true}, "action": "block"},
-            ],
-        },
-    ]);
+    let config = dual_config(proxy_addr, origin_addr, mss_target, both_target);
     let directory = tempfile::tempdir().unwrap();
     let _proxy = start_proxy(&directory, reservation, &config).await;
+    check_dual_caps(&origin, proxy_addr, origin_addr, mss_target, both_target).await;
+}
 
+#[cfg(any(target_env = "gnu", target_env = "musl"))]
+async fn check_dual_caps(
+    origin: &TcpListener,
+    proxy_addr: std::net::SocketAddr,
+    origin_addr: std::net::SocketAddr,
+    mss_target: std::net::SocketAddr,
+    both_target: std::net::SocketAddr,
+) {
     let measure = |stream: &TcpStream| (effective_mss(stream), peer_receive_window(stream));
     let response_len = 2 * RECEIVE_WINDOW_CLAMP;
     let (plain_ingress, plain_egress) =
-        exchange(proxy_addr, origin_addr, &origin, measure, response_len).await;
+        exchange(proxy_addr, origin_addr, origin, measure, response_len).await;
     let (mss_ingress, mss_egress) =
-        exchange(proxy_addr, mss_target, &origin, measure, response_len).await;
+        exchange(proxy_addr, mss_target, origin, measure, response_len).await;
     let (both_ingress, both_egress) =
-        exchange(proxy_addr, both_target, &origin, measure, response_len).await;
+        exchange(proxy_addr, both_target, origin, measure, response_len).await;
 
     for (mss, window) in [plain_ingress, mss_ingress, both_ingress, plain_egress] {
         assert!(mss > MAX_SEGMENT_SIZE);
         assert!(window > RECEIVE_WINDOW_CLAMP);
     }
-    assert!((1..=MAX_SEGMENT_SIZE).contains(&mss_egress.0));
-    assert!(mss_egress.1 > RECEIVE_WINDOW_CLAMP);
-    assert!((1..=MAX_SEGMENT_SIZE).contains(&both_egress.0));
-    assert!((1..=RECEIVE_WINDOW_CLAMP).contains(&both_egress.1));
+    check_egress_caps(mss_egress, both_egress);
     eprintln!(
         "IPv6 TCP observations (MSS, peer receive window) in bytes: plain ingress={plain_ingress:?} egress={plain_egress:?}; MSS-only ingress={mss_ingress:?} egress={mss_egress:?}; both ingress={both_ingress:?} egress={both_egress:?}"
     );
@@ -226,10 +191,11 @@ async fn assert_ipv6_outbound_handshake(setting: &str, cap: u32, measure: fn(&Tc
     assert_outbound_handshake(
         origin,
         capped_target,
-        ipv6_destination(capped_target.port()),
-        ipv6_destination(origin_addr.port()),
-        setting,
-        cap,
+        (
+            ipv6_destination(capped_target.port()),
+            ipv6_destination(origin_addr.port()),
+        ),
+        (setting, cap),
         measure,
     )
     .await;
@@ -239,10 +205,8 @@ async fn assert_ipv6_outbound_handshake(setting: &str, cap: u32, measure: fn(&Tc
 async fn assert_outbound_handshake(
     origin: TcpListener,
     capped_target: SocketAddr,
-    capped_conditions: Value,
-    ordinary_conditions: Value,
-    setting: &str,
-    cap: u32,
+    (capped_conditions, ordinary_conditions): (Value, Value),
+    (setting, cap): (&str, u32),
     measure: fn(&TcpStream) -> u32,
 ) {
     let origin_addr = origin.local_addr().unwrap();
@@ -250,33 +214,33 @@ async fn assert_outbound_handshake(
     let proxy_addr = reservation.local_addr().unwrap();
     let mut capped_direct = json!({"client_group": "capped-direct", "client_chain": "direct"});
     capped_direct[setting] = json!(cap);
-    let config = json!([
+    let config = handshake_config(
+        proxy_addr,
+        origin_addr,
         capped_direct,
-        {
-            "address": proxy_addr,
-            "protocol": {"type": "socks"},
-            "sniff": false,
-            "rules": [
-                {
-                    "conditions": capped_conditions,
-                    "client_chain": "capped-direct",
-                    "override_address": origin_addr,
-                },
-                {"conditions": ordinary_conditions, "client_chain": "direct"},
-                {"conditions": {"any_destination": true}, "action": "block"},
-            ],
-        },
-    ]);
+        capped_conditions,
+        ordinary_conditions,
+    );
     let directory = tempfile::tempdir().unwrap();
     let _proxy = start_proxy(&directory, reservation, &config).await;
+    check_capped_handshake(&origin, proxy_addr, capped_target, (setting, cap), measure).await;
+}
 
+async fn check_capped_handshake(
+    origin: &TcpListener,
+    proxy_addr: std::net::SocketAddr,
+    capped_target: std::net::SocketAddr,
+    (setting, cap): (&str, u32),
+    measure: fn(&TcpStream) -> u32,
+) {
+    let origin_addr = origin.local_addr().unwrap();
     // Send more than one capped receive window while retaining the existing
     // minimum response size used by the MSS cases.
     let response_len = (2 * cap).max(1820);
     let (ordinary_client, ordinary_origin) =
-        exchange(proxy_addr, origin_addr, &origin, measure, response_len).await;
+        exchange(proxy_addr, origin_addr, origin, measure, response_len).await;
     let (capped_client, capped_origin) =
-        exchange(proxy_addr, capped_target, &origin, measure, response_len).await;
+        exchange(proxy_addr, capped_target, origin, measure, response_len).await;
     eprintln!(
         "{setting} observed TCP bytes (SOCKS client / accepted origin): ordinary {ordinary_client}/{ordinary_origin}; capped {capped_client}/{capped_origin}"
     );
@@ -301,4 +265,113 @@ async fn start_proxy(
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
     proxy
+}
+
+async fn exchange_payload(client: &mut TcpStream, server: &mut TcpStream, response_len: u32) {
+    let request: Vec<_> = (0..2210).map(|index| (index % 251) as u8).collect();
+    let response: Vec<_> = (0..response_len)
+        .rev()
+        .map(|index| (index % 239) as u8)
+        .collect();
+    let request_reply = async {
+        client.write_all(&request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, response);
+    };
+    let serve = serve(server, &request, &response);
+    tokio::join!(request_reply, serve);
+}
+
+async fn serve(server: &mut TcpStream, request: &[u8], response: &[u8]) {
+    let mut received = Vec::new();
+    server.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, request);
+    server.write_all(response).await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(any(target_env = "gnu", target_env = "musl"))]
+fn dual_config(
+    proxy_addr: std::net::SocketAddr,
+    origin_addr: std::net::SocketAddr,
+    mss_target: std::net::SocketAddr,
+    both_target: std::net::SocketAddr,
+) -> Value {
+    json!([
+        {
+            "client_group": "mss-direct",
+            "client_chain": "direct",
+            "max_segment_size": MAX_SEGMENT_SIZE,
+        },
+        {
+            "client_group": "both-direct",
+            "client_chain": "direct",
+            "max_segment_size": MAX_SEGMENT_SIZE,
+            "receive_window_clamp": RECEIVE_WINDOW_CLAMP,
+        },
+        {
+            "address": proxy_addr,
+            "protocol": {"type": "socks"},
+            "sniff": false,
+            "rules": ipv6_rules(origin_addr,mss_target,both_target),
+        },
+    ])
+}
+
+#[cfg(any(target_env = "gnu", target_env = "musl"))]
+fn ipv6_rules(
+    origin_addr: std::net::SocketAddr,
+    mss_target: std::net::SocketAddr,
+    both_target: std::net::SocketAddr,
+) -> Value {
+    json!([
+        {
+            "conditions": ipv6_destination(mss_target.port()),
+            "client_chain": "mss-direct",
+            "override_address": origin_addr,
+        },
+        {
+            "conditions": ipv6_destination(both_target.port()),
+            "client_chain": "both-direct",
+            "override_address": origin_addr,
+        },
+        {"conditions": ipv6_destination(origin_addr.port()), "client_chain": "direct"},
+        {"conditions": {"any_destination": true}, "action": "block"},
+    ])
+}
+
+fn handshake_config(
+    proxy_addr: std::net::SocketAddr,
+    origin_addr: std::net::SocketAddr,
+    capped_direct: Value,
+    capped_conditions: Value,
+    ordinary_conditions: Value,
+) -> Value {
+    json!([
+        capped_direct,
+        {
+            "address": proxy_addr,
+            "protocol": {"type": "socks"},
+            "sniff": false,
+            "rules": [
+                {
+                    "conditions": capped_conditions,
+                    "client_chain": "capped-direct",
+                    "override_address": origin_addr,
+                },
+                {"conditions": ordinary_conditions, "client_chain": "direct"},
+                {"conditions": {"any_destination": true}, "action": "block"},
+            ],
+        },
+    ])
+}
+
+#[cfg(any(target_env = "gnu", target_env = "musl"))]
+fn check_egress_caps(mss_egress: (u32, u32), both_egress: (u32, u32)) {
+    assert!((1..=MAX_SEGMENT_SIZE).contains(&mss_egress.0));
+    assert!(mss_egress.1 > RECEIVE_WINDOW_CLAMP);
+    assert!((1..=MAX_SEGMENT_SIZE).contains(&both_egress.0));
+    assert!((1..=RECEIVE_WINDOW_CLAMP).contains(&both_egress.1));
 }

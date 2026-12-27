@@ -41,6 +41,37 @@ async fn packet_flow_paces_fixed_discord_and_named_stun_copies_on_the_selected_s
     let discord_destination: SocketAddr = "192.0.2.99:5000".parse().unwrap();
     let stun_destination: SocketAddr = "192.0.2.99:3478".parse().unwrap();
     let source = "192.0.2.2:41001".parse().unwrap();
+    let mut relay = start_paced(
+        &discord_origin,
+        &stun_origin,
+        discord_destination,
+        stun_destination,
+    )
+    .await;
+
+    check_discord(&mut relay, &discord_origin, source, discord_destination).await;
+    let stun = stun_packet();
+    paced_exchange(&mut relay, &stun_origin, source, stun_destination, &stun).await;
+    relay.stop().await;
+}
+
+async fn check_discord(
+    relay: &mut PacketRelay,
+    origin: &UdpSocket,
+    source: SocketAddr,
+    destination: SocketAddr,
+) {
+    let mut discord = [0; 74];
+    discord[..8].copy_from_slice(&[0, 1, 0, 70, 0x12, 0x34, 0x56, 0x78]);
+    paced_exchange(relay, origin, source, destination, &discord).await;
+}
+
+async fn start_paced(
+    discord_origin: &UdpSocket,
+    stun_origin: &UdpSocket,
+    discord_destination: SocketAddr,
+    stun_destination: SocketAddr,
+) -> PacketRelay {
     let profiles = json!({
         "pace-discord": {"strategy": "discord_discovery_repeat", "repeat_delay_ms": REPEAT_DELAY_MS},
         "pace-stun": {"strategy": "stun_binding_repeat", "repeat_delay_ms": REPEAT_DELAY_MS},
@@ -56,25 +87,5 @@ async fn packet_flow_paces_fixed_discord_and_named_stun_copies_on_the_selected_s
         "client_group": "stun-map", "client_chain": "direct",
         "anti_dpi": {"udp": {"stun": "pace-stun", "unmatched": "reject"}},
     });
-    let mut relay = PacketRelay::start_with_entries(profiles, rules, false, [stun_map]).await;
-
-    let mut discord = [0; 74];
-    discord[..8].copy_from_slice(&[0, 1, 0, 70, 0x12, 0x34, 0x56, 0x78]);
-    paced_exchange(
-        &mut relay,
-        &discord_origin,
-        source,
-        discord_destination,
-        &discord,
-    )
-    .await;
-    paced_exchange(
-        &mut relay,
-        &stun_origin,
-        source,
-        stun_destination,
-        &stun_packet(),
-    )
-    .await;
-    relay.stop().await;
+    PacketRelay::start_with_entries(profiles, rules, false, [stun_map]).await
 }

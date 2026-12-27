@@ -1,0 +1,44 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "shadowtls",
+      "tag": "shadowtls-in",
+      "listen": "{}",
+      "listen_port": {},
+      "version": 3,
+      "users": [
+        {{
+          "password": "{}"
+        }}
+      ],
+      "handshake": {{
+        "server": "{}",
+        "server_port": {}
+      }},
+      "detour": "vless-in"
+    }},
+    {{
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "127.0.0.1",
+      "listen_port": 0,
+      "users": [
+        {{
+          "uuid": "{}"
+        }}
+      ]
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "direct",
+      "tag": "direct"
+    }}
+  ],
+  "route": {{
+    "final": "direct"
+  }}
+}}

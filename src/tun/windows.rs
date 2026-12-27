@@ -55,66 +55,59 @@ fn start_with_device<'a, D: PacketIo>(
 ) -> futures::future::BoxFuture<'a, io::Result<TunTask>> {
     Box::pin(async move {
         if config.stack == crate::config::tun::TunStack::RawIp {
-            let handle = config
-                .packet_port
-                .clone()
-                .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
-            return spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
-                let mut started = Some(started);
-                let result = async {
-                    crate::packet_router::tun::run(
-                        device.await?,
-                        handle,
-                        crate::ip_stack::wake::Wake::new()?,
-                        shutdown,
-                        &mut started,
-                    )
-                    .await
-                }
-                .await;
-                report_startup(result, started)
-            })
-            .await;
+            return start_raw(config, device).await;
         }
         let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
-        let stack = StackConfig::from(&config);
-        let resources = transport.resources().clone();
-
+        let clients = super::runtime::RelayClients::new(selector, resolver, transport.resources());
         spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
             let mut started = Some(started);
-            let result = async {
-                let device = device.await?;
-                if config.stack == crate::config::tun::TunStack::Hybrid {
-                    return super::hybrid::run(
-                        config,
-                        device,
-                        crate::ip_stack::wake::Wake::new()?,
-                        shutdown,
-                        &mut started,
-                        super::hybrid::FlowClients {
-                            selector,
-                            resolver,
-                            resources: &resources,
-                            admission: None,
-                        },
-                    )
-                    .await;
-                }
-                let tcp_stack = TcpStackDirect::with_device(device, stack.clone(), None)?;
-                relay_tun(
-                    tcp_stack,
-                    stack,
-                    selector,
-                    resolver,
-                    shutdown,
-                    &mut started,
-                    &resources,
-                )
-                .await
-            }
-            .await;
+            let result = run_device(config, device, clients, shutdown, &mut started).await;
             report_startup(result, started)
         })
         .await
     })
+}
+type Shutdown = tokio::sync::oneshot::Receiver<()>;
+type Ready = Option<tokio::sync::oneshot::Sender<io::Result<()>>>;
+
+async fn start_raw<D: PacketIo>(
+    config: ResolvedTunConfig,
+    device: impl Future<Output = io::Result<D>> + Send + 'static,
+) -> io::Result<TunTask> {
+    let handle = config
+        .packet_port
+        .clone()
+        .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
+    spawn_tun_task(TunShutdown::Managed, move |shutdown, started| async move {
+        let mut started = Some(started);
+        let result = async {
+            let wake = crate::ip_stack::wake::Wake::new;
+            crate::packet_router::tun::run(device.await?, handle, wake()?, shutdown, &mut started)
+                .await
+        }
+        .await;
+        report_startup(result, started)
+    })
+    .await
+}
+
+async fn run_device<D: PacketIo>(
+    config: ResolvedTunConfig,
+    device: impl Future<Output = io::Result<D>> + Send + 'static,
+    clients: super::runtime::RelayClients,
+    shutdown: Shutdown,
+    started: &mut Ready,
+) -> io::Result<()> {
+    let stack = StackConfig::from(&config);
+    let device = device.await?;
+    if config.stack == crate::config::tun::TunStack::Hybrid {
+        let attachment = (device, crate::ip_stack::wake::Wake::new()?);
+        let clients = super::hybrid::FlowClients {
+            relay: clients,
+            admission: None,
+        };
+        return super::hybrid::run(config, attachment, shutdown, started, clients).await;
+    }
+    let tcp_stack = TcpStackDirect::with_device(device, stack.clone(), None)?;
+    relay_tun(tcp_stack, stack, clients, shutdown, started).await
 }

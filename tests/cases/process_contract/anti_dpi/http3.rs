@@ -152,22 +152,7 @@ async fn probe_reply(
     ca: &Path,
     reply: Reply,
 ) -> (Option<i32>, Value) {
-    let mut probe = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"));
-    probe.args(["probe-anti-dpi", "--http3"]);
-    if matches!(reply, Reply::Get(_)) {
-        probe.arg("--get");
-    }
-    probe
-        .args([
-            &format!(
-                "https://{PROTECTED}:{}/test?phase=http3",
-                origin.local_addr().unwrap().port()
-            ),
-            &baseline.to_string(),
-            &routed.to_string(),
-        ])
-        .arg(ca)
-        .kill_on_drop(true);
+    let mut probe = probe_command(origin, baseline, routed, ca, reply);
     let probe_done = Notify::new();
     let (output, ()) = tokio::time::timeout(Duration::from_secs(13), async {
         tokio::join!(
@@ -184,6 +169,32 @@ async fn probe_reply(
     let report = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("expected a probe report ({error}): {output:?}"));
     (output.status.code(), report)
+}
+
+fn probe_command(
+    origin: &quinn::Endpoint,
+    baseline: SocketAddr,
+    routed: SocketAddr,
+    ca: &Path,
+    reply: Reply,
+) -> tokio::process::Command {
+    let mut probe = tokio::process::Command::new(env!("CARGO_BIN_EXE_blazecore"));
+    probe.args(["probe-anti-dpi", "--http3"]);
+    if matches!(reply, Reply::Get(_)) {
+        probe.arg("--get");
+    }
+    probe
+        .args([
+            &format!(
+                "https://{PROTECTED}:{}/test?phase=http3",
+                origin.local_addr().unwrap().port()
+            ),
+            &baseline.to_string(),
+            &routed.to_string(),
+        ])
+        .arg(ca)
+        .kill_on_drop(true);
+    probe
 }
 
 fn assert_probe_reply(reply: Reply, exit: Option<i32>, report: &Value) {
@@ -222,19 +233,11 @@ fn assert_body_timeout(exit: Option<i32>, strategy: &Value) {
 async fn anti_dpi_probe_http3_confirms_quic_rule_over_socks_udp() {
     let (origin, ca) = origin();
     let origin_addr = origin.local_addr().unwrap();
-    let baseline = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let routed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let baseline_addr = baseline.local_addr().unwrap();
-    let routed_addr = routed.local_addr().unwrap();
+    let [(baseline, baseline_addr), (routed, routed_addr)] = reserve_pair();
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("stand.json");
     let ca_path = dir.path().join("ca.pem");
-    std::fs::write(
-        &config,
-        blazecore_test_support::config::to_string(&stand(baseline_addr, routed_addr, origin_addr))
-            .unwrap(),
-    )
-    .unwrap();
+    write_stand(&config, &stand(baseline_addr, routed_addr, origin_addr));
     std::fs::write(&ca_path, ca).unwrap();
     drop((baseline, routed));
     let mut proxy = Process::start(&config, &["--no-reload"]);
@@ -244,4 +247,20 @@ async fn anti_dpi_probe_http3_confirms_quic_rule_over_socks_udp() {
             probe_reply(&origin, baseline_addr, routed_addr, &ca_path, reply).await;
         assert_probe_reply(reply, exit, &report);
     }
+}
+
+fn reserve_pair() -> [(std::net::TcpListener, SocketAddr); 2] {
+    let baseline = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let routed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let baseline_addr = baseline.local_addr().unwrap();
+    let routed_addr = routed.local_addr().unwrap();
+    [(baseline, baseline_addr), (routed, routed_addr)]
+}
+
+fn write_stand(path: &Path, config: &Value) {
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(config).unwrap(),
+    )
+    .unwrap();
 }

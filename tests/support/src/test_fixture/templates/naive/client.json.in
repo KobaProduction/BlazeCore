@@ -1,0 +1,5 @@
+{{
+  "listen": "http://{}:{}",
+  "proxy": "https://{}:{}@{}:{}",
+  "host-resolver-rules": "MAP {} {}"
+}}

@@ -29,14 +29,30 @@ fn main() -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_millis(20)))?;
     let guard = UdpSocket::bind("127.0.0.1:0")?;
     guard.set_nonblocking(true)?;
+    let tunnel = initialize_tunnel(provider, &directory, &socket, &guard)?;
+    let mut peer = create_peer(directory, tunnel, socket)?;
+    run(&mut peer, guard)?;
+    save_result(&peer)
+}
+
+fn initialize_tunnel(
+    provider: &str,
+    directory: &std::path::Path,
+    socket: &UdpSocket,
+    guard: &UdpSocket,
+) -> io::Result<Tunn> {
     let secret = StaticSecret::from([41; 32]);
     let public = PublicKey::from(&secret);
     let remote = PublicKey::from(&StaticSecret::from([42; 32]));
     let tunnel = tunnel(provider, secret, remote)?;
     let ready = json!({"provider":provider,"udp_port":socket.local_addr()?.port(),"guard_port":guard.local_addr()?.port(),"server_public":STANDARD.encode(public.as_bytes()),"client_private":STANDARD.encode([42;32]),"psk":STANDARD.encode([43;32])});
     fs::write(directory.join("ready.json"), serde_json::to_vec(&ready)?)?;
+    Ok(tunnel)
+}
+
+fn create_peer(directory: PathBuf, tunnel: Tunn, socket: UdpSocket) -> io::Result<Peer> {
     let output = File::create(directory.join("received.jsonl"))?;
-    let mut peer = Peer {
+    let peer = Peer {
         tunnel,
         socket,
         endpoint: None,
@@ -45,6 +61,10 @@ fn main() -> io::Result<()> {
         commands: 0,
         directory,
     };
+    Ok(peer)
+}
+
+fn run(peer: &mut Peer, guard: UdpSocket) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut guard_buffer = [0; 2048];
     let mut next_tick = Instant::now();
@@ -61,6 +81,10 @@ fn main() -> io::Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+fn save_result(peer: &Peer) -> io::Result<()> {
     fs::write(
         peer.directory.join("peer_result.json"),
         serde_json::to_vec(
@@ -100,7 +124,7 @@ struct Peer {
 impl Peer {
     fn receive(&mut self) -> io::Result<()> {
         let mut input = [0; 2049];
-        let mut output = [0; 4096];
+
         let (length, address) = match self.socket.recv_from(&mut input) {
             Ok(value) => value,
             Err(error)
@@ -116,9 +140,14 @@ impl Peer {
         if length > 2048 {
             return Ok(());
         }
+        self.receive_packet(&input[..length], address)
+    }
+
+    fn receive_packet(&mut self, input: &[u8], address: SocketAddr) -> io::Result<()> {
+        let mut output = [0; 4096];
         let result = self
             .tunnel
-            .decapsulate(Some(address.ip()), &input[..length], &mut output);
+            .decapsulate(Some(address.ip()), input, &mut output);
         if !matches!(result, TunnResult::Err(_)) {
             self.endpoint = Some(address);
         }
@@ -174,31 +203,25 @@ impl Peer {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        if bytes.len() > 65536 {
-            return Err(io::Error::other("command budget exceeded"));
-        }
-        let commands: Vec<Value> = serde_json::from_slice(&bytes)?;
-        if commands.len() > 64 {
-            return Err(io::Error::other("command count exceeded"));
-        }
+        let commands = Self::decode_commands(&bytes)?;
         if self.endpoint.is_none() {
             return Ok(());
         }
         for command in commands.iter().skip(self.commands) {
-            let packet = STANDARD
-                .decode(
-                    command["packet"]
-                        .as_str()
-                        .ok_or_else(|| io::Error::other("missing packet"))?,
-                )
-                .map_err(io::Error::other)?;
-            if packet.len() > 1408 {
-                return Err(io::Error::other("inner packet too large"));
-            }
-            self.send(&packet)?;
-            self.commands += 1;
+            send_command(self, command)?;
         }
         Ok(())
+    }
+
+    fn decode_commands(bytes: &[u8]) -> io::Result<Vec<Value>> {
+        if bytes.len() > 65536 {
+            return Err(io::Error::other("command budget exceeded"));
+        }
+        let commands: Vec<Value> = serde_json::from_slice(bytes)?;
+        if commands.len() > 64 {
+            return Err(io::Error::other("command count exceeded"));
+        }
+        Ok(commands)
     }
     fn plain(&mut self, packet: &[u8]) -> io::Result<()> {
         if !probe_packet(packet) {
@@ -240,6 +263,20 @@ fn checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 fn udp_reply(packet: &[u8]) -> Option<Vec<u8>> {
+    let (header, body) = udp_request(packet)?;
+    let mut reply = packet.to_vec();
+    reply[header..header + 2].copy_from_slice(&body[2..4]);
+    reply[header + 2..header + 4].copy_from_slice(&body[..2]);
+    reply[header + 6..header + 8].fill(0);
+    let mut pseudo = pseudo_header(packet, &mut reply, header, body);
+    pseudo.extend_from_slice(&reply[header..]);
+    let value = checksum(&pseudo);
+    reply[header + 6..header + 8]
+        .copy_from_slice(&(if value == 0 { 65535 } else { value }).to_be_bytes());
+    Some(reply)
+}
+
+fn udp_request(packet: &[u8]) -> Option<(usize, &[u8])> {
     let (header, protocol) = match packet.first()? >> 4 {
         4 => (usize::from(packet[0] & 15) * 4, *packet.get(9)?),
         6 => (40, *packet.get(6)?),
@@ -253,10 +290,10 @@ fn udp_reply(packet: &[u8]) -> Option<Vec<u8>> {
     if !payload.starts_with(b"android-IP-UDP") {
         return None;
     }
-    let mut reply = packet.to_vec();
-    reply[header..header + 2].copy_from_slice(&body[2..4]);
-    reply[header + 2..header + 4].copy_from_slice(&body[..2]);
-    reply[header + 6..header + 8].fill(0);
+    Some((header, body))
+}
+
+fn pseudo_header(packet: &[u8], reply: &mut [u8], header: usize, body: &[u8]) -> Vec<u8> {
     let mut pseudo = Vec::new();
     if header == 40 {
         reply[8..24].copy_from_slice(&packet[24..40]);
@@ -276,9 +313,21 @@ fn udp_reply(packet: &[u8]) -> Option<Vec<u8>> {
         pseudo.extend_from_slice(&[0, 17]);
         pseudo.extend_from_slice(&(body.len() as u16).to_be_bytes());
     }
-    pseudo.extend_from_slice(&reply[header..]);
-    let value = checksum(&pseudo);
-    reply[header + 6..header + 8]
-        .copy_from_slice(&(if value == 0 { 65535 } else { value }).to_be_bytes());
-    Some(reply)
+    pseudo
+}
+
+fn send_command(peer: &mut Peer, command: &Value) -> io::Result<()> {
+    let packet = STANDARD
+        .decode(
+            command["packet"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing packet"))?,
+        )
+        .map_err(io::Error::other)?;
+    if packet.len() > 1408 {
+        return Err(io::Error::other("inner packet too large"));
+    }
+    peer.send(&packet)?;
+    peer.commands += 1;
+    Ok(())
 }

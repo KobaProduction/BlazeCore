@@ -16,3 +16,9 @@ pub mod test_servers;
 pub mod vless;
 pub mod wireguard;
 pub mod xray;
+
+/// Failure types shared by network fixtures and their test cases.
+pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Test failures that can cross task boundaries.
+pub type SendTestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

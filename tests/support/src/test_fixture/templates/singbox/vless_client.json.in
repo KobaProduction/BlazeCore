@@ -1,0 +1,25 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "http",
+      "tag": "http-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-out",
+      "server": "{}",
+      "server_port": {},
+      "uuid": "{}"
+    }}
+  ],
+  "route": {{
+    "final": "vless-out"
+  }}
+}}

@@ -37,6 +37,23 @@ fn hostname_masks_serialize_without_cidr_bits() {
     }
 }
 
+fn check_authority(ip: &str, bracketed: &str, authority: &str, expected: NetLocation) {
+    assert_eq!(
+        NetLocation::from_str(&format!("{ip}:443"), None).unwrap(),
+        expected
+    );
+    assert_eq!(NetLocation::from_str(authority, None).unwrap(), expected);
+    assert_eq!(
+        NetLocation::from_str(bracketed, Some(443)).unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_json::from_str::<NetLocation>(&serde_json::to_string(authority).unwrap()).unwrap(),
+        expected
+    );
+    assert!(NetLocation::from_str(bracketed, None).is_err());
+}
+
 #[test]
 fn test_bracketed_ipv6_locations() {
     for ip in [
@@ -54,22 +71,7 @@ fn test_bracketed_ipv6_locations() {
         assert_eq!(parse_address(ip).unwrap(), address);
         assert_eq!(parse_address(&bracketed).unwrap(), address);
 
-        assert_eq!(
-            NetLocation::from_str(&format!("{ip}:443"), None).unwrap(),
-            expected
-        );
-        assert_eq!(NetLocation::from_str(&authority, None).unwrap(), expected);
-        assert_eq!(
-            NetLocation::from_str(&bracketed, Some(443)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            serde_json::from_str::<NetLocation>(&serde_json::to_string(&authority).unwrap())
-                .unwrap(),
-            expected
-        );
-        assert!(NetLocation::from_str(&bracketed, None).is_err());
-
+        check_authority(ip, &bracketed, &authority, expected);
         let range = NetLocationPortRange::from_str(&format!("{bracketed}:80,443-444")).unwrap();
         assert_eq!(*range.address(), address);
         assert_eq!(range.ports(), [80, 443, 444]);
@@ -93,6 +95,18 @@ fn test_scoped_ipv6_bind_locations() {
     }
 }
 
+fn assert_invalid_authority(address: &str) {
+    let authority = format!("{address}:443");
+    assert!(
+        NetLocation::from_str(&authority, None).is_err(),
+        "{authority}"
+    );
+    assert!(
+        NetLocationPortRange::from_str(&authority).is_err(),
+        "{authority}"
+    );
+}
+
 #[test]
 fn test_bracketed_ipv6_rejects_invalid_addresses() {
     for address in [
@@ -106,15 +120,7 @@ fn test_bracketed_ipv6_rejects_invalid_addresses() {
         "[fe80::1%4294967296]",
     ] {
         assert!(parse_address(address).is_err(), "{address}");
-        let authority = format!("{address}:443");
-        assert!(
-            NetLocation::from_str(&authority, None).is_err(),
-            "{authority}"
-        );
-        assert!(
-            NetLocationPortRange::from_str(&authority).is_err(),
-            "{authority}"
-        );
+        assert_invalid_authority(address);
     }
 }
 
@@ -233,53 +239,67 @@ fn real_range_and_legacy_mask_codecs_keep_one_or_some_shapes() {
     }
 }
 
+fn assert_diagnostic(error: std::io::Error, kind: std::io::ErrorKind, message: &str) {
+    assert_eq!(error.kind(), kind);
+    assert_eq!(error.to_string(), message);
+}
+
 #[test]
-fn adapter_diagnostics_preserve_error_kind_and_legacy_text() {
+fn address_diagnostics_preserve_error_kind_and_text() {
     use std::io::ErrorKind;
-    let errors = [
-        (
-            parse_address("[bad]").unwrap_err(),
-            ErrorKind::InvalidData,
-            "Invalid bracketed IPv6 address: [bad]",
-        ),
-        (
-            parse_address("a:b").unwrap_err(),
-            ErrorKind::InvalidData,
-            "Failed to parse address: a:b",
-        ),
-        (
-            NetLocation::from_str("example.test", None).unwrap_err(),
-            ErrorKind::Other,
-            "No port",
-        ),
-        (
-            NetLocationPortRange::from_str("example.test").unwrap_err(),
-            ErrorKind::InvalidInput,
-            "Missing port specification",
-        ),
-        (
-            NetLocationPortRange::from_str("x:5-3").unwrap_err(),
-            ErrorKind::InvalidInput,
-            "Invalid port range (start > end): 5-3",
-        ),
-        (
-            NetLocationPortRange::from_str("x:1-2-3").unwrap_err(),
-            ErrorKind::InvalidInput,
-            "Invalid port range format: 1-2-3",
-        ),
-        (
-            parse_address_mask("::1/129").unwrap_err(),
-            ErrorKind::Other,
-            "Invalid number of bits for ipv4 address: 129",
-        ),
-        (
-            parse_address_mask("example.test/24").unwrap_err(),
-            ErrorKind::Other,
-            "Cannot specify number of number of netmask bits for hostnames: example.test",
-        ),
-    ];
-    for (error, kind, message) in errors {
-        assert_eq!(error.kind(), kind);
-        assert_eq!(error.to_string(), message);
-    }
+    assert_diagnostic(
+        parse_address("[bad]").unwrap_err(),
+        ErrorKind::InvalidData,
+        "Invalid bracketed IPv6 address: [bad]",
+    );
+    assert_diagnostic(
+        parse_address("a:b").unwrap_err(),
+        ErrorKind::InvalidData,
+        "Failed to parse address: a:b",
+    );
+}
+
+#[test]
+fn port_diagnostics_preserve_error_kind_and_text() {
+    use std::io::ErrorKind;
+    assert_diagnostic(
+        NetLocation::from_str("example.test", None).unwrap_err(),
+        ErrorKind::Other,
+        "No port",
+    );
+    assert_diagnostic(
+        NetLocationPortRange::from_str("example.test").unwrap_err(),
+        ErrorKind::InvalidInput,
+        "Missing port specification",
+    );
+}
+
+#[test]
+fn invalid_ranges_preserve_error_kind_and_text() {
+    use std::io::ErrorKind;
+    assert_diagnostic(
+        NetLocationPortRange::from_str("x:5-3").unwrap_err(),
+        ErrorKind::InvalidInput,
+        "Invalid port range (start > end): 5-3",
+    );
+    assert_diagnostic(
+        NetLocationPortRange::from_str("x:1-2-3").unwrap_err(),
+        ErrorKind::InvalidInput,
+        "Invalid port range format: 1-2-3",
+    );
+}
+
+#[test]
+fn mask_diagnostics_preserve_error_kind_and_text() {
+    use std::io::ErrorKind;
+    assert_diagnostic(
+        parse_address_mask("::1/129").unwrap_err(),
+        ErrorKind::Other,
+        "Invalid number of bits for ipv4 address: 129",
+    );
+    assert_diagnostic(
+        parse_address_mask("example.test/24").unwrap_err(),
+        ErrorKind::Other,
+        "Cannot specify number of number of netmask bits for hostnames: example.test",
+    );
 }

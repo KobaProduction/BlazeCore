@@ -36,17 +36,7 @@ async fn serve_dns_connection(
         if stream.read_exact(&mut bytes).await.is_err() {
             break;
         }
-        let mut message = Message::from_vec(&bytes).unwrap();
-        let name = message.queries[0].name().to_string();
-        queries.send(name.clone()).unwrap();
-        names.push(name);
-        message.metadata.message_type = MessageType::Response;
-        message.add_answer(Record::from_rdata(
-            message.queries[0].name().clone(),
-            0,
-            RData::A(A::new(198, 18, 0, 1)),
-        ));
-        let bytes = message.to_vec().unwrap();
+        let bytes = answer(bytes, &queries, &mut names);
         if stream.write_u16(bytes.len() as u16).await.is_err()
             || stream.write_all(&bytes).await.is_err()
         {
@@ -62,24 +52,7 @@ impl DnsPeer {
         let port = listener.local_addr()?.port();
         let (query_tx, query_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _accepted = listener.accept() => {
-                        let (stream, _) = _accepted.unwrap();
-                        connections.spawn(serve_dns_connection(
-                            stream,
-                            query_tx.clone(),
-                            closed_tx.clone(),
-                        ));
-                    }
-                    _result = connections.join_next(), if !connections.is_empty() => {
-                        _result.unwrap().unwrap();
-                    }
-                }
-            }
-        });
+        let task = tokio::spawn(serve(listener, query_tx, closed_tx));
         Ok(Self {
             port,
             queries: query_rx,
@@ -105,11 +78,141 @@ impl DnsPeer {
 #[tokio::test]
 async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the_tunnel()
 -> io::Result<()> {
-    timeout(Duration::from_secs(60), async {
-        let mut old_dns = DnsPeer::start().await?;
-        let mut new_dns = DnsPeer::start().await?;
-        let forbidden_tcp = TcpListener::bind(("::1", new_dns.port)).await?;
-        let forbidden_udp = UdpSocket::bind(("::1", new_dns.port)).await?;
+    timeout(Duration::from_secs(60), exercise()).await?
+}
+
+async fn serve(
+    listener: tokio::net::TcpListener,
+    query_tx: mpsc::UnboundedSender<String>,
+    closed_tx: mpsc::UnboundedSender<Vec<String>>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _accepted = listener.accept() => {
+                let (stream, _) = _accepted.unwrap();
+                connections.spawn(serve_dns_connection(
+                    stream,
+                    query_tx.clone(),
+                    closed_tx.clone(),
+                ));
+            }
+            _result = connections.join_next(), if !connections.is_empty() => {
+                _result.unwrap().unwrap();
+            }
+        }
+    }
+}
+
+async fn exercise() -> io::Result<()> {
+    let mut old_dns = DnsPeer::start().await?;
+    let mut new_dns = DnsPeer::start().await?;
+    let forbidden_tcp = TcpListener::bind(("::1", new_dns.port)).await?;
+    let forbidden_udp = UdpSocket::bind(("::1", new_dns.port)).await?;
+    let mut tunnel = Tunnel::start(old_dns.port).await?;
+    tunnel.before(&mut old_dns).await?;
+    let association = tunnel.change(&mut new_dns).await?;
+    interrupt_tunnel(&mut tunnel, &mut old_dns, &mut new_dns).await?;
+    tunnel
+        .outage(&association, &forbidden_tcp, &forbidden_udp)
+        .await;
+    tunnel.restore(&mut new_dns).await?;
+    assert!(!old_dns.task.is_finished());
+    assert!(!new_dns.task.is_finished());
+    Ok(())
+}
+
+fn answer(
+    bytes: Vec<u8>,
+    queries: &mpsc::UnboundedSender<String>,
+    names: &mut Vec<String>,
+) -> Vec<u8> {
+    let mut message = Message::from_vec(&bytes).unwrap();
+    let name = message.queries[0].name().to_string();
+    queries.send(name.clone()).unwrap();
+    names.push(name);
+    message.metadata.message_type = MessageType::Response;
+    message.add_answer(Record::from_rdata(
+        message.queries[0].name().clone(),
+        0,
+        RData::A(A::new(198, 18, 0, 1)),
+    ));
+    message.to_vec().unwrap()
+}
+
+fn write_server(server_path: &std::path::Path, port: u16) -> io::Result<()> {
+    let mut server_config = config::server(port);
+    server_config["rules"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "masks": "::1/128",
+            "action": "allow",
+            "override_address": "127.0.0.1:0",
+        }),
+    );
+    std::fs::write(
+        server_path,
+        blazecore_test_support::config::to_string(&json!([server_config])).unwrap(),
+    )?;
+    Ok(())
+}
+fn client_config(port: u16, entry: u16, dns_port: u16) -> serde_json::Value {
+    let mut socks = config::socks(entry);
+    socks["dns"] = json!({"servers": "tunneled"});
+    json!([
+        config::client(port),
+        socks,
+        {
+            "dns_group": "tunneled",
+            "dns_servers": [{
+                "url": format!("tcp://[::1]:{dns_port}"),
+                "ip_strategy": "ipv4_only",
+                "timeout_secs": 1,
+                "connect_timeout_secs": 1,
+                "attempts": 1,
+                "client_chain": "wg",
+            }],
+        },
+    ])
+}
+fn write_client(path: &std::path::Path, port: u16, entry: u16, dns_port: u16) -> io::Result<()> {
+    std::fs::write(
+        path,
+        blazecore_test_support::config::to_string(&client_config(port, entry, dns_port)).unwrap(),
+    )
+}
+
+struct Tunnel {
+    server: Process,
+    client: Process,
+    echo: EchoTargets,
+    setup: Setup,
+}
+struct Setup {
+    server_path: std::path::PathBuf,
+    client_path: std::path::PathBuf,
+    port: u16,
+    entry: u16,
+    _ports: PortHelper,
+    _directory: tempfile::TempDir,
+}
+impl Tunnel {
+    async fn start(dns_port: u16) -> io::Result<Self> {
+        let setup = Self::prepare(dns_port)?;
+        let mut server = Process::start(&setup.server_path, &["--no-reload"]);
+        let mut client = Process::start(&setup.client_path, &["--no-reload"]);
+        server.wait_for("Servers ready").await;
+        client.wait_for("Servers ready").await;
+        let echo = EchoTargets::new(false).await?;
+        Ok(Self {
+            server,
+            client,
+            echo,
+            setup,
+        })
+    }
+
+    fn prepare(dns_port: u16) -> io::Result<Setup> {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let port = reservation.local_addr()?.port();
         let mut ports = PortHelper::new();
@@ -117,79 +220,62 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
         let directory = tempfile::tempdir()?;
         let server_path = directory.path().join("server.json");
         let client_path = directory.path().join("client.json");
-        let mut server_config = config::server(port);
-        server_config["rules"].as_array_mut().unwrap().insert(
-            0,
-            json!({
-                "masks": "::1/128",
-                "action": "allow",
-                "override_address": "127.0.0.1:0",
-            }),
-        );
-        std::fs::write(
-            &server_path,
-            blazecore_test_support::config::to_string(&json!([server_config])).unwrap(),
-        )?;
-        let mut socks = config::socks(entry);
-        socks["dns"] = json!({"servers": "tunneled"});
-        let client_config = |dns_port| {
-            json!([
-                config::client(port),
-                socks,
-                {
-                    "dns_group": "tunneled",
-                    "dns_servers": [{
-                        "url": format!("tcp://[::1]:{dns_port}"),
-                        "ip_strategy": "ipv4_only",
-                        "timeout_secs": 1,
-                        "connect_timeout_secs": 1,
-                        "attempts": 1,
-                        "client_chain": "wg",
-                    }],
-                },
-            ])
-        };
-        std::fs::write(
-            &client_path,
-            blazecore_test_support::config::to_string(&client_config(old_dns.port)).unwrap(),
-        )?;
+        write_server(&server_path, port)?;
+        write_client(&client_path, port, entry, dns_port)?;
         drop(reservation);
-        let mut server = Process::start(&server_path, &["--no-reload"]);
-        let mut client = Process::start(&client_path, &["--no-reload"]);
-        server.wait_for("Servers ready").await;
-        client.wait_for("Servers ready").await;
-        let echo = EchoTargets::new(false).await?;
-        let association = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
-        assert_eq!(
-            association
-                .send_to_hostname("before.wireguard.test", echo.udp().port(), b"before")
-                .await?,
-            b"before"
-        );
-        assert_eq!(old_dns.queries.recv().await.unwrap(), "before.wireguard.test.");
+        Ok(Setup {
+            port,
+            entry,
+            _ports: ports,
+            _directory: directory,
+            server_path,
+            client_path,
+        })
+    }
+    async fn check_lookup(
+        &self,
+        association: &Socks5UdpAssociation,
+        dns: &mut DnsPeer,
+        hostname: &str,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let response = association
+            .send_to_hostname(hostname, self.echo.udp().port(), payload)
+            .await?;
+        assert_eq!(response, payload);
+        assert_eq!(dns.queries.recv().await.unwrap(), format!("{hostname}."));
+        Ok(())
+    }
+
+    async fn before(&self, old_dns: &mut DnsPeer) -> io::Result<()> {
+        let association = Socks5UdpAssociation::connect("127.0.0.1", self.setup.entry).await?;
+        self.check_lookup(&association, old_dns, "before.wireguard.test", b"before")
+            .await?;
         drop(association);
-
-        std::fs::write(
-            &client_path,
-            blazecore_test_support::config::to_string(&client_config(new_dns.port)).unwrap(),
+        Ok(())
+    }
+    async fn change(&mut self, new_dns: &mut DnsPeer) -> io::Result<Socks5UdpAssociation> {
+        write_client(
+            &self.setup.client_path,
+            self.setup.port,
+            self.setup.entry,
+            new_dns.port,
         )?;
-        client.signal(libc::SIGHUP);
-        client.wait_for("Servers ready").await;
-        let association = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
-        assert_eq!(
-            association
-                .send_to_hostname("after.wireguard.test", echo.udp().port(), b"after")
-                .await?,
-            b"after"
-        );
-        assert_eq!(new_dns.queries.recv().await.unwrap(), "after.wireguard.test.");
-        server.signal(libc::SIGTERM);
-        assert!(server.exit().await.success());
-        old_dns.wait_closed("before.wireguard.test.").await?;
-        new_dns.wait_closed("after.wireguard.test.").await?;
-
+        self.client.signal(libc::SIGHUP);
+        self.client.wait_for("Servers ready").await;
+        let association = Socks5UdpAssociation::connect("127.0.0.1", self.setup.entry).await?;
+        self.check_lookup(&association, new_dns, "after.wireguard.test", b"after")
+            .await?;
+        Ok(association)
+    }
+    async fn outage(
+        &self,
+        association: &Socks5UdpAssociation,
+        forbidden_tcp: &TcpListener,
+        forbidden_udp: &UdpSocket,
+    ) {
         let denied = association.send_to_with_timeout(
-            SocksDestination::Hostname("outage.wireguard.test".into(), echo.udp().port()),
+            SocksDestination::Hostname("outage.wireguard.test".into(), self.echo.udp().port()),
             b"no bypass",
             Duration::from_secs(3),
         );
@@ -204,27 +290,41 @@ async fn wireguard_dns_reload_uses_the_new_resolver_and_outages_never_bypass_the
                 .await
                 .is_err()
         );
+    }
+    async fn restore(&mut self, new_dns: &mut DnsPeer) -> io::Result<()> {
+        self.server = Process::start(&self.setup.server_path, &["--no-reload"]);
+        self.server.wait_for("Servers ready").await;
+        self.client.signal(libc::SIGHUP);
+        self.client.wait_for("Servers ready").await;
+        let association = Socks5UdpAssociation::connect("127.0.0.1", self.setup.entry).await?;
+        self.check_lookup(
+            &association,
+            new_dns,
+            "restored.wireguard.test",
+            b"restored",
+        )
+        .await?;
+        self.stop(new_dns).await
+    }
 
-        server = Process::start(&server_path, &["--no-reload"]);
-        server.wait_for("Servers ready").await;
-        client.signal(libc::SIGHUP);
-        client.wait_for("Servers ready").await;
-        let association = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
-        assert_eq!(
-            association
-                .send_to_hostname("restored.wireguard.test", echo.udp().port(), b"restored")
-                .await?,
-            b"restored"
-        );
-        assert_eq!(new_dns.queries.recv().await.unwrap(), "restored.wireguard.test.");
-        client.signal(libc::SIGTERM);
-        assert!(client.exit().await.success());
-        server.signal(libc::SIGTERM);
-        assert!(server.exit().await.success());
+    async fn stop(&mut self, new_dns: &mut DnsPeer) -> io::Result<()> {
+        self.client.signal(libc::SIGTERM);
+        assert!(self.client.exit().await.success());
+        self.server.signal(libc::SIGTERM);
+        assert!(self.server.exit().await.success());
         new_dns.wait_closed("restored.wireguard.test.").await?;
-        assert!(!old_dns.task.is_finished());
-        assert!(!new_dns.task.is_finished());
         Ok(())
-    })
-    .await?
+    }
+}
+
+async fn interrupt_tunnel(
+    tunnel: &mut Tunnel,
+    old_dns: &mut DnsPeer,
+    new_dns: &mut DnsPeer,
+) -> io::Result<()> {
+    tunnel.server.signal(libc::SIGTERM);
+    assert!(tunnel.server.exit().await.success());
+    old_dns.wait_closed("before.wireguard.test.").await?;
+    new_dns.wait_closed("after.wireguard.test.").await?;
+    Ok(())
 }

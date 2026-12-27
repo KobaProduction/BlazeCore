@@ -1,6 +1,6 @@
 //! Neutral source and expanded route plans. Concrete settings remain in a leaf catalog.
 use crate::graph::ChoiceKind;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 pub const MAX_NODES: usize = 16_384;
 pub const MAX_NAMED_GROUP_NODES: usize = 65_536;
 pub const MAX_DEPTH: usize = 64;
@@ -177,85 +177,8 @@ impl<L> Chain<L> {
     }
 }
 
-pub fn dependencies(program: &Program) -> Vec<GroupKey> {
-    let mut values = Vec::new();
-    extend_dependencies(program, &mut values);
-    values
-}
-pub fn extend_dependencies(program: &Program, values: &mut Vec<GroupKey>) {
-    for stage in &program.stages {
-        match stage {
-            Stage::Single(selection) => collect_dependencies(selection, values),
-            Stage::Pool(selections) => {
-                for selection in selections {
-                    collect_dependencies(selection, values);
-                }
-            }
-        }
-    }
-}
-fn collect_dependencies(selection: &Selection, values: &mut Vec<GroupKey>) {
-    match selection {
-        Selection::Reference(key) => values.push(key.clone()),
-        Selection::Leaf(leaf) => {
-            if let Some(carrier) = &leaf.carrier {
-                extend_dependencies(carrier, values);
-            }
-        }
-    }
-}
-pub fn topological_order(
-    dependencies: &HashMap<GroupKey, Vec<GroupKey>>,
-) -> Result<Vec<GroupKey>, PlanError> {
-    let mut degree: HashMap<_, _> = dependencies
-        .keys()
-        .cloned()
-        .map(|key| (key, 0usize))
-        .collect();
-    let mut reverse: HashMap<GroupKey, Vec<GroupKey>> = HashMap::new();
-    for (group, refs) in dependencies {
-        for dependency in refs {
-            if !dependencies.contains_key(dependency) {
-                return Err(PlanError::UnknownDependency {
-                    group: group.clone(),
-                    dependency: dependency.clone(),
-                });
-            }
-            *degree.get_mut(group).unwrap() += 1;
-            reverse
-                .entry(dependency.clone())
-                .or_default()
-                .push(group.clone());
-        }
-    }
-    let mut queue: Vec<_> = degree
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(key, _)| key.clone())
-        .collect();
-    let mut result = Vec::new();
-    while let Some(key) = queue.pop() {
-        result.push(key.clone());
-        for dependent in reverse.get(&key).into_iter().flatten() {
-            let count = degree.get_mut(dependent).unwrap();
-            *count -= 1;
-            if *count == 0 {
-                queue.push(dependent.clone());
-            }
-        }
-    }
-    if result.len() != dependencies.len() {
-        let processed: HashSet<_> = result.iter().collect();
-        return Err(PlanError::Cycle(
-            dependencies
-                .keys()
-                .filter(|key| !processed.contains(key))
-                .cloned()
-                .collect(),
-        ));
-    }
-    Ok(result)
-}
+mod dependencies;
+pub use dependencies::{dependencies, extend_dependencies, topological_order};
 
 #[derive(Debug)]
 pub struct ExpandedPlan<L> {
@@ -301,11 +224,13 @@ pub trait PlanLeaf: Sized {
     fn embedded_metrics(&self) -> LeafMetrics;
     fn carrier(&self) -> Option<&Self::Chain>;
 }
+pub type ChoiceView<'a, C> = (&'a [String], &'a [C]);
+
 pub trait PlanNode: Sized {
     type Leaf: PlanLeaf<Chain = Self::Chain>;
     type Chain: PlanChain<Leaf = Self::Leaf, Node = Self>;
     fn leaf(&self) -> Option<&Self::Leaf>;
-    fn choice(&self) -> Option<(&[String], &[Self::Chain])>;
+    fn choice(&self) -> Option<ChoiceView<'_, Self::Chain>>;
 }
 pub trait PlanChain: Sized {
     type Leaf: PlanLeaf<Chain = Self>;
@@ -338,7 +263,7 @@ impl<L> PlanNode for Node<L> {
             _ => None,
         }
     }
-    fn choice(&self) -> Option<(&[String], &[Self::Chain])> {
+    fn choice(&self) -> Option<ChoiceView<'_, Self::Chain>> {
         match self {
             Self::Choice(choice) => Some((&choice.labels, &choice.members)),
             _ => None,
@@ -396,20 +321,15 @@ pub fn measure_chain<C: PlanChain>(chain: &C, depth: usize) -> Result<(usize, us
     measure_nodes(chain.stages(), depth)
 }
 pub fn measure_nodes<'a, N: PlanNode + 'a>(
-    stages: impl Iterator<Item = &'a N>,
+    mut stages: impl Iterator<Item = &'a N>,
     depth: usize,
 ) -> Result<(usize, usize), PlanError> {
-    let mut nodes = 0usize;
-    let mut longest = 0usize;
-    let mut empty = true;
+    let first = stages.next().ok_or(PlanError::EmptyChain)?;
+    let (mut nodes, mut longest) = measure_node(first, depth)?;
     for node in stages {
-        empty = false;
         let (count, hops) = measure_node(node, depth)?;
         nodes = nodes.saturating_add(count);
         longest = longest.saturating_add(hops);
-    }
-    if empty {
-        return Err(PlanError::EmptyChain);
     }
     if nodes > MAX_NODES || longest > MAX_HOPS {
         return Err(PlanError::NodeOrHopLimit);
@@ -429,19 +349,26 @@ pub fn visit_node_positions<'a, N: PlanNode + 'a, E>(
     visit: &mut impl FnMut(&N::Leaf, usize) -> Result<(), E>,
 ) -> Result<usize, E> {
     for node in stages {
-        if let Some(leaf) = node.leaf() {
-            visit(leaf, offset)?;
-            offset += 1;
-            continue;
-        }
-        let (_, members) = node.choice().expect("a node is a leaf or choice");
-        let mut end = offset;
-        for member in members {
-            end = end.max(visit_positions(member, offset, visit)?);
-        }
-        offset = end;
+        offset = visit_stage(node, offset, visit)?;
     }
     Ok(offset)
+}
+
+fn visit_stage<N: PlanNode, E>(
+    node: &N,
+    offset: usize,
+    visit: &mut impl FnMut(&N::Leaf, usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    if let Some(leaf) = node.leaf() {
+        visit(leaf, offset)?;
+        return Ok(offset + 1);
+    }
+    let (_, members) = node.choice().expect("a node is a leaf or choice");
+    let mut end = offset;
+    for member in members {
+        end = end.max(visit_positions(member, offset, visit)?);
+    }
+    Ok(end)
 }
 
 /// Returns the adapter's first applicable reason without knowing protocol identities.

@@ -3,8 +3,8 @@
 use super::{
     backend::Backend,
     io::{IpSink, IpSource},
-    peer::{OuterUdp, PreparedPeer, build_outer_chain, open_outer_udp},
-    peer_refresh::next_updates,
+    peer::{OuterRoute, OuterUdp, PreparedPeer, build_outer_chain},
+    peer_refresh::{PeerRefresh, next_updates},
 };
 use crate::{
     atomic::AtomicU64,
@@ -13,7 +13,7 @@ use crate::{
         GlobalLimits, ValidatedConfigs,
         wireguard::{WireguardBackendPlan, WireguardDeviceConfig},
     },
-    ip_stack::packet::PacketBuffer,
+    packet_router::Attachment,
     resolver::Resolver,
     resources::ResourceScope,
     socket_util::EgressSockets,
@@ -21,10 +21,7 @@ use crate::{
     thread_util::WorkerCount,
 };
 use std::{io, sync::Arc};
-use tokio::{
-    sync::{Semaphore, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Prepared {
@@ -41,6 +38,60 @@ pub(crate) struct Prepared {
     windows_bridge: Option<uuid::Uuid>,
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn system_routes(config: &WireguardDeviceConfig) -> bool {
+    config.peer_client_chain.is_none() && config.bind_interface.is_none()
+}
+
+#[cfg(windows)]
+fn windows_bridge(
+    config: &WireguardDeviceConfig,
+    validated: &ValidatedConfigs,
+) -> io::Result<Option<uuid::Uuid>> {
+    if !system_routes(config) {
+        return Ok(None);
+    }
+    validated
+        .windows_wireguard
+        .as_ref()
+        .and_then(|native| {
+            let bridge = native.packet_bridge.as_ref()?;
+            native
+                .forwarding
+                .iter()
+                .any(|rule| {
+                    rule.egress_guid == bridge.adapter_guid && rule.destination.prefix() == 0
+                })
+                .then_some(bridge)
+        })
+        .map(|bridge| uuid::Uuid::parse_str(&bridge.adapter_guid))
+        .transpose()
+        .map_err(io::Error::other)
+}
+async fn resolve_peers(
+    config: &WireguardDeviceConfig,
+    resolver: &Arc<dyn Resolver>,
+    _validated: &ValidatedConfigs,
+) -> io::Result<Vec<PreparedPeer>> {
+    let mut peers = Vec::new();
+    for peer in &config.peers {
+        peers.push(PreparedPeer::resolve(config, peer, resolver).await?);
+    }
+    #[cfg(target_os = "linux")]
+    if system_routes(config)
+        && let Some(native) = &_validated.linux_wireguard
+    {
+        for peer in &mut peers {
+            peer.retain_transport_endpoints(|ip| {
+                if native.transport_routes_to_bridge(ip) {
+                    return crate::socket_policy::local_address(ip, None).map(|local| !local);
+                }
+                Ok(false)
+            })?;
+        }
+    }
+    Ok(peers)
+}
 impl Prepared {
     pub(crate) async fn new(
         config: WireguardDeviceConfig,
@@ -51,47 +102,10 @@ impl Prepared {
         let limits = validated.global_limits;
         let backend = config.prepare_raw_backend()?;
         build_outer_chain(&config, resolver.clone(), limits, transport)?;
-        let mut peers = Vec::new();
-        for peer in &config.peers {
-            peers.push(PreparedPeer::resolve(&config, peer, &resolver).await?);
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        let uses_system_routes =
-            config.peer_client_chain.is_none() && config.bind_interface.is_none();
-        #[cfg(target_os = "linux")]
-        if uses_system_routes && let Some(native) = &validated.linux_wireguard {
-            for peer in &mut peers {
-                peer.retain_transport_endpoints(|ip| {
-                    if native.transport_routes_to_bridge(ip) {
-                        return crate::socket_policy::local_address(ip, None).map(|local| !local);
-                    }
-                    Ok(false)
-                })?;
-            }
-        }
-        #[cfg(windows)]
-        let windows_bridge = if uses_system_routes {
-            validated
-                .windows_wireguard
-                .as_ref()
-                .and_then(|native| {
-                    let bridge = native.packet_bridge.as_ref()?;
-                    native
-                        .forwarding
-                        .iter()
-                        .any(|rule| {
-                            rule.egress_guid == bridge.adapter_guid
-                                && rule.destination.prefix() == 0
-                        })
-                        .then_some(bridge)
-                })
-                .map(|bridge| uuid::Uuid::parse_str(&bridge.adapter_guid))
-                .transpose()
-                .map_err(io::Error::other)?
-        } else {
-            None
-        };
+        let peers = resolve_peers(&config, &resolver, validated).await?;
         Ok(Self {
+            #[cfg(windows)]
+            windows_bridge: windows_bridge(&config, validated)?,
             config,
             backend,
             peers,
@@ -101,19 +115,10 @@ impl Prepared {
             workers: transport.workers(),
             clock: transport.clock().clone(),
             egress: transport.egress().clone(),
-            #[cfg(windows)]
-            windows_bridge,
         })
     }
 
-    pub(crate) async fn start(
-        &self,
-        input: mpsc::Sender<PacketBuffer>,
-        output: mpsc::Receiver<PacketBuffer>,
-        drops: Arc<AtomicU64>,
-        budget: Arc<Semaphore>,
-        cancel: CancellationToken,
-    ) -> io::Result<Running> {
+    fn open(&self, drops: Arc<AtomicU64>) -> io::Result<OuterUdp> {
         let transport =
             ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress);
         let carrier =
@@ -124,75 +129,57 @@ impl Prepared {
         let prepared_peers = checked_peers.as_ref();
         #[cfg(not(windows))]
         let prepared_peers = self.peers.as_slice();
-        let OuterUdp {
-            factory: udp,
-            released,
-            peers,
-            mut refresh,
-        } = open_outer_udp(
-            &self.config,
-            prepared_peers,
-            carrier,
-            self.resolver.clone(),
-            &transport,
-            drops.clone(),
-        )?;
-        #[cfg(windows)]
-        let udp = {
-            let mut udp = udp;
-            if let Some(bridge) = self.windows_bridge {
-                udp.guard_windows_bridge(bridge, self.resources.network_revision().clone());
-            }
-            udp
-        };
-        let mut device = Backend::start(
-            self.backend.provider,
-            &self.config,
-            peers,
-            udp,
-            IpSink {
-                sender: input,
+        OuterRoute {
+            config: &self.config,
+            peers: prepared_peers,
+        }
+        .open(carrier, self.resolver.clone(), &transport, drops)
+    }
+    fn ip_pair(&self, port: Attachment) -> super::backend::IpPair {
+        super::backend::IpPair {
+            sink: IpSink {
+                sender: port.input,
                 wake: None,
                 mtu: self.config.mtu,
-                drops,
-                budget: Some(budget),
+                drops: port.drops,
+                budget: Some(port.budget),
             },
-            IpSource {
-                receiver: output,
+            source: IpSource {
+                receiver: port.output,
                 #[cfg(feature = "wireguard")]
                 mtu: self.config.mtu,
             },
-        )
-        .await?;
-        let name = self.config.id.clone();
-        let shutdown = cancel.clone();
-        let task = tokio::spawn(async move {
-            let stopping = shutdown.clone().cancelled_owned();
-            tokio::pin!(stopping);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stopping => break,
-                    _ = device.wait() => {
-                        log::error!("raw IP tunnel endpoint {name} stopped unexpectedly");
-                        shutdown.cancel();
-                        break;
-                    }
-                    _updates = next_updates(&mut refresh) => {
-                        if let Err(error) = device.update_endpoints(_updates).await {
-                            log::error!("raw IP tunnel endpoint {name} could not update peer addresses: {error}");
-                            shutdown.cancel();
-                            break;
-                        }
-                    }
-                }
-            }
-            device.stop().await;
-            let _ = released.await;
-        });
+        }
+    }
+    #[cfg(windows)]
+    fn guard_bridge(&self, mut outer: OuterUdp) -> OuterUdp {
+        if let Some(bridge) = self.windows_bridge {
+            outer
+                .factory
+                .guard_windows_bridge(bridge, self.resources.network_revision().clone());
+        }
+        outer
+    }
+    pub(crate) async fn start(
+        &self,
+        port: Attachment,
+        cancel: CancellationToken,
+    ) -> io::Result<Running> {
+        let outer = self.open(port.drops.clone())?;
+        #[cfg(windows)]
+        let outer = self.guard_bridge(outer);
+        let ip = self.ip_pair(port);
+        let provider = self.backend.provider;
+        let device = Backend::start(provider, &self.config, outer.peers, outer.factory, ip).await?;
+        let task = tokio::spawn(supervise(
+            self.config.id.clone(),
+            device,
+            outer.refresh,
+            outer.released,
+            cancel.clone(),
+        ));
         Ok(Running { task, cancel })
     }
-
     #[cfg(windows)]
     fn checked_windows_peers(&self) -> io::Result<std::borrow::Cow<'_, [PreparedPeer]>> {
         let Some(bridge) = self.windows_bridge else {
@@ -207,6 +194,44 @@ impl Prepared {
     }
 }
 
+async fn supervise(
+    name: String,
+    mut device: Backend,
+    mut refresh: Option<PeerRefresh>,
+    released: oneshot::Receiver<()>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = device.wait() => {
+                log::error!("raw IP tunnel endpoint {name} stopped unexpectedly");
+            }
+            updates = next_updates(&mut refresh) => {
+                if apply_updates(&name, &mut device, updates).await {
+                    continue;
+                }
+            }
+        }
+        shutdown.cancel();
+        break;
+    }
+    device.stop().await;
+    let _ = released.await;
+}
+
+async fn apply_updates(
+    name: &str,
+    device: &mut Backend,
+    updates: Vec<super::peer_refresh::PeerEndpointUpdate>,
+) -> bool {
+    if let Err(error) = device.update_endpoints(updates).await {
+        log::error!("raw IP tunnel endpoint {name} could not update peer addresses: {error}");
+        return false;
+    }
+    true
+}
 pub(crate) struct Running {
     task: JoinHandle<()>,
     cancel: CancellationToken,

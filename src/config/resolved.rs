@@ -222,6 +222,21 @@ pub type ResolvedClientChain = ChainPlan<ResolvedClientConfig>;
 pub type ResolvedClientHop = HopPlan<ResolvedClientConfig>;
 pub type ResolvedClientChoice = ChoicePlan<ResolvedClientConfig>;
 
+fn default_direct() -> ResolvedClientProxyConfig {
+    ResolvedClientProxyConfig::Direct {
+        max_segment_size: None,
+        receive_window_clamp: None,
+        udp_dont_fragment: false,
+        udp_allow_ipv4_fragmentation: false,
+        udp_ipv4_option_padding_bytes: None,
+        udp_hop_limit: None,
+        udp_hop_limit_datagrams: None,
+        tcp_hop_limit: None,
+        tcp_user_timeout_ms: None,
+        tcp_notsent_lowat_bytes: None,
+        ip_family: None,
+    }
+}
 impl Default for ResolvedClientConfig {
     fn default() -> Self {
         Self {
@@ -229,19 +244,7 @@ impl Default for ResolvedClientConfig {
             control: None,
             bind_interface: crate::option_util::NoneOrOne::None,
             address: super::types::common::unspecified_address(),
-            protocol: ResolvedClientProxyConfig::Direct {
-                max_segment_size: None,
-                receive_window_clamp: None,
-                udp_dont_fragment: false,
-                udp_allow_ipv4_fragmentation: false,
-                udp_ipv4_option_padding_bytes: None,
-                udp_hop_limit: None,
-                udp_hop_limit_datagrams: None,
-                tcp_hop_limit: None,
-                tcp_user_timeout_ms: None,
-                tcp_notsent_lowat_bytes: None,
-                ip_family: None,
-            },
+            protocol: default_direct(),
             transport: super::Transport::default(),
             tcp_settings: None,
             quic_settings: None,

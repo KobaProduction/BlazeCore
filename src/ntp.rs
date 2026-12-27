@@ -72,16 +72,7 @@ impl Prepared {
         runtime: &Arc<RuntimeClock>,
         network: NtpNetwork,
     ) -> Running {
-        if let Some(config) = &self.config {
-            let initialized = self.state.schedule.lock().initialized;
-            if !initialized {
-                // Preparation overlaps the old worker; inherit its final sample after retirement.
-                if let Some(previous) = &self.previous_clock {
-                    self.state.clock.copy_offset_from(previous);
-                }
-                refresh(config, &self.state, &network).await;
-            }
-        }
+        self.initialize(&network).await;
         let publication = runtime.publish(self.state.clock.clone());
         let task = self.config.clone().map(|config| {
             let state = self.state.clone();
@@ -97,6 +88,18 @@ impl Prepared {
         Running {
             task,
             _publication: publication,
+        }
+    }
+    async fn initialize(&self, network: &NtpNetwork) {
+        if let Some(config) = &self.config {
+            let initialized = self.state.schedule.lock().initialized;
+            if !initialized {
+                // Preparation overlaps the old worker; inherit its final sample after retirement.
+                if let Some(previous) = &self.previous_clock {
+                    self.state.clock.copy_offset_from(previous);
+                }
+                refresh(config, &self.state, network).await;
+            }
         }
     }
 }
@@ -146,6 +149,12 @@ async fn refresh(config: &NtpConfig, state: &State, network: &NtpNetwork) {
         Ok(offset)
     });
     let refused = result.as_ref().is_err_and(QueryError::is_refusal);
+    log_update(config, result, refused);
+    let mut schedule = state.schedule.lock();
+    schedule.initialized = true;
+    schedule.next = (!refused).then(|| Instant::now() + Duration::from_secs(config.interval_secs));
+}
+fn log_update(config: &NtpConfig, result: Result<i64, QueryError>, refused: bool) {
     match result {
         Ok(offset) => log::info!("NTP {}: updated clock offset to {offset} us", config.server),
         Err(error) => log::warn!(
@@ -159,9 +168,6 @@ async fn refresh(config: &NtpConfig, state: &State, network: &NtpNetwork) {
             config.server
         );
     }
-    let mut schedule = state.schedule.lock();
-    schedule.initialized = true;
-    schedule.next = (!refused).then(|| Instant::now() + Duration::from_secs(config.interval_secs));
 }
 
 #[derive(Debug)]
@@ -220,12 +226,7 @@ async fn query_addresses(
             last_error = rejected.into();
             continue;
         }
-        // Shares the remaining deadline so a blackholed family cannot starve alternatives.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let budget = remaining / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
-        let result = timeout_at(Instant::now() + budget, exchange(peer, egress))
-            .await
-            .unwrap_or_else(|_| Err(timed_out()));
+        let result = try_address(peer, egress, deadline, addresses.len() - index).await;
         match result {
             Ok(offset) => return Ok(offset),
             Err(error) if error.is_refusal() => return Err(error),
@@ -235,6 +236,19 @@ async fn query_addresses(
     Err(last_error)
 }
 
+async fn try_address(
+    peer: SocketAddr,
+    egress: &EgressSockets,
+    deadline: Instant,
+    count: usize,
+) -> Result<i64, QueryError> {
+    // Shares the remaining deadline so a blackholed family cannot starve alternatives.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let budget = remaining / u32::try_from(count).unwrap_or(u32::MAX);
+    timeout_at(Instant::now() + budget, exchange(peer, egress))
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
+}
 fn timed_out() -> QueryError {
     io::Error::new(io::ErrorKind::TimedOut, "NTP synchronization timed out").into()
 }
@@ -249,17 +263,9 @@ async fn exchange(peer: SocketAddr, egress: &EgressSockets) -> Result<i64, Query
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock is before the Unix epoch"))?;
     let start = std::time::Instant::now();
-    let result = sntpc::get_time(
-        peer,
-        &socket,
-        NtpContext::new(RawClock {
-            sample: Duration::ZERO,
-            invalid: &invalid,
-        }),
-    )
-    .await;
+    let result = request_time(&socket, &invalid).await;
     finish_exchange(
-        result.map(|response| response.offset()),
+        result,
         invalid.load(Ordering::Relaxed),
         raw_start,
         SystemTime::now(),
@@ -267,6 +273,18 @@ async fn exchange(peer: SocketAddr, egress: &EgressSockets) -> Result<i64, Query
     )
 }
 
+async fn request_time(socket: &Socket, invalid: &AtomicBool) -> sntpc::Result<i64> {
+    sntpc::get_time(
+        socket.peer,
+        socket,
+        NtpContext::new(RawClock {
+            sample: Duration::ZERO,
+            invalid,
+        }),
+    )
+    .await
+    .map(|response| response.offset())
+}
 fn finish_exchange(
     result: sntpc::Result<i64>,
     invalid: bool,
@@ -337,16 +355,7 @@ impl NtpUdpSocket for Socket {
         const PACKET_LEN: usize = 48;
         // The extra byte detects oversized datagrams instead of silently truncating them.
         let mut packet = [0; PACKET_LEN + 1];
-        let count = self.socket.recv(&mut packet).await.map_err(|error| {
-            // Winsock reports truncation as an error instead of a short receive.
-            #[cfg(windows)]
-            if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
-                return sntpc::Error::IncorrectPayload;
-            }
-            #[cfg(not(windows))]
-            let _ = error;
-            sntpc::Error::Network
-        })?;
+        let count = self.socket.recv(&mut packet).await.map_err(receive_error)?;
         if count != PACKET_LEN || bytes.len() != PACKET_LEN {
             return Err(sntpc::Error::IncorrectPayload);
         }
@@ -360,6 +369,16 @@ impl NtpUdpSocket for Socket {
         bytes.copy_from_slice(&packet[..PACKET_LEN]);
         Ok((PACKET_LEN, self.peer))
     }
+}
+fn receive_error(error: io::Error) -> sntpc::Error {
+    // Winsock reports truncation as an error instead of a short receive.
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
+        return sntpc::Error::IncorrectPayload;
+    }
+    #[cfg(not(windows))]
+    let _ = error;
+    sntpc::Error::Network
 }
 
 #[cfg(test)]

@@ -47,26 +47,11 @@ fn managed_profile_passes_cli_check() -> anyhow::Result<()> {
 async fn service_owns_capture_at_cli_readiness_and_after_restart() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let profile = write_profile(directory.path())?;
-    let executable = std::env::var_os("BLAZECORE_WINDOWS_TUN_TEST_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_blazecore")));
+    let executable = executable_path();
     let target: SocketAddr = CAPTURE_ADDRESS.parse()?;
     let previous_route = best_interface(target).ok();
     for _ in 0..2 {
-        let mut core = Process::start_binary(&executable, &profile, &["--no-reload"]);
-        core.wait_for_timeout("Servers ready", Duration::from_secs(20))
-            .await;
-        let index = best_interface(target)?;
-        assert_ne!(Some(index), previous_route);
-        assert_eq!(
-            interface_alias(index)?.as_deref(),
-            Some("BlazeCore Service")
-        );
-
-        core.child.kill()?;
-        core.exit().await;
-        timeout(Duration::from_secs(10), wait_for_adapter_cleanup(index)).await??;
-        assert_eq!(best_interface(target).ok(), previous_route);
+        check_restart(&executable, &profile, target, previous_route).await?;
     }
     Ok(())
 }
@@ -107,5 +92,35 @@ async fn wait_for_adapter_cleanup(index: u32) -> io::Result<()> {
     while interface_alias(index)?.is_some() {
         sleep(Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+fn executable_path() -> PathBuf {
+    std::env::var_os("BLAZECORE_WINDOWS_TUN_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_blazecore")))
+}
+
+async fn check_restart(
+    executable: &std::path::Path,
+    profile: &std::path::Path,
+    target: SocketAddr,
+    previous_route: Option<u32>,
+) -> anyhow::Result<()> {
+    let mut core = Process::start_binary(executable, profile, &["--no-reload"]);
+    core.wait_for_timeout("Servers ready", Duration::from_secs(20))
+        .await;
+    let index = best_interface(target)?;
+    assert_ne!(Some(index), previous_route);
+    assert_eq!(
+        interface_alias(index)?.as_deref(),
+        Some("BlazeCore Service")
+    );
+
+    core.child.kill()?;
+    core.exit().await;
+    timeout(Duration::from_secs(10), wait_for_adapter_cleanup(index)).await??;
+    assert_eq!(best_interface(target).ok(), previous_route);
+
     Ok(())
 }

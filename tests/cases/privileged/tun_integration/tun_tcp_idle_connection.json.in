@@ -1,0 +1,21 @@
+[
+  {{
+    "device_name": "blazecore_idle",
+    "address": "10.200.249.1",
+    "netmask": "255.255.255.0",
+    "rules": [
+      {{
+        "masks": "0.0.0.0/0",
+        "action": "allow",
+        "override_address": "127.0.0.1:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]

@@ -6,42 +6,61 @@ use crate::config::{
 };
 use blazecore_domain::packet_routing::{Kind, MAX_PORTS, MAX_PREFIXES, Port, Prefix, Table};
 use ipnetwork::IpNetwork;
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc};
+use std::{collections::HashMap, io, net::IpAddr};
 
 pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Plan>> {
     let mut ports = Vec::new();
     let mut names = HashMap::new();
     let mut devices = Vec::new();
-    for (device_index, device) in validated.wireguard_endpoints.iter().enumerate() {
-        if device.traffic != WireguardTraffic::RawIp {
-            continue;
+    for (index, device) in validated.wireguard_endpoints.iter().enumerate() {
+        if device.traffic == WireguardTraffic::RawIp {
+            let port = Port(ports.len());
+            names.insert(device.id.clone(), port);
+            ports.push(tunnel(device)?);
+            devices.push((port, index));
         }
-        let port = Port(ports.len());
-        names.insert(device.id.clone(), port);
-        let prefixes = device
-            .peers
-            .iter()
-            .flat_map(|peer| &peer.allowed_ips)
-            .map(|value| {
-                value
-                    .parse()
-                    .map_err(|_| invalid("invalid raw IP peer prefix"))
-            })
-            .collect::<io::Result<Vec<IpNetwork>>>()?;
-        ports.push(PortConfig {
-            name: device.id.clone(),
-            kind: Kind::Tunnel,
-            mtu: device.mtu,
-            local: local_addresses(&device.addresses)?,
-            sources: prefixes.clone(),
-            destinations: prefixes,
-            remote_sources: Vec::new(),
-            rules: None,
-            handle: PortHandle::new(),
-        });
-        devices.push((port, device_index));
     }
-    for &(port, device_index) in &devices {
+    attach_inbound(validated, &devices, &names, &mut ports)?;
+    let mut ownership = owned_prefixes(validated, &devices, &ports)?;
+    add_tuns(validated, &mut ports, &names, &mut ownership)?;
+    finish(ports, devices, ownership)
+}
+fn tunnel(device: &crate::config::wireguard::WireguardDeviceConfig) -> io::Result<PortConfig> {
+    let prefixes = tunnel_prefixes(device)?;
+    Ok(PortConfig {
+        name: device.id.clone(),
+        kind: Kind::Tunnel,
+        mtu: device.mtu,
+        local: local_addresses(&device.addresses)?,
+        sources: prefixes.clone(),
+        destinations: prefixes,
+        remote_sources: Vec::new(),
+        rules: None,
+        handle: PortHandle::new(),
+    })
+}
+
+fn tunnel_prefixes(
+    device: &crate::config::wireguard::WireguardDeviceConfig,
+) -> io::Result<Vec<IpNetwork>> {
+    device
+        .peers
+        .iter()
+        .flat_map(|peer| &peer.allowed_ips)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| invalid("invalid raw IP peer prefix"))
+        })
+        .collect::<io::Result<Vec<IpNetwork>>>()
+}
+fn attach_inbound(
+    validated: &ValidatedConfigs,
+    devices: &[(Port, usize)],
+    names: &HashMap<String, Port>,
+    ports: &mut [PortConfig],
+) -> io::Result<()> {
+    for &(port, device_index) in devices {
         let device = &validated.wireguard_endpoints[device_index];
         if let Some(inbound) = &device.inbound {
             if inbound.sniff || inbound.dns.is_some() {
@@ -49,11 +68,18 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
                     "raw IP WireGuard does not support flow sniffing or DNS interception",
                 ));
             }
-            ports[port.0].rules = Some(rules(inbound.rules.iter(), &names)?);
+            ports[port.0].rules = Some(rules(inbound.rules.iter(), names)?);
         }
     }
+    Ok(())
+}
+fn owned_prefixes(
+    validated: &ValidatedConfigs,
+    devices: &[(Port, usize)],
+    ports: &[PortConfig],
+) -> io::Result<Vec<(Prefix, Port)>> {
     let mut ownership = Vec::new();
-    for &(port, device_index) in &devices {
+    for &(port, device_index) in devices {
         if validated.wireguard_endpoints[device_index]
             .inbound
             .is_some()
@@ -61,7 +87,13 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
             add_owned(&mut ownership, port, &ports[port.0].sources)?;
         }
     }
-    add_tuns(validated, &mut ports, &names, &mut ownership)?;
+    Ok(ownership)
+}
+fn finish(
+    ports: Vec<PortConfig>,
+    devices: Vec<(Port, usize)>,
+    ownership: Vec<(Prefix, Port)>,
+) -> io::Result<Option<Plan>> {
     if ports.is_empty() {
         return Ok(None);
     }
@@ -94,40 +126,62 @@ fn add_tuns(
         if !tun.stack.uses_packets() {
             continue;
         }
-        let packet_rules = if tun.stack == TunStack::Hybrid {
-            &tun.packet_rules
-        } else {
-            &tun.rules
-        };
-        let rules = rules(packet_rules.iter(), names)?;
-        let sources = tun_sources(tun, ports, &rules)?;
-        let local = tun_local(tun, ports, &rules);
-        if tun.mtu < 576
-            || (tun.mtu < 1280
-                && (sources.iter().any(IpNetwork::is_ipv6)
-                    || tun.raw_destinations.iter().any(IpNetwork::is_ipv6)
-                    || local.iter().any(IpAddr::is_ipv6)))
-        {
-            return Err(invalid(
-                "raw IP TUN MTU must be at least 576, or 1280 with IPv6",
-            ));
-        }
-        let handle = PortHandle::new();
-        tun.packet_port = Some(handle.clone());
-        tun.settings.segmentation_offload = Some(false);
-        let port = Port(ports.len());
-        add_owned(ownership, port, &sources)?;
-        ports.push(PortConfig {
-            name: format!("tun-{index}"),
-            kind: Kind::Host,
-            mtu: tun.mtu,
-            local,
-            sources: sources.clone(),
-            destinations: sources,
-            remote_sources: tun.raw_destinations.clone(),
-            rules: Some(rules),
-            handle,
-        });
+        let port = host(index, tun, ports, names)?;
+        add_owned(ownership, Port(ports.len()), &port.sources)?;
+        ports.push(port);
+    }
+    Ok(())
+}
+fn host(
+    index: usize,
+    tun: &mut crate::config::ResolvedTunConfig,
+    ports: &[PortConfig],
+    names: &HashMap<String, Port>,
+) -> io::Result<PortConfig> {
+    let rules = host_rules(tun, names)?;
+    let sources = tun_sources(tun, ports, &rules)?;
+    let local = tun_local(tun, ports, &rules);
+    validate_mtu(tun, &local, &sources)?;
+    let handle = PortHandle::new();
+    tun.packet_port = Some(handle.clone());
+    tun.settings.segmentation_offload = Some(false);
+    Ok(PortConfig {
+        name: format!("tun-{index}"),
+        kind: Kind::Host,
+        mtu: tun.mtu,
+        local,
+        sources: sources.clone(),
+        destinations: sources,
+        remote_sources: tun.raw_destinations.clone(),
+        rules: Some(rules),
+        handle,
+    })
+}
+fn host_rules(
+    tun: &crate::config::ResolvedTunConfig,
+    names: &HashMap<String, Port>,
+) -> io::Result<Vec<Rule>> {
+    let packet_rules = if tun.stack == TunStack::Hybrid {
+        &tun.packet_rules
+    } else {
+        &tun.rules
+    };
+    rules(packet_rules.iter(), names)
+}
+fn validate_mtu(
+    tun: &crate::config::ResolvedTunConfig,
+    local: &[IpAddr],
+    sources: &[IpNetwork],
+) -> io::Result<()> {
+    if tun.mtu < 576
+        || (tun.mtu < 1280
+            && (sources.iter().any(IpNetwork::is_ipv6)
+                || tun.raw_destinations.iter().any(IpNetwork::is_ipv6)
+                || local.iter().any(IpAddr::is_ipv6)))
+    {
+        return Err(invalid(
+            "raw IP TUN MTU must be at least 576, or 1280 with IPv6",
+        ));
     }
     Ok(())
 }
@@ -139,17 +193,16 @@ fn tun_sources(
 ) -> io::Result<Vec<IpNetwork>> {
     let mut prefixes = tun.source_prefixes.clone();
     if prefixes.is_empty() {
-        for rule in rules {
-            if let Action::Port(port) = rule.action {
-                for address in &ports[port.0].local {
-                    let prefix = IpNetwork::from(*address);
-                    if !prefixes.contains(&prefix) {
-                        prefixes.push(prefix);
-                    }
-                }
-            }
-        }
+        prefixes = rule_addresses(ports, rules)
+            .into_iter()
+            .map(IpNetwork::from)
+            .collect();
     }
+    validate_sources(&prefixes)?;
+    Ok(prefixes)
+}
+
+fn validate_sources(prefixes: &[IpNetwork]) -> io::Result<()> {
     if prefixes.is_empty() || prefixes.iter().any(|prefix| prefix.prefix() == 0) {
         return Err(invalid(
             "raw IP TUN requires bounded source_prefixes or a raw WireGuard client with local addresses",
@@ -163,7 +216,7 @@ fn tun_sources(
             "raw IP TUN source_prefixes must use unicast addresses",
         ));
     }
-    Ok(prefixes)
+    Ok(())
 }
 
 fn tun_local(
@@ -178,13 +231,19 @@ fn tun_local(
         .chain(tun.address)
         .collect();
     if local.is_empty() {
-        for rule in rules {
-            if let Action::Port(port) = rule.action {
-                for address in &ports[port.0].local {
-                    if !local.contains(address) {
-                        local.push(*address);
-                    }
-                }
+        local = rule_addresses(ports, rules);
+    }
+    local
+}
+fn rule_addresses(ports: &[PortConfig], rules: &[Rule]) -> Vec<IpAddr> {
+    let mut local = Vec::new();
+    for rule in rules {
+        let Action::Port(port) = rule.action else {
+            continue;
+        };
+        for address in &ports[port.0].local {
+            if !local.contains(address) {
+                local.push(*address);
             }
         }
     }
@@ -228,46 +287,48 @@ fn rules<'a>(
     rules: impl Iterator<Item = &'a ResolvedRuleConfig>,
     names: &HashMap<String, Port>,
 ) -> io::Result<Vec<Rule>> {
-    rules
-        .map(|rule| {
-            let predicate = rule
-                .criteria
-                .compiled
-                .clone()
-                .ok_or_else(|| invalid("raw IP rules must be compiled"))?;
-            if !predicate.supports_address_only()
-                || rule.criteria.anti_dpi.is_some()
-                || rule.criteria.anti_dpi_auto.is_some()
-            {
-                return Err(invalid(
-                    "raw IP rules must match IP addresses without flow profiles",
-                ));
+    rules.map(|rule| compile_rule(rule, names)).collect()
+}
+fn compile_rule(rule: &ResolvedRuleConfig, names: &HashMap<String, Port>) -> io::Result<Rule> {
+    let predicate = rule
+        .criteria
+        .compiled
+        .clone()
+        .ok_or_else(|| invalid("raw IP rules must be compiled"))?;
+    if !predicate.supports_address_only()
+        || rule.criteria.anti_dpi.is_some()
+        || rule.criteria.anti_dpi_auto.is_some()
+    {
+        return Err(invalid(
+            "raw IP rules must match IP addresses without flow profiles",
+        ));
+    }
+    let action = compile_action(&rule.action, names)?;
+    Ok(Rule { predicate, action })
+}
+fn compile_action(
+    action: &ResolvedRuleActionConfig,
+    names: &HashMap<String, Port>,
+) -> io::Result<Action> {
+    Ok(match action {
+        ResolvedRuleActionConfig::Block => Action::Block,
+        ResolvedRuleActionConfig::Allow {
+            override_address: None,
+            client_chains,
+        } => {
+            let mut chains = client_chains.iter();
+            match (chains.next(), chains.next()) {
+                (None, _) => Action::Fib,
+                (Some(chain), None) => route(chain, names)?,
+                _ => return Err(invalid("raw IP allow rules require one fixed route")),
             }
-            let action = match &rule.action {
-                ResolvedRuleActionConfig::Block => Action::Block,
-                ResolvedRuleActionConfig::Allow {
-                    override_address: None,
-                    client_chains,
-                } => {
-                    let mut chains = client_chains.iter();
-                    match (chains.next(), chains.next()) {
-                        (None, _) => Action::Fib,
-                        (Some(chain), None) => route(chain, names)?,
-                        _ => return Err(invalid("raw IP allow rules require one fixed route")),
-                    }
-                }
-                _ => {
-                    return Err(invalid(
-                        "raw IP routing does not support destination overrides",
-                    ));
-                }
-            };
-            Ok(Rule {
-                predicate: Arc::clone(&predicate),
-                action,
-            })
-        })
-        .collect()
+        }
+        _ => {
+            return Err(invalid(
+                "raw IP routing does not support destination overrides",
+            ));
+        }
+    })
 }
 
 fn route(chain: &ResolvedClientChain, names: &HashMap<String, Port>) -> io::Result<Action> {

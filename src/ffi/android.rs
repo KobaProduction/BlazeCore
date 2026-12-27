@@ -19,6 +19,8 @@
 //! The JNI function would be:
 //! `Java_com_blazecore_BlazeCoreNative_init`
 
+mod offline;
+
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -100,6 +102,10 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_init<'local>(
         Outcome::Panic(_) => return -1,
     };
 
+    init_logging(level_str)
+}
+
+fn init_logging(level_str: String) -> jint {
     let level = crate::logging::parse_log_level(&level_str).unwrap_or(log::LevelFilter::Info);
 
     // Initialize logger (only once)
@@ -175,6 +181,40 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_setLogFile<'local>(
     setup_log_file(&path_str)
 }
 
+fn config_text(
+    env: &mut jni::Env<'_>,
+    value: &JString<'_>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    // UTF-16 code units give a lower bound before allocating the UTF-8 copy.
+    let length = env
+        .call_method(value, jni::jni_str!("length"), jni::jni_sig!("()I"), &[])?
+        .i()?;
+    common::check_config_size(length as usize)?;
+    let text = value.try_to_string(env)?;
+    common::check_config_size(text.len())?;
+    Ok(text)
+}
+
+/// Validate the same JSON v1 document as start(), without activating the tunnel.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_validateConfig<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    input: JString<'local>,
+) -> jint {
+    let result = unowned
+        .with_env(|env| -> Result<(), Box<dyn std::error::Error>> {
+            common::validate_android_config(config_text(env, &input)?)?;
+            Ok(())
+        })
+        .into_outcome();
+    if matches!(result, Outcome::Ok(())) {
+        0
+    } else {
+        -1
+    }
+}
+
 /// Start the blazecore service.
 ///
 /// # Arguments
@@ -221,79 +261,66 @@ fn start_android<'local>(
     };
     info!("Starting blazecore service");
 
+    let Some(input) = extract(&mut unowned, config_json, protect_callback) else {
+        return -1;
+    };
+    let Some(source) = tunnel_source(fd) else {
+        return -1;
+    };
+    launch(start, source, input)
+}
+struct Input {
+    config: String,
+    callback: Global<JObject<'static>>,
+    jvm: jni::JavaVM,
+}
+fn extract<'local>(
+    unowned: &mut EnvUnowned<'local>,
+    config_json: JString<'local>,
+    protect_callback: JObject<'local>,
+) -> Option<Input> {
     let result = unowned
         .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
-            let length = env
-                .call_method(
-                    &config_json,
-                    jni::jni_str!("length"),
-                    jni::jni_sig!("()I"),
-                    &[],
-                )?
-                .i()?;
-            // String.length() counts UTF-16 code units. A UTF-8 String
-            // takes at least that many bytes.
-            common::check_config_size(length as usize)?;
-            let config_str = config_json.try_to_string(env)?;
-            common::check_config_size(config_str.len())?;
+            let config_str = config_text(env, &config_json)?;
             let callback_ref = env.new_global_ref(protect_callback)?;
             let jvm = env.get_java_vm()?;
-            Ok((config_str, callback_ref, jvm))
+            Ok(Input {
+                config: config_str,
+                callback: callback_ref,
+                jvm,
+            })
         })
         .into_outcome();
-
-    let (config_str, callback_ref, jvm) = match result {
-        Outcome::Ok(v) => v,
+    match result {
+        Outcome::Ok(input) => Some(input),
         Outcome::Err(e) => {
             error!("Failed to extract JNI values for start: {}", e);
-            return -1;
+            None
         }
-        Outcome::Panic(_) => return -1,
-    };
+        Outcome::Panic(_) => None,
+    }
+}
+fn tunnel_source(fd: Option<jint>) -> Option<common::TunnelSource> {
     let source = match fd {
         Some(fd) => match crate::tun::duplicate_mobile_tun_fd(fd) {
             Ok(fd) => common::TunnelSource::AttachedFd(fd),
             Err(error) => {
                 error!("Invalid Android TUN descriptor: {error}");
-                return -1;
+                return None;
             }
         },
         None => common::TunnelSource::ConfiguredFd,
     };
-    let jvm: Arc<jni::JavaVM> = Arc::new(jvm);
-
-    // Socket protector calls VpnService.protect() to exempt sockets from VPN routing
-    let callback_ref: Arc<Global<JObject<'static>>> = Arc::new(callback_ref);
-    let jvm_clone = jvm.clone();
-    let callback_clone = callback_ref.clone();
-
-    let protector = FnSocketProtector::new(move |fd: i32| {
-        let protect_ok = common::with_callback(|| {
-            jvm_clone
-                .attach_current_thread(|env: &mut jni::Env| -> jni::errors::Result<bool> {
-                    let v = env.call_method(
-                        &*callback_clone,
-                        jni::jni_str!("protect"),
-                        jni::jni_sig!("(I)Z"),
-                        &[JValue::Int(fd)],
-                    )?;
-                    Ok(v.z().unwrap_or(false))
-                })
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        })?;
-
-        if protect_ok {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("VpnService.protect() returned false"))
-        }
-    });
-
+    Some(source)
+}
+mod protection;
+use protection::protector;
+fn launch(start: ServiceStart, source: common::TunnelSource, input: Input) -> jlong {
     let id = start.id();
     if let Err(error) = start.start(
-        config_str,
+        input.config,
         source,
-        Arc::new(protector),
+        protector(input.jvm, input.callback),
         #[cfg(all(test, feature = "ffi"))]
         None,
     ) {
@@ -343,7 +370,32 @@ pub extern "system" fn Java_com_blazecore_BlazeCoreNative_getCapabilities(
     _env: EnvUnowned,
     _class: JClass,
 ) -> jlong {
-    super::selection::blazecore_get_capabilities() as jlong
+    // Bit 3 advertises validateConfig on the Java bridge.
+    super::selection::blazecore_get_capabilities() as jlong | (1 << 3)
+}
+
+/// Handle one bounded command on a host worker thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_blazecore_BlazeCoreNative_runtimeConfig<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    input: JString<'local>,
+) -> JString<'local> {
+    if handle <= 0 || handle > java_handle(std::ffi::c_long::MAX) {
+        return JString::null();
+    }
+    let result = unowned
+        .with_env(|env| -> Result<_, Box<dyn std::error::Error>> {
+            let request = config_text(env, &input)?;
+            let reply = common::live::execute(handle as std::ffi::c_long, request.as_bytes());
+            Ok(env.new_string(reply)?)
+        })
+        .into_outcome();
+    match result {
+        Outcome::Ok(value) => value,
+        _ => JString::null(),
+    }
 }
 
 /// Select a member for future connections in the matching session.
@@ -384,6 +436,17 @@ fn selector_name(
     if !(1..=127).contains(&length) {
         return Ok(None);
     }
+    let utf16 = selector_units(env, value, length)?;
+    Ok(String::from_utf16(&utf16)
+        .ok()
+        .filter(|name| super::selection::valid_name(name)))
+}
+
+fn selector_units(
+    env: &mut jni::Env<'_>,
+    value: &JString<'_>,
+    length: i32,
+) -> jni::errors::Result<Vec<u16>> {
     let mut utf16 = Vec::with_capacity(length as usize);
     for index in 0..length {
         utf16.push(
@@ -396,9 +459,7 @@ fn selector_name(
             .c()?,
         );
     }
-    Ok(String::from_utf16(&utf16)
-        .ok()
-        .filter(|name| super::selection::valid_name(name)))
+    Ok(utf16)
 }
 
 /// Check if the TUN service is running.

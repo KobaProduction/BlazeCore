@@ -48,35 +48,35 @@ async fn write(stream: &mut dyn AsyncMessageStream, bytes: &[u8]) {
         .unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
-    #[derive(Debug)]
-    struct FailingSocket(Arc<AtomicU64>);
+#[derive(Debug)]
+struct FailingSocket(Arc<AtomicU64>);
 
-    #[async_trait::async_trait]
-    impl SocketConnector for FailingSocket {
-        async fn connect(
-            &self,
-            _: &Arc<dyn Resolver>,
-            _: &ResolvedLocation,
-        ) -> io::Result<Box<dyn AsyncStream>> {
-            unreachable!()
-        }
-
-        async fn connect_udp_bidirectional(
-            &self,
-            _: &Arc<dyn Resolver>,
-            _: ResolvedLocation,
-        ) -> io::Result<Box<dyn AsyncMessageStream>> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Err(io::ErrorKind::ConnectionRefused.into())
-        }
-
-        fn bind_interface(&self) -> Option<&str> {
-            None
-        }
+#[async_trait::async_trait]
+impl SocketConnector for FailingSocket {
+    async fn connect(
+        &self,
+        _: &Arc<dyn Resolver>,
+        _: &ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        unreachable!()
     }
 
+    async fn connect_udp_bidirectional(
+        &self,
+        _: &Arc<dyn Resolver>,
+        _: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Err(io::ErrorKind::ConnectionRefused.into())
+    }
+
+    fn bind_interface(&self) -> Option<&str> {
+        None
+    }
+}
+
+type Selection = Arc<crate::control::selection::SelectionView>;
+fn lazy_selection() -> Selection {
     let mut selection = crate::control::selection::SelectionView::default();
     selection
         .automatic
@@ -92,27 +92,48 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
             vec!["peer".into()],
         )
         .unwrap();
-    let selection = Arc::new(selection);
-    let attempts = Arc::new(AtomicU64::new(0));
-    let chain = Arc::new(ClientProxyChain::fixed(
-        InitialHopEntry::Direct(Arc::new(FailingSocket(attempts.clone()))),
+    Arc::new(selection)
+}
+fn failing_chain(selection: &Selection, attempts: Arc<AtomicU64>) -> Arc<ClientProxyChain> {
+    Arc::new(ClientProxyChain::fixed(
+        InitialHopEntry::Direct(Arc::new(FailingSocket(attempts))),
         vec![],
         vec![Some(crate::control::catalog::MemberOrigin {
             name: Arc::from("peer"),
             path: vec![("carrier".into(), "peer".into())],
             selection: selection.clone(),
         })],
-    ));
+    ))
+}
+fn settings(
+    name: &str,
+    chain: Arc<ClientProxyChain>,
+    drops: Arc<AtomicU64>,
+    network: NetworkRevision,
+) -> Settings {
+    Settings {
+        name: name.into(),
+        chain,
+        resolver: Arc::new(NativeResolver::new()),
+        drops,
+        network,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
+    let selection = lazy_selection();
+    let attempts = Arc::new(AtomicU64::new(0));
+    let chain = failing_chain(&selection, attempts.clone());
+    assert_idle(&selection, chain.clone(), &attempts).await;
+    check_demand(&selection, chain).await;
+}
+async fn assert_idle(selection: &Selection, chain: Arc<ClientProxyChain>, attempts: &AtomicU64) {
     let group = &selection.automatic.0["carrier"];
     assert!(group.due_members(Instant::now()).is_some());
-    let (_sender, receiver, released) = start(
-        "idle".into(),
-        chain.clone(),
-        Arc::new(NativeResolver::new()),
-        ["127.0.0.1:51820".parse().unwrap()].into_iter(),
-        Arc::new(AtomicU64::new(0)),
-        NetworkRevision::default(),
-    );
+    let config = settings("idle", chain, Arc::default(), NetworkRevision::default());
+    let target = "127.0.0.1:51820".parse().unwrap();
+    let (_sender, receiver, released) = start(config, [target].into_iter());
     for _ in 0..20 {
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -121,7 +142,8 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
     assert!(group.due_members(Instant::now()).is_none());
     drop(receiver);
     released.await.unwrap();
-
+}
+async fn check_demand(selection: &Selection, chain: Arc<ClientProxyChain>) {
     let stack = crate::ip_stack::driver::PacketStack::new(
         vec!["10.0.0.2".parse().unwrap()],
         1420,
@@ -136,22 +158,13 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
         vec![InitialHopEntry::Wireguard(outer)],
         vec![],
     )));
-    let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let target: ResolvedLocation =
-        NetLocation::from_ip_addr("10.0.0.1".parse().unwrap(), 80).into();
+    check_nested(selection, nested).await;
+}
+async fn check_nested(selection: &Selection, nested: Arc<dyn SocketConnector>) {
+    let group = &selection.automatic.0["carrier"];
     for udp in [false, true] {
         for background in [true, false] {
-            let connect = async {
-                if udp {
-                    let attempt = nested.connect_udp_bidirectional(&resolver, target.clone());
-                    tokio::pin!(attempt);
-                    let _ = futures::poll!(&mut attempt);
-                } else {
-                    let attempt = nested.connect(&resolver, &target);
-                    tokio::pin!(attempt);
-                    let _ = futures::poll!(&mut attempt);
-                }
-            };
+            let connect = connect_once(&nested, udp);
             if background {
                 crate::control::url_test::BACKGROUND
                     .scope((), connect)
@@ -164,7 +177,20 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
         }
     }
 }
-
+async fn connect_once(nested: &Arc<dyn SocketConnector>, udp: bool) {
+    let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let target: ResolvedLocation =
+        NetLocation::from_ip_addr("10.0.0.1".parse().unwrap(), 80).into();
+    if udp {
+        let attempt = nested.connect_udp_bidirectional(&resolver, target.clone());
+        tokio::pin!(attempt);
+        let _ = futures::poll!(&mut attempt);
+    } else {
+        let attempt = nested.connect(&resolver, &target);
+        tokio::pin!(attempt);
+        let _ = futures::poll!(&mut attempt);
+    }
+}
 async fn read(stream: &mut dyn AsyncMessageStream) -> Vec<u8> {
     let mut bytes = vec![0; 65536];
     let mut buffer = ReadBuf::new(&mut bytes);
@@ -193,6 +219,9 @@ async fn bounded_queues_drop_offline_oversize_and_unknown_targets() {
     }
     assert_eq!(queue.len(), QUEUE_CAPACITY);
     assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_unknown_target(&sender);
+}
+fn assert_unknown_target(sender: &Sender) {
     assert!(
         sender
             .send_to(b"unknown", "127.0.0.1:9".parse().unwrap())
@@ -211,6 +240,23 @@ fn disconnected_queue_cannot_receive_or_replay_packets() {
         drops: drops.clone(),
     };
     sender.send_to(b"old", target).unwrap();
+    disconnect(&sender, &destination, target);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(old_queue.try_recv().unwrap(), b"old");
+    assert!(matches!(
+        old_queue.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert_fresh_queue(&sender, &destination, target);
+}
+fn assert_fresh_queue(sender: &Sender, destination: &Destination, target: SocketAddr) {
+    let (fresh_sender, mut fresh_queue) = mpsc::channel(QUEUE_CAPACITY);
+    *destination.lock() = Some(fresh_sender);
+    sender.send_to(b"fresh", target).unwrap();
+    assert_eq!(fresh_queue.try_recv().unwrap(), b"fresh");
+    assert!(fresh_queue.try_recv().is_err());
+}
+fn disconnect(sender: &Sender, destination: &Destination, target: SocketAddr) {
     let mut slot = destination.lock();
     let (started, ready) = std::sync::mpsc::channel();
     let concurrent_sender = sender.clone();
@@ -222,150 +268,45 @@ fn disconnected_queue_cannot_receive_or_replay_packets() {
     slot.take();
     drop(slot);
     send.join().unwrap();
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-    assert_eq!(old_queue.try_recv().unwrap(), b"old");
-    assert!(matches!(
-        old_queue.try_recv(),
-        Err(mpsc::error::TryRecvError::Disconnected)
-    ));
-    let (fresh_sender, mut fresh_queue) = mpsc::channel(QUEUE_CAPACITY);
-    *destination.lock() = Some(fresh_sender);
-    sender.send_to(b"fresh", target).unwrap();
-    assert_eq!(fresh_queue.try_recv().unwrap(), b"fresh");
-    assert!(fresh_queue.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn associations_preserve_messages_isolate_peers_reconnect_and_release() {
-    timeout(Duration::from_secs(5), async {
-        let (opened, mut connections) = mpsc::unbounded_channel();
-        let chain = Arc::new(ClientProxyChain::new(
-            (0..2)
-                .map(|index| {
-                    InitialHopEntry::Direct(Arc::new(Socket {
-                        index,
-                        opened: opened.clone(),
-                        hang: false,
-                    }))
-                })
-                .collect(),
-            vec![],
-        ));
-        let targets = [
-            "127.0.0.1:51820".parse().unwrap(),
-            "[::1]:51821".parse().unwrap(),
-        ];
-        let drops = Arc::new(AtomicU64::new(0));
-        let network = NetworkRevision::default();
-        network.monitor_started();
-        let (sender, mut receiver, released) = start(
-            "test".into(),
-            chain,
-            Arc::new(NativeResolver::new()),
-            [targets[0], targets[0], targets[1]].into_iter(),
-            drops.clone(),
-            network.clone(),
-        );
-        assert_eq!(sender.destinations.len(), 2);
-        let mut peers = HashMap::new();
-        for _ in 0..2 {
-            let (index, target, stream) = connections.recv().await.unwrap();
-            peers.insert(target, (index, VlessMessageStream::new(stream)));
-        }
-        for target in targets {
-            let (_, peer) = peers.get_mut(&target).unwrap();
-            for length in [1, 148, 1408] {
-                let payload = vec![length as u8; length];
-                sender.send_to(&payload, target).unwrap();
-                assert_eq!(read(peer).await, payload);
-                write(peer, &payload).await;
-                let (datagram, source) = receiver.recv_datagram().await.unwrap();
-                assert_eq!(source, target);
-                assert_eq!(datagram, payload);
-            }
-        }
-        assert!(
-            connections.try_recv().is_err(),
-            "carrier was redialed per packet"
-        );
-        let (_, peer) = peers.get_mut(&targets[0]).unwrap();
-        write(peer, &[0; MAX_DATAGRAM + 1]).await;
-        write(peer, b"after oversize").await;
-        let (datagram, _) = receiver.recv_datagram().await.unwrap();
-        assert_eq!(datagram.as_slice(), b"after oversize");
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-
-        for _ in 0..QUEUE_CAPACITY + 4 {
-            write(peer, b"bounded receive").await;
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(receiver.incoming.len(), QUEUE_CAPACITY);
-        assert!(drops.load(Ordering::Relaxed) > 1);
-        while receiver.incoming.try_recv().is_ok() {}
-
-        network.advance();
-        for _ in targets {
-            let (index, target, stream) = connections.recv().await.unwrap();
-            let (_, mut previous) = peers
-                .insert(target, (index, VlessMessageStream::new(stream)))
-                .unwrap();
-            assert!(read(&mut previous).await.is_empty());
-        }
-
-        let (_, old_peer) = peers.remove(&targets[0]).unwrap();
-        drop(old_peer);
-        let (index, target, stream) = connections.recv().await.unwrap();
-        assert_eq!(target, targets[0]);
-        assert_eq!(index, 0); // The fifth association wraps the two-entry pool.
-        peers.insert(target, (index, VlessMessageStream::new(stream)));
-        for _ in 0..QUEUE_CAPACITY + 5 {
-            sender.send_to(&[7; MAX_DATAGRAM], targets[1]).unwrap();
-        }
-        sender.send_to(b"independent peer", targets[0]).unwrap();
-        assert_eq!(
-            read(&mut peers.get_mut(&targets[0]).unwrap().1).await,
-            b"independent peer"
-        );
-        assert!(drops.load(Ordering::Relaxed) > 1);
-        drop(receiver);
-        released.await.unwrap();
-        // Sender clones cannot keep carriers alive after the receiver is dropped.
-        assert!(sender.destinations.values().all(|destination| {
-            destination
-                .lock()
-                .as_ref()
-                .is_none_or(|queue| queue.is_closed())
-        }));
-        assert!(
-            read(&mut peers.get_mut(&targets[0]).unwrap().1)
-                .await
-                .is_empty()
-        );
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn stalled_connect_is_bounded_and_cancellation_joins_workers() {
-    let (opened, mut connections) = mpsc::unbounded_channel();
+type Connections = mpsc::UnboundedReceiver<(usize, SocketAddr, DuplexStream)>;
+fn carrier(count: usize, hang: bool) -> (Arc<ClientProxyChain>, Connections) {
+    let (opened, connections) = mpsc::unbounded_channel();
     let chain = Arc::new(ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(Socket {
-            index: 0,
-            opened,
-            hang: true,
-        }))],
+        (0..count)
+            .map(|index| {
+                InitialHopEntry::Direct(Arc::new(Socket {
+                    index,
+                    opened: opened.clone(),
+                    hang,
+                }))
+            })
+            .collect(),
         vec![],
     ));
+    (chain, connections)
+}
+mod associations;
+fn stalled(
+    hang: bool,
+    drops: Arc<AtomicU64>,
+) -> (
+    Sender,
+    Receiver,
+    oneshot::Receiver<()>,
+    Connections,
+    SocketAddr,
+) {
+    let (chain, connections) = carrier(1, hang);
     let target = "127.0.0.1:51820".parse().unwrap();
-    let (sender, receiver, released) = start(
-        "timeout".into(),
-        chain,
-        Arc::new(NativeResolver::new()),
-        [target].into_iter(),
-        Arc::new(AtomicU64::new(0)),
-        NetworkRevision::default(),
-    );
+    let config = settings("timeout", chain, drops, NetworkRevision::default());
+    let (sender, receiver, released) = start(config, [target].into_iter());
+    (sender, receiver, released, connections, target)
+}
+#[tokio::test(start_paused = true)]
+async fn stalled_connect_is_bounded_and_cancellation_joins_workers() {
+    let (sender, receiver, released, mut connections, target) = stalled(true, Arc::default());
     let (_, _, mut first) = connections.recv().await.unwrap();
     tokio::time::advance(IO_TIMEOUT + MIN_BACKOFF).await;
     assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
@@ -378,25 +319,8 @@ async fn stalled_connect_is_bounded_and_cancellation_joins_workers() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_write_reconnects_without_replaying_old_queue() {
-    let (opened, mut connections) = mpsc::unbounded_channel();
-    let chain = Arc::new(ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(Socket {
-            index: 0,
-            opened,
-            hang: false,
-        }))],
-        vec![],
-    ));
-    let target = "127.0.0.1:51820".parse().unwrap();
     let drops = Arc::new(AtomicU64::new(0));
-    let (sender, receiver, released) = start(
-        "timeout".into(),
-        chain,
-        Arc::new(NativeResolver::new()),
-        [target].into_iter(),
-        drops.clone(),
-        NetworkRevision::default(),
-    );
+    let (sender, receiver, released, mut connections, target) = stalled(false, drops.clone());
     let (_, _, _blocked) = connections.recv().await.unwrap();
     for _ in 0..3 {
         sender.send_to(&[1; 1000], target).unwrap();

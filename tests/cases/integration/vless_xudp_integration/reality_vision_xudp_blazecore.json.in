@@ -1,0 +1,27 @@
+[
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "system"
+    }},
+    "protocol": {{
+      "type": "tls",
+      "reality_targets": {{
+        "{}": {{
+          "private_key": "{}",
+          "short_ids": [
+            "{}"
+          ],
+          "dest": "{}",
+          "max_time_diff": 60000,
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }}
+  }}
+]

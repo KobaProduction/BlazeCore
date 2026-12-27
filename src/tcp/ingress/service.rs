@@ -25,11 +25,30 @@ impl IngressCapability {
         self
     }
 
-    pub(crate) fn bind(self, resolver: Arc<dyn Resolver>) -> IngressService {
+    /// Keep the route handle on a multiplexed listener. Each stream pins
+    /// its own snapshot, even after the listener itself has been rebound.
+    pub(crate) fn bind_listener(self, resolver: Arc<dyn Resolver>) -> IngressService {
         IngressService {
             capability: self,
             resolver,
         }
+    }
+
+    pub(crate) fn bind(self, resolver: Arc<dyn Resolver>) -> IngressService {
+        #[cfg(all(
+            any(unix, windows),
+            any(feature = "flow-stack", not(target_os = "linux"))
+        ))]
+        if let Some(next) = self.selector.current_route() {
+            return IngressService {
+                capability: Self {
+                    selector: next.selector,
+                    bound_reply: self.bound_reply,
+                },
+                resolver: next.resolver,
+            };
+        }
+        self.bind_listener(resolver)
     }
 }
 
@@ -39,6 +58,9 @@ pub(crate) struct IngressService {
     resolver: Arc<dyn Resolver>,
 }
 impl IngressService {
+    pub(crate) fn for_stream(&self) -> Self {
+        self.capability.clone().bind(self.resolver.clone())
+    }
     pub(super) fn bound_reply(&self) -> Option<BoundReply> {
         self.capability.bound_reply
     }

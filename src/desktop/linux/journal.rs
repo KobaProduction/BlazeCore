@@ -63,7 +63,17 @@ impl Journal {
         let metadata = std::fs::metadata("/proc/self/ns/net")?;
         let namespace = format!("{}-{}", metadata.dev(), metadata.ino());
         let root = PathBuf::from(crate::desktop::MANAGED_STATE_DIRECTORY);
-        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        let directory = Self::private_directory(&root)?;
+        let lock = Self::namespace_lock(&root, &namespace, owner)?;
+        Ok(Self {
+            lock,
+            directory,
+            path: root.join(format!("netns-{namespace}{suffix}.json")),
+            namespace,
+        })
+    }
+    fn private_directory(root: &std::path::Path) -> io::Result<File> {
+        match std::fs::DirBuilder::new().mode(0o700).create(root) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -71,8 +81,11 @@ impl Journal {
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&root)?;
+            .open(root)?;
         private(&directory.metadata()?)?;
+        Ok(directory)
+    }
+    fn namespace_lock(root: &std::path::Path, namespace: &str, owner: &str) -> io::Result<File> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -90,12 +103,7 @@ impl Journal {
                 "{owner} is already active in this namespace: {error}"
             ))
         })?;
-        Ok(Self {
-            lock,
-            directory,
-            path: root.join(format!("netns-{namespace}{suffix}.json")),
-            namespace,
-        })
+        Ok(lock)
     }
 
     pub(super) fn load(&self) -> io::Result<Option<Record>> {

@@ -18,21 +18,25 @@ fn profile_configs(quic: SocketAddr, control: SocketAddr) -> io::Result<Vec<Conf
             "route_address": [target],
             "bootstrap_dns": ["203.0.113.53:53"],
             "sniff": false,
-            "rules": [
-                {
-                    "conditions": {"all": [{"masks": target}, {"protocol": "quic"}]},
-                    "override_address": quic,
-                    "anti_dpi": "repeat",
-                },
-                {
-                    "conditions": {"all": [{"masks": target}, {"network": "udp"}]},
-                    "override_address": control,
-                },
-                {"conditions": {"any_destination": true}, "action": "block"},
-            ],
+    "rules": profile_rules(&target,quic,control),
         },
     ]);
     crate::config::load_config_str(&blazecore_test_support::config::to_string(&config)?)
+}
+
+fn profile_rules(target: &str, quic: SocketAddr, control: SocketAddr) -> serde_json::Value {
+    json!(            [
+        {
+            "conditions": {"all": [{"masks": target}, {"protocol": "quic"}]},
+            "override_address": quic,
+            "anti_dpi": "repeat",
+        },
+        {
+            "conditions": {"all": [{"masks": target}, {"network": "udp"}]},
+            "override_address": control,
+        },
+        {"conditions": {"any_destination": true}, "action": "block"},
+    ])
 }
 
 async fn recv_exact(
@@ -70,6 +74,15 @@ async fn check_exchange(
             "{phase}: UDP source changed between copies"
         );
     }
+    check_reply(phase, origin, application, peer).await
+}
+
+async fn check_reply(
+    phase: &TestPhase,
+    origin: &UdpSocket,
+    application: &UdpSocket,
+    peer: SocketAddr,
+) -> anyhow::Result<()> {
     let reply = b"managed packet reply";
     phase
         .run("send target reply", origin.send_to(reply, peer))
@@ -89,24 +102,31 @@ async fn check_traffic(
     observed: &[IngressFlow; 2],
 ) -> anyhow::Result<()> {
     phase.begin("ordinary UDP", "begin exchange");
-    let ordinary = phase
-        .run(
-            "bind source socket to TUN address",
-            UdpSocket::bind(TUN_SOURCE),
-        )
-        .await?;
-    set_source_port(&observed[0], &ordinary)?;
+    let ordinary = bind_source(phase, &observed[0]).await?;
     check_exchange(phase, &ordinary, control, b"ordinary UDP", 1).await?;
     phase.begin("profiled QUIC", "begin exchange");
-    let client = phase
+    let client = bind_source(phase, &observed[1]).await?;
+    check_exchange(phase, &client, quic, initial, 2).await?;
+
+    check_extra_datagrams(phase, quic, control).await
+}
+
+async fn bind_source(phase: &TestPhase, flow: &IngressFlow) -> anyhow::Result<UdpSocket> {
+    let socket = phase
         .run(
             "bind source socket to TUN address",
             UdpSocket::bind(TUN_SOURCE),
         )
         .await?;
-    set_source_port(&observed[1], &client)?;
-    check_exchange(phase, &client, quic, initial, 2).await?;
+    set_source_port(flow, &socket)?;
+    Ok(socket)
+}
 
+async fn check_extra_datagrams(
+    phase: &TestPhase,
+    quic: &UdpSocket,
+    control: &UdpSocket,
+) -> anyhow::Result<()> {
     phase.begin(
         "ordinary UDP and profiled QUIC",
         "check for extra datagrams",
@@ -144,18 +164,8 @@ async fn stop_service_session(
         Some(relay) => Some(timeout(TEST_TIMEOUT, relay.wait()).await),
         None => None,
     };
-    let adapter = timeout(TEST_TIMEOUT, async {
-        while interface_exists(index)? {
-            sleep(Duration::from_millis(50)).await;
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await;
-
-    ensure!(
-        routes::best_interface(SERVICE_TARGET.into()).ok() == before,
-        "the /32 did not restore its previous route"
-    );
+    let adapter = timeout(TEST_TIMEOUT, wait_for_removal(index)).await;
+    check_restored_route(before)?;
     adapter.context("BlazeCoreTun test adapter did not disappear")??;
     deactivate.context("service deactivation timed out")??;
     if let Some(relay) = relay {
@@ -167,31 +177,22 @@ async fn stop_service_session(
     Ok(())
 }
 
+fn check_restored_route(before: Option<NonZeroU32>) -> anyhow::Result<()> {
+    let restored = routes::best_interface(SERVICE_TARGET.into()).ok();
+    ensure!(
+        restored == before,
+        "the /32 did not restore its previous route"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires BlazeCoreTun already installed and running for the current non-elevated Windows user"]
 async fn service_capture_applies_quic_repeat_on_a_specific_windows_route() -> anyhow::Result<()> {
-    ensure!(
-        !token::is_elevated()?,
-        "use a normal Windows terminal for service acceptance"
-    );
-    ensure!(
-        broker::running_pid()?.is_some(),
-        "BlazeCoreTun must already be running"
-    );
+    require_service()?;
     let initial = crate::tun::test_quinn_initial().await;
-    let quic = UdpSocket::bind(LOOPBACK_RELAY)
-        .await
-        .context("bind profiled QUIC target socket on loopback")?;
-    let control = UdpSocket::bind(LOOPBACK_RELAY)
-        .await
-        .context("bind ordinary UDP target socket on loopback")?;
-    let configs = profile_configs(
-        quic.local_addr()
-            .context("get profiled QUIC target address")?,
-        control
-            .local_addr()
-            .context("get ordinary UDP target address")?,
-    )?;
+    let targets = Targets::bind().await?;
+    let configs = targets.configs()?;
     let tun = compiled_tun(configs.clone()).await?;
     let resources = crate::resources::test_support::new_scope(Default::default());
     let clock = Arc::default();
@@ -199,6 +200,10 @@ async fn service_capture_applies_quic_repeat_on_a_specific_windows_route() -> an
     let session = Session::prepare(&configs, &factory)
         .await?
         .context("managed session was not prepared")?;
+    validate_session(&session)?;
+    run_service_test(session, tun, &factory, &targets, &initial).await
+}
+fn validate_session(session: &Session) -> anyhow::Result<()> {
     let service_route: ipnetwork::IpNetwork = format!("{SERVICE_TARGET}/32").parse()?;
     ensure!(
         session.spec.routes == [service_route],
@@ -208,7 +213,43 @@ async fn service_capture_applies_quic_repeat_on_a_specific_windows_route() -> an
         session.spec.dns.is_empty(),
         "the test must leave DNS unchanged"
     );
-    run_service_test(session, tun, &factory, &quic, &control, &initial).await
+    Ok(())
+}
+fn require_service() -> anyhow::Result<()> {
+    ensure!(
+        !token::is_elevated()?,
+        "use a normal Windows terminal for service acceptance"
+    );
+    ensure!(
+        broker::running_pid()?.is_some(),
+        "BlazeCoreTun must already be running"
+    );
+    Ok(())
+}
+struct Targets {
+    quic: UdpSocket,
+    control: UdpSocket,
+}
+impl Targets {
+    async fn bind() -> anyhow::Result<Self> {
+        let quic = UdpSocket::bind(LOOPBACK_RELAY)
+            .await
+            .context("bind profiled QUIC target socket on loopback")?;
+        let control = UdpSocket::bind(LOOPBACK_RELAY)
+            .await
+            .context("bind ordinary UDP target socket on loopback")?;
+        Ok(Self { quic, control })
+    }
+    fn configs(&self) -> anyhow::Result<Vec<Config>> {
+        Ok(profile_configs(
+            self.quic
+                .local_addr()
+                .context("get profiled QUIC target address")?,
+            self.control
+                .local_addr()
+                .context("get ordinary UDP target address")?,
+        )?)
+    }
 }
 
 async fn compiled_tun(configs: Vec<Config>) -> anyhow::Result<ResolvedTunConfig> {
@@ -227,33 +268,59 @@ async fn run_service_test(
     mut session: Session,
     tun: ResolvedTunConfig,
     factory: &ClientTransportFactory<'_>,
-    quic: &UdpSocket,
-    control: &UdpSocket,
+    targets: &Targets,
     initial: &[u8],
 ) -> anyhow::Result<()> {
-    let before = routes::best_interface(SERVICE_TARGET.into()).ok();
-    session
-        .prepare_network()
-        .await
-        .context("prepare managed QUIC test network")?;
-    let Some(NetworkCapture::Service(client)) = session.capture.as_ref() else {
-        anyhow::bail!("the process did not connect to BlazeCoreTun");
-    };
-    let index = client.index();
-    let observed = Arc::new([
-        IngressFlow::new(IpProtocol::Udp, TUN_TARGET.port(), Some(AtomicU16::new(0))),
-        IngressFlow::new(IpProtocol::Udp, TUN_TARGET.port(), Some(AtomicU16::new(0))),
-    ]);
+    let route = ServiceRoute::prepare(&mut session).await?;
+    let observed = udp_flows();
     let relay = match start_managed_stack(&session, tun, factory, Some(Arc::clone(&observed))).await
     {
         Ok(relay) => relay,
         Err(error) => {
-            stop_service_session(session, None, index, before).await?;
+            stop_service_session(session, None, route.index, route.before).await?;
             return Err(error).context("start managed QUIC test stack");
         }
     };
     let phase = TestPhase::new("managed QUIC/UDP route");
-    let traffic = timeout(TEST_TIMEOUT, async {
+    let traffic = targets
+        .exchange(&mut session, &phase, &route, initial, &observed)
+        .await;
+    stop_service_session(session, Some(relay), route.index, route.before).await?;
+    traffic.with_context(|| ingress_status(&observed))
+}
+
+fn ingress_status(observed: &[IngressFlow; 2]) -> String {
+    format!(
+        "client PacketIo ingress observed (ordinary UDP={}, profiled QUIC={})",
+        observed[0].seen(),
+        observed[1].seen()
+    )
+}
+fn udp_flows() -> Arc<[IngressFlow; 2]> {
+    Arc::new([
+        IngressFlow::new(IpProtocol::Udp, TUN_TARGET.port(), Some(AtomicU16::new(0))),
+        IngressFlow::new(IpProtocol::Udp, TUN_TARGET.port(), Some(AtomicU16::new(0))),
+    ])
+}
+struct ServiceRoute {
+    index: NonZeroU32,
+    before: Option<NonZeroU32>,
+}
+impl ServiceRoute {
+    async fn prepare(session: &mut Session) -> anyhow::Result<Self> {
+        let before = routes::best_interface(SERVICE_TARGET.into()).ok();
+        session
+            .prepare_network()
+            .await
+            .context("prepare managed QUIC test network")?;
+        let Some(NetworkCapture::Service(client)) = session.capture.as_ref() else {
+            anyhow::bail!("the process did not connect to BlazeCoreTun");
+        };
+        let index = client.index();
+        Ok(Self { index, before })
+    }
+    async fn activate(&self, session: &mut Session, phase: &TestPhase) -> anyhow::Result<()> {
+        let Self { index, before } = *self;
         ensure!(
             before != Some(index) && routes::best_interface(SERVICE_TARGET.into()).ok() == before,
             "the route changed before activation"
@@ -268,19 +335,24 @@ async fn run_service_test(
                 == index,
             "the active /32 did not select the service adapter"
         );
-        check_traffic(&phase, quic, control, initial, &observed).await
-    })
-    .await;
-    stop_service_session(session, Some(relay), index, before).await?;
-    traffic
+        Ok(())
+    }
+}
+impl Targets {
+    async fn exchange(
+        &self,
+        session: &mut Session,
+        phase: &TestPhase,
+        route: &ServiceRoute,
+        initial: &[u8],
+        observed: &[IngressFlow; 2],
+    ) -> anyhow::Result<()> {
+        timeout(TEST_TIMEOUT, async {
+            route.activate(session, phase).await?;
+            check_traffic(phase, &self.quic, &self.control, initial, observed).await
+        })
+        .await
         .with_context(|| format!("managed QUIC/UDP test timed out ({phase})"))
         .and_then(std::convert::identity)
-        .with_context(|| {
-            format!(
-                "client PacketIo ingress observed (ordinary UDP={}, profiled QUIC={})",
-                observed[0].seen(),
-                observed[1].seen()
-            )
-        })?;
-    Ok(())
+    }
 }

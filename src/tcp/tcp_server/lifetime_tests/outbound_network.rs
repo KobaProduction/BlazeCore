@@ -35,11 +35,7 @@ fn tls() -> (TlsConnector, TlsAcceptor, String) {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der.clone()).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = client_tls(roots);
     let server = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -52,7 +48,15 @@ fn tls() -> (TlsConnector, TlsAcceptor, String) {
         cert.cert.pem(),
     )
 }
+fn client_tls(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
 struct Fixture {
     address: SocketAddr,
     origin: TcpListener,
@@ -62,6 +66,52 @@ struct Fixture {
     _listeners: Vec<AbortOnDropHandle<()>>,
 }
 
+fn proxy(address: SocketAddr, target: SocketAddr, ca: String) -> serde_json::Value {
+    json!([
+        {"pem": "probe-ca", "data": ca},
+        {"global_settings": {"anti_dpi_profiles": {
+            "primary": {"strategy": "tls_record_split", "record_split_offsets": [PRIMARY_RECORD]},
+            "rescue": {"strategy": "tls_record_split", "record_split_offsets": [FALLBACK_RECORD]},
+        }}},
+        {
+            "address": address,
+            "protocol": {"type": "socks"},
+            "rules": [{
+                "conditions": {"network": "tcp"},
+                "anti_dpi_auto": {
+                    "target": format!("https://{target}/probe"),
+                    "profiles": ["primary"],
+                    "fallback_profile": "rescue",
+                    "ca_pem": "probe-ca",
+                },
+            }],
+        },
+    ])
+}
+async fn server_config(source: serde_json::Value) -> crate::config::ResolvedConfig {
+    compile_for_runtime(
+        load_config_str(&blazecore_test_support::config::to_string(&source).unwrap()).unwrap(),
+        None,
+        true,
+        WorkerCount::STANDALONE,
+        Dialer::Native,
+    )
+    .await
+    .unwrap()
+    .configs
+    .into_iter()
+    .next()
+    .unwrap()
+}
+async fn start_proxy(
+    config: crate::config::ResolvedConfig,
+    resources: &Arc<ResourceScope>,
+) -> Vec<AbortOnDropHandle<()>> {
+    let listeners = super::super::start_servers(config, Arc::new(NativeResolver::new()), resources)
+        .await
+        .unwrap();
+    listeners.into_iter().map(AbortOnDropHandle::new).collect()
+}
 impl Fixture {
     async fn start() -> Self {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -71,45 +121,9 @@ impl Fixture {
         let resources = crate::resources::test_support::new_scope(Default::default());
         resources.network_revision().monitor_started();
         let (connector, acceptor, ca) = tls();
-        let source = json!([
-            {"pem": "probe-ca", "data": ca},
-            {"global_settings": {"anti_dpi_profiles": {
-                "primary": {"strategy": "tls_record_split", "record_split_offsets": [PRIMARY_RECORD]},
-                "rescue": {"strategy": "tls_record_split", "record_split_offsets": [FALLBACK_RECORD]},
-            }}},
-            {
-                "address": address,
-                "protocol": {"type": "socks"},
-                "rules": [{
-                    "conditions": {"network": "tcp"},
-                    "anti_dpi_auto": {
-                        "target": format!("https://{target}/probe"),
-                        "profiles": ["primary"],
-                        "fallback_profile": "rescue",
-                        "ca_pem": "probe-ca",
-                    },
-                }],
-            },
-        ]);
-        let config = compile_for_runtime(
-            load_config_str(&blazecore_test_support::config::to_string(&source).unwrap()).unwrap(),
-            None,
-            true,
-            WorkerCount::STANDALONE,
-            Dialer::Native,
-        )
-        .await
-        .unwrap()
-        .configs
-        .into_iter()
-        .next()
-        .unwrap();
+        let config = server_config(proxy(address, target, ca)).await;
         drop(reservation);
-        let listeners =
-            super::super::start_servers(config, Arc::new(NativeResolver::new()), &resources)
-                .await
-                .unwrap();
-        let _listeners = listeners.into_iter().map(AbortOnDropHandle::new).collect();
+        let _listeners = start_proxy(config, &resources).await;
         Self {
             address,
             origin,

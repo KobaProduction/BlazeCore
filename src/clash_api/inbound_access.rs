@@ -152,13 +152,7 @@ fn mutate(access: &InboundAccess, body: &[u8]) -> Response<Body> {
     };
     let change = match GrantChange::from(input.change).prepare() {
         Ok(change) => change,
-        Err(PrepareError::VmessCapacity) => return apply_error(ApplyError::VmessCapacity),
-        Err(PrepareError::InvalidCredential) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid subject or protocol credential",
-            );
-        }
+        Err(error) => return preparation_error(error),
     };
     let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
     match access.apply(
@@ -171,39 +165,60 @@ fn mutate(access: &InboundAccess, body: &[u8]) -> Response<Body> {
         Err(failure) => apply_error(failure),
     }
 }
-
+fn preparation_error(failure: PrepareError) -> Response<Body> {
+    match failure {
+        PrepareError::VmessCapacity => apply_error(ApplyError::VmessCapacity),
+        PrepareError::InvalidCredential => error(
+            StatusCode::BAD_REQUEST,
+            "invalid subject or protocol credential",
+        ),
+    }
+}
 fn apply_error(failure: ApplyError) -> Response<Body> {
     let (status, message) = match failure {
-        ApplyError::WrongEpoch | ApplyError::Change(Error::StaleRevision) => (
-            StatusCode::CONFLICT,
-            "inbound access epoch or revision changed",
-        ),
-        ApplyError::Clock | ApplyError::Change(Error::RevisionExhausted) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "inbound access update unavailable",
-        ),
-        ApplyError::Change(Error::Capacity) => (
-            StatusCode::INSUFFICIENT_STORAGE,
-            "inbound subject limit reached",
-        ),
+        ApplyError::WrongEpoch => epoch_conflict(),
+        ApplyError::Clock => unavailable(),
         ApplyError::VmessCapacity => (
             StatusCode::INSUFFICIENT_STORAGE,
             "managed VMess credential limit reached",
         ),
-        ApplyError::Change(Error::DuplicateSubject | Error::DuplicateCredential) => (
+        ApplyError::Change(failure) => change_error(failure),
+    };
+    error(status, message)
+}
+fn change_error(failure: Error) -> (StatusCode, &'static str) {
+    match failure {
+        Error::StaleRevision => epoch_conflict(),
+        Error::RevisionExhausted => unavailable(),
+        Error::Capacity => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "inbound subject limit reached",
+        ),
+        Error::DuplicateSubject | Error::DuplicateCredential => (
             StatusCode::CONFLICT,
             "duplicate inbound subject or credential",
         ),
-        ApplyError::Change(Error::InvalidExpiry) => (
+        Error::InvalidExpiry => (
             StatusCode::BAD_REQUEST,
             "lease expiry must be within the next hour",
         ),
-        ApplyError::Change(Error::CredentialCount) => (
+        Error::CredentialCount => (
             StatusCode::BAD_REQUEST,
             "each grant requires one to four credentials",
         ),
-    };
-    error(status, message)
+    }
+}
+fn epoch_conflict() -> (StatusCode, &'static str) {
+    (
+        StatusCode::CONFLICT,
+        "inbound access epoch or revision changed",
+    )
+}
+fn unavailable() -> (StatusCode, &'static str) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inbound access update unavailable",
+    )
 }
 
 #[cfg(test)]
@@ -216,17 +231,7 @@ mod tests {
     #[test]
     fn snapshot_preserves_uuid_and_full_width_decimal_counters() {
         let subject = "a39ed410-a5ee-404a-86a3-b7d9912000b7";
-        let snapshot = Snapshot {
-            epoch: "current-epoch",
-            revision: 12,
-            subjects: vec![SubjectSnapshot {
-                subject: Subject(*Uuid::parse_str(subject).unwrap().as_bytes()),
-                expires_at: None,
-                active_sessions: 1,
-                upload: u64::MAX,
-                download: 9_007_199_254_740_993,
-            }],
-        };
+        let snapshot = sample(subject);
         assert_eq!(
             serde_json::to_value(SnapshotResponse::from(snapshot)).unwrap(),
             json!({
@@ -241,5 +246,19 @@ mod tests {
                 }]
             })
         );
+    }
+
+    fn sample(subject: &str) -> Snapshot<'static> {
+        Snapshot {
+            epoch: "current-epoch",
+            revision: 12,
+            subjects: vec![SubjectSnapshot {
+                subject: Subject(*Uuid::parse_str(subject).unwrap().as_bytes()),
+                expires_at: None,
+                active_sessions: 1,
+                upload: u64::MAX,
+                download: 9_007_199_254_740_993,
+            }],
+        }
     }
 }

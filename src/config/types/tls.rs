@@ -104,6 +104,9 @@ mod tests {
                 "{yaml}"
             );
         }
+        check_supported_groups();
+    }
+    fn check_supported_groups() {
         for (yaml, strict) in [
             (r#"["X25519MLKEM768"]"#, true),
             (r#"["SecP256r1MLKEM768","X25519MLKEM768"]"#, true),
@@ -125,13 +128,8 @@ mod tests {
     #[test]
     fn ordinary_tls_and_quic_share_the_allowlist() {
         for strict in [false, true] {
-            use serde_json::{Value, json};
-            let add_groups = |mut value: Value| {
-                if strict {
-                    value["key_exchange_groups"] = json!(["SecP256r1MLKEM768"]);
-                }
-                value
-            };
+            use serde_json::json;
+            let add_groups = |value| with_groups(value, strict);
             let client: ClientProxyConfig = serde_json::from_value(add_groups(json!({
                 "type":"tls","protocol":{"type":"socks"}
             })))
@@ -143,24 +141,34 @@ mod tests {
             let serialized = serde_json::to_string(&client).unwrap();
             assert_eq!(serialized.contains("key_exchange_groups"), strict);
             assert!(serde_json::from_str::<ClientProxyConfig>(&serialized).is_ok());
-            let server: TlsServerConfig = serde_json::from_value(add_groups(json!({
-                "cert":"cert","key":"key","protocol":{"type":"socks"}
-            })))
-            .unwrap();
-            assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
-            let client: ClientQuicConfig =
-                serde_json::from_value(add_groups(json!({"verify":true}))).unwrap();
-            assert_eq!(client.key_exchange_groups.requires_hybrid(), strict);
-            let server: ServerQuicConfig =
-                serde_json::from_value(add_groups(json!({"cert":"cert","key":"key"}))).unwrap();
-            assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
+            check_server_and_quic(strict);
         }
     }
+    fn with_groups(mut value: serde_json::Value, strict: bool) -> serde_json::Value {
+        use serde_json::json;
+        if strict {
+            value["key_exchange_groups"] = json!(["SecP256r1MLKEM768"]);
+        }
+        value
+    }
+    fn check_server_and_quic(strict: bool) {
+        use serde_json::json;
+        let add_groups = |value| with_groups(value, strict);
+        let server: TlsServerConfig = serde_json::from_value(add_groups(json!({
+            "cert":"cert","key":"key","protocol":{"type":"socks"}
+        })))
+        .unwrap();
+        assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
+        let client: ClientQuicConfig =
+            serde_json::from_value(add_groups(json!({"verify":true}))).unwrap();
+        assert_eq!(client.key_exchange_groups.requires_hybrid(), strict);
+        let server: ServerQuicConfig =
+            serde_json::from_value(add_groups(json!({"cert":"cert","key":"key"}))).unwrap();
+        assert_eq!(server.key_exchange_groups.requires_hybrid(), strict);
+    }
 
-    #[test]
-    fn shadowtls_cannot_silently_ignore_allowlists() {
-        for yaml in [
-            r#"
+    const SHADOW_CLIENTS: [&str; 2] = [
+        r#"
 {
   "type": "shadowtls",
   "password": "password",
@@ -172,7 +180,7 @@ mod tests {
   }
 }
 "#,
-            r#"
+        r#"
 {
   "type": "tls",
   "shadowtls_password": "password",
@@ -184,10 +192,8 @@ mod tests {
   }
 }
 "#,
-        ] {
-            assert!(serde_json::from_str::<ClientProxyConfig>(yaml).is_err());
-        }
-        let yaml = r#"
+    ];
+    const SHADOW_SERVER: &str = r#"
 {
   "password": "password",
   "key_exchange_groups": [
@@ -202,6 +208,12 @@ mod tests {
   }
 }
 "#;
+    #[test]
+    fn shadowtls_cannot_silently_ignore_allowlists() {
+        for yaml in SHADOW_CLIENTS {
+            assert!(serde_json::from_str::<ClientProxyConfig>(yaml).is_err());
+        }
+        let yaml = SHADOW_SERVER;
         assert!(serde_json::from_str::<crate::config::ShadowTlsServerConfig>(yaml).is_err());
     }
 }
@@ -263,24 +275,24 @@ impl serde::Serialize for TlsFingerprint {
     }
 }
 
+const MODERN: &[&str] = &[
+    "hellofirefox_120",
+    "hellofirefox_148",
+    "hellochrome_120",
+    "hellochrome_131",
+    "hellochrome_133",
+    "hellochrome_155",
+    "helloios_13",
+    "helloios_14",
+    "helloedge_106",
+    "hellosafari_26_3",
+    "hello360_11_0",
+    "helloqq_11_1",
+];
 fn random_modern_profile() -> rustls::client::ClientHelloProfile {
     use rand::RngExt;
     static CHOICE: std::sync::OnceLock<rustls::client::ClientHelloProfile> =
         std::sync::OnceLock::new();
-    const MODERN: &[&str] = &[
-        "hellofirefox_120",
-        "hellofirefox_148",
-        "hellochrome_120",
-        "hellochrome_131",
-        "hellochrome_133",
-        "hellochrome_155",
-        "helloios_13",
-        "helloios_14",
-        "helloedge_106",
-        "hellosafari_26_3",
-        "hello360_11_0",
-        "helloqq_11_1",
-    ];
     *CHOICE.get_or_init(|| {
         let name = MODERN[rand::rng().random_range(0..MODERN.len())];
         rustls::client::ClientHelloProfile::for_name(name).expect("catalogued modern Xray profile")

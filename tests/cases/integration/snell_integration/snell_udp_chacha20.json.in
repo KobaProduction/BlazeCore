@@ -1,0 +1,32 @@
+[
+  {{
+    "address": "{socks5_ip}:{socks5_port}",
+    "protocol": {{
+      "type": "socks",
+      "udp_enabled": true
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "{snell_ip}:{snell_port}",
+          "protocol": {{
+            "type": "snell",
+            "cipher": "chacha20-ietf-poly1305",
+            "password": "{TEST_PASSWORD}",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "address": "{snell_ip}:{snell_port}",
+    "protocol": {{
+      "type": "snell",
+      "cipher": "chacha20-ietf-poly1305",
+      "password": "{TEST_PASSWORD}"
+    }}
+  }}
+]

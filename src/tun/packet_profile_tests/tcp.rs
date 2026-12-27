@@ -82,16 +82,9 @@ async fn receive_response(relay: &mut PacketRelay, sequence: u32, mut ack: u32) 
         let bytes = relay.recv().await;
         let tcp = reply_packet(&bytes);
         assert!(!tcp.rst());
-        if tcp.payload().is_empty() && !tcp.fin() {
+        if (tcp.payload().is_empty() && !tcp.fin()) || repeated(relay, &tcp, sequence, ack) {
             continue;
         }
-        let offset = tcp.seq_number().0.wrapping_sub(ack as i32);
-        if offset < 0 {
-            // Repeat the ACK if a retransmission arrived before the earlier ACK was processed.
-            relay.send(&client_packet(sequence, Some(ack), false, &[]));
-            continue;
-        }
-        assert_eq!(offset, 0);
         received.extend_from_slice(tcp.payload());
         ack = ack.wrapping_add(tcp.payload().len() as u32 + u32::from(tcp.fin()));
         relay.send(&client_packet(sequence, Some(ack), false, &[]));
@@ -100,6 +93,16 @@ async fn receive_response(relay: &mut PacketRelay, sequence: u32, mut ack: u32) 
         }
     }
     assert_eq!(received, RESPONSE);
+}
+fn repeated(relay: &PacketRelay, tcp: &TcpPacket<&[u8]>, sequence: u32, ack: u32) -> bool {
+    let offset = tcp.seq_number().0.wrapping_sub(ack as i32);
+    if offset < 0 {
+        // Repeat the ACK if a retransmission arrived before the earlier ACK was processed.
+        relay.send(&client_packet(sequence, Some(ack), false, &[]));
+        return true;
+    }
+    assert_eq!(offset, 0);
+    false
 }
 
 async fn serve_origin(origin: &TcpListener) {
@@ -169,48 +172,13 @@ async fn packet_flow_tcp_sniffed_host_selects_http_profile() {
 
 #[tokio::test]
 async fn packet_flow_stop_releases_active_tcp_and_udp_children() {
-    use crate::ip_stack::udp_packet::build_udp_packet;
-
     let tcp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let rules = http_rules(
-        tcp_origin.local_addr().unwrap(),
-        json!({
-            "conditions": {"network": "udp"},
-            "client_chain": "direct",
-            "override_address": udp_origin.local_addr().unwrap(),
-        }),
-    );
-    let mut relay = PacketRelay::start(http_profiles(), rules, true).await;
-    let (mut upstream, udp_binding) = timeout(STEP_TIMEOUT, async {
-        let (_, accepted) = tokio::join!(send_request(&mut relay, false), tcp_origin.accept());
-        let (mut upstream, _) = accepted.unwrap();
-        let expected = [EXPECTED_HEAD, REMAINDER].concat();
-        let mut received = vec![0; expected.len()];
-        upstream.read_exact(&mut received).await.unwrap();
-        assert_eq!(received, expected);
-
-        let source = "192.0.2.2:41001".parse().unwrap();
-        let destination = "192.0.2.3:8081".parse().unwrap();
-        relay.send(&build_udp_packet(b"active", source, destination).unwrap());
-        let mut received = [0; 32];
-        let (len, peer) = udp_origin.recv_from(&mut received).await.unwrap();
-        assert_eq!(&received[..len], b"active");
-        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
-        // The wire source is loopback, but Direct binds its outbound socket to the wildcard.
-        let binding = SocketAddr::from((Ipv4Addr::UNSPECIFIED, peer.port()));
-        assert_eq!(
-            std::net::UdpSocket::bind(binding).unwrap_err().kind(),
-            ErrorKind::AddrInUse
-        );
-        assert_eq!(
-            upstream.try_read(&mut [0]).unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
-        (upstream, binding)
-    })
-    .await
-    .expect("both local packet relay flows did not become active");
+    let mut relay = active_relay(&tcp_origin, &udp_origin).await;
+    let establish = active_flows(&mut relay, &tcp_origin, &udp_origin);
+    let (mut upstream, udp_binding) = timeout(STEP_TIMEOUT, establish)
+        .await
+        .expect("both local packet relay flows did not become active");
 
     relay.stop().await;
     // Bind synchronously so a detached destination cannot be reaped by another poll.
@@ -225,6 +193,52 @@ async fn packet_flow_stop_releases_active_tcp_and_udp_children() {
         other => panic!("TCP origin did not observe a closed relay socket: {other:?}"),
     }
 }
+async fn active_relay(tcp_origin: &TcpListener, udp_origin: &UdpSocket) -> PacketRelay {
+    let rules = http_rules(
+        tcp_origin.local_addr().unwrap(),
+        json!({
+            "conditions": {"network": "udp"},
+            "client_chain": "direct",
+            "override_address": udp_origin.local_addr().unwrap(),
+        }),
+    );
+    PacketRelay::start(http_profiles(), rules, true).await
+}
+async fn active_flows(
+    relay: &mut PacketRelay,
+    tcp_origin: &TcpListener,
+    udp_origin: &UdpSocket,
+) -> (tokio::net::TcpStream, SocketAddr) {
+    let (_, accepted) = tokio::join!(send_request(relay, false), tcp_origin.accept());
+    let (mut upstream, _) = accepted.unwrap();
+    let expected = [EXPECTED_HEAD, REMAINDER].concat();
+    let mut received = vec![0; expected.len()];
+    upstream.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, expected);
+    let binding = active_udp(relay, udp_origin).await;
+    assert_eq!(
+        upstream.try_read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    (upstream, binding)
+}
+async fn active_udp(relay: &mut PacketRelay, udp_origin: &UdpSocket) -> SocketAddr {
+    use crate::ip_stack::udp_packet::build_udp_packet;
+    let source = "192.0.2.2:41001".parse().unwrap();
+    let destination = "192.0.2.3:8081".parse().unwrap();
+    relay.send(&build_udp_packet(b"active", source, destination).unwrap());
+    let mut received = [0; 32];
+    let (len, peer) = udp_origin.recv_from(&mut received).await.unwrap();
+    assert_eq!(&received[..len], b"active");
+    assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    // The wire source is loopback, but Direct binds its outbound socket to the wildcard.
+    let binding = SocketAddr::from((Ipv4Addr::UNSPECIFIED, peer.port()));
+    assert_eq!(
+        std::net::UdpSocket::bind(binding).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    binding
+}
 
 #[cfg(windows)]
 async fn receive_rejection(relay: &mut PacketRelay) {
@@ -238,12 +252,8 @@ async fn receive_rejection(relay: &mut PacketRelay) {
         }
         if tcp.fin() {
             assert_eq!(tcp.seq_number().0 as u32, ack);
-            relay.send(&client_packet(
-                sequence,
-                Some(ack.wrapping_add(1)),
-                false,
-                &[],
-            ));
+            let next_ack = ack.wrapping_add(1);
+            relay.send(&client_packet(sequence, Some(next_ack), false, &[]));
             return;
         }
     }
@@ -254,14 +264,7 @@ async fn receive_rejection(relay: &mut PacketRelay) {
 async fn packet_flow_tcp_http_profile_honors_managed_windows_egress() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let rules = http_rules(
-        origin.local_addr().unwrap(),
-        json!({
-            "conditions": {"network": "tcp"},
-            "action": "allow",
-            "override_address": fallback.local_addr().unwrap(),
-        }),
-    );
+    let rules = managed_rules(&origin, &fallback);
     let (egress, policy, index) = super::managed_loopback_egress();
     let relay = PacketRelay::start_with_egress(http_profiles(), rules.clone(), true, &egress).await;
     expect_http_exchange(relay, &origin).await;
@@ -277,4 +280,16 @@ async fn packet_flow_tcp_http_profile_honors_managed_windows_egress() {
         }
     })
     .await;
+}
+
+#[cfg(windows)]
+fn managed_rules(origin: &TcpListener, fallback: &TcpListener) -> Value {
+    http_rules(
+        origin.local_addr().unwrap(),
+        json!({
+            "conditions": {"network": "tcp"},
+            "action": "allow",
+            "override_address": fallback.local_addr().unwrap(),
+        }),
+    )
 }

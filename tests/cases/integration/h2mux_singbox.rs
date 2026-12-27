@@ -28,15 +28,18 @@ async fn echo_round_trip(stream: &mut TcpStream, payload: &[u8]) -> io::Result<(
     Ok(())
 }
 
+fn bulk_payload(length: usize, seed: u8) -> Vec<u8> {
+    (0..length)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
 async fn bulk_echo(
     mut stream: TcpStream,
     seed: u8,
     length: usize,
     read_gate: Option<oneshot::Receiver<()>>,
 ) -> io::Result<()> {
-    let payload: Vec<_> = (0..length)
-        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
-        .collect();
+    let payload = bulk_payload(length, seed);
     let (mut reader, mut writer) = stream.split();
     let send = async {
         writer.write_all(&payload).await?;
@@ -76,6 +79,13 @@ async fn sing_box_padded_single_carrier_survives_concurrent_streams()
 async fn sing_box_reality_padded_single_carrier_survives_concurrency_and_idle()
 -> Result<(), Box<dyn std::error::Error>> {
     let template = start_reality_tls_template().await?;
+    let (protocol, tls) = reality_protocol(template.local_addr().port());
+    // Exceeds BlazeCore' 60s idle timeout and its 10s check interval. Sing-box PINGs
+    // must keep the original carrier reusable without application traffic.
+    exercise_single_carrier(protocol, tls, Duration::from_secs(75)).await
+}
+
+fn reality_protocol(port: u16) -> (Value, Value) {
     let (private_key, public_key) = generate_reality_keypair();
     let short_id = "0123456789abcdef";
     let protocol = json!({
@@ -83,7 +93,7 @@ async fn sing_box_reality_padded_single_carrier_survives_concurrency_and_idle()
         "reality_targets": {"localhost": {
             "private_key": private_key,
             "short_ids": [short_id],
-            "dest": format!("localhost:{}", template.local_addr().port()),
+            "dest": format!("localhost:{}", port),
             "protocol": {"type": "vless", "user_id": TEST_UUID, "udp_enabled": true}
         }}
     });
@@ -93,9 +103,7 @@ async fn sing_box_reality_padded_single_carrier_survives_concurrency_and_idle()
         "utls": {"enabled": true, "fingerprint": "chrome"},
         "reality": {"enabled": true, "public_key": public_key, "short_id": short_id}
     });
-    // Exceeds BlazeCore' 60s idle timeout and its 10s check interval. Sing-box PINGs
-    // must keep the original carrier reusable without application traffic.
-    exercise_single_carrier(protocol, tls, Duration::from_secs(75)).await
+    (protocol, tls)
 }
 
 async fn exercise_single_carrier(
@@ -103,123 +111,193 @@ async fn exercise_single_carrier(
     tls: Value,
     idle: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    timeout(Duration::from_secs(60) + idle, async {
-        let mut ports = PortHelper::new();
-        let (_, blazecore_port) = ports.get_localhost_listener_port();
-        let (_, socks_port) = ports.get_localhost_listener_port();
-        let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-        let udp_echo = start_udp_echo_server("0.0.0.0", 0).await?;
-        let config =
-            json!([{"address": format!("0.0.0.0:{blazecore_port}"), "protocol": protocol}]);
-        let (_blazecore, _blazecore_config) = start_blazecore_server(&config.to_string())?;
-
-        // A second carrier fails the test instead of hiding broken stream isolation.
-        let listener = TcpListener::bind("0.0.0.0:0").await?;
-        let carrier_port = listener.local_addr()?.port();
-        let mut carrier = JoinSet::new();
-        carrier.spawn(async move {
-            let (mut client, _) = listener.accept().await?;
-            let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, blazecore_port)).await?;
-            tokio::select! {
-                _result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
-                    _result?;
-                    Err::<(), _>(io::Error::other("mux carrier closed before the test finished"))
-                }
-                _ = listener.accept() => Err(io::Error::other("unexpected second mux carrier")),
-            }
-        });
-        let singbox_config = json!({
-            "log": {"level": "warn"},
-            "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": socks_port}],
-            "outbounds": [{
-                "type": "vless",
-                "server": "127.0.0.1",
-                "server_port": carrier_port,
-                "uuid": TEST_UUID,
-                "tls": tls,
-                "multiplex": {
-                    "enabled": true,
-                    "protocol": "h2mux",
-                    "max_connections": 1,
-                    "padding": true
-                }
-            }]
-        });
-        let (_singbox, _singbox_config) = start_singbox_server_with(
-            &singbox_config.to_string(),
-            SingBoxCapability::Standard,
-            &[],
-        )?;
-        ports.wait_for_all_ports().await?;
-
-        let mut streams = Vec::new();
-        for index in 0..5 {
-            let mut stream = super::h2mux::connect_tcp_via_socks5(
-                "127.0.0.1",
-                socks_port,
-                "127.0.0.1",
-                echo.local_addr().port(),
-            )
-            .await?;
-            echo_round_trip(&mut stream, &[index]).await?;
-            streams.push(stream);
-        }
-        let mut interactive = streams.pop().unwrap();
-        let mut abandoned = streams.pop().unwrap();
-        let stalled = streams.pop().unwrap();
-        socket2::SockRef::from(&stalled).set_recv_buffer_size(64 * 1024)?;
-        let bulk_b = streams.pop().unwrap();
-        let bulk_a = streams.pop().unwrap();
-        let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
-        let udp_target = (Ipv4Addr::LOCALHOST, udp_echo.local_addr().port()).into();
-        let (release_reader, reader_gate) = oneshot::channel();
-
-        let small_streams = async {
-            for index in 0..16 {
-                echo_round_trip(&mut interactive, &[index; 31]).await?;
-                let reply = association.send_to(udp_target, &[index; 47]).await?;
-                let mut expected = vec![index; 47];
-                expected.extend_from_slice(b" [ECHO]");
-                assert_eq!(reply, expected);
-            }
-            abandoned.write_all(b"cancel this stream").await?;
-            socket2::SockRef::from(&abandoned).set_linger(Some(Duration::ZERO))?;
-            drop(abandoned);
-            release_reader.send(()).unwrap();
-            Ok::<_, io::Error>(())
-        };
-        tokio::try_join!(
-            bulk_echo(bulk_a, 17, 2 * 1024 * 1024, None),
-            bulk_echo(bulk_b, 83, 2 * 1024 * 1024, None),
-            bulk_echo(stalled, 149, 8 * 1024 * 1024, Some(reader_gate)),
-            small_streams,
-        )?;
-        echo_round_trip(&mut interactive, b"surviving stream").await?;
-        drop(association);
-        tokio::select! {
-            _ = tokio::time::sleep(idle) => {}
-            _result = carrier.join_next() => panic!("carrier failed while idle: {_result:?}"),
-        }
-        echo_round_trip(&mut interactive, b"surviving stream after idle").await?;
-        let mut replacement = super::h2mux::connect_tcp_via_socks5(
-            "127.0.0.1",
-            socks_port,
-            "127.0.0.1",
-            echo.local_addr().port(),
-        )
-        .await?;
-        echo_round_trip(&mut replacement, b"new stream on the same carrier").await?;
-        let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
-        assert_eq!(
-            association.send_to(udp_target, b"UDP after idle").await?,
-            b"UDP after idle [ECHO]"
-        );
-        assert!(
-            carrier.try_join_next().is_none(),
-            "single carrier did not survive"
-        );
-        carrier.shutdown().await;
-        Ok(())
-    })
+    timeout(
+        Duration::from_secs(60) + idle,
+        run_carrier(protocol, tls, idle),
+    )
     .await?
+}
+
+type Carrier = JoinSet<io::Result<()>>;
+async fn relay_carrier(listener: TcpListener, blazecore_port: u16) -> io::Result<()> {
+    let (mut client, _) = listener.accept().await?;
+    let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, blazecore_port)).await?;
+    tokio::select! {
+        _result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+            _result?;
+            Err::<(), _>(io::Error::other("mux carrier closed before the test finished"))
+        }
+        _ = listener.accept() => Err(io::Error::other("unexpected second mux carrier")),
+    }
+}
+fn peer_config(socks_port: u16, carrier_port: u16, tls: Value) -> Value {
+    json!({
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": socks_port}],
+        "outbounds": [{
+            "type": "vless",
+            "server": "127.0.0.1",
+            "server_port": carrier_port,
+            "uuid": TEST_UUID,
+            "tls": tls,
+            "multiplex": {
+                "enabled": true,
+                "protocol": "h2mux",
+                "max_connections": 1,
+                "padding": true
+            }
+        }]
+    })
+}
+
+async fn open_streams(
+    socks_port: u16,
+    echo_port: u16,
+) -> Result<Vec<TcpStream>, Box<dyn std::error::Error>> {
+    let mut streams = Vec::new();
+    for index in 0..5 {
+        let mut stream =
+            super::h2mux::connect_tcp_via_socks5("127.0.0.1", socks_port, "127.0.0.1", echo_port)
+                .await?;
+        echo_round_trip(&mut stream, &[index]).await?;
+        streams.push(stream);
+    }
+    Ok(streams)
+}
+
+async fn small_transfers(
+    interactive: &mut tokio::net::TcpStream,
+    mut abandoned: tokio::net::TcpStream,
+    (association, udp_target): (&Socks5UdpAssociation, std::net::SocketAddr),
+    release_reader: oneshot::Sender<()>,
+) -> io::Result<()> {
+    for index in 0..16 {
+        echo_round_trip(interactive, &[index; 31]).await?;
+        let reply = association.send_to(udp_target, &[index; 47]).await?;
+        let mut expected = vec![index; 47];
+        expected.extend_from_slice(b" [ECHO]");
+        assert_eq!(reply, expected);
+    }
+    abandoned.write_all(b"cancel this stream").await?;
+    socket2::SockRef::from(&abandoned).set_linger(Some(Duration::ZERO))?;
+    drop(abandoned);
+    release_reader.send(()).unwrap();
+    Ok::<_, io::Error>(())
+}
+
+async fn concurrent_streams(
+    streams: Vec<TcpStream>,
+    socks_port: u16,
+    udp_target: std::net::SocketAddr,
+) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    let [mut interactive, abandoned, stalled, bulk_a, bulk_b] = stream_roles(streams)?;
+    let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
+    let (release_reader, reader_gate) = oneshot::channel();
+    let peers = (&association, udp_target);
+    let small_streams = small_transfers(&mut interactive, abandoned, peers, release_reader);
+    tokio::try_join!(
+        bulk_echo(bulk_a, 17, 2 * 1024 * 1024, None),
+        bulk_echo(bulk_b, 83, 2 * 1024 * 1024, None),
+        bulk_echo(stalled, 149, 8 * 1024 * 1024, Some(reader_gate)),
+        small_streams,
+    )?;
+    echo_round_trip(&mut interactive, b"surviving stream").await?;
+    drop(association);
+    Ok(interactive)
+}
+
+async fn surviving_streams(
+    socks_port: u16,
+    echo_port: u16,
+    udp_target: std::net::SocketAddr,
+    idle: Duration,
+    mut carrier: Carrier,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let streams = open_streams(socks_port, echo_port).await?;
+    let mut interactive = concurrent_streams(streams, socks_port, udp_target).await?;
+    tokio::select! {
+        _ = tokio::time::sleep(idle) => {}
+        _result = carrier.join_next() => panic!("carrier failed while idle: {_result:?}"),
+    }
+    echo_round_trip(&mut interactive, b"surviving stream after idle").await?;
+    after_idle(socks_port, echo_port, udp_target, carrier).await
+}
+
+async fn after_idle(
+    socks_port: u16,
+    echo_port: u16,
+    udp_target: std::net::SocketAddr,
+    mut carrier: Carrier,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut replacement =
+        super::h2mux::connect_tcp_via_socks5("127.0.0.1", socks_port, "127.0.0.1", echo_port)
+            .await?;
+    echo_round_trip(&mut replacement, b"new stream on the same carrier").await?;
+    let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
+    assert_eq!(
+        association.send_to(udp_target, b"UDP after idle").await?,
+        b"UDP after idle [ECHO]"
+    );
+    assert!(
+        carrier.try_join_next().is_none(),
+        "single carrier did not survive"
+    );
+    carrier.shutdown().await;
+    Ok(())
+}
+
+async fn run_carrier(
+    protocol: Value,
+    tls: Value,
+    idle: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ports = PortHelper::new();
+    let (_, blazecore_port) = ports.get_localhost_listener_port();
+    let (_, socks_port) = ports.get_localhost_listener_port();
+    let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+    let udp_echo = start_udp_echo_server("0.0.0.0", 0).await?;
+    let config = json!([{"address": format!("0.0.0.0:{blazecore_port}"), "protocol": protocol}]);
+    let (_blazecore, _blazecore_config) = start_blazecore_server(&config.to_string())?;
+    let (carrier, carrier_port) = start_carrier(blazecore_port).await?;
+    let _peer = start_peer(socks_port, carrier_port, tls)?;
+    ports.wait_for_all_ports().await?;
+    let udp_target = (Ipv4Addr::LOCALHOST, udp_echo.local_addr().port()).into();
+    let echo_port = echo.local_addr().port();
+    surviving_streams(socks_port, echo_port, udp_target, idle, carrier).await
+}
+
+async fn start_carrier(blazecore_port: u16) -> blazecore_test_support::TestResult<(Carrier, u16)> {
+    // A second carrier fails the test instead of hiding broken stream isolation.
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let carrier_port = listener.local_addr()?.port();
+    let mut carrier = JoinSet::new();
+    carrier.spawn(relay_carrier(listener, blazecore_port));
+    Ok((carrier, carrier_port))
+}
+
+fn start_peer(
+    socks_port: u16,
+    carrier_port: u16,
+    tls: serde_json::Value,
+) -> blazecore_test_support::TestResult<(
+    blazecore_test_support::process::ProcessGuard,
+    tempfile::NamedTempFile,
+)> {
+    let singbox_config = peer_config(socks_port, carrier_port, tls);
+    let (_singbox, _singbox_config) = start_singbox_server_with(
+        &singbox_config.to_string(),
+        SingBoxCapability::Standard,
+        &[],
+    )?;
+    Ok((_singbox, _singbox_config))
+}
+
+fn stream_roles(mut streams: Vec<TcpStream>) -> io::Result<[TcpStream; 5]> {
+    let interactive = streams.pop().unwrap();
+    let abandoned = streams.pop().unwrap();
+    let stalled = streams.pop().unwrap();
+    socket2::SockRef::from(&stalled).set_recv_buffer_size(64 * 1024)?;
+    let bulk_b = streams.pop().unwrap();
+    let bulk_a = streams.pop().unwrap();
+    Ok([interactive, abandoned, stalled, bulk_a, bulk_b])
 }

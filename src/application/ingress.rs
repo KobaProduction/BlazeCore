@@ -161,79 +161,64 @@ pub async fn finish<C: Responses>(
     context: &mut C,
     acquired: Acquired<C::Connected, C::Error>,
 ) -> Result<Option<C::Connected>, SetupError<C::Error>> {
-    let Acquired {
-        mut checkpoint,
-        result,
-    } = acquired;
-    let mut connected = match result {
+    let mut checkpoint = acquired.checkpoint;
+    let mut connected = match acquired.result {
         Ok(Some(connected)) => connected,
-        Ok(None) => {
-            if checkpoint.may_fail()
-                && let Err(error) = context.failure_reply(Failure::Blocked).await
-            {
-                context.cleanup().await;
-                return Err(SetupError {
-                    stage: SetupStage::FailureReply,
-                    error,
-                });
-            }
-            context.cleanup().await;
-            return Ok(None);
-        }
+        Ok(None) => return blocked(context, checkpoint).await,
         Err(error) => return fail(context, checkpoint, error).await,
     };
-    if checkpoint.may_fail() {
-        checkpoint.commit();
-        if let Err(error) = context.final_ack(&mut connected).await {
-            drop(connected);
-            return fail(
-                context,
-                checkpoint,
-                SetupError {
-                    stage: SetupStage::FinalAck,
-                    error,
-                },
-            )
-            .await;
-        }
-    }
-    if let Err(error) = context.initial_data(&mut connected).await {
+    if let Err(error) = send_initial(context, &mut connected, &mut checkpoint).await {
         drop(connected);
-        return fail(
-            context,
-            checkpoint,
-            SetupError {
-                stage: SetupStage::InitialData,
-                error,
-            },
-        )
-        .await;
+        return fail(context, checkpoint, error).await;
     }
     Ok(Some(connected))
+}
+
+async fn blocked<C: Responses>(
+    context: &mut C,
+    checkpoint: ReplyCheckpoint,
+) -> Result<Option<C::Connected>, SetupError<C::Error>> {
+    let reply = if checkpoint.may_fail() {
+        context.failure_reply(Failure::Blocked).await
+    } else {
+        Ok(())
+    };
+    context.cleanup().await;
+    reply.map(|()| None).map_err(|error| SetupError {
+        stage: SetupStage::FailureReply,
+        error,
+    })
+}
+
+async fn send_initial<C: Responses>(
+    context: &mut C,
+    connected: &mut C::Connected,
+    checkpoint: &mut ReplyCheckpoint,
+) -> Result<(), SetupError<C::Error>> {
+    if checkpoint.may_fail() {
+        checkpoint.commit();
+        context
+            .final_ack(connected)
+            .await
+            .map_err(|error| SetupError {
+                stage: SetupStage::FinalAck,
+                error,
+            })?;
+    }
+    context
+        .initial_data(connected)
+        .await
+        .map_err(|error| SetupError {
+            stage: SetupStage::InitialData,
+            error,
+        })
 }
 
 async fn route<C: Context>(
     context: &mut C,
     checkpoint: &mut ReplyCheckpoint,
 ) -> Result<C::Route, SetupError<C::Error>> {
-    let timing = context.route_budget_start();
-    if timing == RouteBudgetStart::BeforePrepare {
-        context.begin_phase(SetupPhase::Route);
-    }
-    let prepared = context.prepare().map_err(|error| SetupError {
-        stage: SetupStage::Prepare,
-        error,
-    })?;
-    if context.needs_early_ack(&prepared) {
-        checkpoint.commit();
-        context.early_ack().await.map_err(|error| SetupError {
-            stage: SetupStage::EarlyAck,
-            error,
-        })?;
-    }
-    if timing == RouteBudgetStart::AfterEarlyAck {
-        context.begin_phase(SetupPhase::Route);
-    }
+    let prepared = prepare_route(context, checkpoint).await?;
     let inspected = context
         .inspect(prepared)
         .await
@@ -248,6 +233,38 @@ async fn route<C: Context>(
             stage: SetupStage::Evaluate,
             error,
         })
+}
+
+async fn acknowledge_early<C: Context>(
+    context: &mut C,
+    checkpoint: &mut ReplyCheckpoint,
+) -> Result<(), SetupError<C::Error>> {
+    checkpoint.commit();
+    context.early_ack().await.map_err(|error| SetupError {
+        stage: SetupStage::EarlyAck,
+        error,
+    })
+}
+
+async fn prepare_route<C: Context>(
+    context: &mut C,
+    checkpoint: &mut ReplyCheckpoint,
+) -> Result<C::Prepared, SetupError<C::Error>> {
+    let timing = context.route_budget_start();
+    if timing == RouteBudgetStart::BeforePrepare {
+        context.begin_phase(SetupPhase::Route);
+    }
+    let prepared = context.prepare().map_err(|error| SetupError {
+        stage: SetupStage::Prepare,
+        error,
+    })?;
+    if context.needs_early_ack(&prepared) {
+        acknowledge_early(context, checkpoint).await?;
+    }
+    if timing == RouteBudgetStart::AfterEarlyAck {
+        context.begin_phase(SetupPhase::Route);
+    }
+    Ok(prepared)
 }
 async fn fail<C: Responses, T>(
     context: &mut C,

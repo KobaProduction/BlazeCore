@@ -34,39 +34,25 @@ pub(super) fn config(proxy: SocketAddr, gateway: &str, ca: &str) -> Value {
         {
             "address": proxy,
             "protocol": {"type": "socks"},
-            "rules": [
-                {
-                    "conditions": {"network": "udp"},
-                    "anti_dpi_auto": {
-                        "target": format!("https://{gateway}{PROBE_PATH}"),
-                        "transport": "http3",
-                        "profiles": ["repeat"],
-                        "ca_pem": "probe-ca",
-                    },
-                },
-                "block-all",
-            ],
+            "rules": http3_rules(gateway),
         },
     ])
 }
 
 async fn request(proxy: SocketAddr, authority: &str, ca: &str) {
     let url = format!("https://{authority}{USER_PATH}");
-    let report = probe_with_options(
-        SingleProbeRequest {
-            target: &url,
-            socks: proxy,
-            transport: Transport::Http3,
-            get_body: true,
-            ca_pem: Some(ca.as_bytes()),
-        },
-        HttpProbeOptions {
-            timeout: Duration::from_secs(8),
-            expected_body_prefix: Some(USER_BODY),
-        },
-    )
-    .await
-    .unwrap();
+    let request = SingleProbeRequest {
+        target: &url,
+        socks: proxy,
+        transport: Transport::Http3,
+        get_body: true,
+        ca_pem: Some(ca.as_bytes()),
+    };
+    let options = HttpProbeOptions {
+        timeout: Duration::from_secs(8),
+        expected_body_prefix: Some(USER_BODY),
+    };
+    let report = probe_with_options(request, options).await.unwrap();
     assert!(report.sample.reachable(), "{report:?}");
     assert_eq!(report.sample.status, Some(200));
     assert_eq!(report.sample.body_bytes, Some(USER_BODY.len()));
@@ -90,12 +76,7 @@ pub(super) async fn serve_connection(
     path: &str,
     body: &'static [u8],
 ) -> h3::server::Connection<h3_quinn::Connection, bytes::Bytes> {
-    let handshake = connection
-        .handshake_data()
-        .unwrap()
-        .downcast::<quinn::crypto::rustls::HandshakeData>()
-        .unwrap();
-    assert_eq!(handshake.server_name.as_deref(), name);
+    assert_sni(&connection, name);
     let mut driver = h3::server::Connection::new(h3_quinn::Connection::new(connection))
         .await
         .unwrap();
@@ -113,20 +94,19 @@ pub(super) async fn serve_connection(
     driver
 }
 
+fn assert_sni(connection: &quinn::Connection, name: Option<&str>) {
+    let handshake = connection
+        .handshake_data()
+        .unwrap()
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .unwrap();
+    assert_eq!(handshake.server_name.as_deref(), name);
+}
+
 pub(super) async fn initial_for_name(name: &str) -> Vec<u8> {
     let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut client = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider
-        .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::X25519);
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    tls.alpn_protocols.push(b"h3".to_vec());
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let crypto = initial_crypto();
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let _connecting = client.connect(sink.local_addr().unwrap(), name).unwrap();
     let mut packet = vec![0; 2048];
@@ -140,42 +120,37 @@ pub(super) async fn initial_for_name(name: &str) -> Vec<u8> {
     packet
 }
 
+fn initial_crypto() -> quinn::crypto::rustls::QuicClientConfig {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    tls.alpn_protocols.push(b"h3".to_vec());
+    quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()
+}
+
 async fn assert_rejected_names(proxy: SocketAddr, gateway: &UdpSocket, name: &str) {
     let literal = gateway.local_addr().unwrap();
     let exact = || SocksDestination::Hostname(name.to_owned(), literal.port());
-    let initial = initial_for_name(name).await;
-    let wrong_sni = initial_for_name(ORDINARY).await;
-    let no_sni = initial_for_name("127.0.0.1").await;
+    let [initial, wrong_sni, no_sni] = initial_packets(name).await;
+    let wrong = SocksDestination::Hostname(ORDINARY.into(), literal.port());
     let cases = [
         (
             SocksDestination::Ip(literal),
             &initial,
             "missing logical name",
         ),
-        (
-            SocksDestination::Hostname(ORDINARY.into(), literal.port()),
-            &initial,
-            "wrong logical name",
-        ),
+        (wrong, &initial, "wrong logical name"),
         (exact(), &wrong_sni, "mismatched visible name"),
         (exact(), &no_sni, "missing visible name"),
     ];
-    // Keep the control connection and gateway monitor alive past startup peeking.
-    let deny_window = FIRST_DATAGRAM_PEEK.timeout + Duration::from_millis(500);
     for (destination, packet, case) in cases {
-        let association = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
-            .await
-            .unwrap();
-        let mut observed = [0; 2048];
-        tokio::select! {
-            biased;
-            _received = gateway.recv_from(&mut observed) => {
-                panic!("{case} opened an outbound probe or user flow: {_received:?}");
-            }
-            _result = association.send_to_with_timeout(destination, packet, deny_window) => {
-                assert_eq!(_result.expect_err(case).kind(), io::ErrorKind::TimedOut, "{case}");
-            }
-        }
+        reject_name(proxy, gateway, destination, packet, case).await;
     }
 }
 
@@ -271,39 +246,18 @@ async fn relay(
     expected_connections: usize,
     recovered: &AtomicUsize,
 ) {
-    let front = Arc::new(front);
-    let mut peers = HashMap::new();
-    let mut replies = JoinSet::new();
+    let mut state = relay_peers(front, origin, expected_connections);
     let mut buffer = [0; 4096];
     loop {
         tokio::select! {
-            _received = front.recv_from(&mut buffer) => {
-                let (length, client) = match _received {
-                    Ok(packet) => packet,
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(error) => panic!("receiving local HTTP/3 packet failed: {error}"),
-                };
+            received = state.front.recv_from(&mut buffer) => {
+                let Some((length, client)) = receive_client(received) else { continue };
                 assert!(client.ip().is_loopback());
                 let packet = &buffer[..length];
-                let id = initial_source_id(packet);
-                if let Some(id) = id && peers.get(&client).is_some_and(|peer: &Peer| peer.client_id.as_slice() != id) {
-                    peers.remove(&client);
-                }
-                let peer = match peers.entry(client) {
-                    Entry::Occupied(peer) => peer.into_mut(),
-                    Entry::Vacant(slot) => {
-                        let Some(id) = id else { continue };
-                        assert!(
-                            replies.len() < expected_connections,
-                            "more than {expected_connections} QUIC connections opened sockets"
-                        );
-                        slot.insert(Peer::start(origin, &front, client, id, &mut replies).await)
-                    }
-                };
-                peer.forward(packet, id.is_some(), recovered).await;
+                state.forward(client, packet, recovered).await;
             }
-            _result = replies.join_next(), if !replies.is_empty() => {
-                panic!("local reply relay ended unexpectedly: {_result:?}");
+            result = state.replies.join_next(), if !state.replies.is_empty() => {
+                panic!("local reply relay ended unexpectedly: {result:?}");
             }
         }
     }
@@ -324,12 +278,49 @@ async fn check_http3_auto(name: Option<&str>) {
     let (origin, ca) = origin_with_name(Ipv4Addr::LOCALHOST.into(), host, |_| {});
     let gateway = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let authority = format!("{host}:{}", gateway.local_addr().unwrap().port());
+    let (proxy, _core, _directory, _dns) = start_proxy(&authority, &ca, name).await;
+    if let Some(name) = name {
+        assert_rejected_names(proxy, &gateway, name).await;
+    }
+    run_auto_case((origin, ca), gateway, proxy, name, authority).await;
+}
+
+async fn run_auto_case(
+    (origin, ca): (quinn::Endpoint, String),
+    gateway: UdpSocket,
+    proxy: SocketAddr,
+    name: Option<&str>,
+    authority: String,
+) {
+    let recovered = AtomicUsize::new(0);
+
+    let expected_connections = if HAS_NETWORK_OBSERVER { 3 } else { 4 };
+    timeout(Duration::from_secs(17), async {
+        tokio::select! {
+            _ = relay(gateway, origin.local_addr().unwrap(), expected_connections, &recovered) => unreachable!(),
+            () = exchange(&origin,proxy,name,&authority,&ca) => {}
+        }
+    })
+    .await
+    .expect("HTTP/3 selection and two application associations did not finish");
+    assert_eq!(
+        recovered.load(Ordering::Relaxed),
+        expected_connections,
+        "each QUIC connection must survive loss of its first Initial"
+    );
+}
+
+async fn start_proxy(
+    authority: &str,
+    ca: &str,
+    name: Option<&str>,
+) -> (SocketAddr, Process, tempfile::TempDir, UdpSocket) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut config = config(proxy, &authority, &ca);
+    let mut config = config(proxy, authority, ca);
     if let Some(name) = name {
         config[2]["dns"] = json!({
             "servers": format!("udp://{}", dns.local_addr().unwrap()),
@@ -340,44 +331,152 @@ async fn check_http3_auto(name: Option<&str>) {
     drop(reservation);
     let mut core = Process::start(&path, &["--no-reload"]);
     core.wait_for("Servers ready").await;
-    if let Some(name) = name {
-        assert_rejected_names(proxy, &gateway, name).await;
-    }
+    (proxy, core, directory, dns)
+}
 
-    let recovered = AtomicUsize::new(0);
-    let done = Notify::new();
-    let expected_connections = if HAS_NETWORK_OBSERVER { 3 } else { 4 };
-    timeout(Duration::from_secs(17), async {
-        tokio::select! {
-            _ = relay(gateway, origin.local_addr().unwrap(), expected_connections, &recovered) => unreachable!(),
-            () = async {
-                tokio::join!(
-                    async {
-                        request(proxy, &authority, &ca).await;
-                        request(proxy, &authority, &ca).await;
-                        done.notify_one();
-                    },
-                    async {
-                        let _probe = serve_request(&origin, &authority, name, PROBE_PATH, PROBE_BODY).await;
-                        let _first = serve_request(&origin, &authority, name, USER_PATH, USER_BODY).await;
-                        let _second_probe = if HAS_NETWORK_OBSERVER {
-                            None
-                        } else {
-                            Some(serve_request(&origin, &authority, name, PROBE_PATH, PROBE_BODY).await)
-                        };
-                        let _second = serve_request(&origin, &authority, name, USER_PATH, USER_BODY).await;
-                        // Keep the HTTP/3 drivers alive until the clients finish reading.
-                        done.notified().await;
-                    },
-                );
-            } => {}
+fn http3_rules(gateway: &str) -> Value {
+    json!([
+        {
+            "conditions": {"network": "udp"},
+            "anti_dpi_auto": {
+                "target": format!("https://{gateway}{PROBE_PATH}"),
+                "transport": "http3",
+                "profiles": ["repeat"],
+                "ca_pem": "probe-ca",
+            },
+        },
+        "block-all",
+    ])
+}
+
+async fn reject_name(
+    proxy: SocketAddr,
+    gateway: &UdpSocket,
+    destination: SocksDestination,
+    packet: &[u8],
+    case: &str,
+) {
+    // Keep the control connection and gateway monitor alive past startup peeking.
+    let deny_window = FIRST_DATAGRAM_PEEK.timeout + Duration::from_millis(500);
+    let association = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
+        .await
+        .unwrap();
+    let mut observed = [0; 2048];
+    tokio::select! {
+        biased;
+        _received = gateway.recv_from(&mut observed) => {
+            panic!("{case} opened an outbound probe or user flow: {_received:?}");
         }
-    })
-    .await
-    .expect("HTTP/3 selection and two application associations did not finish");
-    assert_eq!(
-        recovered.load(Ordering::Relaxed),
+        _result = association.send_to_with_timeout(destination, packet, deny_window) => {
+            assert_eq!(_result.expect_err(case).kind(), io::ErrorKind::TimedOut, "{case}");
+        }
+    }
+}
+
+struct Peers {
+    front: Arc<UdpSocket>,
+    origin: SocketAddr,
+    expected_connections: usize,
+    peers: HashMap<SocketAddr, Peer>,
+    replies: JoinSet<()>,
+}
+impl Peers {
+    async fn forward(&mut self, client: SocketAddr, packet: &[u8], recovered: &AtomicUsize) {
+        let id = initial_source_id(packet);
+        self.expire(client, id);
+        let peer = match self.peers.entry(client) {
+            Entry::Occupied(peer) => peer.into_mut(),
+            Entry::Vacant(slot) => {
+                let Some(id) = id else { return };
+                assert!(
+                    self.replies.len() < self.expected_connections,
+                    "more than {} QUIC connections opened sockets",
+                    self.expected_connections
+                );
+                slot.insert(
+                    Peer::start(self.origin, &self.front, client, id, &mut self.replies).await,
+                )
+            }
+        };
+
+        peer.forward(packet, id.is_some(), recovered).await;
+    }
+}
+
+async fn serve_associations(
+    origin: &quinn::Endpoint,
+    authority: &str,
+    name: Option<&str>,
+    done: &Notify,
+) {
+    let _probe = serve_request(origin, authority, name, PROBE_PATH, PROBE_BODY).await;
+    let _first = serve_request(origin, authority, name, USER_PATH, USER_BODY).await;
+    let _second_probe = if HAS_NETWORK_OBSERVER {
+        None
+    } else {
+        Some(serve_request(origin, authority, name, PROBE_PATH, PROBE_BODY).await)
+    };
+    let _second = serve_request(origin, authority, name, USER_PATH, USER_BODY).await;
+    // Keep the HTTP/3 drivers alive until the clients finish reading.
+    done.notified().await;
+}
+
+impl Peers {
+    fn expire(&mut self, client: SocketAddr, id: Option<&[u8]>) {
+        if let Some(id) = id
+            && self
+                .peers
+                .get(&client)
+                .is_some_and(|peer: &Peer| peer.client_id.as_slice() != id)
+        {
+            self.peers.remove(&client);
+        }
+    }
+}
+
+fn relay_peers(front: UdpSocket, origin: SocketAddr, expected_connections: usize) -> Peers {
+    let front = Arc::new(front);
+    let peers = HashMap::new();
+    let replies = JoinSet::new();
+    Peers {
+        front,
+        origin,
         expected_connections,
-        "each QUIC connection must survive loss of its first Initial"
+        peers,
+        replies,
+    }
+}
+
+async fn initial_packets(name: &str) -> [Vec<u8>; 3] {
+    [
+        initial_for_name(name).await,
+        initial_for_name(ORDINARY).await,
+        initial_for_name("127.0.0.1").await,
+    ]
+}
+
+async fn exchange(
+    origin: &quinn::Endpoint,
+    proxy: SocketAddr,
+    name: Option<&str>,
+    authority: &str,
+    ca: &str,
+) {
+    let done = Notify::new();
+    tokio::join!(
+        async {
+            request(proxy, authority, ca).await;
+            request(proxy, authority, ca).await;
+            done.notify_one();
+        },
+        serve_associations(origin, authority, name, &done),
     );
+}
+
+fn receive_client(received: io::Result<(usize, SocketAddr)>) -> Option<(usize, SocketAddr)> {
+    match received {
+        Ok(packet) => Some(packet),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
+        Err(error) => panic!("receiving local HTTP/3 packet failed: {error}"),
+    }
 }

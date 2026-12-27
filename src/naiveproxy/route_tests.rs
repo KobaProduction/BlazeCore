@@ -14,10 +14,11 @@ use crate::resolver::{NativeResolver, Resolver};
 use crate::tcp::proxy_connector_impl::create_proxy_connector;
 use crate::tcp::socket_connector_impl::SocketConnectorImpl;
 
+type Recorded = Arc<Mutex<Vec<(usize, String)>>>;
 struct Prefix {
     config: Value,
     connections: Arc<AtomicUsize>,
-    requests: Arc<Mutex<Vec<(usize, String)>>>,
+    requests: Recorded,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -32,58 +33,13 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
     let address = listener.local_addr().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let count = connections.clone();
-    let recorded = requests.clone();
-    let tls = tls.then(|| {
-        let cert = rcgen::generate_simple_self_signed(vec!["naive.invalid".into()]).unwrap();
-        Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.cert.der().clone()],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
-                        .into(),
-                )
-                .unwrap(),
-        )
-    });
-    let task = tokio::spawn(async move {
-        let mut peers = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _accepted = listener.accept() => {
-                    let (mut stream, _) = _accepted.unwrap();
-                    let connection = count.fetch_add(1, Ordering::SeqCst);
-                    let requests = recorded.clone();
-                    let tls = tls.clone();
-                    peers.spawn(async move {
-                        let mut request = Vec::new();
-                        while !request.ends_with(b"\r\n\r\n") {
-                            request.push(stream.read_u8().await.unwrap());
-                            assert!(request.len() < 8192);
-                        }
-                        assert!(request.starts_with(b"CONNECT naive.invalid:443 HTTP/1.1\r\n"));
-                        stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
-                        if let Some(tls) = tls {
-                            if let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await {
-                                serve_h2(stream, requests, connection, tag).await;
-                            }
-                        } else {
-                            // Wait for the client preface so H2 SETTINGS cannot be
-                            // mistaken for early data in the preceding HTTP response.
-                            if stream.peek(&mut [0; 1]).await.unwrap() == 0 {
-                                return;
-                            }
-                            serve_h2(stream, requests, connection, tag).await;
-                        }
-                    });
-                }
-                _completed = peers.join_next(), if !peers.is_empty() => {
-                    _completed.unwrap().unwrap();
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(accept(
+        listener,
+        connections.clone(),
+        requests.clone(),
+        tls.then(tls_config),
+        tag,
+    ));
     Prefix {
         config: json!({"address": address.to_string(), "protocol": {"type": "http"}}),
         connections,
@@ -91,13 +47,76 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
         task,
     }
 }
-
-async fn serve_h2<S>(
-    stream: S,
-    requests: Arc<Mutex<Vec<(usize, String)>>>,
-    connection: usize,
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    let cert = rcgen::generate_simple_self_signed(vec!["naive.invalid".into()]).unwrap();
+    Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap(),
+    )
+}
+async fn accept(
+    listener: TcpListener,
+    count: Arc<AtomicUsize>,
+    recorded: Recorded,
+    tls: Option<Arc<rustls::ServerConfig>>,
     tag: u8,
-) where
+) {
+    let mut peers = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+                        _accepted = listener.accept() => {
+        let (stream,_)=_accepted.unwrap();
+                            let connection = count.fetch_add(1, Ordering::SeqCst);
+        peers.spawn(serve(stream,recorded.clone(),connection,tls.clone(),tag));
+                        }
+                        _completed = peers.join_next(), if !peers.is_empty() => {
+                            _completed.unwrap().unwrap();
+                        }
+                    }
+    }
+}
+async fn serve(
+    mut stream: tokio::net::TcpStream,
+    requests: Recorded,
+    connection: usize,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    tag: u8,
+) {
+    read_connect(&mut stream).await;
+    if let Some(tls) = tls {
+        if let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await {
+            serve_h2(stream, requests, connection, tag).await;
+        }
+    } else {
+        // Wait for the client preface so H2 SETTINGS cannot be
+        // mistaken for early data in the preceding HTTP response.
+        if stream.peek(&mut [0; 1]).await.unwrap() == 0 {
+            return;
+        }
+        serve_h2(stream, requests, connection, tag).await;
+    }
+}
+async fn read_connect(stream: &mut tokio::net::TcpStream) {
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await.unwrap());
+        assert!(request.len() < 8192);
+    }
+    assert!(request.starts_with(b"CONNECT naive.invalid:443 HTTP/1.1\r\n"));
+    stream
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+async fn serve_h2<S>(stream: S, requests: Recorded, connection: usize, tag: u8)
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let Ok(mut h2) = h2::server::handshake(stream).await else {
@@ -115,23 +134,24 @@ async fn serve_h2<S>(
         let send = respond
             .send_response(http::Response::new(()), false)
             .unwrap();
-        echoes.spawn(async move {
-            let mut stream = H2MultiStream::new(send, request.into_body());
-            stream.write_u8(tag).await.unwrap();
-            stream.flush().await.unwrap();
-            let mut buffer = [0; 64];
-            while let Ok(size) = stream.read(&mut buffer).await {
-                if size == 0 {
-                    break;
-                }
-                if stream.write_all(&buffer[..size]).await.is_err() {
-                    return;
-                }
-                stream.flush().await.unwrap();
-            }
-            let _ = stream.shutdown().await;
-        });
+        let tunnel = H2MultiStream::new(send, request.into_body());
+        echoes.spawn(echo_target(tunnel, tag));
     }
+}
+async fn echo_target(mut stream: H2MultiStream, tag: u8) {
+    stream.write_u8(tag).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buffer = [0; 64];
+    while let Ok(size) = stream.read(&mut buffer).await {
+        if size == 0 {
+            break;
+        }
+        if stream.write_all(&buffer[..size]).await.is_err() {
+            return;
+        }
+        stream.flush().await.unwrap();
+    }
+    let _ = stream.shutdown().await;
 }
 
 fn naive(tls: bool) -> Value {
@@ -155,19 +175,7 @@ fn flat_chain(prefixes: &[&Prefix], tls: bool) -> ClientProxyChain {
     let resources = crate::resources::test_support::new_scope(Default::default());
     let initial = prefixes
         .iter()
-        .map(|prefix| {
-            let config: ResolvedClientConfig =
-                crate::config::test_support::from_json(prefix.config.clone()).unwrap();
-            InitialHopEntry::Proxy {
-                socket: Arc::new(
-                    SocketConnectorImpl::from_config(&config, Some(&config.address), &resources)
-                        .unwrap(),
-                ),
-                proxy: create_proxy_connector(config, resolver(), &resources)
-                    .unwrap()
-                    .unwrap(),
-            }
-        })
+        .map(|prefix| initial_hop(prefix, &resources))
         .collect();
     let naive = create_proxy_connector(
         crate::config::test_support::from_json(naive(tls)).unwrap(),
@@ -179,6 +187,21 @@ fn flat_chain(prefixes: &[&Prefix], tls: bool) -> ClientProxyChain {
     ClientProxyChain::new(initial, vec![vec![naive]])
 }
 
+fn initial_hop(
+    prefix: &Prefix,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> InitialHopEntry {
+    let config: ResolvedClientConfig =
+        crate::config::test_support::from_json(prefix.config.clone()).unwrap();
+    InitialHopEntry::Proxy {
+        socket: Arc::new(
+            SocketConnectorImpl::from_config(&config, Some(&config.address), resources).unwrap(),
+        ),
+        proxy: create_proxy_connector(config, resolver(), resources)
+            .unwrap()
+            .unwrap(),
+    }
+}
 async fn open(chain: &ClientProxyChain, tag: u8) -> Box<dyn AsyncStream> {
     let target = crate::address::NetLocation::from_str("destination.invalid:80", None).unwrap();
     let mut stream = chain
@@ -206,82 +229,118 @@ async fn echo(stream: &mut Box<dyn AsyncStream>) {
 async fn flat_round_robin_keeps_naive_prefixes_isolated() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for tls in [false, true] {
-            let a = prefix(b'A', tls).await;
-            let b = prefix(b'B', tls).await;
-            let chain = flat_chain(&[&a, &b], tls);
-            let mut first = open(&chain, b'A').await;
-            let mut second = open(&chain, b'B').await;
-            let mut third = open(&chain, b'A').await;
-            echo(&mut first).await;
-            echo(&mut second).await;
-            echo(&mut third).await;
-            assert_eq!(a.connections.load(Ordering::SeqCst), 1);
-            assert_eq!(b.connections.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                a.requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.0)
-                    .collect::<Vec<_>>(),
-                [0, 0]
-            );
-            assert_eq!(
-                b.requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.0)
-                    .collect::<Vec<_>>(),
-                [0]
-            );
-            drop(chain);
-            echo(&mut first).await;
-            echo(&mut second).await;
+            check_flat(tls).await;
         }
     })
     .await
     .unwrap();
 }
 
+async fn check_flat(tls: bool) {
+    let a = prefix(b'A', tls).await;
+    let b = prefix(b'B', tls).await;
+    let chain = flat_chain(&[&a, &b], tls);
+    let mut first = open(&chain, b'A').await;
+    let mut second = open(&chain, b'B').await;
+    let mut third = open(&chain, b'A').await;
+    echo(&mut first).await;
+    echo(&mut second).await;
+    echo(&mut third).await;
+    assert_eq!(a.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(b.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(requests(&a), [0, 0]);
+    assert_eq!(requests(&b), [0]);
+    drop(chain);
+    echo(&mut first).await;
+    echo(&mut second).await;
+}
+fn requests(prefix: &Prefix) -> Vec<usize> {
+    prefix
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.0)
+        .collect()
+}
 #[tokio::test]
 async fn composed_naive_prefix_selection_preserves_live_tunnels() {
     tokio::time::timeout(Duration::from_secs(15), async {
         for kind in ["round-robin", "selector"] {
-            let a = prefix(b'A', true).await;
-            let b = prefix(b'B', true).await;
-            let mut validated = crate::config::create_server_configs(serde_json::from_value(json!([
-                {"clash_api_address": "127.0.0.1:0", "secret": "test"},
-                {"client_group": "prefix", "type": kind, "client_chains": [
-                    {"name": "a", "chain": [a.config]},
-                    {"name": "b", "chain": [b.config]}
-                ]},
-                {"address": "127.0.0.1:0", "protocol": {"type": "socks"},
-                 "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": ["prefix", naive(true)]}]}
-            ])).unwrap()).unwrap();
-            let ResolvedConfig::Server(server) = validated.configs.remove(0) else { panic!() };
-            let ResolvedRuleActionConfig::Allow { client_chains, .. } =
-                server.rules.into_vec().remove(0).action else { panic!() };
-            let resources = crate::resources::test_support::new_scope(Default::default());
-            let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
-                client_chains.into_vec().remove(0).hops, resolver(), &resources,
-            ).unwrap();
-            let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
-            owner.activate(validated.catalog.take().unwrap().selection).unwrap();
-            let mut first = open(&chain, b'A').await;
-            if kind == "selector" { owner.select("prefix", "b").unwrap(); }
-            let mut second = open(&chain, b'B').await;
-            if kind == "selector" {
-                let mut warm = open(&chain, b'B').await;
-                echo(&mut warm).await;
-                owner.select("prefix", "a").unwrap();
-            }
-            let mut third = open(&chain, b'A').await;
-            assert_eq!(a.connections.load(Ordering::SeqCst), 1);
-            assert_eq!(b.connections.load(Ordering::SeqCst), 1);
-            echo(&mut first).await;
-            echo(&mut second).await;
-            echo(&mut third).await;
+            exercise_composed(kind).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+async fn exercise_composed(kind: &str) {
+    let a = prefix(b'A', true).await;
+    let b = prefix(b'B', true).await;
+    let (chain, mut owner) = composed(&a, &b, kind);
+    let mut first = open(&chain, b'A').await;
+    if kind == "selector" {
+        owner.select("prefix", "b").unwrap();
+    }
+    let mut second = open(&chain, b'B').await;
+    if kind == "selector" {
+        warm_and_restore(&chain, &mut owner).await;
+    }
+    let mut third = open(&chain, b'A').await;
+    assert_eq!(a.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(b.connections.load(Ordering::SeqCst), 1);
+    echo(&mut first).await;
+    echo(&mut second).await;
+    echo(&mut third).await;
+}
+fn config(a: &Prefix, b: &Prefix, kind: &str) -> Value {
+    json!([
+        {"clash_api_address": "127.0.0.1:0", "secret": "test"},
+        {"client_group": "prefix", "type": kind, "client_chains": [
+            {"name": "a", "chain": [a.config]},
+            {"name": "b", "chain": [b.config]}
+        ]},
+        {"address": "127.0.0.1:0", "protocol": {"type": "socks"},
+         "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": ["prefix", naive(true)]}]}
+    ])
+}
+fn composed(
+    a: &Prefix,
+    b: &Prefix,
+    kind: &str,
+) -> (ClientProxyChain, crate::control::selection::SelectionOwner) {
+    let mut validated =
+        crate::config::create_server_configs(serde_json::from_value(config(a, b, kind)).unwrap())
+            .unwrap();
+    let chain = build_chain(validated.configs.remove(0));
+    let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
+    owner
+        .activate(validated.catalog.take().unwrap().selection)
+        .unwrap();
+    (chain, owner)
+}
+fn build_chain(config: ResolvedConfig) -> ClientProxyChain {
+    let ResolvedConfig::Server(server) = config else {
+        panic!()
+    };
+    let ResolvedRuleActionConfig::Allow { client_chains, .. } =
+        server.rules.into_vec().remove(0).action
+    else {
+        panic!()
+    };
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    crate::tcp::chain_builder::try_build_client_proxy_chain(
+        client_chains.into_vec().remove(0).hops,
+        resolver(),
+        &resources,
+    )
+    .unwrap()
+}
+
+async fn warm_and_restore(
+    chain: &ClientProxyChain,
+    owner: &mut crate::control::selection::SelectionOwner,
+) {
+    let mut warm = open(chain, b'B').await;
+    echo(&mut warm).await;
+    owner.select("prefix", "a").unwrap();
 }

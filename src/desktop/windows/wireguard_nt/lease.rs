@@ -41,44 +41,10 @@ impl Lease {
 
     fn prepare_sync(plan: WindowsWireguardInterfacePlan, generation: [u8; 32]) -> io::Result<Self> {
         let policy = plan.backend;
-        if !token::is_elevated()? {
-            resolve(policy, Err(Unavailable::PermissionDenied))?;
-        }
-        let directory = loader::system_directory()?;
-        let api = Api::load(&directory).map_err(|error| capability_error(policy, error))?;
-        api.verify_driver()
-            .map_err(|error| capability_error(policy, error))?;
-        let luid =
-            scope::adapter_identity(&plan).map_err(|error| capability_error(policy, error))?;
-        let journal = Journal::lock(&directory, plan.adapter_guid)?;
+        let (api, luid, journal) = Self::open_lease(&plan)?;
         let recovered = journal.load()?;
-        // The journal and its marker must match before opening an SDK lease.
-        if recovered.as_ref().is_some_and(|record| {
-            record.adapter_guid != *plan.adapter_guid.as_bytes()
-                || record.luid != luid
-                || record.generation != generation
-        }) {
-            return Err(invalid(
-                "WireGuardNT lease journal identity differs from this adapter",
-            ));
-        }
-        if recovered.is_none() {
-            scope::verify(&plan, luid)?;
-        }
-        let mut adapter = api
-            .open(&plan.adapter_name)
-            .map_err(|error| capability_error(policy, error))?;
-        if adapter.luid() != luid {
-            return Err(invalid(
-                "WireGuardNT SDK adapter identity does not match the operator preset",
-            ));
-        }
-        if let Some(record) = recovered
-            && let Err(error) = recover(&adapter, &journal, &record)
-        {
-            adapter.defer_close();
-            return Err(error);
-        }
+        Self::validate_owner(&plan, luid, generation, recovered.as_ref())?;
+        let adapter = Self::open_adapter(&plan, luid, api, &journal, recovered)?;
         verify_down(&adapter)?;
         verify_profile(&plan, &adapter.read()?)?;
         scope::verify(&plan, luid)?;
@@ -91,6 +57,66 @@ impl Lease {
             journal,
             armed: None,
         })
+    }
+    fn open_lease(
+        plan: &WindowsWireguardInterfacePlan,
+    ) -> io::Result<(&'static Api, u64, Journal)> {
+        let policy = plan.backend;
+        if !token::is_elevated()? {
+            resolve(policy, Err(Unavailable::PermissionDenied))?;
+        }
+        let directory = loader::system_directory()?;
+        let api = Api::load(&directory).map_err(|error| capability_error(policy, error))?;
+        api.verify_driver()
+            .map_err(|error| capability_error(policy, error))?;
+        let luid =
+            scope::adapter_identity(plan).map_err(|error| capability_error(policy, error))?;
+        let journal = Journal::lock(&directory, plan.adapter_guid)?;
+        Ok((api, luid, journal))
+    }
+    fn validate_owner(
+        plan: &WindowsWireguardInterfacePlan,
+        luid: u64,
+        generation: [u8; 32],
+        recovered: Option<&Record>,
+    ) -> io::Result<()> {
+        // The journal and its marker must match before opening an SDK lease.
+        if recovered.is_some_and(|record| {
+            record.adapter_guid != *plan.adapter_guid.as_bytes()
+                || record.luid != luid
+                || record.generation != generation
+        }) {
+            return Err(invalid(
+                "WireGuardNT lease journal identity differs from this adapter",
+            ));
+        }
+        if recovered.is_none() {
+            scope::verify(plan, luid)?;
+        }
+        Ok(())
+    }
+    fn open_adapter(
+        plan: &WindowsWireguardInterfacePlan,
+        luid: u64,
+        api: &'static Api,
+        journal: &Journal,
+        recovered: Option<Record>,
+    ) -> io::Result<Adapter> {
+        let mut adapter = api
+            .open(&plan.adapter_name)
+            .map_err(|error| capability_error(plan.backend, error))?;
+        if adapter.luid() != luid {
+            return Err(invalid(
+                "WireGuardNT SDK adapter identity does not match the operator preset",
+            ));
+        }
+        if let Some(record) = recovered
+            && let Err(error) = recover(&adapter, journal, &record)
+        {
+            adapter.defer_close();
+            return Err(error);
+        }
+        Ok(adapter)
     }
 
     pub(crate) fn activate(&mut self) -> io::Result<()> {
@@ -240,43 +266,46 @@ fn resolve(policy: WireguardBackendPolicy, status: Result<(), Unavailable>) -> i
             packet_io: false,
         },
         policy,
-        Candidates {
-            native: Candidate {
-                protocol,
-                availability: status.map(|_| Capabilities {
-                    client: true,
-                    server: true,
-                    tcp_udp: false,
-                    raw_ip: true,
-                    packet_io: false,
-                    proxy_carrier: false,
-                }),
-            },
-            userspace: Candidate {
-                protocol,
-                availability: Err(Unavailable::Unsupported),
-            },
-        },
+        candidates(protocol, status),
     )
     .map(|_| ())
-    .map_err(|failure| {
-        let reason = failure.first.reason;
-        let kind = if reason == Unavailable::PermissionDenied {
-            io::ErrorKind::PermissionDenied
-        } else {
-            io::ErrorKind::Unsupported
-        };
-        let description = crate::config::wireguard::backend_rejection_reason(reason);
-        let fallback = if failure.second.is_some() {
-            "; no equivalent portable operator-owned IP interface"
-        } else {
-            ""
-        };
-        io::Error::new(
-            kind,
-            format!("native WireGuardNT is unavailable ({description}){fallback}"),
-        )
-    })
+    .map_err(|failure| unavailable(failure.first.reason, failure.second.is_some()))
+}
+fn candidates(protocol: TunnelProtocol, status: Result<(), Unavailable>) -> Candidates {
+    Candidates {
+        native: Candidate {
+            protocol,
+            availability: status.map(|_| Capabilities {
+                client: true,
+                server: true,
+                tcp_udp: false,
+                raw_ip: true,
+                packet_io: false,
+                proxy_carrier: false,
+            }),
+        },
+        userspace: Candidate {
+            protocol,
+            availability: Err(Unavailable::Unsupported),
+        },
+    }
+}
+fn unavailable(reason: Unavailable, no_equivalent: bool) -> io::Error {
+    let kind = if reason == Unavailable::PermissionDenied {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Unsupported
+    };
+    let description = crate::config::wireguard::backend_rejection_reason(reason);
+    let fallback = if no_equivalent {
+        "; no equivalent portable operator-owned IP interface"
+    } else {
+        ""
+    };
+    io::Error::new(
+        kind,
+        format!("native WireGuardNT is unavailable ({description}){fallback}"),
+    )
 }
 
 fn invalid(message: &'static str) -> io::Error {

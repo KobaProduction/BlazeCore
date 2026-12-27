@@ -42,7 +42,7 @@ pub(crate) async fn run_mobile_tun_fd(
         shutdown,
         resolver,
         |mtu| {
-            let device = UnixPacketIo::attach(fd, mtu, false, false)?;
+            let device = UnixPacketIo::attach(fd, mtu, Default::default())?;
             Ok((device, Wake::new()?))
         },
         transport,
@@ -106,38 +106,34 @@ async fn run_attached<D: PacketIo>(
     transport: &ClientTransportFactory<'_>,
 ) -> io::Result<()> {
     if config.stack == crate::config::tun::TunStack::RawIp {
-        let handle = config
-            .packet_port
-            .clone()
-            .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
-        let (device, wake) = attach(config.mtu)?;
-        return crate::packet_router::tun::run(device, handle, wake, shutdown, &mut None).await;
+        return run_raw(config, shutdown, attach).await;
     }
     let selector = proxy_selector_for_workers(&config, resolver.clone(), transport)?;
-    let resources = transport.resources();
+    let clients = super::runtime::RelayClients::new(selector, resolver, transport.resources());
     if config.stack == crate::config::tun::TunStack::Hybrid {
-        let (device, wake) = attach(config.mtu)?;
-        return super::hybrid::run(
-            config,
-            device,
-            wake,
-            shutdown,
-            &mut None,
-            super::hybrid::FlowClients {
-                selector,
-                resolver,
-                resources,
-                admission: None,
-            },
-        )
-        .await;
+        let attachment = attach(config.mtu)?;
+        let clients = super::hybrid::FlowClients {
+            relay: clients,
+            admission: None,
+        };
+        return super::hybrid::run(config, attachment, shutdown, &mut None, clients).await;
     }
     let stack = StackConfig::from(&config);
     stack.resource_limits.validate()?;
     let (device, wake) = attach(stack.mtu)?;
     let worker = TcpStackDirect::with_device_and_wake(device, stack.clone(), None, wake)?;
-    relay_tun(
-        worker, stack, selector, resolver, shutdown, &mut None, resources,
-    )
-    .await
+    relay_tun(worker, stack, clients, shutdown, &mut None).await
+}
+
+async fn run_raw<D: PacketIo>(
+    config: ResolvedTunConfig,
+    shutdown: oneshot::Receiver<()>,
+    attach: impl FnOnce(u16) -> io::Result<(D, (Wake, WakeReceiver))>,
+) -> io::Result<()> {
+    let handle = config
+        .packet_port
+        .clone()
+        .ok_or_else(|| io::Error::other("raw IP packet port is not prepared"))?;
+    let (device, wake) = attach(config.mtu)?;
+    crate::packet_router::tun::run(device, handle, wake, shutdown, &mut None).await
 }

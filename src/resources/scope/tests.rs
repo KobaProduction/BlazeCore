@@ -27,14 +27,10 @@ fn independent_runtime_scopes_do_not_share_peer_or_global_capacity() {
 #[test]
 fn per_peer_rejection_releases_global_but_keeps_peak() {
     let scope = crate::resources::test_support::new_scope(limits(8, 1));
-    let held = scope
-        .try_connection(Some("192.0.2.1".parse().unwrap()))
-        .unwrap();
-    assert!(
-        scope
-            .try_connection(Some("::ffff:192.0.2.1".parse().unwrap()))
-            .is_none()
-    );
+    let peer = "192.0.2.1".parse().unwrap();
+    let mapped = "::ffff:192.0.2.1".parse().unwrap();
+    let held = scope.try_connection(Some(peer)).unwrap();
+    assert!(scope.try_connection(Some(mapped)).is_none());
     let snapshot = scope.snapshot();
     assert_eq!(snapshot.connections.active, 1);
     assert_eq!(snapshot.connections.peak, 2);

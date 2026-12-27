@@ -40,22 +40,54 @@ pub(super) struct Identity {
 }
 impl Identity {
     pub(super) fn current() -> io::Result<Self> {
+        let path = Self::current_path()?;
+        let mut pins = Vec::new();
+        let executable = Self::pin_executable(&path, &mut pins)?;
+        Self::pin_ancestors(&path, &mut pins)?;
+        let sid = service_sid()?;
+        verify_enabled(&sid)?;
+        let descriptor = security_descriptor(&format!("D:P(A;;0x1;;;{sid})"))?;
+        let app_bytes = Self::app_id(&path)?;
+        let stamp = Stamp {
+            executable,
+            sid,
+            app: app_bytes.clone(),
+            descriptor: descriptor.clone(),
+        };
+        Ok(Self {
+            app: app_bytes,
+            descriptor,
+            stamp,
+            _pins: Arc::new(pins),
+        })
+    }
+    fn current_path() -> io::Result<std::path::PathBuf> {
         let path = std::env::current_exe()?;
         if path != loader::system_directory()?.join("blazecore.exe") {
             return Err(invalid(
                 "native guard executable must be protected blazecore.exe in System32",
             ));
         }
-        let mut pins = Vec::new();
+        Ok(path)
+    }
+    fn pin_executable(
+        path: &std::path::Path,
+        pins: &mut Vec<(File, bool)>,
+    ) -> io::Result<[u8; 32]> {
         let mut file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
+            .open(path)?;
         verify_file(&file, false)?;
         if file.metadata()?.len() > 128 * 1024 * 1024 {
             return Err(invalid("native guard executable exceeds size limit"));
         }
+        let executable = Self::executable_hash(&mut file)?;
+        pins.push((file, false));
+        Ok(executable)
+    }
+    fn executable_hash(file: &mut File) -> io::Result<[u8; 32]> {
         let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let mut bytes = [0u8; 8192];
         loop {
@@ -65,23 +97,19 @@ impl Identity {
             }
             hash.update(&bytes[..n]);
         }
-        let executable = hash.finish().as_ref().try_into().unwrap();
-        pins.push((file, false));
+        Ok(hash.finish().as_ref().try_into().unwrap())
+    }
+    fn pin_ancestors(path: &std::path::Path, pins: &mut Vec<(File, bool)>) -> io::Result<()> {
         for parent in path.ancestors().skip(1) {
             let directory = pin_directory(parent)?;
             let volume_root = parent.parent().is_none();
             verify_file(&directory, volume_root)?;
             pins.push((directory, volume_root));
         }
-        let sid = service_sid()?;
-        verify_enabled(&sid)?;
-        let descriptor = security_descriptor(&format!("D:P(A;;0x1;;;{sid})"))?;
-        let wide: Vec<_> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        Ok(())
+    }
+    fn app_id(path: &std::path::Path) -> io::Result<Vec<u8>> {
+        let wide = wide(&path.as_os_str().to_string_lossy());
         let mut app = ptr::null_mut();
         wfp_check(unsafe {
             windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmGetAppIdFromFileName0(wide.as_ptr(),&mut app)
@@ -98,18 +126,7 @@ impl Identity {
                 &mut memory,
             )
         };
-        let stamp = Stamp {
-            executable,
-            sid,
-            app: app_bytes.clone(),
-            descriptor: descriptor.clone(),
-        };
-        Ok(Self {
-            app: app_bytes,
-            descriptor,
-            stamp,
-            _pins: Arc::new(pins),
-        })
+        Ok(app_bytes)
     }
     pub(super) fn stamp(&self) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&self.stamp).map_err(io::Error::other)
@@ -187,6 +204,33 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 }
 fn service_sid() -> io::Result<String> {
     let account = wide(&format!(r"NT SERVICE\{}", super::service::NAME));
+    let (mut sid_len, mut domain_len) = account_sizes(&account)?;
+    let mut kind = 0;
+    let mut sid = vec![0u32; (sid_len as usize).div_ceil(4)];
+    let mut domain = vec![0u16; domain_len as usize];
+    if unsafe {
+        LookupAccountNameW(
+            ptr::null(),
+            account.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    validate_sid(sid_string(sid.as_mut_ptr().cast())?)
+}
+fn validate_sid(value: String) -> io::Result<String> {
+    if !value.starts_with("S-1-5-80-") {
+        return Err(invalid("native guard needs its unique service SID"));
+    }
+    Ok(value)
+}
+fn account_sizes(account: &[u16]) -> io::Result<(u32, u32)> {
     let mut sid_len = 0;
     let mut domain_len = 0;
     let mut kind = 0;
@@ -204,27 +248,7 @@ fn service_sid() -> io::Result<String> {
     if sid_len == 0 || sid_len > 256 || domain_len > 256 {
         return Err(io::Error::last_os_error());
     }
-    let mut sid = vec![0u32; (sid_len as usize).div_ceil(4)];
-    let mut domain = vec![0u16; domain_len as usize];
-    if unsafe {
-        LookupAccountNameW(
-            ptr::null(),
-            account.as_ptr(),
-            sid.as_mut_ptr().cast(),
-            &mut sid_len,
-            domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut kind,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let value = sid_string(sid.as_mut_ptr().cast())?;
-    if !value.starts_with("S-1-5-80-") {
-        return Err(invalid("native guard needs its unique service SID"));
-    }
-    Ok(value)
+    Ok((sid_len, domain_len))
 }
 fn verify_enabled(expected: &str) -> io::Result<()> {
     let mut raw = ptr::null_mut();
@@ -232,6 +256,20 @@ fn verify_enabled(expected: &str) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let (buffer, size) = read_groups(&token)?;
+    for group in token_groups(&buffer, size)? {
+        if group.Attributes & SE_GROUP_ENABLED as u32 != 0
+            && group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 == 0
+            && sid_string(group.Sid)? == expected
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid(
+        "native guard service SID is absent or disabled in the process token",
+    ))
+}
+fn group_size(token: &OwnedHandle) -> io::Result<u32> {
     let mut size = 0;
     unsafe {
         GetTokenInformation(
@@ -245,6 +283,10 @@ fn verify_enabled(expected: &str) -> io::Result<()> {
     if size as usize > 65536 || size == 0 {
         return Err(invalid("native service token group bound exceeded"));
     }
+    Ok(size)
+}
+fn read_groups(token: &OwnedHandle) -> io::Result<(Vec<u64>, u32)> {
+    let mut size = group_size(token)?;
     let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
     if unsafe {
         GetTokenInformation(
@@ -258,6 +300,9 @@ fn verify_enabled(expected: &str) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok((buffer, size))
+}
+fn token_groups(buffer: &[u64], size: u32) -> io::Result<&[SID_AND_ATTRIBUTES]> {
     let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
     let count = unsafe { (*groups).GroupCount } as usize;
     if mem::offset_of!(TOKEN_GROUPS, Groups) + count * mem::size_of::<SID_AND_ATTRIBUTES>()
@@ -266,17 +311,7 @@ fn verify_enabled(expected: &str) -> io::Result<()> {
         return Err(invalid("invalid native service group storage"));
     }
     let rows = unsafe { std::slice::from_raw_parts((*groups).Groups.as_ptr(), count) };
-    for group in rows {
-        if group.Attributes & SE_GROUP_ENABLED as u32 != 0
-            && group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 == 0
-            && sid_string(group.Sid)? == expected
-        {
-            return Ok(());
-        }
-    }
-    Err(invalid(
-        "native guard service SID is absent or disabled in the process token",
-    ))
+    Ok(rows)
 }
 fn security_descriptor(sddl: &str) -> io::Result<Vec<u8>> {
     let mut sd = Local(ptr::null_mut());
@@ -306,9 +341,16 @@ fn verify_file(file: &File, volume_root: bool) -> io::Result<()> {
     if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(invalid("native guard paths cannot be reparse points"));
     }
+    let mut sd = Local(ptr::null_mut());
+    let dacl = file_acl(file, &mut sd)?;
+    for index in 0..ace_count(dacl)? {
+        verify_ace(dacl, index, volume_root)?;
+    }
+    Ok(())
+}
+fn file_acl(file: &File, sd: &mut Local) -> io::Result<*mut ACL> {
     let mut owner = ptr::null_mut();
     let mut dacl = ptr::null_mut();
-    let mut sd = Local(ptr::null_mut());
     wfp_check(unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -326,6 +368,9 @@ fn verify_file(file: &File, volume_root: bool) -> io::Result<()> {
             "native guard path has an untrusted owner or null DACL",
         ));
     }
+    Ok(dacl)
+}
+fn ace_count(dacl: *mut ACL) -> io::Result<u32> {
     let mut info = ACL_SIZE_INFORMATION::default();
     if unsafe {
         GetAclInformation(
@@ -338,37 +383,40 @@ fn verify_file(file: &File, volume_root: bool) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    for index in 0..info.AceCount {
-        let mut ace = ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
-            continue;
-        }
-        if header.AceType == 1 {
-            continue;
-        } // ACCESS_DENIED_ACE_TYPE
-        if header.AceType != 0 {
-            return Err(invalid("native guard DACL has an unsupported ACE type"));
-        }
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        // FILE write/delete/ACL/owner rights, including GENERIC_WRITE/ALL.
-        // Creating a sibling at a volume root cannot replace the already pinned Windows directory.
-        // DELETE_CHILD/ACL/owner/write-attributes still remain forbidden at every ancestor.
-        let write_mask = if volume_root {
-            0x500d_0150
-        } else {
-            0x500d_0156
-        };
-        if allowed.Mask & write_mask != 0
-            && !trusted((&raw const allowed.SidStart).cast_mut().cast())?
-        {
-            return Err(invalid(
-                "native guard path grants unprivileged write access",
-            ));
-        }
+    Ok(info.AceCount)
+}
+fn verify_ace(dacl: *mut ACL, index: u32, volume_root: bool) -> io::Result<()> {
+    let mut ace = ptr::null_mut();
+    if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+    if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+        return Ok(());
+    }
+    if header.AceType == 1 {
+        return Ok(());
+    } // ACCESS_DENIED_ACE_TYPE
+    if header.AceType != 0 {
+        return Err(invalid("native guard DACL has an unsupported ACE type"));
+    }
+    let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+    verify_permissions(allowed, volume_root)
+}
+fn verify_permissions(allowed: &ACCESS_ALLOWED_ACE, volume_root: bool) -> io::Result<()> {
+    // FILE write/delete/ACL/owner rights, including GENERIC_WRITE/ALL.
+    // Creating a sibling at a volume root cannot replace the already pinned Windows directory.
+    // DELETE_CHILD/ACL/owner/write-attributes still remain forbidden at every ancestor.
+    let write_mask = if volume_root {
+        0x500d_0150
+    } else {
+        0x500d_0156
+    };
+    if allowed.Mask & write_mask != 0 && !trusted((&raw const allowed.SidStart).cast_mut().cast())?
+    {
+        return Err(invalid(
+            "native guard path grants unprivileged write access",
+        ));
     }
     Ok(())
 }

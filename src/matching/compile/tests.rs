@@ -50,33 +50,44 @@ fn matcher_builders_preserve_empty_predicates_and_budget_charges() {
         assert!(!predicate.dependencies.hostname);
         assert_eq!((compiler.bytes, compiler.charged_entries()), (128, 0));
     }
-    for regex in [false, true] {
-        let pattern = String::from("example");
-        let string_bytes = pattern.capacity() * 4 + 96;
-        let expression = if regex {
-            Form::DomainRegex(vec![pattern])
-        } else {
-            Form::DomainKeyword(vec![pattern])
-        };
-        let mut compiler = CompileBudget::default();
-        let predicate = compiler.compile(Node(expression), &mut NoEffects).unwrap();
-        let retained = match &predicate.kind {
-            Kind::Keywords(matcher) => matcher.memory_usage(),
-            Kind::Regex(matcher) => matcher.memory_usage(),
-            other => panic!("unexpected matcher: {other:?}"),
-        };
-        assert_eq!(compiler.bytes, 128 + string_bytes + retained);
-        assert_eq!(compiler.charged_entries(), 1);
-    }
 }
 
 #[test]
-fn literal_groups_preserve_kinds_order_and_resolution_permissions() {
+fn matcher_builders_charge_only_retained_bytes() {
+    for regex in [false, true] {
+        assert_pattern_budget(regex);
+    }
+}
+
+fn assert_pattern_budget(regex: bool) {
+    let pattern = String::from("example");
+    let string_bytes = pattern.capacity() * 4 + 96;
+    let expression = if regex {
+        Form::DomainRegex(vec![pattern])
+    } else {
+        Form::DomainKeyword(vec![pattern])
+    };
+    let mut compiler = CompileBudget::default();
+    let predicate = compiler.compile(Node(expression), &mut NoEffects).unwrap();
+    let retained = matcher_bytes(&predicate.kind);
+    assert_eq!(compiler.bytes, 128 + string_bytes + retained);
+    assert_eq!(compiler.charged_entries(), 1);
+}
+
+fn matcher_bytes(kind: &Kind) -> usize {
+    match kind {
+        Kind::Keywords(matcher) => matcher.memory_usage(),
+        Kind::Regex(matcher) => matcher.memory_usage(),
+        other => panic!("unexpected matcher: {other:?}"),
+    }
+}
+
+fn literal_cases() -> Vec<Form<Node>> {
     let mut resolving = IpRanges::default();
     resolving.add_cidr("192.0.2.0/24").unwrap();
     let mut no_resolve = IpRanges::default();
     no_resolve.add_cidr("198.51.100.0/24").unwrap();
-    let forms = vec![
+    vec![
         Form::Domain(vec!["first.example".into()]),
         Form::DomainSuffix(vec!["suffix.example".into()]),
         Form::Subdomains(vec!["strict.example".into()]),
@@ -91,13 +102,41 @@ fn literal_groups_preserve_kinds_order_and_resolution_permissions() {
         Form::Domain(vec!["second.example".into()]),
         Form::PortRanges(vec![(443, 443)]),
         Form::Domain(Vec::new()),
-    ];
+    ]
+}
+
+#[test]
+fn literal_groups_preserve_kinds_order_and_resolution_permissions() {
+    let forms = literal_cases();
     let grouped = group_literals(forms.into_iter().map(Node).collect());
+    let (addresses, names) = grouped.split_at(4);
+    assert_address_groups(addresses);
+    assert_name_groups(names);
+    assert!(matches!(
+        group_literals(vec![Node(Form::Domain(Vec::new()))]).as_slice(),
+        [Form::Never]
+    ));
+}
+
+fn assert_address_groups(groups: &[Form<Node>]) {
     let [
         Form::Never,
         Form::Ranges(resolving, false),
         Form::Ranges(no_resolve, true),
         Form::PortRanges(ports),
+    ] = groups
+    else {
+        panic!("unexpected address groups");
+    };
+    assert!(resolving.contains("192.0.2.1".parse().unwrap()));
+    assert!(!resolving.contains("198.51.100.1".parse().unwrap()));
+    assert!(no_resolve.contains("198.51.100.1".parse().unwrap()));
+    assert!(!no_resolve.contains("192.0.2.1".parse().unwrap()));
+    assert_eq!(ports, &[(80, 80), (443, 443)]);
+}
+
+fn assert_name_groups(groups: &[Form<Node>]) {
+    let [
         Form::Domain(exact),
         Form::DomainSuffix(suffixes),
         Form::Subdomains(subdomains),
@@ -105,15 +144,10 @@ fn literal_groups_preserve_kinds_order_and_resolution_permissions() {
         Form::DomainKeyword(keywords),
         Form::DomainRegex(regexes),
         Form::IpCidr(cidrs),
-    ] = grouped.as_slice()
+    ] = groups
     else {
-        panic!("unexpected literal groups");
+        panic!("unexpected name groups");
     };
-    assert!(resolving.contains("192.0.2.1".parse().unwrap()));
-    assert!(!resolving.contains("198.51.100.1".parse().unwrap()));
-    assert!(no_resolve.contains("198.51.100.1".parse().unwrap()));
-    assert!(!no_resolve.contains("192.0.2.1".parse().unwrap()));
-    assert_eq!(ports, &[(80, 80), (443, 443)]);
     assert_eq!(exact, &["first.example", "second.example"]);
     assert_eq!(suffixes, &["suffix.example"]);
     assert_eq!(subdomains, &["strict.example"]);
@@ -121,10 +155,6 @@ fn literal_groups_preserve_kinds_order_and_resolution_permissions() {
     assert_eq!(keywords, &["keyword"]);
     assert_eq!(regexes, &["^regex$"]);
     assert_eq!(cidrs, &["203.0.113.0/24"]);
-    assert!(matches!(
-        group_literals(vec![Node(Form::Domain(Vec::new()))]).as_slice(),
-        [Form::Never]
-    ));
 }
 
 #[test]

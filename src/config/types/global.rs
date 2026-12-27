@@ -24,49 +24,29 @@ pub struct GlobalSettings {
     pub anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig>,
 }
 
-impl<'de> Deserialize<'de> for GlobalSettings {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        use serde_json::{Map, Value};
+struct SettingsFields(serde_json::Map<String, serde_json::Value>);
 
-        // Splitting the map preserves strict limit validation without flatten + deny_unknown_fields.
-        let mut fields = Map::<String, Value>::deserialize(deserializer)?;
-        let rule_cache_dir = match fields.remove("rule_cache_dir") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let default_dns = match fields.remove("default_dns") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let wireguard_bootstrap_dns = match fields.remove("wireguard_bootstrap_dns") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let ntp = match fields.remove("ntp") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let linux_wireguard = match fields.remove("linux_wireguard") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let windows_wireguard = match fields.remove("windows_wireguard") {
-            Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig> =
-            match fields.remove("anti_dpi_profiles") {
-                Some(value) => serde_json::from_value(value).map_err(Error::custom)?,
-                None => BTreeMap::new(),
-            };
-        for (name, profile) in &anti_dpi_profiles {
-            profile
-                .to_strategy()
-                .map_err(|error| Error::custom(format!("anti_dpi profile {name:?}: {error}")))?;
-        }
-        let limits = serde_json::from_value(Value::Object(fields)).map_err(Error::custom)?;
-        Ok(Self {
+impl SettingsFields {
+    fn take<T: serde::de::DeserializeOwned + Default>(
+        &mut self,
+        key: &str,
+    ) -> serde_json::Result<T> {
+        self.0
+            .remove(key)
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    fn decode(mut self) -> serde_json::Result<GlobalSettings> {
+        let rule_cache_dir = self.take("rule_cache_dir")?;
+        let default_dns = self.take("default_dns")?;
+        let wireguard_bootstrap_dns = self.take("wireguard_bootstrap_dns")?;
+        let ntp = self.take("ntp")?;
+        let linux_wireguard = self.take("linux_wireguard")?;
+        let windows_wireguard = self.take("windows_wireguard")?;
+        let anti_dpi_profiles = self.profiles()?;
+        let limits = serde_json::from_value(serde_json::Value::Object(self.0))?;
+        Ok(GlobalSettings {
             limits,
             rule_cache_dir,
             default_dns,
@@ -76,6 +56,28 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             windows_wireguard,
             anti_dpi_profiles,
         })
+    }
+    fn profiles(&mut self) -> serde_json::Result<BTreeMap<String, AntiDpiProfileConfig>> {
+        use serde::de::Error;
+        let anti_dpi_profiles: BTreeMap<String, AntiDpiProfileConfig> =
+            self.take("anti_dpi_profiles")?;
+        for (name, profile) in &anti_dpi_profiles {
+            profile.to_strategy().map_err(|error| {
+                serde_json::Error::custom(format!("anti_dpi profile {name:?}: {error}"))
+            })?;
+        }
+        Ok(anti_dpi_profiles)
+    }
+}
+
+impl<'de> Deserialize<'de> for GlobalSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::{Map, Value};
+
+        // Splitting the map preserves strict limit validation without flatten + deny_unknown_fields.
+        let fields = Map::<String, Value>::deserialize(deserializer)?;
+        SettingsFields(fields).decode().map_err(D::Error::custom)
     }
 }
 
@@ -119,67 +121,8 @@ impl Default for GlobalLimits {
 
 impl GlobalLimits {
     pub fn validate(&self) -> std::io::Result<()> {
-        for (name, value, max) in [
-            ("max_connections", self.max_connections, usize::MAX),
-            (
-                "max_connections_per_ip",
-                self.max_connections_per_ip,
-                usize::MAX,
-            ),
-            ("max_streams", self.max_streams, usize::MAX),
-            (
-                "max_streams_per_connection",
-                self.max_streams_per_connection,
-                65535,
-            ),
-            (
-                "max_udp_destinations",
-                self.max_udp_destinations,
-                usize::MAX,
-            ),
-            ("quic_memory_bytes", self.quic_memory_bytes, usize::MAX),
-        ] {
-            if value.is_some_and(|value| value == 0 || value > max) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("global_settings.{name} must be in 1..={max}; omit it for unlimited"),
-                ));
-            }
-        }
-        for (name, value, min, max) in [
-            (
-                "quic_receive_window",
-                self.quic_receive_window,
-                65536,
-                64 << 20,
-            ),
-            ("quic_send_window", self.quic_send_window, 65536, 64 << 20),
-            (
-                "quic_stream_window",
-                self.quic_stream_window,
-                16384,
-                64 << 20,
-            ),
-            (
-                "quic_dns_memory_bytes",
-                self.quic_dns_memory_bytes,
-                1 << 20,
-                1 << 30,
-            ),
-            (
-                "quic_socket_buffer",
-                self.quic_socket_buffer,
-                65536,
-                16 << 20,
-            ),
-        ] {
-            if !(min..=max).contains(&value) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("global_settings.{name} must be in {min}..={max}"),
-                ));
-            }
-        }
+        self.validate_admission()?;
+        self.validate_buffers()?;
         if self.reload_grace_secs > 86400 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -188,8 +131,72 @@ impl GlobalLimits {
         }
         Ok(())
     }
+    fn validate_admission(&self) -> std::io::Result<()> {
+        let unbounded = usize::MAX;
+        check_cap("max_connections", self.max_connections, unbounded)?;
+        check_cap(
+            "max_connections_per_ip",
+            self.max_connections_per_ip,
+            unbounded,
+        )?;
+        check_cap("max_streams", self.max_streams, unbounded)?;
+        check_cap(
+            "max_streams_per_connection",
+            self.max_streams_per_connection,
+            65535,
+        )?;
+        check_cap("max_udp_destinations", self.max_udp_destinations, unbounded)?;
+        check_cap("quic_memory_bytes", self.quic_memory_bytes, unbounded)
+    }
+    fn validate_buffers(&self) -> std::io::Result<()> {
+        check_buffer(
+            "quic_receive_window",
+            self.quic_receive_window,
+            65536,
+            64 << 20,
+        )?;
+        check_buffer("quic_send_window", self.quic_send_window, 65536, 64 << 20)?;
+        check_buffer(
+            "quic_stream_window",
+            self.quic_stream_window,
+            16384,
+            64 << 20,
+        )?;
+        self.validate_memory()
+    }
+    fn validate_memory(&self) -> std::io::Result<()> {
+        check_buffer(
+            "quic_dns_memory_bytes",
+            self.quic_dns_memory_bytes,
+            1 << 20,
+            1 << 30,
+        )?;
+        check_buffer(
+            "quic_socket_buffer",
+            self.quic_socket_buffer,
+            65536,
+            16 << 20,
+        )
+    }
 }
-
+fn check_cap(name: &str, value: Option<usize>, max: usize) -> std::io::Result<()> {
+    if value.is_some_and(|value| value == 0 || value > max) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("global_settings.{name} must be in 1..={max}; omit it for unlimited"),
+        ));
+    }
+    Ok(())
+}
+fn check_buffer(name: &str, value: usize, min: usize, max: usize) -> std::io::Result<()> {
+    if !(min..=max).contains(&value) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("global_settings.{name} must be in {min}..={max}"),
+        ));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +274,9 @@ mod tests {
                 "accepted {field}={value}"
             );
         }
+        reject_unknown_settings();
+    }
+    fn reject_unknown_settings() {
         for settings in [
             json!({"unknown":2}),
             json!({"rule_cache_dir":"./cache","unknown":2}),
@@ -328,8 +338,12 @@ mod tests {
         assert_eq!(validated.rule_cache_dir.as_ref(), Some(&cache));
         assert_eq!(validated.global_limits.max_connections, Some(42));
         assert!(!cache.exists());
-
-        let other = dir.path().join("other.json");
+        reject_duplicate_settings(dir.path(), &file).await;
+        assert!(!cache.exists());
+    }
+    #[cfg(unix)]
+    async fn reject_duplicate_settings(dir: &std::path::Path, file: &std::path::Path) {
+        let other = dir.join("other.json");
         std::fs::write(&other, r#"{"version":1,"settings":{}}"#).unwrap();
         let error = crate::config::load_configs(&[
             file.to_str().unwrap().into(),
@@ -342,6 +356,5 @@ mod tests {
                 .to_string()
                 .contains("duplicate_config_definition at /settings")
         );
-        assert!(!cache.exists());
     }
 }

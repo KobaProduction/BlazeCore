@@ -82,172 +82,35 @@ async fn native_caddy_whole_path_prefixes_reuse_separate_sessions()
         let (_, socks) = ports.get_localhost_listener_port();
         let _peer = start_naive_caddy_server(&caddy_config(server, &cert, &key).to_string())?;
         let mut forwarding = JoinSet::new();
-        let mut observed = Vec::new();
-        for destination in [socks, socks, server] {
-            let listener = TcpListener::bind("0.0.0.0:0").await?;
-            let address = format!("127.0.0.1:{}", listener.local_addr()?.port());
-            let count = Arc::new(AtomicUsize::new(0));
-            forwarding.spawn(forward_carriers(listener, destination, count.clone()));
-            observed.push((address, count));
-        }
-        let prefix = |index: usize| json!({"address":observed[index].0, "protocol":{"type":"socks"}});
-        let blazecore = json!([
-            {"client_group":"prefix", "client_chains":[
-                {"chain":[prefix(0)]}, {"chain":[prefix(0), prefix(1)]}
-            ]},
-            {"address":format!("0.0.0.0:{socks}"), "protocol":{"type":"socks"}},
-            {"address":format!("0.0.0.0:{entry}"), "protocol":{"type":"http"}, "rules":[
-                {"mask":"0.0.0.0/0", "action":"allow", "client_chain":["prefix", {
-                    "address":observed[2].0, "protocol":{
-                        "type":"tls", "verify":false, "sni_hostname":"test.local", "alpn_protocols":["h2"],
-                        "protocol":{"type":"naiveproxy", "username":"user", "password":"pass"}
-                    }
-                }]}
-            ]}
-        ]);
+        let observed = prefix_carriers(socks, server, &mut forwarding).await?;
+        let blazecore = prefix_config(&observed, socks, entry);
         let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
-        let scenario = async {
-            ports.wait_for_all_ports().await?;
-            let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-            let target = format!("127.0.0.1:{}", echo.local_addr().port());
-            let mut streams = Vec::new();
-            for index in 0..6u8 {
-                let mut stream = support::connect(entry, &target).await?;
-                stream.write_all(&[index]).await?;
-                assert_eq!(stream.read_u8().await?, index);
-                let counts: Vec<_> = observed.iter().map(|(_, count)| count.load(Ordering::SeqCst)).collect();
-                assert_eq!(counts, if index == 0 { vec![1, 0, 1] } else { vec![2, 1, 2] });
-                streams.push(stream);
-            }
-            for (index, mut stream) in streams.into_iter().enumerate().rev() {
-                let payload: Vec<_> = (0..65537).map(|i| (i % 251) as u8 ^ index as u8).collect();
-                let (mut read, mut write) = stream.split();
-                tokio::try_join!(async {
-                    write.write_all(&payload).await?;
-                    write.shutdown().await
-                }, async {
-                    let mut response = Vec::new();
-                    read.read_to_end(&mut response).await?;
-                    assert_eq!(response, payload);
-                    Ok::<_, io::Error>(())
-                })?;
-            }
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
+        let scenario = prefix_scenario(&mut ports, entry, &observed);
         tokio::select! {
-            _scenario_result = scenario => _scenario_result,
-            _forwarding_result = forwarding.join_next() => Err(io::Error::other(format!("prefix forwarder stopped: {_forwarding_result:?}")).into()),
-        }
-    }).await?
+                    _scenario_result = scenario => _scenario_result,
+                    result = forwarding.join_next() => {
+        Err(io::Error::other(format!("prefix forwarder stopped: {result:?}")).into())
+        },
+                }
+    })
+    .await?
 }
 
 async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::Error>> {
     let phase = Cell::new("startup");
     let exchanges: [ExchangeProgress; 4] = std::array::from_fn(|_| ExchangeProgress::default());
     let started = std::time::Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
-        let (cert, key) = generate_test_cert_files()?;
-        let mut ports = PortHelper::new();
-        let (_, server) = ports.get_localhost_listener_port();
-        let (_, entry) = ports.get_localhost_listener_port();
-        let _peer = match peer {
-            Peer::SingBox => start_singbox_server(&json!({
-                "log": {"level": "warn"},
-                "inbounds": [{"type": "naive", "listen": "0.0.0.0", "listen_port": server,
-                    "users": [{"username": "user", "password": "pass"}],
-                    "tls": {"enabled": true, "certificate_path": cert.to_str().unwrap(), "key_path": key.to_str().unwrap(),
-                        "alpn": ["h2"]}}],
-                "outbounds": [{"type": "direct"}]
-            }).to_string())?,
-            Peer::Caddy => start_naive_caddy_server(&caddy_config(server, &cert, &key).to_string())?,
-        };
-
-        // Count carriers outside TLS, so successful requests alone cannot mask redialing.
-        let listener = TcpListener::bind("0.0.0.0:0").await?;
-        let carrier_port = listener.local_addr()?.port();
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut forwarding = JoinSet::new();
-        forwarding.spawn(forward_carriers(listener, server, count.clone()));
-        let blazecore = json!([support::relay_config(entry, carrier_port, json!({
-            "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
-            "protocol": {"type": "naiveproxy", "username": "user", "password": "pass"}
-        }))]);
-        let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
-        let scenario = async {
-            ports.wait_for_all_ports().await?;
-            let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-            let target = format!("127.0.0.1:{}", echo.local_addr().port());
-            phase.set("initial CONNECT");
-            let mut first = support::connect(entry, &target).await?;
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-
-            // Exceed the standard HTTP/2 proxy's 30 s + 5 s PING watchdog, which
-            // Naive must not inherit, but stay below Caddy 2.11.7's 60 s body timeout.
-            phase.set("active stream idle wait");
-            tokio::time::sleep(Duration::from_secs(40)).await;
-            phase.set("active stream after idle");
-            first.write_all(b"quiet").await?;
-            let mut response = [0; 5];
-            first.read_exact(&mut response).await?;
-            assert_eq!(&response, b"quiet");
-            eprintln!(
-                "{peer:?}: active stream survived idle at {:?}",
-                started.elapsed()
-            );
-            // Concurrent preflight contention may legitimately dial a spare carrier.
-            phase.set("multiplexed CONNECTs");
-            let second = support::connect(entry, &target).await?;
-            let third = support::connect(entry, &target).await?;
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            phase.set("concurrent bulk transfers and EOF");
-            tokio::try_join!(
-                large_exchange(first, peer, &exchanges[0]),
-                large_exchange(second, peer, &exchanges[1]),
-                large_exchange(third, peer, &exchanges[2])
-            )?;
-            eprintln!(
-                "{peer:?}: concurrent bulk transfers finished at {:?}",
-                started.elapsed()
-            );
-
-            phase.set("empty carrier idle wait");
-            tokio::time::sleep(Duration::from_secs(40)).await;
-            phase.set("CONNECT after carrier idle");
-            let last = support::connect(entry, &target).await?;
-            phase.set("bulk transfer and EOF after carrier idle");
-            large_exchange(last, peer, &exchanges[3]).await?;
-            assert_eq!(count.load(Ordering::SeqCst), 1, "idle carrier was not reused");
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
-        tokio::select! {
-            _scenario_result = scenario => _scenario_result,
-            _forwarding_result = forwarding.join_next() => {
-                let error = match _forwarding_result.expect("carrier forwarder missing") {
-                    Ok(Ok(())) => io::Error::other("carrier forwarder stopped unexpectedly"),
-                    Ok(Err(error)) => io::Error::new(
-                        error.kind(),
-                        format!("carrier forwarder I/O failed: {error}"),
-                    ),
-                    Err(error) => io::Error::other(format!("carrier forwarder task failed: {error}")),
-                };
-                Err(error.into())
-            }
-        }
-    })
-    .await;
+    let state = Scenario {
+        peer,
+        phase: &phase,
+        started,
+        exchanges: &exchanges,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(120), transport(state)).await;
     if !matches!(&result, Ok(Ok(()))) {
         eprintln!("{peer:?}: phase={}, exchanges={exchanges:?}", phase.get());
     }
-    result.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "{peer:?} timed out during {} after {:?}",
-                phase.get(),
-                started.elapsed()
-            ),
-        )
-    })?
+    result.map_err(|_| timeout_error(peer, phase.get(), started))?
 }
 
 async fn forward_carriers(
@@ -281,35 +144,8 @@ async fn large_exchange(
 ) -> io::Result<()> {
     let payload: Vec<_> = (0..4 * 1024 * 1024 + 1).map(|i| (i % 251) as u8).collect();
     let (mut read, mut write) = stream.split();
-    let upload = async {
-        while progress.uploaded.get() < payload.len() {
-            let sent = progress.uploaded.get();
-            let written = write.write(&payload[sent..]).await?;
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            progress.uploaded.set(sent + written);
-        }
-        if matches!(peer, Peer::Caddy) {
-            write.shutdown().await?;
-            progress.upload_shutdown.set(true);
-        }
-        Ok::<_, io::Error>(())
-    };
-    let download = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut received = vec![0; payload.len()];
-        while progress.downloaded.get() < received.len() {
-            let offset = progress.downloaded.get();
-            let count = read.read(&mut received[offset..]).await?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            progress.downloaded.set(offset + count);
-        }
-        assert!(received == payload, "echo payload differs");
-        Ok::<_, io::Error>(())
-    };
+    let upload = upload(&mut write, &payload, peer, progress);
+    let download = download(&mut read, &payload, progress);
     tokio::try_join!(upload, download)?;
     // sing-box 1.14.1 fully closes upstream TCP on upload EOF. Receive the
     // complete echo first; Caddy above still exercises early half-close draining.
@@ -321,4 +157,305 @@ async fn large_exchange(
     assert_eq!(read.read(&mut trailing).await?, 0, "unexpected echo tail");
     progress.response_eof.set(true);
     Ok(())
+}
+
+type Observed = Vec<(String, Arc<AtomicUsize>)>;
+
+async fn assert_multiplexed(streams: Vec<TcpStream>) -> Result<(), Box<dyn std::error::Error>> {
+    for (index, mut stream) in streams.into_iter().enumerate().rev() {
+        let payload: Vec<_> = (0..65537).map(|i| (i % 251) as u8 ^ index as u8).collect();
+        let (mut read, mut write) = stream.split();
+        tokio::try_join!(
+            async {
+                write.write_all(&payload).await?;
+                write.shutdown().await
+            },
+            async {
+                let mut response = Vec::new();
+                read.read_to_end(&mut response).await?;
+                assert_eq!(response, payload);
+                Ok::<_, io::Error>(())
+            }
+        )?;
+    }
+    Ok::<_, Box<dyn std::error::Error>>(())
+}
+
+async fn prefix_carriers(
+    socks: u16,
+    server: u16,
+    forwarding: &mut JoinSet<io::Result<()>>,
+) -> io::Result<Observed> {
+    let mut observed = Vec::new();
+    for destination in [socks, socks, server] {
+        let listener = TcpListener::bind("0.0.0.0:0").await?;
+        let address = format!("127.0.0.1:{}", listener.local_addr()?.port());
+        let count = Arc::new(AtomicUsize::new(0));
+        forwarding.spawn(forward_carriers(listener, destination, count.clone()));
+        observed.push((address, count));
+    }
+    Ok(observed)
+}
+
+fn prefix_config(observed: &Observed, socks: u16, entry: u16) -> Value {
+    let prefix = |index: usize| json!({"address":observed[index].0, "protocol":{"type":"socks"}});
+    json!([
+        {"client_group":"prefix", "client_chains":[
+            {"chain":[prefix(0)]}, {"chain":[prefix(0), prefix(1)]}
+        ]},
+        {"address":format!("0.0.0.0:{socks}"), "protocol":{"type":"socks"}},
+        {"address":format!("0.0.0.0:{entry}"), "protocol":{"type":"http"}, "rules":[
+            {"mask":"0.0.0.0/0", "action":"allow", "client_chain":["prefix", {
+                "address":observed[2].0, "protocol":{
+                    "type":"tls", "verify":false, "sni_hostname":"test.local", "alpn_protocols":["h2"],
+                    "protocol":{"type":"naiveproxy", "username":"user", "password":"pass"}
+                }
+            }]}
+        ]}
+    ])
+}
+
+async fn prefix_scenario(
+    ports: &mut PortHelper,
+    entry: u16,
+    observed: &Observed,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ports.wait_for_all_ports().await?;
+    let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+    let target = format!("127.0.0.1:{}", echo.local_addr().port());
+    let mut streams = Vec::new();
+    for index in 0..6u8 {
+        let mut stream = support::connect(entry, &target).await?;
+        stream.write_all(&[index]).await?;
+        assert_eq!(stream.read_u8().await?, index);
+        assert_counts(observed, index);
+        streams.push(stream);
+    }
+    assert_multiplexed(streams).await
+}
+
+async fn upload(
+    write: &mut tokio::net::tcp::WriteHalf<'_>,
+    payload: &[u8],
+    peer: Peer,
+    progress: &ExchangeProgress,
+) -> io::Result<()> {
+    while progress.uploaded.get() < payload.len() {
+        let sent = progress.uploaded.get();
+        let written = write.write(&payload[sent..]).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        progress.uploaded.set(sent + written);
+    }
+    if matches!(peer, Peer::Caddy) {
+        write.shutdown().await?;
+        progress.upload_shutdown.set(true);
+    }
+    Ok::<_, io::Error>(())
+}
+
+async fn download(
+    read: &mut tokio::net::tcp::ReadHalf<'_>,
+    payload: &[u8],
+    progress: &ExchangeProgress,
+) -> io::Result<()> {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut received = vec![0; payload.len()];
+    while progress.downloaded.get() < received.len() {
+        let offset = progress.downloaded.get();
+        let count = read.read(&mut received[offset..]).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        progress.downloaded.set(offset + count);
+    }
+    assert!(received == payload, "echo payload differs");
+    Ok::<_, io::Error>(())
+}
+
+struct Scenario<'a> {
+    peer: Peer,
+    phase: &'a Cell<&'static str>,
+    started: std::time::Instant,
+    exchanges: &'a [ExchangeProgress; 4],
+}
+impl Scenario<'_> {
+    async fn after_idle(&self, first: &mut TcpStream) -> io::Result<()> {
+        let peer = self.peer;
+
+        // Exceed the standard HTTP/2 proxy's 30 s + 5 s PING watchdog, which
+        // Naive must not inherit, but stay below Caddy 2.11.7's 60 s body timeout.
+        self.phase.set("active stream idle wait");
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        self.phase.set("active stream after idle");
+        first.write_all(b"quiet").await?;
+        let mut response = [0; 5];
+        first.read_exact(&mut response).await?;
+        assert_eq!(&response, b"quiet");
+        eprintln!(
+            "{peer:?}: active stream survived idle at {:?}",
+            self.started.elapsed()
+        );
+        Ok(())
+    }
+    async fn transfers(
+        &self,
+        entry: u16,
+        target: &str,
+        count: &AtomicUsize,
+        first: TcpStream,
+    ) -> io::Result<()> {
+        let peer = self.peer;
+        // Concurrent preflight contention may legitimately dial a spare carrier.
+        self.phase.set("multiplexed CONNECTs");
+        let second = support::connect(entry, target).await?;
+        let third = support::connect(entry, target).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        self.phase.set("concurrent bulk transfers and EOF");
+        tokio::try_join!(
+            large_exchange(first, peer, &self.exchanges[0]),
+            large_exchange(second, peer, &self.exchanges[1]),
+            large_exchange(third, peer, &self.exchanges[2])
+        )?;
+        eprintln!(
+            "{peer:?}: concurrent bulk transfers finished at {:?}",
+            self.started.elapsed()
+        );
+        Ok(())
+    }
+    async fn scenario(
+        &self,
+        ports: &mut PortHelper,
+        entry: u16,
+        count: &AtomicUsize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        ports.wait_for_all_ports().await?;
+        let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+        let target = format!("127.0.0.1:{}", echo.local_addr().port());
+        self.phase.set("initial CONNECT");
+        let mut first = support::connect(entry, &target).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        self.after_idle(&mut first).await?;
+        self.transfers(entry, &target, count, first).await?;
+        self.check_reuse(entry, &target, count).await
+    }
+}
+
+fn start_peer(
+    peer: Peer,
+    server: u16,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> io::Result<(
+    blazecore_test_support::process::ProcessGuard,
+    tempfile::NamedTempFile,
+)> {
+    match peer {
+            Peer::SingBox => start_singbox_server(&json!({
+                "log": {"level": "warn"},
+                "inbounds": [{"type": "naive", "listen": "0.0.0.0", "listen_port": server,
+                    "users": [{"username": "user", "password": "pass"}],
+                    "tls": {"enabled": true, "certificate_path": cert.to_str().unwrap(), "key_path": key.to_str().unwrap(),
+                        "alpn": ["h2"]}}],
+                "outbounds": [{"type": "direct"}]
+            }).to_string()),
+            Peer::Caddy => start_naive_caddy_server(&caddy_config(server, cert, key).to_string()),
+        }
+}
+async fn monitor(
+    scenario: impl Future<Output = Result<(), Box<dyn std::error::Error>>>,
+    forwarding: &mut JoinSet<io::Result<()>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::select! {
+        _scenario_result = scenario => _scenario_result,
+        _forwarding_result = forwarding.join_next() => {
+            let error = match _forwarding_result.expect("carrier forwarder missing") {
+                Ok(Ok(())) => io::Error::other("carrier forwarder stopped unexpectedly"),
+                Ok(Err(error)) => io::Error::new(
+                    error.kind(),
+                    format!("carrier forwarder I/O failed: {error}"),
+                ),
+                Err(error) => io::Error::other(format!("carrier forwarder task failed: {error}")),
+            };
+            Err(error.into())
+        }
+    }
+}
+
+fn assert_counts(observed: &Observed, index: u8) {
+    let counts: Vec<_> = observed
+        .iter()
+        .map(|(_, count)| count.load(Ordering::SeqCst))
+        .collect();
+    assert_eq!(
+        counts,
+        if index == 0 {
+            vec![1, 0, 1]
+        } else {
+            vec![2, 1, 2]
+        }
+    );
+}
+
+impl Scenario<'_> {
+    async fn check_reuse(
+        &self,
+        entry: u16,
+        target: &str,
+        count: &AtomicUsize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.phase.set("empty carrier idle wait");
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        self.phase.set("CONNECT after carrier idle");
+        let last = support::connect(entry, target).await?;
+        self.phase.set("bulk transfer and EOF after carrier idle");
+        large_exchange(last, self.peer, &self.exchanges[3]).await?;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "idle carrier was not reused"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+}
+
+async fn transport(state: Scenario<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let (cert, key) = generate_test_cert_files()?;
+    let mut ports = PortHelper::new();
+    let (_, server) = ports.get_localhost_listener_port();
+    let (_, entry) = ports.get_localhost_listener_port();
+    let _peer = start_peer(state.peer, server, &cert, &key)?;
+
+    // Count carriers outside TLS, so successful requests alone cannot mask redialing.
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let carrier_port = listener.local_addr()?.port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut forwarding = JoinSet::new();
+    forwarding.spawn(forward_carriers(listener, server, count.clone()));
+    let blazecore = relay_config(entry, carrier_port);
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
+    monitor(state.scenario(&mut ports, entry, &count), &mut forwarding).await
+}
+
+fn relay_config(entry: u16, carrier_port: u16) -> Value {
+    json!([support::relay_config(
+        entry,
+        carrier_port,
+        json!({
+            "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
+            "protocol": {"type": "naiveproxy", "username": "user", "password": "pass"}
+        })
+    )])
+}
+
+fn timeout_error(peer: Peer, phase: &str, started: std::time::Instant) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "{peer:?} timed out during {} after {:?}",
+            phase,
+            started.elapsed()
+        ),
+    )
 }

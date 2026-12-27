@@ -111,6 +111,17 @@ fn verify_deployment(directory: &Path) -> io::Result<()> {
             "WireGuardNT requires the standalone executable in the Windows system directory",
         ));
     }
+    reject_redirection(directory)?;
+    let dll: Vec<_> = "wireguard.dll".encode_utf16().chain([0]).collect();
+    if !unsafe { GetModuleHandleW(dll.as_ptr()) }.is_null() {
+        return Err(unsupported(
+            "WireGuardNT SDK was loaded outside the native session",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_redirection(directory: &Path) -> io::Result<()> {
     for path in [
         directory.join("blazecore.exe.local"),
         directory.join("blazecore.exe.manifest"),
@@ -124,12 +135,6 @@ fn verify_deployment(directory: &Path) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         }
-    }
-    let dll: Vec<_> = "wireguard.dll".encode_utf16().chain([0]).collect();
-    if !unsafe { GetModuleHandleW(dll.as_ptr()) }.is_null() {
-        return Err(unsupported(
-            "WireGuardNT SDK was loaded outside the native session",
-        ));
     }
     Ok(())
 }
@@ -159,14 +164,7 @@ impl Adapter {
         if unsafe { (self.api.read)(self.handle.as_ptr(), buffer.as_mut_ptr().cast(), &mut size) }
             == 0
         {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
-                Err(unsupported(
-                    "WireGuardNT configuration exceeds the readback limit",
-                ))
-            } else {
-                Err(error)
-            };
+            return Err(Self::read_error());
         }
         if size as usize > BUFFER_BYTES {
             return Err(unsupported(
@@ -177,6 +175,15 @@ impl Adapter {
         let bytes =
             unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size as usize) };
         abi::decode(bytes)
+    }
+
+    fn read_error() -> io::Error {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+            unsupported("WireGuardNT configuration exceeds the readback limit")
+        } else {
+            error
+        }
     }
 
     pub(super) fn is_up(&self) -> io::Result<bool> {
@@ -233,6 +240,14 @@ fn load(path: PathBuf) -> io::Result<Api> {
         .open(&path)?;
     verify_file(&mut file)?;
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let library = map_library(&wide)?;
+    library.verify_path(&wide[..wide.len() - 1])?;
+    let api = library.api()?;
+    library.pin()?;
+    Ok(api)
+}
+
+fn map_library(wide: &[u16]) -> io::Result<Library> {
     let handle = unsafe {
         LoadLibraryExW(
             wide.as_ptr(),
@@ -243,25 +258,13 @@ fn load(path: PathBuf) -> io::Result<Api> {
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let library = Library(handle);
-    library.verify_path(&wide[..wide.len() - 1])?;
-    let api = library.api()?;
-    library.pin()?;
-    Ok(api)
+    Ok(Library(handle))
 }
 
 fn verify_file(file: &mut File) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
 
-    let expected = if cfg!(target_arch = "x86_64") {
-        &SDK_AMD64
-    } else if cfg!(target_arch = "aarch64") {
-        &SDK_ARM64
-    } else {
-        return Err(unsupported(
-            "WireGuardNT requires a supported 64-bit Windows architecture",
-        ));
-    };
+    let expected = sdk_hash()?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -271,6 +274,27 @@ fn verify_file(file: &mut File) -> io::Result<()> {
             "WireGuardNT SDK file is outside the approved bounds",
         ));
     }
+    let hash = hash_sdk(file)?;
+    if hash.finish().as_ref() != expected {
+        return Err(unsupported(
+            "WireGuardNT SDK does not match the approved 1.1 release",
+        ));
+    }
+    Ok(())
+}
+fn sdk_hash() -> io::Result<&'static [u8; 32]> {
+    let expected = if cfg!(target_arch = "x86_64") {
+        &SDK_AMD64
+    } else if cfg!(target_arch = "aarch64") {
+        &SDK_ARM64
+    } else {
+        return Err(unsupported(
+            "WireGuardNT requires a supported 64-bit Windows architecture",
+        ));
+    };
+    Ok(expected)
+}
+fn hash_sdk(file: &mut File) -> io::Result<Context> {
     let mut hash = Context::new(&SHA256);
     let mut buffer = [0; 8192];
     loop {
@@ -280,12 +304,7 @@ fn verify_file(file: &mut File) -> io::Result<()> {
         }
         hash.update(&buffer[..read]);
     }
-    if hash.finish().as_ref() != expected {
-        return Err(unsupported(
-            "WireGuardNT SDK does not match the approved 1.1 release",
-        ));
-    }
-    Ok(())
+    Ok(hash)
 }
 
 struct Library(HMODULE);
@@ -305,27 +324,22 @@ impl Library {
 
     fn api(&self) -> io::Result<Api> {
         // The release checksum and exact named exports identify each SDK signature.
+        let open = self.symbol(c"WireGuardOpenAdapter")?;
+        let close = self.symbol(c"WireGuardCloseAdapter")?;
+        let luid = self.symbol(c"WireGuardGetAdapterLUID")?;
+        let version = self.symbol(c"WireGuardGetRunningDriverVersion")?;
+        let read = self.symbol(c"WireGuardGetConfiguration")?;
+        let set_state = self.symbol(c"WireGuardSetAdapterState")?;
+        let get_state = self.symbol(c"WireGuardGetAdapterState")?;
         Ok(unsafe {
             Api {
-                open: mem::transmute::<FARPROC, OpenAdapter>(self.symbol(c"WireGuardOpenAdapter")?),
-                close: mem::transmute::<FARPROC, CloseAdapter>(
-                    self.symbol(c"WireGuardCloseAdapter")?,
-                ),
-                luid: mem::transmute::<FARPROC, AdapterLuid>(
-                    self.symbol(c"WireGuardGetAdapterLUID")?,
-                ),
-                version: mem::transmute::<FARPROC, DriverVersion>(
-                    self.symbol(c"WireGuardGetRunningDriverVersion")?,
-                ),
-                read: mem::transmute::<FARPROC, GetConfiguration>(
-                    self.symbol(c"WireGuardGetConfiguration")?,
-                ),
-                set_state: mem::transmute::<FARPROC, SetState>(
-                    self.symbol(c"WireGuardSetAdapterState")?,
-                ),
-                get_state: mem::transmute::<FARPROC, GetState>(
-                    self.symbol(c"WireGuardGetAdapterState")?,
-                ),
+                open: mem::transmute::<FARPROC, OpenAdapter>(open),
+                close: mem::transmute::<FARPROC, CloseAdapter>(close),
+                luid: mem::transmute::<FARPROC, AdapterLuid>(luid),
+                version: mem::transmute::<FARPROC, DriverVersion>(version),
+                read: mem::transmute::<FARPROC, GetConfiguration>(read),
+                set_state: mem::transmute::<FARPROC, SetState>(set_state),
+                get_state: mem::transmute::<FARPROC, GetState>(get_state),
             }
         })
     }

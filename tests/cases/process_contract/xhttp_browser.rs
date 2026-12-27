@@ -59,14 +59,7 @@ fn xhttp_browser_check_uses_effective_mode_without_binding_any_listener() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bound = occupied.local_addr().unwrap();
     for (mode, success) in [("auto", true), ("packet-up", true), ("stream-up", false)] {
-        write_config(&path, json!([listener(bound, outbound(mode))]));
-        let check = command(&path, &["check"])
-            .env(DIALER, bound.to_string())
-            .output()
-            .unwrap();
-        let error = String::from_utf8_lossy(&check.stderr);
-        assert_eq!(check.status.success(), success, "{mode}: {error}");
-        assert_eq!(error.contains(MODE_ERROR), !success, "{error}");
+        check_mode(&path, bound, mode, success);
     }
     assert!(
         command(&path, &["check"])
@@ -128,7 +121,17 @@ async fn xhttp_browser_allows_unused_group_until_it_is_exposed_to_probes() {
     });
     let server = listener(available_address(), json!("direct"));
     write_config(&path, json!([&group, &server]));
-    let check = command(&path, &["check"])
+    check_unused(&path);
+    let mut child = start(&path);
+    child.wait_for("Servers ready").await;
+    drop(child);
+    let api = json!({"clash_api_address": available_address().to_string(), "secret": "test"});
+    write_config(&path, json!([group, server, api]));
+    check_exposed(&path);
+}
+
+fn check_unused(path: &std::path::Path) {
+    let check = command(path, &["check"])
         .env(DIALER, "127.0.0.1:0")
         .output()
         .unwrap();
@@ -137,12 +140,10 @@ async fn xhttp_browser_allows_unused_group_until_it_is_exposed_to_probes() {
         "{}",
         String::from_utf8_lossy(&check.stderr)
     );
-    let mut child = start(&path);
-    child.wait_for("Servers ready").await;
-    drop(child);
-    let api = json!({"clash_api_address": available_address().to_string(), "secret": "test"});
-    write_config(&path, json!([group, server, api]));
-    let check = command(&path, &["check"])
+}
+
+fn check_exposed(path: &std::path::Path) {
+    let check = command(path, &["check"])
         .env(DIALER, "127.0.0.1:0")
         .output()
         .unwrap();
@@ -166,15 +167,7 @@ fn xhttp_browser_allows_unused_rule_group_in_a_cache_only_catalog() {
             listener(available_address(), json!("direct"))
         ]),
     );
-    let check = command(&path, &["check"])
-        .env(DIALER, "127.0.0.1:0")
-        .output()
-        .unwrap();
-    assert!(
-        check.status.success(),
-        "{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    check_unused(&path);
 }
 
 fn start(path: &Path) -> Process {
@@ -218,12 +211,27 @@ async fn xhttp_browser_invalid_reload_retains_the_running_generation() {
     child.wait_for("Servers ready").await;
     let mut existing = TcpStream::connect(address).await.unwrap();
     roundtrip(&mut existing).await;
-
-    write_config(&path, json!([listener(address, outbound("stream-up"))]));
-    child.signal(libc::SIGHUP);
-    child.wait_for(MODE_ERROR).await;
+    reject_reload(&path, address, &mut child).await;
     roundtrip(&mut existing).await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;
     child.signal(libc::SIGTERM);
     assert!(child.exit().await.success());
+}
+
+#[cfg(unix)]
+async fn reject_reload(path: &std::path::Path, address: std::net::SocketAddr, child: &mut Process) {
+    write_config(path, json!([listener(address, outbound("stream-up"))]));
+    child.signal(libc::SIGHUP);
+    child.wait_for(MODE_ERROR).await;
+}
+
+fn check_mode(path: &std::path::Path, bound: std::net::SocketAddr, mode: &str, success: bool) {
+    write_config(path, json!([listener(bound, outbound(mode))]));
+    let check = command(path, &["check"])
+        .env(DIALER, bound.to_string())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&check.stderr);
+    assert_eq!(check.status.success(), success, "{mode}: {error}");
+    assert_eq!(error.contains(MODE_ERROR), !success, "{error}");
 }

@@ -45,107 +45,8 @@ fn start_singbox_server(config: &str) -> std::io::Result<(ProcessGuard, tempfile
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] NaiveProxy UoT V2: blazecore={}, sing-box SOCKS={}, UDP echo={}",
-        blazecore_port, singbox_socks_port, udp_echo_port
-    );
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server (TLS + NaiveProxy inner)
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": true,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config: SOCKS inbound -> naive outbound with UoT V2
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-in",
-      "listen": "{}",
-      "listen_port": {}
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "naive",
-      "tag": "naive-out",
-      "server": "{}",
-      "server_port": {},
-      "username": "testuser",
-      "password": "testpassword123",
-      "tls": {{
-        "enabled": true,
-        "server_name": "naive.test",
-        "certificate_path": "{}"
-      }},
-      "udp_over_tcp": {{
-        "enabled": true,
-        "version": 2
-      }}
-    }}
-  ],
-  "route": {{
-    "final": "naive-out"
-  }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_uot_v2_basic().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Use SOCKS5 UDP ASSOCIATE
@@ -170,84 +71,8 @@ async fn test_naiveproxy_uot_v2_basic() -> Result<(), Box<dyn std::error::Error>
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] NaiveProxy UoT V2 multiple packets");
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": true,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config with UoT V2
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "naive",
-    "tag": "naive-out",
-    "server": "{}",
-    "server_port": {},
-    "username": "testuser",
-    "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
-    "udp_over_tcp": {{ "enabled": true, "version": 2 }}
-  }}],
-  "route": {{ "final": "naive-out" }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_uot_v2_multiple_packets().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Use SOCKS5 UDP ASSOCIATE
@@ -274,87 +99,8 @@ async fn test_naiveproxy_uot_v2_multiple_packets() -> Result<(), Box<dyn std::er
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] NaiveProxy UoT V1: blazecore={}, sing-box SOCKS={}, UDP echo={}",
-        blazecore_port, singbox_socks_port, udp_echo_port
-    );
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": true,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config with UoT V1
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "naive",
-    "tag": "naive-out",
-    "server": "{}",
-    "server_port": {},
-    "username": "testuser",
-    "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
-    "udp_over_tcp": {{ "enabled": true, "version": 1 }}
-  }}],
-  "route": {{ "final": "naive-out" }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_uot_v1_basic().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Use SOCKS5 UDP ASSOCIATE
@@ -379,104 +125,17 @@ async fn test_naiveproxy_uot_v1_basic() -> Result<(), Box<dyn std::error::Error>
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
-    let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
-
-    eprintln!("[TEST] NaiveProxy UoT V1 multi-destination");
-
-    // Start two UDP echo servers
-    let _echo_server1 = start_udp_echo_server(&udp_echo_ip1, udp_echo_port1).await?;
-    let _echo_server2 = start_udp_echo_server(&udp_echo_ip2, udp_echo_port2).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": true,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config with UoT V1
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "naive",
-    "tag": "naive-out",
-    "server": "{}",
-    "server_port": {},
-    "username": "testuser",
-    "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
-    "udp_over_tcp": {{ "enabled": true, "version": 1 }}
-  }}],
-  "route": {{ "final": "naive-out" }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (ip, port), first, second) = start_uot_v1_multi_destination().await?;
     sleep(Duration::from_millis(500)).await;
-
-    // Use SOCKS5 UDP ASSOCIATE
-    let association = Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await?;
-
-    // Send to first destination
-    let target1: SocketAddr = format!("{udp_echo_ip1}:{udp_echo_port1}").parse()?;
-    let response1 = association.send_to(target1, b"NaiveProxy Dest 1!").await?;
-    let response1_str = std::str::from_utf8(&response1)?;
-    assert!(response1_str.contains("NaiveProxy Dest 1!"));
-    eprintln!("[TEST] Destination 1 OK");
-
-    // Send to second destination
-    let target2: SocketAddr = format!("{udp_echo_ip2}:{udp_echo_port2}").parse()?;
-    let response2 = association.send_to(target2, b"NaiveProxy Dest 2!").await?;
-    let response2_str = std::str::from_utf8(&response2)?;
-    assert!(response2_str.contains("NaiveProxy Dest 2!"));
-    eprintln!("[TEST] Destination 2 OK");
+    let association = Socks5UdpAssociation::connect(&ip, port).await?;
+    for ((host, port), msg) in [
+        (first, "NaiveProxy Dest 1!"),
+        (second, "NaiveProxy Dest 2!"),
+    ] {
+        let target: SocketAddr = format!("{host}:{port}").parse()?;
+        let response = association.send_to(target, msg.as_bytes()).await?;
+        assert!(std::str::from_utf8(&response)?.contains(msg));
+    }
 
     eprintln!("[TEST] NaiveProxy UoT V1 multi-destination test passed!");
     Ok(())
@@ -488,113 +147,20 @@ async fn test_naiveproxy_uot_v1_multi_destination() -> Result<(), Box<dyn std::e
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] NaiveProxy UoT with udp_enabled: false (should reject)");
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server with udp_enabled: false
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": false,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config with UoT V2
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "naive",
-    "tag": "naive-out",
-    "server": "{}",
-    "server_port": {},
-    "username": "testuser",
-    "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
-    "udp_over_tcp": {{ "enabled": true, "version": 2 }}
-  }}],
-  "route": {{ "final": "naive-out" }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_uot_disabled().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Try SOCKS5 UDP ASSOCIATE - this should work but actual UDP should fail
     let associate_result =
         Socks5UdpAssociation::connect(&singbox_socks_ip, singbox_socks_port).await;
-
-    match associate_result {
-        Ok(association) => {
-            let target: SocketAddr = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
-
-            // Try to send - should timeout because blazecore rejected UoT
-            let send_result =
-                timeout(Duration::from_secs(3), association.send_to(target, b"Test")).await;
-
-            match send_result {
-                Ok(Ok(_)) => {
-                    // If we got a response, that's wrong - UoT should be disabled
-                    panic!("UoT was not rejected when udp_enabled=false!");
-                }
-                Ok(Err(_)) | Err(_) => {
-                    // Expected - either error or timeout
-                    eprintln!("[TEST] Expected: timeout or error (UoT connection was rejected)");
-                }
-            }
-        }
-        Err(e) => {
-            // Also acceptable - connection failed
-            eprintln!("[TEST] UDP ASSOCIATE failed (expected): {}", e);
-        }
+    if let Ok(association) = associate_result {
+        let target: SocketAddr = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
+        let result = timeout(Duration::from_secs(3), association.send_to(target, b"Test")).await;
+        assert!(
+            !matches!(result, Ok(Ok(_))),
+            "UoT was not rejected when udp_enabled=false!"
+        );
     }
 
     eprintln!("[TEST] NaiveProxy UoT disabled test passed (UDP correctly rejected)!");
@@ -605,84 +171,8 @@ async fn test_naiveproxy_uot_disabled() -> Result<(), Box<dyn std::error::Error>
 #[tokio::test]
 #[ignore = "manual test requires a Naive-enabled sing-box build and libcronet"]
 async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    // Use 127.0.0.1 for blazecore server since libcronet only works with 127.0.0.1
-    let (blazecore_ip, blazecore_port) = port_helper.get_localhost_listener_port();
-    let (singbox_socks_ip, singbox_socks_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] NaiveProxy UoT various sizes");
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
-
-    // Start blazecore NaiveProxy server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "naive.test": {{
-          "cert": {},
-          "key": {},
-          "alpn_protocols": [
-            "h2"
-          ],
-          "protocol": {{
-            "type": "naiveproxy",
-            "udp_enabled": true,
-            "users": [
-              {{
-                "name": "testuser",
-                "username": "testuser",
-                "password": "testpassword123"
-              }}
-            ]
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_path)),
-    );
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // sing-box config with UoT V2
-    let singbox_config = format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [{{ "type": "socks", "tag": "socks-in", "listen": "{}", "listen_port": {} }}],
-  "outbounds": [{{
-    "type": "naive",
-    "tag": "naive-out",
-    "server": "{}",
-    "server_port": {},
-    "username": "testuser",
-    "password": "testpassword123",
-    "tls": {{ "enabled": true, "server_name": "naive.test", "certificate_path": "{}" }},
-    "udp_over_tcp": {{ "enabled": true, "version": 2 }}
-  }}],
-  "route": {{ "final": "naive-out" }}
-}}"#,
-        singbox_socks_ip,
-        singbox_socks_port,
-        blazecore_ip,
-        blazecore_port,
-        ca_path.to_str().unwrap()
-    );
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (singbox_socks_ip, singbox_socks_port), (udp_echo_ip, udp_echo_port)) =
+        start_uot_v2_multiple_packets().await?;
     sleep(Duration::from_millis(500)).await;
 
     // Use SOCKS5 UDP ASSOCIATE
@@ -701,4 +191,192 @@ async fn test_naiveproxy_uot_various_sizes() -> Result<(), Box<dyn std::error::E
 
     eprintln!("[TEST] NaiveProxy UoT various sizes test passed!");
     Ok(())
+}
+
+type RelayAddress = (String, u16);
+struct Servers {
+    _proxies: Vec<(
+        blazecore_test_support::process::ProcessGuard,
+        tempfile::NamedTempFile,
+    )>,
+    _certs: Vec<tempfile::TempPath>,
+    _echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+}
+
+async fn start_uot_v2_basic() -> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_localhost_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
+    let blazecore_config = uot_blazecore_settings(&core_addr, (&cert_path, &key_path));
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = uot_v2_basic_singbox_settings(&peer_socks, &core_addr, &ca_path);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![ca_path, key_path, cert_path],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_uot_v2_multiple_packets() -> common::TestResult<(Servers, RelayAddress, RelayAddress)>
+{
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_localhost_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
+    let blazecore_config = uot_blazecore_settings(&core_addr, (&cert_path, &key_path));
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = uot_singbox_settings(&peer_socks, &core_addr, &ca_path);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![ca_path, key_path, cert_path],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_uot_v1_basic() -> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_localhost_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let servers =
+        start_v1_proxies(&mut port_helper, &core_addr, &peer_socks, vec![echo_server]).await?;
+    Ok((servers, peer_socks, udp_target))
+}
+
+async fn start_uot_v1_multi_destination()
+-> common::TestResult<(Servers, RelayAddress, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_localhost_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target1 = port_helper.get_port();
+    let udp_target2 = port_helper.get_port();
+    let echo_server1 = start_udp_echo_server(&udp_target1.0, udp_target1.1).await?;
+    let echo_server2 = start_udp_echo_server(&udp_target2.0, udp_target2.1).await?;
+    let echoes = vec![echo_server2, echo_server1];
+    let servers = start_v1_proxies(&mut port_helper, &core_addr, &peer_socks, echoes).await?;
+    Ok((servers, peer_socks, udp_target1, udp_target2))
+}
+
+async fn start_v1_proxies(
+    port_helper: &mut PortHelper,
+    core_addr: &RelayAddress,
+    peer_socks: &RelayAddress,
+    echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+) -> common::TestResult<Servers> {
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
+    let blazecore_config = uot_blazecore_settings(core_addr, (&cert_path, &key_path));
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = uot_v1_multi_destination_singbox_settings(peer_socks, core_addr, &ca_path);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    Ok(Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![ca_path, key_path, cert_path],
+        _echoes: echoes,
+    })
+}
+
+async fn start_uot_disabled() -> common::TestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_localhost_listener_port();
+    let peer_socks = port_helper.get_listener_port();
+    let udp_target = port_helper.get_port();
+    let echo_server = start_udp_echo_server(&udp_target.0, udp_target.1).await?;
+    let (cert_path, key_path, ca_path) = generate_ca_signed_cert_bundle_files("naive.test")?;
+    let blazecore_config = uot_disabled_blazecore_settings(&core_addr, (&cert_path, &key_path));
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox_config = uot_singbox_settings(&peer_socks, &core_addr, &ca_path);
+    let singbox = start_singbox_server(&singbox_config)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![ca_path, key_path, cert_path],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, peer_socks, udp_target))
+}
+
+fn uot_blazecore_settings(
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    (cert_path, key_path): (&tempfile::TempPath, &tempfile::TempPath),
+) -> String {
+    format!(
+        include_str!("naiveproxy_uot_integration/naiveproxy_uot_blazecore.json.in"),
+        blazecore_ip,
+        blazecore_port,
+        serde_json::json!(AsRef::<Path>::as_ref(cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(key_path)),
+    )
+}
+
+fn uot_v2_basic_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    ca_path: &tempfile::TempPath,
+) -> String {
+    format!(
+        include_str!("naiveproxy_uot_integration/naiveproxy_uot_v2_basic_singbox.json.in"),
+        singbox_socks_ip,
+        singbox_socks_port,
+        blazecore_ip,
+        blazecore_port,
+        ca_path.to_str().unwrap()
+    )
+}
+
+fn uot_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    ca_path: &tempfile::TempPath,
+) -> String {
+    format!(
+        include_str!("naiveproxy_uot_integration/naiveproxy_uot_singbox.json.in"),
+        singbox_socks_ip,
+        singbox_socks_port,
+        blazecore_ip,
+        blazecore_port,
+        ca_path.to_str().unwrap()
+    )
+}
+
+fn uot_v1_multi_destination_singbox_settings(
+    (singbox_socks_ip, singbox_socks_port): &RelayAddress,
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    ca_path: &tempfile::TempPath,
+) -> String {
+    format!(
+        include_str!(
+            "naiveproxy_uot_integration/naiveproxy_uot_v1_multi_destination_singbox.json.in"
+        ),
+        singbox_socks_ip,
+        singbox_socks_port,
+        blazecore_ip,
+        blazecore_port,
+        ca_path.to_str().unwrap()
+    )
+}
+
+fn uot_disabled_blazecore_settings(
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    (cert_path, key_path): (&tempfile::TempPath, &tempfile::TempPath),
+) -> String {
+    format!(
+        include_str!("naiveproxy_uot_integration/naiveproxy_uot_disabled_blazecore.json.in"),
+        blazecore_ip,
+        blazecore_port,
+        serde_json::json!(AsRef::<Path>::as_ref(cert_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(key_path)),
+    )
 }

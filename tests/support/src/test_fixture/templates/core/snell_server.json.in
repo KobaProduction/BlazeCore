@@ -1,0 +1,23 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "snell",
+        "cipher": "{2}",
+        "password": {3:?}
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

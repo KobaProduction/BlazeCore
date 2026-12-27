@@ -13,37 +13,19 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "portforward",
-      "target": "192.0.2.1:80"
-    }},
-    "rules": [
-      {{
-        "mask": "0.0.0.0/0",
-        "action": "allow",
-        "client_proxy": {{
-          "address": "httpbin.org:443",
-          "protocol": {{
-            "type": "tls",
-            "verify": true,
-            "protocol": {{
-              "type": "portforward"
-            }}
-          }}
-        }}
-      }}
-    ]
-  }}
-]"#,
+        include_str!("portforward_integration/portforward_through_tls12_httpbin.json.in"),
         ip, port
     );
 
     let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
+    let (buf, n) = fetch_httpbin(ip, port).await?;
+    check_httpbin(buf, n);
 
+    Ok(())
+}
+
+async fn fetch_httpbin(ip: String, port: u16) -> common::TestResult<(Vec<u8>, usize)> {
     // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
@@ -58,15 +40,16 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
     let mut buf = vec![0u8; 4096];
     let n =
         tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
+    Ok((buf, n))
+}
 
+fn check_httpbin(buf: Vec<u8>, n: usize) {
     eprintln!("[TEST] Received {} bytes", n);
 
-    // We should get some response
     assert!(
         n > 0,
         "Expected response from httpbin.org through TLS 1.2 connection"
     );
-
     // Check for HTTP response
     let response = String::from_utf8_lossy(&buf[..n]);
     eprintln!(
@@ -78,8 +61,6 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
         "Expected valid HTTP response, got: {}",
         &response[..std::cmp::min(500, response.len())]
     );
-
-    Ok(())
 }
 
 /// Test portforward through plain TCP connection (control test)
@@ -88,33 +69,32 @@ async fn test_portforward_through_plain_tcp_google() -> Result<(), Box<dyn std::
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "portforward",
-      "target": "192.0.2.1:80"
-    }},
-    "rules": [
-      {{
-        "mask": "0.0.0.0/0",
-        "action": "allow",
-        "client_proxy": {{
-          "address": "google.com:80",
-          "protocol": {{
-            "type": "portforward"
-          }}
-        }}
-      }}
-    ]
-  }}
-]"#,
+        include_str!("portforward_integration/portforward_through_plain_tcp_google.json.in"),
         ip, port
     );
 
     let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
+    let (buf, n) = fetch_google(ip, port).await?;
+    check_google(buf, n);
 
+    Ok(())
+}
+
+fn check_google(buf: Vec<u8>, n: usize) {
+    // We should get some response
+    assert!(n > 0, "Expected response from google.com through plain TCP");
+
+    // Check for HTTP response
+    let response = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        response.contains("HTTP/") || response.contains("html") || response.contains("google"),
+        "Expected valid HTTP response, got: {}",
+        response
+    );
+}
+
+async fn fetch_google(ip: String, port: u16) -> common::TestResult<(Vec<u8>, usize)> {
     // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
@@ -127,19 +107,7 @@ async fn test_portforward_through_plain_tcp_google() -> Result<(), Box<dyn std::
     let mut buf = vec![0u8; 1024];
     let n =
         tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
-
-    // We should get some response
-    assert!(n > 0, "Expected response from google.com through plain TCP");
-
-    // Check for HTTP response
-    let response = String::from_utf8_lossy(&buf[..n]);
-    assert!(
-        response.contains("HTTP/") || response.contains("html") || response.contains("google"),
-        "Expected valid HTTP response, got: {}",
-        response
-    );
-
-    Ok(())
+    Ok((buf, n))
 }
 
 /// Test portforward through TLS 1.3 connection to cloudflare.com:443
@@ -149,37 +117,19 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
     let mut port_helper = common::port_helper::PortHelper::new();
     let (ip, port) = port_helper.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "portforward",
-      "target": "192.0.2.1:80"
-    }},
-    "rules": [
-      {{
-        "mask": "0.0.0.0/0",
-        "action": "allow",
-        "client_proxy": {{
-          "address": "cloudflare.com:443",
-          "protocol": {{
-            "type": "tls",
-            "verify": true,
-            "protocol": {{
-              "type": "portforward"
-            }}
-          }}
-        }}
-      }}
-    ]
-  }}
-]"#,
+        include_str!("portforward_integration/portforward_through_tls13_cloudflare.json.in"),
         ip, port
     );
 
     let (_guard, _config_file) = start_blazecore_server(&config)?;
     port_helper.wait_for_all_ports().await?;
+    let (buf, n) = fetch_cloudflare(ip, port).await?;
+    check_cloudflare(buf, n);
 
+    Ok(())
+}
+
+async fn fetch_cloudflare(ip: String, port: u16) -> common::TestResult<(Vec<u8>, usize)> {
     // Connect to the blazecore portforward server
     let mut stream = TcpStream::connect(format!("{}:{}", ip, port)).await?;
 
@@ -194,15 +144,16 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
     let mut buf = vec![0u8; 4096];
     let n =
         tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
+    Ok((buf, n))
+}
 
+fn check_cloudflare(buf: Vec<u8>, n: usize) {
     eprintln!("[TEST] Received {} bytes", n);
 
-    // We should get some response
     assert!(
         n > 0,
         "Expected response from cloudflare.com through TLS 1.3 connection"
     );
-
     // Check for HTTP response
     let response = String::from_utf8_lossy(&buf[..n]);
     eprintln!(
@@ -217,6 +168,4 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
         "Expected valid HTTP response, got: {}",
         &response[..std::cmp::min(500, response.len())]
     );
-
-    Ok(())
 }

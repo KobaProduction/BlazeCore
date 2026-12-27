@@ -49,22 +49,47 @@ async fn launch_worker(worker: &'static str) {
 
 fn run_in_new_console(worker: &str) -> io::Result<()> {
     let executable = std::env::current_exe()?;
+    let (path, mut command) = command_line(&executable, worker);
+    let startup = hidden();
+    let info = spawn_suspended(&path, &mut command, startup)?;
+    // Successful creation transfers these two handles to the caller.
+    let worker = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    let _job = own_suspended_worker(&worker, info.dwProcessId)?;
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    wait_for_worker(&worker)
+}
+
+fn command_line(executable: &std::path::Path, worker: &str) -> (Vec<u16>, Vec<u16>) {
     let path: Vec<u16> = executable
         .as_os_str()
         .encode_wide()
         .chain(once(0))
         .collect();
-    let mut command: Vec<u16> = once(u16::from(b'"'))
+    let command: Vec<u16> = once(u16::from(b'"'))
         .chain(executable.as_os_str().encode_wide())
         .chain(format!("\" --ignored --exact {worker}").encode_utf16())
         .chain(once(0))
         .collect();
-    let startup = STARTUPINFOW {
+    (path, command)
+}
+
+fn hidden() -> STARTUPINFOW {
+    STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         dwFlags: STARTF_USESHOWWINDOW,
         wShowWindow: SW_HIDE,
         ..Default::default()
-    };
+    }
+}
+
+fn spawn_suspended(
+    path: &[u16],
+    command: &mut [u16],
+    startup: STARTUPINFOW,
+) -> io::Result<PROCESS_INFORMATION> {
     let mut info = PROCESS_INFORMATION::default();
     // The UTF-16 buffers and process structures remain valid through CreateProcessW.
     check(unsafe {
@@ -81,13 +106,10 @@ fn run_in_new_console(worker: &str) -> io::Result<()> {
             &mut info,
         )
     })?;
-    // Successful creation transfers these two handles to the caller.
-    let worker = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
-    let _job = own_suspended_worker(&worker, info.dwProcessId)?;
-    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        return Err(io::Error::last_os_error());
-    }
+    Ok(info)
+}
+
+fn wait_for_worker(worker: &OwnedHandle) -> io::Result<()> {
     // The job drops on every return path, including timeout, and owns the worker's descendants.
     match unsafe { WaitForSingleObject(worker.as_raw_handle(), 30_000) } {
         WAIT_OBJECT_0 => {}
@@ -136,6 +158,21 @@ fn job_name(pid: u32) -> Vec<u16> {
 }
 
 fn kill_on_close_job(pid: u32) -> io::Result<OwnedHandle> {
+    let job = create_job(pid)?;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    check(unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    })?;
+    Ok(job)
+}
+
+fn create_job(pid: u32) -> io::Result<OwnedHandle> {
     let name = job_name(pid);
     // The launcher alone owns the noninheritable handle and refuses pre-existing jobs.
     let handle = unsafe {
@@ -150,16 +187,6 @@ fn kill_on_close_job(pid: u32) -> io::Result<OwnedHandle> {
     if status == ERROR_ALREADY_EXISTS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    check(unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    })?;
     Ok(job)
 }
 

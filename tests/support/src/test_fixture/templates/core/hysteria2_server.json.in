@@ -1,0 +1,32 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "transport": "quic",
+      "quic_settings": {{
+        "cert": {2:?},
+        "key": {3:?},
+        "num_endpoints": 1,
+        "alpn_protocols": [
+          "h3"
+        ]
+      }},
+      "protocol": {{
+        "type": "hysteria2",
+        "password": {4:?},
+        "udp_enabled": true
+      }},
+      "listen": "{0}:{1}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

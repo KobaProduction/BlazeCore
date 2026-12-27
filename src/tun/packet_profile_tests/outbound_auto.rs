@@ -61,7 +61,17 @@ async fn check_selected_initial(gateway: &UdpSocket, origin: SocketAddr, initial
     );
     gateway.send_to(&buffer[..length], origin).await.unwrap();
 
-    let caller = loop {
+    let caller = wait_for_caller(gateway, origin, probe, initial).await;
+    verify_repeat(gateway, origin, probe, caller, initial).await;
+}
+async fn wait_for_caller(
+    gateway: &UdpSocket,
+    origin: SocketAddr,
+    probe: SocketAddr,
+    initial: &[u8],
+) -> SocketAddr {
+    let mut buffer = [0; 4096];
+    loop {
         let (length, sender) = gateway.recv_from(&mut buffer).await.unwrap();
         let next = match sender {
             sender if sender == origin => probe,
@@ -72,7 +82,16 @@ async fn check_selected_initial(gateway: &UdpSocket, origin: SocketAddr, initial
             }
         };
         gateway.send_to(&buffer[..length], next).await.unwrap();
-    };
+    }
+}
+async fn verify_repeat(
+    gateway: &UdpSocket,
+    origin: SocketAddr,
+    probe: SocketAddr,
+    caller: SocketAddr,
+    initial: &[u8],
+) {
+    let mut buffer = [0; 4096];
     loop {
         let (length, sender) = gateway.recv_from(&mut buffer).await.unwrap();
         if sender == caller {
@@ -94,7 +113,23 @@ async fn packet_flow_uses_the_same_automatic_quic_profile_after_verified_http3()
     let gateway = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let destination = gateway.local_addr().unwrap();
     let source = "192.0.2.2:41001".parse().unwrap();
-    let mut relay = PacketRelay::start_with_entries(
+    let mut relay = probe_relay(destination, ca).await;
+    let initial = quinn_initial().await;
+    let done = Notify::new();
+    relay.send(&build_udp_packet(&initial, source, destination).unwrap());
+    let result = timeout(STEP_TIMEOUT, async {
+        tokio::join!(
+            serve_probe(&origin, &done),
+            check_selected_initial(&gateway, origin.local_addr().unwrap(), &initial),
+            verify_reply(&mut relay, &done, destination, source),
+        );
+    })
+    .await;
+    relay.stop().await;
+    result.expect("the verified automatic QUIC route did not relay the PacketIo response");
+}
+async fn probe_relay(destination: SocketAddr, ca: String) -> PacketRelay {
+    PacketRelay::start_with_entries(
         json!({"repeat": {"strategy": "quic_initial_repeat"}}),
         json!([{
             "conditions": {"network": "udp"},
@@ -108,25 +143,17 @@ async fn packet_flow_uses_the_same_automatic_quic_profile_after_verified_http3()
         false,
         [json!({"pem": "probe-ca", "data": ca})],
     )
-    .await;
-    let initial = quinn_initial().await;
-    let done = Notify::new();
-    relay.send(&build_udp_packet(&initial, source, destination).unwrap());
-    let result = timeout(STEP_TIMEOUT, async {
-        tokio::join!(
-            serve_probe(&origin, &done),
-            check_selected_initial(&gateway, origin.local_addr().unwrap(), &initial),
-            async {
-                let wire = relay.recv().await;
-                let (payload, sender, target) =
-                    parse_udp_packet(PacketBuffer::copy_from_slice(&wire)).unwrap();
-                assert_eq!((sender, target), (destination, source));
-                assert_eq!(&payload[..], REPLY);
-                done.notify_one();
-            },
-        );
-    })
-    .await;
-    relay.stop().await;
-    result.expect("the verified automatic QUIC route did not relay the PacketIo response");
+    .await
+}
+async fn verify_reply(
+    relay: &mut PacketRelay,
+    done: &Notify,
+    destination: SocketAddr,
+    source: SocketAddr,
+) {
+    let wire = relay.recv().await;
+    let (payload, sender, target) = parse_udp_packet(PacketBuffer::copy_from_slice(&wire)).unwrap();
+    assert_eq!((sender, target), (destination, source));
+    assert_eq!(&payload[..], REPLY);
+    done.notify_one();
 }

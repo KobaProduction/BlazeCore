@@ -111,14 +111,17 @@ fn service_ingress_ports(packet: &[u8]) -> Option<(IpProtocol, u16, u16)> {
     {
         return None;
     }
-    let protocol = ip.next_header();
+    transport_ports(ip.next_header(), ip.payload())
+}
+
+fn transport_ports(protocol: IpProtocol, payload: &[u8]) -> Option<(IpProtocol, u16, u16)> {
     match protocol {
         IpProtocol::Tcp => {
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            let tcp = TcpPacket::new_checked(payload).ok()?;
             Some((protocol, tcp.src_port(), tcp.dst_port()))
         }
         IpProtocol::Udp => {
-            let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+            let udp = UdpPacket::new_checked(payload).ok()?;
             Some((protocol, udp.src_port(), udp.dst_port()))
         }
         _ => None,
@@ -129,6 +132,33 @@ fn service_ingress_ports(packet: &[u8]) -> Option<(IpProtocol, u16, u16)> {
 #[ignore = "requires an elevated Windows terminal for Wintun and IP Helper route changes"]
 async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyhow::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
+    let configs = managed_configs()?;
+    let clock = Arc::default();
+    let factory = standalone_factory(&resources, &clock);
+    let (mut session, tun) = prepare_managed(configs, &factory).await?;
+    let target = "198.51.100.211".parse().unwrap();
+    let before = routes::best_interface(target).ok();
+    let index = Some(attach_capture(&mut session)?);
+    assert_ne!(routes::best_interface(target).ok(), index);
+    let mut relay = start_managed_stack(&session, tun, &factory, None).await?;
+    session.activate().await?;
+    assert_eq!(routes::best_interface(target).ok(), index);
+    session.deactivate().await?;
+    assert_eq!(routes::best_interface(target).ok(), before);
+    relay.request_stop();
+    timeout(TEST_TIMEOUT, relay.wait()).await???;
+    session.close().await?;
+    Ok(())
+}
+
+fn attach_capture(session: &mut Session) -> io::Result<NonZeroU32> {
+    let device = WindowsPacketIo::open_for_test(session.spec.device.clone())?;
+    let capture = Capture::from_device(device, false)?;
+    let index = capture.index();
+    session.set_capture(NetworkCapture::Local(capture));
+    Ok(index)
+}
+fn managed_configs() -> io::Result<Vec<Config>> {
     let config = serde_json::json!({
         "version":1,
         "inbounds":{"test":{
@@ -140,10 +170,13 @@ async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyh
         }},
         "routing":{"block":{"default":{"type":"reject"}}}
     });
-    let configs = crate::config::load_config_str(&config.to_string())?;
-    let clock = Arc::default();
-    let factory = standalone_factory(&resources, &clock);
-    let mut session = Session::prepare(&configs, &factory).await?.unwrap();
+    crate::config::load_config_str(&config.to_string())
+}
+async fn prepare_managed(
+    configs: Vec<Config>,
+    factory: &ClientTransportFactory<'_>,
+) -> anyhow::Result<(Session, ResolvedTunConfig)> {
+    let session = Session::prepare(&configs, factory).await?.unwrap();
     let config = crate::config::compile_configs(configs)
         .await?
         .configs
@@ -151,22 +184,7 @@ async fn managed_capture_installs_and_removes_a_specific_windows_route() -> anyh
     let ResolvedConfig::TunServer(tun) = config else {
         panic!("expected a TUN config")
     };
-    let target = "198.51.100.211".parse().unwrap();
-    let before = routes::best_interface(target).ok();
-    let device = WindowsPacketIo::open_for_test(session.spec.device.clone())?;
-    let capture = Capture::from_device(device, false)?;
-    let index = Some(capture.index());
-    session.set_capture(NetworkCapture::Local(capture));
-    assert_ne!(routes::best_interface(target).ok(), index);
-    let mut relay = start_managed_stack(&session, tun, &factory, None).await?;
-    session.activate().await?;
-    assert_eq!(routes::best_interface(target).ok(), index);
-    session.deactivate().await?;
-    assert_eq!(routes::best_interface(target).ok(), before);
-    relay.request_stop();
-    timeout(TEST_TIMEOUT, relay.wait()).await???;
-    session.close().await?;
-    Ok(())
+    Ok((session, tun))
 }
 
 #[tokio::test]
@@ -188,15 +206,31 @@ async fn service_capture_relays_tcp_udp_and_cleans_up_for_an_ordinary_user() -> 
 
 async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
     let resources = crate::resources::test_support::new_scope(Default::default());
+    let (tcp, udp) = bind_targets().await?;
+    let clock = Arc::default();
+    let factory = standalone_factory(&resources, &clock);
+    let mut session = service_session(&factory).await?;
+    let (index, before) = service_route(&session)?;
+    let flows = Arc::new([
+        IngressFlow::new(IpProtocol::Tcp, tcp.local_addr()?.port(), None),
+        IngressFlow::new(IpProtocol::Udp, udp.local_addr()?.port(), None),
+    ]);
+    let relay = start_service_stack(&session, &factory, Arc::clone(&flows)).await?;
+    activate_service(&mut session, index).await?;
+    let traffic = check_roundtrips(tcp, udp, SERVICE_TARGET).await;
+    release_service(session, relay, index, before, graceful).await?;
+    report_traffic(traffic, &flows)
+}
+async fn bind_targets() -> anyhow::Result<(TcpListener, UdpSocket)> {
     let tcp = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind TCP target listener on loopback")?;
     let udp = UdpSocket::bind("127.0.0.1:0")
         .await
         .context("bind UDP target socket on loopback")?;
-    let clock = Arc::default();
-    let factory = standalone_factory(&resources, &clock);
-    let mut session = service_session(&factory).await?;
+    Ok((tcp, udp))
+}
+fn service_route(session: &Session) -> anyhow::Result<(NonZeroU32, Option<NonZeroU32>)> {
     let Some(NetworkCapture::Service(client)) = session.capture.as_ref() else {
         anyhow::bail!("the process did not connect to the Windows TUN service");
     };
@@ -204,17 +238,24 @@ async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
     let target = SERVICE_TARGET.into();
     let before = routes::best_interface(target).ok();
     assert_ne!(before, Some(index), "routes must wait for stack readiness");
-    let flows = Arc::new([
-        IngressFlow::new(IpProtocol::Tcp, tcp.local_addr()?.port(), None),
-        IngressFlow::new(IpProtocol::Udp, udp.local_addr()?.port(), None),
-    ]);
-    let relay = start_service_stack(&session, &factory, Arc::clone(&flows)).await?;
+    Ok((index, before))
+}
+async fn activate_service(session: &mut Session, index: NonZeroU32) -> anyhow::Result<()> {
     session
         .activate()
         .await
         .context("activate service /32 route")?;
-    assert_eq!(routes::best_interface(target)?, index);
-    let traffic = check_roundtrips(tcp, udp, SERVICE_TARGET).await;
+    assert_eq!(routes::best_interface(SERVICE_TARGET.into())?, index);
+    Ok(())
+}
+async fn release_service(
+    mut session: Session,
+    relay: TunTask,
+    index: NonZeroU32,
+    before: Option<NonZeroU32>,
+    graceful: bool,
+) -> anyhow::Result<()> {
+    let target = SERVICE_TARGET.into();
     if graceful {
         session.deactivate().await?;
         assert_eq!(routes::best_interface(target).ok(), before);
@@ -222,14 +263,17 @@ async fn accept_service_session(graceful: bool) -> anyhow::Result<()> {
     // Dropping the control channel also models an unexpected exit of the core process.
     drop(session);
     assert!(timeout(TEST_TIMEOUT, relay.wait()).await??.is_err());
-    timeout(TEST_TIMEOUT, async {
-        while interface_exists(index)? {
-            sleep(Duration::from_millis(50)).await;
-        }
-        Ok::<_, io::Error>(())
-    })
-    .await??;
+    timeout(TEST_TIMEOUT, wait_for_removal(index)).await??;
     assert_eq!(routes::best_interface(target).ok(), before);
+    Ok(())
+}
+async fn wait_for_removal(index: NonZeroU32) -> io::Result<()> {
+    while interface_exists(index)? {
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok::<_, io::Error>(())
+}
+fn report_traffic(traffic: anyhow::Result<()>, flows: &[IngressFlow; 2]) -> anyhow::Result<()> {
     traffic.with_context(|| {
         format!(
             "client PacketIo ingress observed (TCP={}, UDP={}; early TCP error may cancel UDP)",

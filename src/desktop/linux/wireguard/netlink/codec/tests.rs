@@ -77,18 +77,17 @@ fn netlink_rejects_bad_outer_and_nested_lengths() {
     );
 }
 
+fn message(payload: &[u8]) -> Message<'_> {
+    Message {
+        kind: 2,
+        flags: 0,
+        sequence: 1,
+        port: 41,
+        payload,
+    }
+}
 #[test]
 fn netlink_ack_checks_its_request_header_and_redacts_extensions() {
-    fn message(payload: &[u8]) -> Message<'_> {
-        Message {
-            kind: 2,
-            flags: 0,
-            sequence: 1,
-            port: 41,
-            payload,
-        }
-    }
-
     let mut request = Request::new(42, 5, 1, 41, 1, 1);
     let echoed = request.finish()[..HEADER_LEN].to_vec();
     let mut payload = 0i32.to_ne_bytes().to_vec();

@@ -293,6 +293,20 @@ impl State {
                 .map_err(ApplyError::Change);
         }
         let subjects = granted_subjects(&change);
+        self.check_capacity(&subjects)?;
+        let vmess = self.updated_vmess_keys(&change, keys.vmess)?;
+        let tuic = self.updated_tuic_keys(&change, keys.tuic)?;
+        let applied = self
+            .directory
+            .apply(revision, fingerprint, change, clock.wall.as_secs())
+            .map_err(ApplyError::Change)?;
+        self.vmess_keys = vmess;
+        self.tuic_keys = tuic;
+        self.revoke(&applied.invalidated);
+        self.refresh_accounts(subjects, clock);
+        Ok(applied)
+    }
+    fn check_capacity(&self, subjects: &BTreeSet<Subject>) -> Result<(), ApplyError> {
         let added = subjects
             .iter()
             .filter(|subject| !self.accounts.contains_key(subject))
@@ -302,15 +316,10 @@ impl State {
                 blazecore_domain::inbound_access::Error::Capacity,
             ));
         }
-        let vmess = self.updated_vmess_keys(&change, keys.vmess)?;
-        let tuic = self.updated_tuic_keys(&change, keys.tuic)?;
-        let applied = self
-            .directory
-            .apply(revision, fingerprint, change, clock.wall.as_secs())
-            .map_err(ApplyError::Change)?;
-        self.vmess_keys = vmess;
-        self.tuic_keys = tuic;
-        for subject in &applied.invalidated {
+        Ok(())
+    }
+    fn revoke(&mut self, invalidated: &[Subject]) {
+        for subject in invalidated {
             if let Some(lease) = self
                 .accounts
                 .get_mut(subject)
@@ -319,6 +328,8 @@ impl State {
                 lease.revoked.cancel();
             }
         }
+    }
+    fn refresh_accounts(&mut self, subjects: BTreeSet<Subject>, clock: Clock) {
         for subject in subjects {
             let grant = self.directory.grant(subject).expect("applied grant");
             let account = self
@@ -327,7 +338,6 @@ impl State {
                 .or_insert_with(|| Account::new(subject));
             account.refresh_lease(grant.expires_at, clock);
         }
-        Ok(applied)
     }
 
     fn updated_vmess_keys(
@@ -341,22 +351,25 @@ impl State {
         match change {
             Change::Replace(_) => {}
             Change::Upsert(Grant { subject, .. }) | Change::Revoke(subject) => {
-                incoming.extend(
-                    self.vmess_keys
-                        .iter()
-                        .filter(|(key, _)| {
-                            self.directory
-                                .lookup(*key)
-                                .is_some_and(|grant| grant.subject != *subject)
-                        })
-                        .cloned(),
-                );
+                self.retain_vmess(&mut incoming, *subject);
             }
         }
         if incoming.len() > MAX_VMESS_KEYS {
             return Err(ApplyError::VmessCapacity);
         }
         Ok(Arc::new(incoming))
+    }
+    fn retain_vmess(&self, incoming: &mut VmessKeys, subject: Subject) {
+        incoming.extend(
+            self.vmess_keys
+                .iter()
+                .filter(|(key, _)| {
+                    self.directory
+                        .lookup(*key)
+                        .is_some_and(|grant| grant.subject != subject)
+                })
+                .cloned(),
+        );
     }
 }
 

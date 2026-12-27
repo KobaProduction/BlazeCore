@@ -198,6 +198,14 @@ async fn attempt(
         }
     };
     let failure = run_attempt(exchange, timeout).await.err();
+    sample(start, phase, traffic, failure)
+}
+fn sample(
+    start: Instant,
+    phase: DiscordDiscoveryPhase,
+    traffic: TrafficCounter,
+    failure: Option<super::AttemptFailure>,
+) -> DiscordDiscoverySample {
     DiscordDiscoverySample {
         reachable: failure.is_none(),
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -254,7 +262,10 @@ fn valid_reply(datagram: &[u8], target: SocketAddr, ssrc: u32) -> bool {
     {
         return false;
     }
-    let address = &body[8..72];
+    valid_address(&body[8..72])
+}
+
+fn valid_address(address: &[u8]) -> bool {
     let Some(end) = address.iter().position(|&byte| byte == 0) else {
         return false;
     };
@@ -294,6 +305,10 @@ mod tests {
                 SSRC
             ));
         }
+        reject_source(v4);
+        reject_payload(v4);
+    }
+    fn reject_source(v4: SocketAddr) {
         for source in ["192.0.2.2:5000", "192.0.2.1:5001"] {
             assert!(!valid_reply(
                 &response(source.parse().unwrap(), SSRC, b"192.0.2.3"),
@@ -301,6 +316,8 @@ mod tests {
                 SSRC
             ));
         }
+    }
+    fn reject_payload(v4: SocketAddr) {
         assert!(!valid_reply(
             &response(v4, SSRC + 1, b"192.0.2.3"),
             v4,

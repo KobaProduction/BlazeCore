@@ -4,8 +4,8 @@ use core::net::{IpAddr, SocketAddr};
 
 use blazecore_domain::endpoint::{Address, Endpoint, ResolvedEndpoint};
 use blazecore_domain::route_preparation::{
-    CachePolicy, DestinationError, DestinationOrigin, RequestedAddress, RouteEndpoint, RuleAction,
-    RuleKey, intercept_local_dns, override_target,
+    CachePolicy, DestinationError, DestinationOrigin, HostInspection, RequestedAddress,
+    RouteEndpoint, RuleAction, RuleKey, intercept_local_dns, override_target,
 };
 use blazecore_domain::routing::RuleEvaluation;
 
@@ -31,7 +31,7 @@ pub enum IngressTarget<L> {
     Forward(PreparedDestination<L>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedDestination<L> {
     original: Option<L>,
     target: ResolvedEndpoint<L>,
@@ -53,8 +53,8 @@ impl<L> PreparedDestination<L> {
         self.origin
     }
 
-    pub fn should_sniff(&self, enabled: bool, has_hostname_rules: bool) -> bool {
-        self.origin.should_sniff(enabled, has_hostname_rules)
+    pub fn should_sniff(&self, inspection: HostInspection) -> bool {
+        self.origin.should_sniff(inspection)
     }
 }
 
@@ -64,33 +64,54 @@ pub fn prepare<L: RouteEndpoint, E: PrepareEffects>(
 ) -> Result<IngressTarget<L>, E::Error> {
     let endpoint = requested.endpoint().as_endpoint();
     let address = RequestedAddress::from_endpoint(endpoint);
-    if let RequestedAddress::Hostname(name) = address {
-        effects.normalize(name)?;
-    }
+    validate_hostname(effects, address)?;
     let port = endpoint.port();
     if intercept_local_dns(port, effects.intercepts_dns()) {
         return Ok(IngressTarget::LocalDns {
             wire_destination: requested.into_endpoint(),
         });
     }
+    if let Some((replacement, origin)) = replacement(effects, address, port)? {
+        return Ok(replace_target(requested, replacement, origin));
+    }
+    let origin = address.origin();
+    prepare_real(effects, requested, origin)
+}
+
+type Replacement = Option<(Endpoint, DestinationOrigin)>;
+
+fn replacement<E: PrepareEffects>(
+    effects: &E,
+    address: RequestedAddress<'_>,
+    port: u16,
+) -> Result<Replacement, E::Error> {
     if let Some(ip) = address.ip()
         && let Some(name) = effects.restore_fake(ip)?
     {
-        return Ok(replace_target(
-            requested,
-            Endpoint::new(Address::Hostname(name), port),
-            DestinationOrigin::FakeDns,
-        ));
+        let fake = Endpoint::new(Address::Hostname(name), port);
+        return Ok(Some((fake, DestinationOrigin::FakeDns)));
     }
-    let origin = address.origin();
     if let RequestedAddress::NumericHostname(ip) = address {
         validate_address(effects, ip)?;
-        return Ok(replace_target(
-            requested,
-            Endpoint::from_ip_addr(ip, port),
-            origin,
-        ));
+        return Ok(Some((Endpoint::from_ip_addr(ip, port), address.origin())));
     }
+    Ok(None)
+}
+fn validate_hostname<E: TargetEffects>(
+    effects: &E,
+    address: RequestedAddress<'_>,
+) -> Result<(), E::Error> {
+    if let RequestedAddress::Hostname(name) = address {
+        effects.normalize(name)?;
+    }
+    Ok(())
+}
+
+fn prepare_real<L: RouteEndpoint, E: TargetEffects>(
+    effects: &E,
+    requested: ResolvedEndpoint<L>,
+    origin: DestinationOrigin,
+) -> Result<IngressTarget<L>, E::Error> {
     validate_real_target(effects, &requested)?;
     Ok(IngressTarget::Forward(PreparedDestination {
         original: None,
@@ -233,6 +254,21 @@ where
     Ok(key)
 }
 
+fn normalize_target<'a, E: TargetEffects>(
+    effects: &E,
+    endpoint: &'a Endpoint,
+    hint: Option<&str>,
+) -> Result<Option<impl AsRef<str> + Send + 'a>, E::Error> {
+    if hint.is_some() {
+        return Ok(None);
+    }
+    endpoint
+        .address()
+        .hostname()
+        .map(|name| effects.normalize(name))
+        .transpose()
+}
+
 async fn select_uncached<L, T, E>(
     effects: &E,
     target: &ResolvedEndpoint<L>,
@@ -245,16 +281,7 @@ where
     E: RouteEffects<L, T>,
 {
     let endpoint = target.endpoint();
-    let normalized = if hint.is_none() {
-        endpoint
-            .as_endpoint()
-            .address()
-            .hostname()
-            .map(|name| effects.normalize(name))
-            .transpose()?
-    } else {
-        None
-    };
+    let normalized = normalize_target(effects, endpoint.as_endpoint(), hint)?;
     let hostname = hint.or_else(|| normalized.as_ref().map(AsRef::as_ref));
     let pinned = target.resolved_addr();
     let ip = pinned
@@ -316,6 +343,25 @@ where
     }
 }
 
+fn forward_target<L: RouteEndpoint>(
+    original: Option<L>,
+    target: ResolvedEndpoint<L>,
+    replacement: Option<&Endpoint>,
+) -> (L, ResolvedEndpoint<L>) {
+    match replacement {
+        Some(replacement) => {
+            let destination = override_target(target.endpoint(), replacement);
+            (
+                original.unwrap_or_else(|| target.into_endpoint()),
+                destination,
+            )
+        }
+        None => (
+            original.unwrap_or_else(|| target.endpoint().clone()),
+            target,
+        ),
+    }
+}
 fn apply_action<L: RouteEndpoint, T, E: RouteEffects<L, T>>(
     effects: &E,
     key: RuleKey,
@@ -327,19 +373,7 @@ fn apply_action<L: RouteEndpoint, T, E: RouteEffects<L, T>>(
             override_target: replacement,
         } = effects.action(rule_index)
     {
-        let (wire_destination, target) = match replacement {
-            Some(replacement) => {
-                let replacement = override_target(target.endpoint(), replacement);
-                (
-                    original.unwrap_or_else(|| target.into_endpoint()),
-                    replacement,
-                )
-            }
-            None => (
-                original.unwrap_or_else(|| target.endpoint().clone()),
-                target,
-            ),
-        };
+        let (wire_destination, target) = forward_target(original, target, replacement);
         validate_real_target(effects, &target)?;
         return Ok(RoutedDestination {
             wire_destination,

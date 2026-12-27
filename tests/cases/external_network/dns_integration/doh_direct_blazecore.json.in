@@ -1,0 +1,19 @@
+[
+  {{
+    "dns_group": "doh-dns",
+    "dns_servers": [
+      {{
+        "url": "https://1.1.1.1/dns-query"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "doh-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

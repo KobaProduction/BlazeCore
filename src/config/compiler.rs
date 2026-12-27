@@ -197,6 +197,7 @@ fn visit_keys(node: &Node<SourceLeafId>, visit: &mut impl FnMut(SourceLeafId)) {
         }
     }
 }
+#[derive(Default)]
 struct Catalog<'a> {
     base: &'a [Option<DraftClient>],
     local: Vec<Option<DraftClient>>,
@@ -303,21 +304,7 @@ impl LeafCompiler for Compiler<'_> {
                 super::composition::validate_position(&binding.client, offset)
             }
             DraftClient::Pending(source, _) => {
-                source.validate_quic_key_exchange(offset == 0)?;
-                crate::quic_client::validate(source, offset == 0)?;
-                let xhttp = super::validate::source_xhttp(&source.protocol);
-                super::composition::validate_position_flags(
-                    source.protocol.is_direct(),
-                    source.protocol.is_wireguard(),
-                    source.transport == super::Transport::Quic && xhttp.is_some(),
-                    xhttp.is_some_and(|xhttp| {
-                        crate::xhttp::connector::download_needs_native_socket_for(
-                            &source.transport,
-                            xhttp,
-                        )
-                    }),
-                    offset,
-                )
+                super::composition::validate_source_position(source, offset)
             }
         }
     }
@@ -327,207 +314,12 @@ impl LeafCompiler for Compiler<'_> {
         }
     }
 }
-fn decode_chain(hops: OneOrSome<ClientChainHop>, catalog: &mut Catalog<'_>) -> Program {
-    let is_list = matches!(hops, OneOrSome::Some(_));
-    let stages = hops
-        .into_vec()
-        .into_iter()
-        .map(|hop| match hop {
-            ClientChainHop::Single(value) => Stage::Single(decode_selection(value, catalog)),
-            ClientChainHop::Pool(values) => Stage::Pool(
-                values
-                    .into_vec()
-                    .into_iter()
-                    .map(|value| decode_selection(value, catalog))
-                    .collect(),
-            ),
-        })
-        .collect();
-    Program { stages, is_list }
-}
-fn decode_selection(value: ConfigSelection<ClientConfig>, catalog: &mut Catalog<'_>) -> Selection {
-    match value {
-        ConfigSelection::GroupName(name) => Selection::Reference(GroupKey(name)),
-        ConfigSelection::Config(mut source) => {
-            let carrier = match &mut source.protocol {
-                ClientProxyConfig::Wireguard(config) => config
-                    .peer_client_chain
-                    .take()
-                    .map(|chain| decode_chain(chain.hops, catalog)),
-                _ => None,
-            };
-            let id = catalog.insert(DraftClient::Pending(source, carrier.is_some()));
-            Selection::Leaf(SourceLeaf { id, carrier })
-        }
-    }
-}
-fn encode_chain(
-    chain: Chain<ClientBinding>,
-    kinds: &HashMap<String, GroupType>,
-    pem_bytes: &mut usize,
-) -> ResolvedClientChain {
-    let hops = chain
-        .stages
-        .into_iter()
-        .map(|node| encode_node(node, kinds, pem_bytes))
-        .collect();
-    ChainPlan {
-        hops: encode_sequence(hops, chain.is_list),
-    }
-}
-fn encode_node(
-    node: Node<ClientBinding>,
-    kinds: &HashMap<String, GroupType>,
-    pem_bytes: &mut usize,
-) -> HopPlan<ResolvedClientConfig> {
-    match node {
-        Node::Leaf(leaf) => {
-            *pem_bytes += leaf.value.pem_bytes;
-            HopPlan::Single(leaf.value.client)
-        }
-        Node::Choice(choice) => HopPlan::Choice(Box::new(ChoicePlan {
-            group_type: if choice.name.is_empty() {
-                GroupType::RoundRobin
-            } else {
-                kinds[&choice.name].clone()
-            },
-            name: choice.name,
-            labels: choice.labels,
-            members: choice
-                .members
-                .into_iter()
-                .map(|chain| encode_chain(chain, kinds, pem_bytes))
-                .collect(),
-        })),
-    }
-}
-fn encode_sequence<T>(mut values: Vec<T>, is_list: bool) -> OneOrSome<T> {
-    if is_list || values.len() != 1 {
-        OneOrSome::Some(values)
-    } else {
-        OneOrSome::One(values.pop().expect("single sequence has a stage"))
-    }
-}
-pub(super) fn compile_groups(
-    raw: HashMap<String, (GroupType, OneOrSome<super::ClientGroupMember>)>,
-    pems: &NamedPems,
-    limits: GlobalLimits,
-    browser: &Dialer,
-) -> io::Result<Groups> {
-    let mut catalog = Catalog {
-        base: &[],
-        local: Vec::new(),
-        free: Vec::new(),
-    };
-    let (source, kinds) = decode_groups(raw, &mut catalog);
-    if catalog.local.len() > MAX_NAMED_GROUP_NODES {
-        return Err(plan_error(PlanError::NamedGroupNodeLimit));
-    }
-    let mut compiler = Compiler {
-        catalog,
-        kinds: &kinds,
-        pems,
-        limits,
-        browser,
-    };
-    let expanded = compile_plan::expand_groups(source, &mut compiler).map_err(compile_error)?;
-    let plans = compile_plan::lower_groups(expanded, &mut compiler).map_err(compile_error)?;
-    let (plans, leaves) = compact_catalog(plans, compiler.catalog.local)?;
-    Ok(Groups {
-        plans,
-        leaves,
-        kinds,
-        browser: browser.clone(),
-        profiled_direct: Default::default(),
-        anti_dpi_profiles: Default::default(),
-    })
-}
-fn compact_catalog(
-    plans: ExpandedGroups,
-    mut slots: Vec<Option<DraftClient>>,
-) -> io::Result<(ExpandedGroups, Box<[Option<DraftClient>]>)> {
-    let mut remap = vec![usize::MAX; slots.len()];
-    let mut next = 0usize;
-    for index in 0..slots.len() {
-        if let Some(client) = slots[index].take() {
-            debug_assert!(matches!(&client, DraftClient::Ready(_)));
-            assert!(
-                slots[next].is_none(),
-                "compaction only writes consumed slots"
-            );
-            slots[next] = Some(client);
-            remap[index] = next;
-            next += 1;
-        }
-    }
-    slots.truncate(next);
-    let mut plans = plans.into_plans();
-    for node in plans.values_mut() {
-        remap_keys(node, &remap);
-    }
-    Ok((
-        ExpandedGroups::validate(plans).map_err(plan_error)?,
-        slots.into_boxed_slice(),
-    ))
-}
-fn remap_keys(node: &mut Node<SourceLeafId>, remap: &[usize]) {
-    match node {
-        Node::Leaf(leaf) => {
-            let index = remap[leaf.value.0];
-            assert_ne!(
-                index,
-                usize::MAX,
-                "every published key retains a ready binding"
-            );
-            leaf.value = SourceLeafId(index);
-        }
-        Node::Choice(choice) => {
-            for chain in &mut choice.members {
-                for node in &mut chain.stages {
-                    remap_keys(node, remap);
-                }
-            }
-        }
-    }
-}
-fn decode_groups(
-    raw: HashMap<String, (GroupType, OneOrSome<super::ClientGroupMember>)>,
-    catalog: &mut Catalog<'_>,
-) -> (HashMap<GroupKey, Group>, HashMap<String, GroupType>) {
-    let mut kinds = HashMap::new();
-    let groups = raw
-        .into_iter()
-        .map(|(name, (kind, values))| {
-            let mut labels = Vec::new();
-            let mut members = Vec::new();
-            for (index, member) in values.into_vec().into_iter().enumerate() {
-                labels.push(
-                    crate::control::catalog::group_member_name(&member)
-                        .unwrap_or_else(|| format!("{name}-chain-{}", index + 1)),
-                );
-                members.push(decode_chain(member.into_chain().hops, catalog));
-            }
-            let key = GroupKey(name);
-            let group = Group {
-                annotate_origin: key.0 != "direct",
-                key: key.clone(),
-                kind: choice_kind(&kind),
-                labels,
-                members,
-            };
-            kinds.insert(key.0.clone(), kind);
-            (key, group)
-        })
-        .collect();
-    (groups, kinds)
-}
-fn choice_kind(kind: &GroupType) -> ChoiceKind {
-    match kind {
-        GroupType::RoundRobin => ChoiceKind::RoundRobin,
-        GroupType::Selector => ChoiceKind::Manual,
-        GroupType::UrlTest(_) => ChoiceKind::Automatic,
-    }
-}
+
+mod codec;
+mod named;
+use codec::{decode_chain, encode_chain};
+pub(super) use named::compile_groups;
+
 pub(super) fn compile_chain(
     hops: OneOrSome<ClientChainHop>,
     groups: &Groups,
@@ -609,15 +401,18 @@ pub(super) fn plan_error(error: PlanError) -> io::Error {
             "Client group '{}' references unknown group '{}'",
             group.0, dependency.0
         ),
-        PlanError::Cycle(keys) => format!(
-            "Circular dependency detected in client groups: {}",
-            keys.into_iter()
-                .map(|key| key.0)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        PlanError::Cycle(keys) => cycle_message(keys),
     };
     super::composition::invalid(message)
+}
+
+fn cycle_message(keys: Vec<GroupKey>) -> String {
+    let path = keys
+        .into_iter()
+        .map(|key| key.0)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Circular dependency detected in client groups: {path}")
 }
 fn compile_error(error: CompileError<io::Error>) -> io::Error {
     match error {

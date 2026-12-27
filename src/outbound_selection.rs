@@ -45,13 +45,13 @@ impl ProbeTransport {
 
 #[derive(Debug)]
 pub(crate) struct ProbePlan {
-    url: url::Url,
-    target: NetLocation,
-    tls: Arc<rustls::ClientConfig>,
-    candidates: Vec<NamedProfile>,
-    fallback: Option<NamedProfile>,
-    transport: ProbeTransport,
-    quic_version: QuicVersion,
+    pub(crate) url: url::Url,
+    pub(crate) target: NetLocation,
+    pub(crate) tls: Arc<rustls::ClientConfig>,
+    pub(crate) candidates: Vec<NamedProfile>,
+    pub(crate) fallback: Option<NamedProfile>,
+    pub(crate) transport: ProbeTransport,
+    pub(crate) quic_version: QuicVersion,
 }
 
 #[derive(Debug, Clone)]
@@ -61,26 +61,6 @@ pub(crate) struct NamedProfile {
 }
 
 impl ProbePlan {
-    pub(crate) fn new(
-        url: url::Url,
-        target: NetLocation,
-        tls: rustls::ClientConfig,
-        candidates: Vec<NamedProfile>,
-        fallback: Option<NamedProfile>,
-        transport: ProbeTransport,
-        quic_version: QuicVersion,
-    ) -> Self {
-        Self {
-            url,
-            target,
-            tls: Arc::new(tls),
-            candidates,
-            fallback,
-            transport,
-            quic_version,
-        }
-    }
-
     fn matches(&self, target: &NetLocation) -> bool {
         if self.target.port() != target.port() {
             return false;
@@ -93,6 +73,19 @@ impl ProbePlan {
             _ => self.target.address() == target.address(),
         }
     }
+}
+
+mod round;
+
+pub(crate) struct Resolution<'a> {
+    pub(crate) resolver: &'a Arc<dyn Resolver>,
+    pub(crate) family: Option<DirectIpFamily>,
+}
+
+#[derive(Clone, Copy)]
+struct Round<'a> {
+    checkpoint: NetworkCheckpoint,
+    notes: Option<&'a ConnectionNotes>,
 }
 
 enum Choice {
@@ -203,8 +196,7 @@ impl AutoProfile {
     pub(crate) async fn select_tcp<F, D>(
         &self,
         target: ResolvedLocation,
-        resolver: &Arc<dyn Resolver>,
-        family: Option<DirectIpFamily>,
+        resolution: Resolution<'_>,
         notes: Option<&ConnectionNotes>,
         dial: D,
     ) -> io::Result<SelectedProfile<'_, &Strategy>>
@@ -215,7 +207,7 @@ impl AutoProfile {
         if self.transport() != ProbeTransport::Https {
             return Err(wrong_transport());
         }
-        self.select(target, resolver, family, notes, |strategy, target| {
+        self.select(target, resolution, notes, |strategy, target| {
             probe::request(&self.plan, strategy, dial(target))
         })
         .await
@@ -224,8 +216,7 @@ impl AutoProfile {
     pub(crate) async fn select_udp<F, D>(
         &self,
         target: ResolvedLocation,
-        resolver: &Arc<dyn Resolver>,
-        family: Option<DirectIpFamily>,
+        resolution: Resolution<'_>,
         info: &crate::control::flows::FlowInfo,
         dial: D,
     ) -> io::Result<SelectedProfile<'_, UdpProfiles>>
@@ -238,37 +229,22 @@ impl AutoProfile {
         {
             return Err(wrong_transport());
         }
+        let verify = |strategy: Strategy, target: ResolvedLocation| {
+            let pinned = target.resolved_addr().expect("resolved probe target");
+            let profile = as_udp(&strategy);
+            let connection = dial(target, profile);
+            Box::pin(quic::request(&self.plan, pinned, profile, connection))
+        };
         let selected = self
-            .select(
-                target,
-                resolver,
-                family,
-                info.notes.as_deref(),
-                |strategy, target| {
-                    let pinned = target.resolved_addr().expect("resolved probe target");
-                    let profile = as_udp(&strategy);
-                    Box::pin(quic::request(
-                        &self.plan,
-                        pinned,
-                        profile,
-                        dial(target, profile),
-                    ))
-                },
-            )
+            .select(target, resolution, info.notes.as_deref(), verify)
             .await?;
-        Ok(SelectedProfile {
-            target: selected.target,
-            strategy: as_udp(selected.strategy),
-            checkpoint: selected.checkpoint,
-            selection: selected.selection,
-        })
+        Ok(selected.udp())
     }
 
     async fn select<F, V>(
         &self,
-        mut target: ResolvedLocation,
-        resolver: &Arc<dyn Resolver>,
-        family: Option<DirectIpFamily>,
+        target: ResolvedLocation,
+        resolution: Resolution<'_>,
         notes: Option<&ConnectionNotes>,
         verify: V,
     ) -> io::Result<SelectedProfile<'_, &Strategy>>
@@ -276,45 +252,51 @@ impl AutoProfile {
         F: Future<Output = io::Result<()>>,
         V: Fn(Strategy, ResolvedLocation) -> F,
     {
-        if !self.plan.matches(target.location()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "destination is outside the configured anti_dpi_auto authority",
-            ));
-        }
+        self.plan.check_target(&target)?;
         let _participant = self.participants.try_acquire().map_err(|_| probes_busy())?;
         let network = self.resources.network_revision();
         let checkpoint = network.checkpoint();
-        let selected = match network
-            .while_current(
-                checkpoint,
-                timeout(
-                    ROUND_BUDGET,
-                    self.select_inner(&target, resolver, family, notes, checkpoint, verify),
-                ),
-            )
-            .await
-        {
+        let round = Round { checkpoint, notes };
+        let selection = self.select_inner(&target, resolution, round, verify);
+        let choice = self.with_deadline(round, selection).await?;
+        Ok(self.selected(target, choice, round))
+    }
+
+    async fn with_deadline(
+        &self,
+        round: Round<'_>,
+        selection: impl Future<Output = io::Result<Choice>>,
+    ) -> io::Result<Choice> {
+        let network = self.resources.network_revision();
+        let result = network
+            .while_current(round.checkpoint, timeout(ROUND_BUDGET, selection))
+            .await;
+        match result {
             Ok(Ok(result)) => result,
             Err(error) => Err(error),
             Ok(Err(_)) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "anti_dpi_auto selection timed out",
             )),
-        };
-        let choice = match selected {
-            Ok(choice) => choice,
-            Err(error) => {
-                note(
-                    notes,
-                    format_args!("anti_dpi_auto failed ({:?})", error.kind()),
-                );
-                return Err(error);
-            }
-        };
+        }
+        .inspect_err(|error| {
+            note(
+                round.notes,
+                format_args!("anti_dpi_auto failed ({:?})", error.kind()),
+            )
+        })
+    }
+
+    fn selected(
+        &self,
+        mut target: ResolvedLocation,
+        choice: Choice,
+        round: Round<'_>,
+    ) -> SelectedProfile<'_, &Strategy> {
+        let Round { notes, checkpoint } = round;
         let (address, profile, outcome) = self.chosen_profile(choice, notes);
         target.set_resolved(address);
-        Ok(SelectedProfile {
+        SelectedProfile {
             target,
             strategy: &profile.strategy,
             checkpoint,
@@ -322,7 +304,7 @@ impl AutoProfile {
                 profile: &profile.name,
                 outcome,
             },
-        })
+        }
     }
 
     fn chosen_profile(
@@ -331,18 +313,7 @@ impl AutoProfile {
         notes: Option<&ConnectionNotes>,
     ) -> (SocketAddr, &NamedProfile, AutoSelectionOutcome) {
         match choice {
-            Choice::Verified(winner) => {
-                let profile = &self.plan.candidates[winner.index];
-                note(
-                    notes,
-                    format_args!(
-                        "anti_dpi_auto selected candidate {} ({})",
-                        winner.index + 1,
-                        crate::anti_dpi::strategy_kind(profile.strategy)
-                    ),
-                );
-                (winner.address, profile, AutoSelectionOutcome::Verified)
-            }
+            Choice::Verified(winner) => self.verified(winner, notes),
             Choice::Fallback(address) => {
                 let profile = self.plan.fallback.as_ref().expect("configured fallback");
                 note(
@@ -357,146 +328,43 @@ impl AutoProfile {
         }
     }
 
-    async fn select_inner<F, V>(
+    fn verified(
         &self,
-        target: &ResolvedLocation,
-        resolver: &Arc<dyn Resolver>,
-        family: Option<DirectIpFamily>,
+        winner: Winner<SocketAddr>,
         notes: Option<&ConnectionNotes>,
-        checkpoint: NetworkCheckpoint,
-        verify: V,
-    ) -> io::Result<Choice>
-    where
-        F: Future<Output = io::Result<()>>,
-        V: Fn(Strategy, ResolvedLocation) -> F,
-    {
-        let mut cached = self.selection.lock().await;
-        let selection = cached.for_network(checkpoint);
-        let now = Instant::now().into_std();
-        let retry = selection.retry(now);
-        if matches!(retry, Some(Retry::Hold)) {
-            return Err(no_winner());
-        }
-        // An interrupted resolution cannot create a fallback record.
-        if retry.is_none() {
-            selection.defer_retry(now);
-        }
-        let addresses = match self.eligible_addresses(resolver, target, family).await {
-            Ok(addresses) => addresses,
-            Err(error) => {
-                selection.defer_retry(Instant::now().into_std());
-                return Err(error);
-            }
-        };
-        let now = Instant::now().into_std();
-        if let Some(winner) = selection.winner(&addresses, now) {
-            selection.clear_retry();
-            return Ok(Choice::Verified(winner));
-        }
-        if let Some(Retry::Exhausted(address)) = selection.retry(now)
-            && addresses.contains(&address)
-        {
-            return self.fallback(address);
-        }
-        selection.clear_retry();
-        self.run_candidates(selection, addresses[0], notes, checkpoint, verify)
-            .await
+    ) -> (SocketAddr, &NamedProfile, AutoSelectionOutcome) {
+        let profile = &self.plan.candidates[winner.index];
+        note(
+            notes,
+            format_args!(
+                "anti_dpi_auto selected candidate {} ({})",
+                winner.index + 1,
+                crate::anti_dpi::strategy_kind(profile.strategy)
+            ),
+        );
+        (winner.address, profile, AutoSelectionOutcome::Verified)
     }
+}
 
-    async fn eligible_addresses(
-        &self,
-        resolver: &Arc<dyn Resolver>,
-        target: &ResolvedLocation,
-        family: Option<DirectIpFamily>,
-    ) -> io::Result<Vec<SocketAddr>> {
-        if self.transport() == ProbeTransport::Http3 {
-            let peer = self
-                .egress
-                .resolve_direct_udp_peer(
-                    resolver,
-                    target.location(),
-                    target.resolved_addr(),
-                    family,
-                )
-                .await?;
-            return Ok(vec![peer]);
+impl ProbePlan {
+    fn check_target(&self, target: &ResolvedLocation) -> io::Result<()> {
+        if !self.matches(target.location()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "destination is outside the configured anti_dpi_auto authority",
+            ));
         }
-        self.egress
-            .resolve_tcp_candidates(resolver, target, family)
-            .await
+        Ok(())
     }
-
-    async fn run_candidates<F, V>(
-        &self,
-        selection: &mut Selection<SocketAddr>,
-        address: SocketAddr,
-        notes: Option<&ConnectionNotes>,
-        checkpoint: NetworkCheckpoint,
-        verify: V,
-    ) -> io::Result<Choice>
-    where
-        F: Future<Output = io::Result<()>>,
-        V: Fn(Strategy, ResolvedLocation) -> F,
-    {
-        let _slot = self
-            .resources
-            .try_outbound_probe()
-            .ok_or_else(probes_busy)?;
-        note(notes, format_args!("anti_dpi_auto verification pending"));
-        selection.defer_retry(Instant::now().into_std());
-        let mut target = ResolvedLocation::new(self.plan.target.clone());
-        target.set_resolved(address);
-        let mut attempted = false;
-        for (index, profile) in self.plan.candidates.iter().enumerate() {
-            match timeout(ATTEMPT_BUDGET, verify(profile.strategy, target.clone())).await {
-                Ok(Ok(())) => {
-                    let winner = Winner { address, index };
-                    self.publish(checkpoint, selection, |selection, now| {
-                        selection.record_success(winner, now)
-                    })?;
-                    return Ok(Choice::Verified(winner));
-                }
-                Ok(Err(error)) if skipped_before_dial(&error) => {}
-                Ok(Err(error)) if !is_exhaustible(&error) => {
-                    selection.defer_retry(Instant::now().into_std());
-                    return Err(error);
-                }
-                Ok(Err(_)) | Err(_) => attempted = true,
-            }
+}
+impl<'a> SelectedProfile<'a, &Strategy> {
+    fn udp(self) -> SelectedProfile<'a, UdpProfiles> {
+        SelectedProfile {
+            target: self.target,
+            strategy: as_udp(self.strategy),
+            checkpoint: self.checkpoint,
+            selection: self.selection,
         }
-        if !attempted {
-            selection.defer_retry(Instant::now().into_std());
-            return Err(no_winner());
-        }
-        self.publish(checkpoint, selection, |selection, now| {
-            selection.record_exhaustion(address, now)
-        })?;
-        self.fallback(address)
-    }
-
-    fn publish(
-        &self,
-        checkpoint: NetworkCheckpoint,
-        selection: &mut Selection<SocketAddr>,
-        record: impl FnOnce(&mut Selection<SocketAddr>, std::time::Instant),
-    ) -> io::Result<()> {
-        self.resources
-            .network_revision()
-            .if_current(checkpoint, || {
-                if checkpoint.cacheable() {
-                    record(selection, Instant::now().into_std());
-                } else {
-                    selection.clear_retry();
-                }
-            })
-    }
-
-    fn fallback(&self, address: SocketAddr) -> io::Result<Choice> {
-        self.plan
-            .fallback
-            .as_ref()
-            .map(|_| Choice::Fallback(address))
-            .ok_or_else(no_winner)
     }
 }
 
@@ -593,106 +461,4 @@ fn no_winner() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{cell::Cell, future::ready};
-
-    use blazecore_domain::anti_dpi::{StreamStrategy, TlsRecordVersion};
-
-    use super::*;
-
-    #[derive(Debug)]
-    struct NoResolution;
-
-    impl Resolver for NoResolution {
-        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
-            panic!("a pinned auto-profile target must not need DNS")
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn automatic_profile_cache_reprobes_at_success_and_exhaustion_deadlines() {
-        let address: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let location = NetLocation::from_ip_addr(address.ip(), address.port());
-        let target = ResolvedLocation::with_resolved(location.clone(), address);
-        let primary = Strategy::Stream(StreamStrategy::TlsClientHelloRecordVersion(
-            TlsRecordVersion::Tls12,
-        ));
-        let rescue = Strategy::Stream(StreamStrategy::TlsClientHelloRecordVersion(
-            TlsRecordVersion::Tls10,
-        ));
-        let plan = Arc::new(ProbePlan::new(
-            "https://127.0.0.1/probe".parse().unwrap(),
-            location,
-            crate::anti_dpi_probe::probe_tls_config(None).unwrap(),
-            vec![NamedProfile {
-                name: "primary".into(),
-                strategy: primary,
-            }],
-            Some(NamedProfile {
-                name: "rescue".into(),
-                strategy: rescue,
-            }),
-            ProbeTransport::Https,
-            QuicVersion::default(),
-        ));
-        let resources = crate::resources::test_support::new_scope(Default::default());
-        resources.network_revision().monitor_started();
-        let checkpoint = resources.network_revision().checkpoint();
-        let profile = AutoProfile::new(plan, resources, EgressSockets::Standalone);
-        let resolver: Arc<dyn Resolver> = Arc::new(NoResolution);
-        let attempts = Cell::new(0);
-        let verify = |strategy: Strategy, candidate: ResolvedLocation| {
-            assert_eq!(strategy, primary);
-            assert_eq!(candidate.resolved_addr(), Some(address));
-            let number = attempts.get() + 1;
-            attempts.set(number);
-            ready(match number {
-                1 | 3 => Ok(()),
-                2 => Err(incompatible("probe did not receive a successful response")),
-                _ => panic!("unexpected probe attempt {number}"),
-            })
-        };
-
-        use AutoSelectionOutcome::{Fallback, Verified};
-        let tick = Duration::from_millis(1);
-        let steps = [
-            (Duration::ZERO, "primary", primary, Verified, 1),
-            (
-                Duration::from_secs(300) - tick,
-                "primary",
-                primary,
-                Verified,
-                1,
-            ),
-            (tick, "rescue", rescue, Fallback, 2),
-            (
-                Duration::from_secs(10) - tick,
-                "rescue",
-                rescue,
-                Fallback,
-                2,
-            ),
-            (tick, "primary", primary, Verified, 3),
-        ];
-        for (elapsed, name, strategy, outcome, expected_attempts) in steps {
-            tokio::time::advance(elapsed).await;
-            let selected = profile
-                .select(target.clone(), &resolver, None, None, verify)
-                .await
-                .unwrap();
-            assert_eq!(selected.checkpoint, checkpoint);
-            assert_eq!(selected.target.resolved_addr(), Some(address));
-            assert_eq!(selected.selection.profile.as_ref(), name);
-            assert!(
-                matches!(
-                    (selected.selection.outcome, outcome),
-                    (Verified, Verified) | (Fallback, Fallback)
-                ),
-                "expected {outcome:?}, got {:?}",
-                selected.selection.outcome
-            );
-            assert_eq!(*selected.strategy, strategy);
-            assert_eq!(attempts.get(), expected_attempts);
-        }
-    }
-}
+mod tests;

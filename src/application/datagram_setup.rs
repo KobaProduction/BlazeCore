@@ -254,6 +254,37 @@ async fn setup_inner<C: Context, D: Deadlines<C::Error>>(
     request: Request<'_, C::Requested>,
     progress: &mut Progress,
 ) -> Result<Completed<C>, SetupError<C::Error>> {
+    let split = request.deadlines == DeadlineProfile::RouteAndAcquire;
+    let format = request.reply_format;
+    let (prepared, input) = prepare_input(context, request, progress).await?;
+    context.ready_for_route();
+    let route = select_route(context, prepared, input, format, progress);
+    let (routed, replay) = run_phase(deadlines, split, SetupBudget::Route, route, progress).await?;
+    let acquire = acquire_route(context, routed, replay, progress);
+    run_phase(deadlines, split, SetupBudget::Acquire, acquire, progress).await
+}
+
+async fn run_phase<E: Send, T: Send>(
+    deadlines: &impl Deadlines<E>,
+    split: bool,
+    budget: SetupBudget,
+    effect: impl Future<Output = Result<T, SetupError<E>>> + Send,
+    progress: &Progress,
+) -> Result<T, SetupError<E>> {
+    if !split {
+        return effect.await;
+    }
+    deadlines
+        .run(budget, effect)
+        .await
+        .map_err(|error| progress.failure(Stage::Budget(budget), Cause::Effect(error)))?
+}
+
+async fn prepare_input<'a, C: Context>(
+    context: &mut C,
+    request: Request<'a, C::Requested>,
+    progress: &mut Progress,
+) -> Result<(Preparation<C>, Inspection<'a, C::Hint>), SetupError<C::Error>> {
     let prepared = context
         .prepare(request.requested)
         .map_err(|error| progress.failure(Stage::Prepare, Cause::Effect(error)))?;
@@ -266,36 +297,8 @@ async fn setup_inner<C: Context, D: Deadlines<C::Error>>(
     if matches!(first_datagram, FirstDatagram::Peek) {
         optimistic(context, progress, request.early_action).await?;
     }
-    context.ready_for_route();
-    let split = request.deadlines == DeadlineProfile::RouteAndAcquire;
-    let route = select_route(
-        context,
-        prepared,
-        Inspection::Raw(first_datagram),
-        request.reply_format,
-        progress,
-    );
-    let (routed, replay) = if split {
-        deadlines
-            .run(SetupBudget::Route, route)
-            .await
-            .map_err(|error| {
-                progress.failure(Stage::Budget(SetupBudget::Route), Cause::Effect(error))
-            })??
-    } else {
-        route.await?
-    };
-    let acquire = acquire_route(context, routed, replay, progress);
-    if split {
-        deadlines
-            .run(SetupBudget::Acquire, acquire)
-            .await
-            .map_err(|error| {
-                progress.failure(Stage::Budget(SetupBudget::Acquire), Cause::Effect(error))
-            })?
-    } else {
-        acquire.await
-    }
+
+    Ok((prepared, Inspection::Raw(first_datagram)))
 }
 
 async fn optimistic<C: Context>(
@@ -316,163 +319,9 @@ async fn optimistic<C: Context>(
     Ok(())
 }
 
-enum Inspection<'a, H> {
-    Raw(FirstDatagram<'a>),
-    Classified(Option<H>),
-}
-
-pub enum Routed<C: Context> {
-    Local(C::Connected, C::Endpoint),
-    Rejected(C::Connected, C::Endpoint),
-    Forward {
-        route: C::Route,
-        target: ResolvedEndpoint<C::Endpoint>,
-        reply_identity: C::Endpoint,
-    },
-}
-
-async fn select_route<C: Context>(
-    context: &mut C,
-    prepared: Preparation<C>,
-    input: Inspection<'_, C::Hint>,
-    format: ReplyFormat,
-    progress: &Progress,
-) -> Result<(Routed<C>, Option<C::Replay>), SetupError<C::Error>> {
-    match prepared {
-        Prepared::LocalDns { wire, service } => {
-            let identity = match format.identity(wire) {
-                ReplyIdentity::Ready(wire) => wire,
-                ReplyIdentity::NeedsAddress(wire) => {
-                    to_identity(context.resolve_local_reply(&wire).await.map_err(|error| {
-                        progress.failure(Stage::ReplyIdentity, Cause::Effect(error))
-                    })?)
-                }
-            };
-            // Local DNS stream creation belongs to the route phase.
-            Ok((
-                Routed::Local(context.open_local_dns(service), identity),
-                None,
-            ))
-        }
-        Prepared::Forward(prepared) => {
-            let buffered = matches!(&input, Inspection::Classified(_));
-            let (hint, replay) = match input {
-                Inspection::Raw(raw) => inspect(context, raw, progress).await?,
-                Inspection::Classified(hint) => (hint, None),
-            };
-            let selected = context
-                .select(prepared, hint)
-                .await
-                .map_err(|error| progress.failure(Stage::Select, Cause::Effect(error)))?
-                .ok_or_else(|| progress.failure(Stage::Select, Cause::Blocked))?;
-            if buffered && let Some(sink) = context.reject_buffered(&selected.route) {
-                return Ok((Routed::Rejected(sink, selected.wire), replay));
-            }
-            let route = forward_identity(context, selected, format)
-                .await
-                .map_err(|error| progress.failure(Stage::ReplyIdentity, Cause::Effect(error)))?;
-            Ok((route, replay))
-        }
-    }
-}
-
-async fn inspect<C: Context>(
-    context: &mut C,
-    input: FirstDatagram<'_>,
-    progress: &Progress,
-) -> Result<(Option<C::Hint>, Option<C::Replay>), SetupError<C::Error>> {
-    match input {
-        FirstDatagram::Unavailable => Ok((None, None)),
-        FirstDatagram::Buffered(bytes) => Ok((context.classify(bytes), None)),
-        FirstDatagram::Peek => {
-            match context
-                .peek_first(FIRST_DATAGRAM_PEEK)
-                .await
-                .map_err(|error| progress.failure(Stage::Inspect, Cause::Effect(error)))?
-            {
-                PeekRead::TimedOut => Ok((None, None)),
-                PeekRead::Read {
-                    bytes,
-                    empty_is_eof,
-                } => {
-                    if bytes.as_ref().is_empty() && empty_is_eof {
-                        return Err(progress.failure(Stage::Inspect, Cause::EndOfStream));
-                    }
-                    Ok((context.classify(bytes.as_ref()), Some(bytes)))
-                }
-            }
-        }
-    }
-}
-
-async fn forward_identity<C: Context>(
-    context: &mut C,
-    selected: Forward<C::Endpoint, C::Route>,
-    format: ReplyFormat,
-) -> Result<Routed<C>, C::Error> {
-    let Forward {
-        wire,
-        mut route,
-        mut target,
-    } = selected;
-    let reply_identity = match format.identity(wire) {
-        ReplyIdentity::Ready(wire) => wire,
-        ReplyIdentity::NeedsAddress(_) => {
-            let address = match target.resolved_addr() {
-                Some(address) => address,
-                None => {
-                    let address = context
-                        .resolve_forward_reply(&mut route, target.endpoint())
-                        .await?;
-                    target.set_resolved(address);
-                    address
-                }
-            };
-            to_identity(address)
-        }
-    };
-    Ok(Routed::Forward {
-        route,
-        target,
-        reply_identity,
-    })
-}
-
-fn to_identity<L: RouteEndpoint>(address: SocketAddr) -> L {
-    Endpoint::from_ip_addr(address.ip(), address.port()).into()
-}
-
-async fn acquire_route<C: Context>(
-    context: &mut C,
-    routed: Routed<C>,
-    replay: Option<C::Replay>,
-    progress: &Progress,
-) -> Result<Completed<C>, SetupError<C::Error>> {
-    let (outbound, reply_identity, disposition) = match routed {
-        Routed::Local(outbound, identity) => (outbound, identity, Disposition::Forwarding),
-        Routed::Rejected(outbound, identity) => (outbound, identity, Disposition::Rejected),
-        Routed::Forward {
-            route,
-            target,
-            reply_identity,
-        } => (
-            context
-                .acquire(route, target)
-                .await
-                .map_err(|error| progress.failure(Stage::Acquire, Cause::Effect(error)))?,
-            reply_identity,
-            Disposition::Forwarding,
-        ),
-    };
-    Ok(Completed {
-        outbound,
-        reply_identity,
-        disposition,
-        replay,
-        reply: progress.reply,
-        initial_flush_done: progress.initial_flush_done,
-    })
-}
+mod routing;
+pub use routing::Routed;
+use routing::{Inspection, acquire_route, select_route};
 
 #[cfg(test)]
 mod tests;

@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -54,9 +54,38 @@ async fn named_direct_tcp_hop_limit_sets_ipv4_syn_ttl_in_loopback_capture() {
     let configured_ttl = if default_ttl == 37 { 41u8 } else { 37u8 };
     let mut capture =
         Capture::open_tcp_syn(origin_addr).expect("open a filtered local Npcap capture");
+    let (proxy, _directory, _process) = start_proxy(origin_addr, configured_ttl).await;
+
+    timeout(
+        Duration::from_secs(9),
+        check_capture(proxy, &origin, &mut capture, default_ttl, configured_ttl),
+    )
+    .await
+    .expect("the owned SOCKS TCP SYN capture exchange timed out");
+}
+
+async fn start_proxy(
+    origin_addr: std::net::SocketAddrV4,
+    configured_ttl: u8,
+) -> (SocketAddr, tempfile::TempDir, Process) {
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let config = json!([
+    let config = hop_limit_config(proxy, origin_addr, configured_ttl);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config);
+    drop(reservation);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+    (proxy, directory, process)
+}
+
+fn hop_limit_config(
+    proxy: std::net::SocketAddr,
+    origin_addr: std::net::SocketAddrV4,
+    configured_ttl: u8,
+) -> Value {
+    json!([
         {"client_group": "hop-direct", "client_chain": "direct", "tcp_hop_limit": configured_ttl},
         {"address": proxy, "protocol": {"type": "socks"}, "sniff": false, "rules": [
             {"conditions": {"all": [{"network": "tcp"}, {"domain": [ORDINARY]}]},
@@ -65,28 +94,24 @@ async fn named_direct_tcp_hop_limit_sets_ipv4_syn_ttl_in_loopback_capture() {
              "client_chain": "hop-direct", "override_address": origin_addr},
             {"conditions": {"any_destination": true}, "action": "block"},
         ]}
-    ]);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config);
-    drop(reservation);
-    let mut process = Process::start(&path, &["--no-reload"]);
-    process.wait_for("Servers ready").await;
+    ])
+}
 
-    timeout(Duration::from_secs(9), async {
-        // Keep the first tuple live so its source port cannot be reused by the next lane.
-        let (ordinary, _ordinary_flow) =
-            observe_route(proxy, &origin, &mut capture, ORDINARY).await;
-        let (configured, _configured_flow) =
-            observe_route(proxy, &origin, &mut capture, PROTECTED).await;
-        assert_ne!(ordinary.source_port, configured.source_port);
-        println!(
-            "IPv4 SYN TTL observed: ordinary={}, configured={}",
-            ordinary.ttl, configured.ttl,
-        );
-        assert_eq!(u32::from(ordinary.ttl), default_ttl);
-        assert_eq!(configured.ttl, configured_ttl);
-    })
-    .await
-    .expect("the owned SOCKS TCP SYN capture exchange timed out");
+async fn check_capture(
+    proxy: std::net::SocketAddr,
+    origin: &tokio::net::TcpListener,
+    capture: &mut Capture,
+    default_ttl: u32,
+    configured_ttl: u8,
+) {
+    // Keep the first tuple live so its source port cannot be reused by the next lane.
+    let (ordinary, _ordinary_flow) = observe_route(proxy, origin, capture, ORDINARY).await;
+    let (configured, _configured_flow) = observe_route(proxy, origin, capture, PROTECTED).await;
+    assert_ne!(ordinary.source_port, configured.source_port);
+    println!(
+        "IPv4 SYN TTL observed: ordinary={}, configured={}",
+        ordinary.ttl, configured.ttl,
+    );
+    assert_eq!(u32::from(ordinary.ttl), default_ttl);
+    assert_eq!(configured.ttl, configured_ttl);
 }

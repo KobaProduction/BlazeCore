@@ -60,12 +60,7 @@ impl Spec {
     }
 
     fn new<R, D>(tun: &TunRecord<R, D>) -> io::Result<Self> {
-        if tun.auto_redirect || tun.linux.is_some() {
-            return Err(invalid("auto_redirect and linux options require Linux"));
-        }
-        if !tun.tcp_enabled || !tun.udp_enabled {
-            return Err(invalid("managed TUN requires TCP and UDP handling"));
-        }
+        Self::validate_options(tun)?;
         let device = WindowsDeviceConfig::new(tun)?;
         let mut routes = capture_routes(
             &device.networks,
@@ -74,6 +69,29 @@ impl Spec {
         )?;
         let bootstrap = tun.bootstrap_dns.clone();
         validate_bootstrap(&bootstrap, &device.networks)?;
+        let dns = Self::install_dns(tun, &device, &mut routes)?;
+        Ok(Self {
+            device,
+            routes,
+            bootstrap,
+            dns,
+        })
+    }
+
+    fn validate_options<R, D>(tun: &TunRecord<R, D>) -> io::Result<()> {
+        if tun.auto_redirect || tun.linux.is_some() {
+            return Err(invalid("auto_redirect and linux options require Linux"));
+        }
+        if !tun.tcp_enabled || !tun.udp_enabled {
+            return Err(invalid("managed TUN requires TCP and UDP handling"));
+        }
+        Ok(())
+    }
+    fn install_dns<R, D>(
+        tun: &TunRecord<R, D>,
+        device: &WindowsDeviceConfig,
+        routes: &mut Vec<IpNetwork>,
+    ) -> io::Result<Vec<std::net::IpAddr>> {
         let dns = if tun.auto_dns_enabled() {
             if tun.dns_hijack == Some(false) {
                 return Err(invalid("auto_dns requires dns_hijack"));
@@ -83,26 +101,25 @@ impl Spec {
             Vec::new()
         };
         for peer in &dns {
-            if tun
-                .route_exclude_address
-                .iter()
-                .any(|network| network.contains(*peer))
-            {
-                return Err(invalid(
-                    "route_exclude_address covers the Windows TUN DNS peer",
-                ));
-            }
-            let host = IpNetwork::from(*peer);
-            if !routes.contains(&host) {
-                routes.push(host);
-            }
+            Self::add_peer(routes, &tun.route_exclude_address, *peer)?;
         }
-        Ok(Self {
-            device,
-            routes,
-            bootstrap,
-            dns,
-        })
+        Ok(dns)
+    }
+    fn add_peer(
+        routes: &mut Vec<IpNetwork>,
+        excluded: &[IpNetwork],
+        peer: std::net::IpAddr,
+    ) -> io::Result<()> {
+        if excluded.iter().any(|network| network.contains(peer)) {
+            return Err(invalid(
+                "route_exclude_address covers the Windows TUN DNS peer",
+            ));
+        }
+        let host = IpNetwork::from(peer);
+        if !routes.contains(&host) {
+            routes.push(host);
+        }
+        Ok(())
     }
 }
 
@@ -113,19 +130,24 @@ fn validate_bootstrap(endpoints: &[SocketAddr], networks: &[IpNetwork]) -> io::R
         ));
     }
     for endpoint in endpoints {
-        let ip = endpoint.ip();
-        if endpoint.port() == 0
-            || ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip != ip.to_canonical()
-            || matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().is_unicast_link_local())
-            || networks.iter().any(|network| network.contains(ip))
-        {
-            return Err(invalid(
-                "bootstrap_dns requires a nonlocal upstream outside the TUN subnets",
-            ));
-        }
+        validate_endpoint(endpoint, networks)?;
+    }
+    Ok(())
+}
+
+fn validate_endpoint(endpoint: &SocketAddr, networks: &[IpNetwork]) -> io::Result<()> {
+    let ip = endpoint.ip();
+    if endpoint.port() == 0
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip != ip.to_canonical()
+        || matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().is_unicast_link_local())
+        || networks.iter().any(|network| network.contains(ip))
+    {
+        return Err(invalid(
+            "bootstrap_dns requires a nonlocal upstream outside the TUN subnets",
+        ));
     }
     Ok(())
 }
@@ -151,22 +173,7 @@ fn capture_routes(
     includes: &[IpNetwork],
     excludes: &[IpNetwork],
 ) -> io::Result<Vec<IpNetwork>> {
-    let mut pending = if includes.is_empty() {
-        networks
-            .iter()
-            .map(|network| {
-                if network.is_ipv4() {
-                    "0.0.0.0/0"
-                } else {
-                    "::/0"
-                }
-                .parse()
-                .unwrap()
-            })
-            .collect()
-    } else {
-        includes.iter().copied().map(canonical).collect::<Vec<_>>()
-    };
+    let mut pending = initial_routes(networks, includes);
     let mut routes = Vec::new();
     while let Some(route) = pending.pop() {
         if !networks
@@ -184,6 +191,27 @@ fn capture_routes(
             routes.push(route);
         }
     }
+    finish_routes(routes)
+}
+fn initial_routes(networks: &[IpNetwork], includes: &[IpNetwork]) -> Vec<IpNetwork> {
+    if includes.is_empty() {
+        networks
+            .iter()
+            .map(|network| {
+                if network.is_ipv4() {
+                    "0.0.0.0/0"
+                } else {
+                    "::/0"
+                }
+                .parse()
+                .unwrap()
+            })
+            .collect()
+    } else {
+        includes.iter().copied().map(canonical).collect::<Vec<_>>()
+    }
+}
+fn finish_routes(mut routes: Vec<IpNetwork>) -> io::Result<Vec<IpNetwork>> {
     routes.sort_unstable();
     routes.dedup();
     if routes.is_empty() {

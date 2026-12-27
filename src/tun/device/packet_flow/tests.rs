@@ -4,11 +4,8 @@ use super::*;
 fn only_the_first_accepted_batch_wakes_the_worker_until_the_queue_is_empty() {
     let (mut device, input) = PacketFlowDevice::new(|_| true).unwrap();
     let (_, mut wake) = device.take_wake();
-    let mut first = [0; 20];
-    first[0] = 0x45;
-    let mut second = first;
-    second[19] = 1;
-    let ready = |wake: &WakeReceiver| wake.wait(-1, Some(Duration::ZERO)).unwrap();
+    let first = packet(0);
+    let second = packet(1);
 
     assert_eq!(input.submit([&[][..], &first[..]]), 0);
     assert!(!ready(&wake));
@@ -25,12 +22,20 @@ fn only_the_first_accepted_batch_wakes_the_worker_until_the_queue_is_empty() {
     assert_eq!(input.submit([&second[..]]), 1);
     assert!(ready(&wake));
 }
+fn ready(wake: &WakeReceiver) -> bool {
+    wake.wait(-1, Some(Duration::ZERO)).unwrap()
+}
+fn packet(tail: u8) -> [u8; 20] {
+    let mut packet = [0; 20];
+    packet[0] = 0x45;
+    packet[19] = tail;
+    packet
+}
 
 #[test]
 fn queue_bounds_preserve_the_accepted_prefix_and_release_capacity() {
     let (mut device, input) = PacketFlowDevice::new(|_| true).unwrap();
-    let mut packet = [0; 20];
-    packet[0] = 0x45;
+    let packet = packet(0);
     assert_eq!(
         input.submit(std::iter::repeat_n(&packet[..], 256)),
         MAX_QUEUED_PACKETS
@@ -51,19 +56,14 @@ fn queue_bounds_preserve_the_accepted_prefix_and_release_capacity() {
     assert_eq!(input.submit([&packet[..]]), 0);
 }
 
-#[tokio::test]
-async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
-    use crate::{ip_stack::udp_packet::build_udp_packet, tun::run_packet_flow};
-    use tokio::{
-        net::UdpSocket,
-        sync::{mpsc, oneshot},
-        time::timeout,
-    };
-
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let (output, mut responses) = mpsc::unbounded_channel();
-    let (device, input) =
-        PacketFlowDevice::new(move |packet| output.send(packet.to_vec()).is_ok()).unwrap();
+use crate::{ip_stack::udp_packet::build_udp_packet, tun::run_packet_flow};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+type Upstream = (UdpSocket, std::net::SocketAddr, std::net::SocketAddr);
+async fn flow_config() -> crate::config::ResolvedTunConfig {
     let configs =
         crate::config::load_config_str(
             r#"{"version":1,"inbounds":{"flow":{"tun":{"device_name":"PacketFlow"},"routing":"main"}},"routing":{"main":{"default":{"type":"route","target":"direct"}}}}"#,
@@ -75,10 +75,12 @@ async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
     let crate::config::ResolvedConfig::TunServer(config) = validated.configs.remove(0) else {
         panic!("expected packet-flow TUN config");
     };
-
+    config
+}
+async fn queue_requests(input: &PacketFlowInput) -> Vec<Upstream> {
     // Queue more than one stack ingress batch before the worker starts.
-    let mut filtered = [0; 20];
-    filtered[0] = 0x45;
+    let filtered = packet(0);
+
     assert_eq!(
         input.submit(std::iter::repeat_n(&filtered[..], MAX_QUEUED_PACKETS - 2)),
         MAX_QUEUED_PACKETS - 2
@@ -95,23 +97,33 @@ async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
         assert_eq!(input.submit([&outgoing[..]]), 1);
         upstreams.push((echo, source, target));
     }
+    upstreams
+}
+async fn echo_all(upstreams: Vec<Upstream>, mut responses: mpsc::UnboundedReceiver<Vec<u8>>) {
+    for (echo, source, target) in upstreams {
+        let mut buffer = [0; 64];
+        let (len, upstream) = echo.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..len], b"request");
+        echo.send_to(b"reply", upstream).await.unwrap();
+        let reply = responses.recv().await.unwrap();
+        let expected = build_udp_packet(b"reply", target, source).unwrap();
+        assert_eq!(&reply[..], &expected[..]);
+    }
+}
+#[tokio::test]
+async fn packet_flow_relays_ipv4_and_ipv6_udp_and_closes_without_more_input() {
+    let resources = crate::resources::test_support::new_scope(Default::default());
+    let (output, responses) = mpsc::unbounded_channel();
+    let (device, input) =
+        PacketFlowDevice::new(move |packet| output.send(packet.to_vec()).is_ok()).unwrap();
+    let config = flow_config().await;
+    let upstreams = queue_requests(&input).await;
     let (shutdown, stopped) = oneshot::channel();
     let resolver = Arc::new(crate::resolver::NativeResolver::new());
     let worker = tokio::spawn(async move {
         run_packet_flow(config, device, stopped, resolver, &resources).await
     });
-    let roundtrips = timeout(Duration::from_secs(5), async {
-        for (echo, source, target) in upstreams {
-            let mut buffer = [0; 64];
-            let (len, upstream) = echo.recv_from(&mut buffer).await.unwrap();
-            assert_eq!(&buffer[..len], b"request");
-            echo.send_to(b"reply", upstream).await.unwrap();
-            let reply = responses.recv().await.unwrap();
-            let expected = build_udp_packet(b"reply", target, source).unwrap();
-            assert_eq!(&reply[..], &expected[..]);
-        }
-    })
-    .await;
+    let roundtrips = timeout(Duration::from_secs(5), echo_all(upstreams, responses)).await;
     let _ = shutdown.send(());
     timeout(Duration::from_secs(5), worker)
         .await

@@ -3,14 +3,18 @@ use super::*;
 use blazecore_domain::source_plan::MAX_NODES;
 use serde_json::json;
 
-#[test]
-fn named_pem_budget_charges_each_group_materialization() {
+use crate::config::ClientGroupMember;
+
+fn shared_pems() -> NamedPems {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = cert.signing_key.serialize_pem();
     let cert = cert.cert.pem();
     let mut pems = NamedPems::with_expansion_limit(2 * (key.len() + cert.len()));
     pems.insert("shared-cert".into(), cert);
     pems.insert("shared-key".into(), key);
+    pems
+}
+fn proxy_with_certificate(pems: &NamedPems) -> Groups {
     let member = serde_json::from_value(json!({
         "address": "127.0.0.1:443",
         "protocol": {"type": "tls", "cert": "shared-cert", "key": "shared-key",
@@ -18,16 +22,22 @@ fn named_pem_budget_charges_each_group_materialization() {
     }))
     .unwrap();
     let limits = GlobalLimits::default();
-    let groups = compile_groups(
+    compile_groups(
         HashMap::from([(
             "proxy".into(),
             (GroupType::RoundRobin, OneOrSome::One(member)),
         )]),
-        &pems,
+        pems,
         limits,
         &Dialer::Native,
     )
-    .unwrap();
+    .unwrap()
+}
+#[test]
+fn named_pem_budget_charges_each_group_materialization() {
+    let pems = shared_pems();
+    let groups = proxy_with_certificate(&pems);
+    let limits = GlobalLimits::default();
     let hop = || {
         OneOrSome::One(ClientChainHop::Single(ConfigSelection::GroupName(
             "proxy".into(),
@@ -40,11 +50,7 @@ fn named_pem_budget_charges_each_group_materialization() {
 }
 
 fn dependency_names(hop: ClientChainHop) -> Vec<String> {
-    let mut catalog = Catalog {
-        base: &[],
-        local: Vec::new(),
-        free: Vec::new(),
-    };
+    let mut catalog = Catalog::default();
     let program = decode_chain(OneOrSome::One(hop), &mut catalog);
     blazecore_domain::source_plan::dependencies(&program)
         .into_iter()
@@ -52,6 +58,14 @@ fn dependency_names(hop: ClientChainHop) -> Vec<String> {
         .collect()
 }
 
+fn wireguard(chain: serde_json::Value) -> serde_json::Value {
+    json!({"address":"192.0.2.1:51820", "protocol":{
+        "type":"wireguard",
+        "private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+        "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "addresses":["10.77.0.2/32"], "peer_client_chain":chain
+    }})
+}
 #[test]
 fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
     let member = ConfigSelection::GroupName("member".to_owned());
@@ -61,14 +75,6 @@ fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
     ] {
         assert_eq!(dependency_names(hop), ["member"]);
     }
-    let wireguard = |chain| {
-        json!({"address":"192.0.2.1:51820", "protocol":{
-            "type":"wireguard",
-            "private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
-            "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "addresses":["10.77.0.2/32"], "peer_client_chain":chain
-        }})
-    };
     let inner = wireguard(json!([{"pool":["inner", "inner"]}, "tail"]));
     let outer = wireguard(json!([inner, "outer"]));
     let hop = serde_json::from_value(json!({"pool":["head", outer, "head"]})).unwrap();
@@ -79,8 +85,7 @@ fn hop_dependencies_preserve_pool_order_duplicates_and_nested_carriers() {
 }
 
 #[cfg(feature = "wireguard")]
-#[test]
-fn inline_carriers_share_the_containing_materialization_budget() {
+fn large_selector() -> Groups {
     let members = OneOrSome::Some(
         (0..MAX_NODES / 2 - 2)
             .map(|_| {
@@ -90,21 +95,19 @@ fn inline_carriers_share_the_containing_materialization_budget() {
             })
             .collect(),
     );
-    let groups = compile_groups(
+    compile_groups(
         HashMap::from([("large".into(), (GroupType::Selector, members))]),
         &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
-    .unwrap();
-    let client: ClientConfig = serde_json::from_value(json!({
-        "address":"192.0.2.1:51820","protocol":{
-            "type":"wireguard","private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
-            "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "addresses":["10.77.0.2/32"],"peer_client_chain":"large"
-        }
-    }))
-    .unwrap();
+    .unwrap()
+}
+#[cfg(feature = "wireguard")]
+#[test]
+fn inline_carriers_share_the_containing_materialization_budget() {
+    let groups = large_selector();
+    let client = serde_json::from_value(wireguard(json!("large"))).unwrap();
     CLONED_NODES.set(0);
     let error = compile_chain(
         OneOrSome::One(ClientChainHop::Pool(OneOrSome::Some(
@@ -151,30 +154,16 @@ fn materializer_keeps_false_multi_and_true_singleton() {
             None,
         ))
     };
-    let multiple = encode_chain(
-        Chain {
-            stages: vec![node(), node()],
-            is_list: false,
-        },
-        &HashMap::new(),
-        &mut 0,
-    );
-    let value = serde_json::to_value(multiple).unwrap();
-    assert_eq!(value["chain"].as_array().unwrap().len(), 2);
-    let singleton = encode_chain(
-        Chain {
-            stages: vec![node()],
-            is_list: true,
-        },
-        &HashMap::new(),
-        &mut 0,
-    );
-    let value = serde_json::to_value(singleton).unwrap();
-    assert_eq!(value["chain"].as_array().unwrap().len(), 1);
+    for (stages, is_list, count) in [(vec![node(), node()], false, 2), (vec![node()], true, 1)] {
+        let chain = Chain { stages, is_list };
+        let resolved = encode_chain(chain, &HashMap::new(), &mut 0);
+        let value = serde_json::to_value(resolved).unwrap();
+        assert_eq!(value["chain"].as_array().unwrap().len(), count);
+    }
 }
-#[test]
-fn invalid_parent_device_precedes_carrier_settings() {
-    let client:ClientConfig=serde_json::from_value(json!({
+
+fn invalid_parent() -> ClientConfig {
+    serde_json::from_value(json!({
         "address":"192.0.2.1:51820","transport":"tcp","protocol":{
             "type":"wireguard","private_key":"KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
             "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
@@ -182,7 +171,11 @@ fn invalid_parent_device_precedes_carrier_settings() {
                 "address":"192.0.2.2:80","transport":"udp","tcp_settings":{},"protocol":{"type":"socks"}
             }]
         }
-    })).unwrap();
+    })).unwrap()
+}
+#[test]
+fn invalid_parent_device_precedes_carrier_settings() {
+    let client = invalid_parent();
     let error = compile_client(
         client,
         &Groups::default(),
@@ -240,21 +233,21 @@ fn mtu_validation_still_precedes_extracted_carrier_bind_interface_conflict() {
         "WireGuard MTU must be between 1280 and 1420"
     );
 }
-#[test]
-fn named_compiler_retains_a_dense_ready_catalog() {
-    let members = OneOrSome::Some(vec![
-        super::super::ClientGroupMember::Client(
-            ConfigSelection::Config(ClientConfig::default())
-        );
-        3
-    ]);
-    let groups = compile_groups(
+
+fn round_robin(members: OneOrSome<ClientGroupMember>) -> Groups {
+    compile_groups(
         HashMap::from([("a".into(), (GroupType::RoundRobin, members))]),
         &NamedPems::default(),
         GlobalLimits::default(),
         &Dialer::Native,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn named_compiler_retains_a_dense_ready_catalog() {
+    let direct = ClientGroupMember::Client(ConfigSelection::Config(ClientConfig::default()));
+    let groups = round_robin(OneOrSome::Some(vec![direct; 3]));
     let mut reached = std::collections::HashSet::new();
     for node in groups.plans.plans().values() {
         visit_keys(node, &mut |key| {
@@ -269,35 +262,47 @@ fn named_compiler_retains_a_dense_ready_catalog() {
             .all(|entry| matches!(entry, Some(DraftClient::Ready(_))))
     );
 }
+
 #[cfg(all(any(unix, windows), feature = "wireguard"))]
-#[test]
-fn named_carrier_lowering_discards_source_and_carrier_catalog_tombstones() {
-    let mut value = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
-    value["protocol"]["peer_client_chain"] = json!(
-        (0..64)
+fn stages(name: &str, count: u16) -> serde_json::Value {
+    json!(
+        (0..count)
             .map(|index| json!({
-                "name":format!("carrier-{index}"),"address":format!("192.0.2.2:{}",10000+index),
+                "name":format!("{name}-{index}"),"address":format!("192.0.2.2:{}",10000+index),
                 "protocol":blazecore_test_support::test_fixture::vless_protocol()
             }))
             .collect::<Vec<_>>()
-    );
-    let client = serde_json::from_value(value).unwrap();
-    let members = OneOrSome::One(super::super::ClientGroupMember::Client(
-        ConfigSelection::Config(client),
-    ));
-    let groups = compile_groups(
-        HashMap::from([("a".into(), (GroupType::RoundRobin, members))]),
-        &NamedPems::default(),
-        GlobalLimits::default(),
-        &Dialer::Native,
     )
-    .unwrap();
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+fn member_with_carrier(carrier: serde_json::Value) -> ClientGroupMember {
+    let mut value = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
+    value["protocol"]["peer_client_chain"] = carrier;
+    ClientGroupMember::Client(ConfigSelection::Config(
+        serde_json::from_value(value).unwrap(),
+    ))
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+#[test]
+fn named_carrier_lowering_discards_source_and_carrier_catalog_tombstones() {
+    let member = member_with_carrier(stages("carrier", 64));
+    let groups = round_robin(OneOrSome::One(member));
     assert_eq!(
         groups.leaves.len(),
         1,
         "the concrete carrier is owned inside its ready parent"
     );
     let client = groups.leaves[0].as_ref().unwrap().resolved();
+    check_carrier(client);
+    let key = GroupKey("a".into());
+    assert_eq!(groups.plans.plans()[&key].measure(0), Ok((65, 1)));
+    assert!(groups.leaves.iter().all(Option::is_some));
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+fn check_carrier(client: &ResolvedClientConfig) {
     let super::super::ResolvedClientProxyConfig::Wireguard(config) = &client.protocol else {
         panic!("not WireGuard")
     };
@@ -312,31 +317,16 @@ fn named_carrier_lowering_discards_source_and_carrier_catalog_tombstones() {
             Some(format!("carrier-{index}").as_str())
         );
     }
-    let key = GroupKey("a".into());
-    assert_eq!(groups.plans.plans()[&key].measure(0), Ok((65, 1)));
-    assert!(groups.leaves.iter().all(Option::is_some));
 }
 
 #[cfg(all(any(unix, windows), feature = "wireguard"))]
 fn named_wireguard_with_fixed_two_stage_alias() -> Groups {
-    let alias: super::super::ClientChain = serde_json::from_value(json!(
-        (0..2)
-            .map(|index| json!({
-                "name":format!("alias-{index}"),"address":format!("192.0.2.2:{}",10000+index),
-                "protocol":blazecore_test_support::test_fixture::vless_protocol()
-            }))
-            .collect::<Vec<_>>()
-    ))
-    .unwrap();
-    let alias = super::super::ClientGroupMember::Chain {
+    let alias = serde_json::from_value(stages("alias", 2)).unwrap();
+    let alias = ClientGroupMember::Chain {
         name: None,
         chain: alias,
     };
-    let mut client = crate::wireguard::test_support::client(51820)["client_chains"][0].clone();
-    client["protocol"]["peer_client_chain"] = json!("alias");
-    let member = super::super::ClientGroupMember::Client(ConfigSelection::Config(
-        serde_json::from_value(client).unwrap(),
-    ));
+    let member = member_with_carrier(json!("alias"));
     compile_groups(
         HashMap::from([
             (
@@ -365,6 +355,12 @@ fn real_wireguard_normalization_refreshes_ready_metrics_before_reference_budget(
     let node = &groups.plans.plans()[&key];
     assert_eq!(node.metrics().nodes(), 3);
     assert_eq!(node.metrics().extra_depth(), 1);
+    check_metrics(node, &groups);
+    check_reference_budget(&groups, key);
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+fn check_metrics(node: &Node<SourceLeafId>, groups: &Groups) {
     let Node::Leaf(leaf) = node else {
         panic!("named WireGuard is not a leaf")
     };
@@ -377,18 +373,26 @@ fn real_wireguard_normalization_refreshes_ready_metrics_before_reference_budget(
         node.metrics().extra_depth(),
         blazecore_domain::source_plan::leaf_metrics(binding).extra_depth()
     );
-    let pems = NamedPems::default();
-    let mut compiler = Compiler {
+}
+
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+fn reference_compiler<'a>(groups: &'a Groups, pems: &'a NamedPems) -> Compiler<'a> {
+    Compiler {
         catalog: Catalog {
             base: &groups.leaves,
             local: Vec::new(),
             free: Vec::new(),
         },
         kinds: &groups.kinds,
-        pems: &pems,
+        pems,
         limits: GlobalLimits::default(),
         browser: &groups.browser,
-    };
+    }
+}
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+fn check_reference_budget(groups: &Groups, key: GroupKey) {
+    let pems = NamedPems::default();
+    let mut compiler = reference_compiler(groups, &pems);
     let mut budget = NodeBudget::default();
     budget.charge(MAX_NODES - 3).unwrap();
     let program = Program {

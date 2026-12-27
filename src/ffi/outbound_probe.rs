@@ -124,84 +124,113 @@ impl Request {
             Duration::from_millis,
         );
         let socks = self.socks;
-        match (self.probe, self.baseline_socks) {
-            (
-                Probe::Http {
-                    transport,
-                    target,
-                    get_body,
-                    ca_pem,
-                    expected_body_prefix,
-                    range,
-                },
-                baseline,
-            ) => {
-                let request = SingleProbeRequest {
-                    target: &target,
-                    socks,
-                    transport: transport.into(),
-                    get_body,
-                    ca_pem: ca_pem.as_deref().map(str::as_bytes),
-                };
-                let options = HttpProbeOptions {
-                    timeout,
-                    expected_body_prefix: expected_body_prefix.as_deref().map(str::as_bytes),
-                };
-                run_http(request, options, range, baseline).await
+        let baseline = self.baseline_socks;
+        match self.probe {
+            http @ Probe::Http { .. } => http.http(socks, timeout, baseline).await,
+            Probe::DiscordGateway { target, ca_pem } => {
+                let ca = ca_pem.as_deref().map(str::as_bytes);
+                gateway(&target, ca, socks, timeout, baseline).await
             }
-            (Probe::DiscordGateway { target, ca_pem }, Some(baseline)) => {
-                compare_discord_gateway_with_timeout(
-                    DiscordGatewayProbeRequest {
-                        target: &target,
-                        baseline,
-                        strategy: socks,
-                        ca_pem: ca_pem.as_deref().map(str::as_bytes),
-                    },
-                    timeout,
-                )
-                .await
-                .map(Report::DiscordGatewayComparison)
-            }
-            (Probe::DiscordGateway { target, ca_pem }, None) => probe_discord_gateway_with_timeout(
-                SingleDiscordGatewayProbeRequest {
-                    target: &target,
-                    socks,
-                    ca_pem: ca_pem.as_deref().map(str::as_bytes),
-                },
-                timeout,
-            )
-            .await
-            .map(Report::DiscordGateway),
-            (Probe::DiscordDiscovery { target, ssrc }, Some(baseline)) => {
-                compare_discord_discovery_with_timeout(
-                    DiscordDiscoveryProbeRequest {
-                        target,
-                        ssrc,
-                        baseline,
-                        strategy: socks,
-                    },
-                    timeout,
-                )
-                .await
-                .map(Report::DiscordDiscoveryComparison)
-            }
-            (Probe::DiscordDiscovery { target, ssrc }, None) => {
-                probe_discord_discovery_with_timeout(
-                    SingleDiscordDiscoveryProbeRequest {
-                        target,
-                        socks,
-                        ssrc,
-                    },
-                    timeout,
-                )
-                .await
-                .map(Report::DiscordDiscovery)
+            Probe::DiscordDiscovery { target, ssrc } => {
+                discovery(target, ssrc, socks, timeout, baseline).await
             }
         }
         .map_err(preflight_status)
     }
 }
-
+impl Probe {
+    async fn http(
+        self,
+        socks: SocketAddr,
+        timeout: Duration,
+        baseline: Option<SocketAddr>,
+    ) -> io::Result<Report> {
+        let Probe::Http {
+            transport,
+            target,
+            get_body,
+            ca_pem,
+            expected_body_prefix,
+            range,
+        } = self
+        else {
+            unreachable!()
+        };
+        let request = single(&target, socks, transport, get_body, ca_pem.as_deref());
+        let options = HttpProbeOptions {
+            timeout,
+            expected_body_prefix: expected_body_prefix.as_deref().map(str::as_bytes),
+        };
+        run_http(request, options, range, baseline).await
+    }
+}
+fn single<'a>(
+    target: &'a str,
+    socks: SocketAddr,
+    transport: HttpTransport,
+    get_body: bool,
+    ca_pem: Option<&'a str>,
+) -> SingleProbeRequest<'a> {
+    SingleProbeRequest {
+        target,
+        socks,
+        transport: transport.into(),
+        get_body,
+        ca_pem: ca_pem.map(str::as_bytes),
+    }
+}
+async fn gateway(
+    target: &str,
+    ca_pem: Option<&[u8]>,
+    socks: SocketAddr,
+    timeout: Duration,
+    baseline: Option<SocketAddr>,
+) -> io::Result<Report> {
+    if let Some(baseline) = baseline {
+        let request = DiscordGatewayProbeRequest {
+            target,
+            baseline,
+            strategy: socks,
+            ca_pem,
+        };
+        let result = compare_discord_gateway_with_timeout(request, timeout).await;
+        return result.map(Report::DiscordGatewayComparison);
+    }
+    let request = SingleDiscordGatewayProbeRequest {
+        target,
+        socks,
+        ca_pem,
+    };
+    probe_discord_gateway_with_timeout(request, timeout)
+        .await
+        .map(Report::DiscordGateway)
+}
+async fn discovery(
+    target: SocketAddr,
+    ssrc: u32,
+    socks: SocketAddr,
+    timeout: Duration,
+    baseline: Option<SocketAddr>,
+) -> io::Result<Report> {
+    if let Some(baseline) = baseline {
+        let request = DiscordDiscoveryProbeRequest {
+            target,
+            ssrc,
+            baseline,
+            strategy: socks,
+        };
+        let result = compare_discord_discovery_with_timeout(request, timeout).await;
+        return result.map(Report::DiscordDiscoveryComparison);
+    }
+    let request = SingleDiscordDiscoveryProbeRequest {
+        target,
+        socks,
+        ssrc,
+    };
+    probe_discord_discovery_with_timeout(request, timeout)
+        .await
+        .map(Report::DiscordDiscovery)
+}
 async fn run_http(
     request: SingleProbeRequest<'_>,
     options: HttpProbeOptions<'_>,
@@ -212,14 +241,7 @@ async fn run_http(
         .map(|range| HttpByteRange::new(range.start, range.end))
         .transpose()?;
     if let Some(baseline) = baseline {
-        let comparison = ProbeRequest {
-            baseline,
-            strategy: request.socks,
-            target: request.target,
-            transport: request.transport,
-            get_body: request.get_body,
-            ca_pem: request.ca_pem,
-        };
+        let comparison = comparison(request, baseline);
         let report = match range {
             Some(range) => compare_with_range(comparison, options, range).await,
             None => compare_with_options(comparison, options).await,
@@ -231,6 +253,17 @@ async fn run_http(
         None => probe_with_options(request, options).await,
     };
     report.map(Report::Http)
+}
+
+fn comparison(request: SingleProbeRequest<'_>, baseline: SocketAddr) -> ProbeRequest<'_> {
+    ProbeRequest {
+        baseline,
+        strategy: request.socks,
+        target: request.target,
+        transport: request.transport,
+        get_body: request.get_body,
+        ca_pem: request.ca_pem,
+    }
 }
 
 fn preflight_status(error: io::Error) -> i32 {
@@ -272,11 +305,8 @@ pub unsafe extern "C" fn blazecore_probe_outbound_json(
     if request_json.is_null() || !(1..=MAX_REQUEST_BYTES).contains(&request_len) {
         return INVALID_ARGUMENT;
     }
-    let result = catch_unwind(|| {
-        // SAFETY: The input meets the caller contract, and the length is bounded above.
-        let input = unsafe { std::slice::from_raw_parts(request_json, request_len) };
-        run_request(input, cancel, context)
-    });
+    // SAFETY: Input was checked against the documented size and pointer contract.
+    let result = unsafe { try_probe(request_json, request_len, cancel, context) };
     match result {
         Ok(Ok(json)) => {
             // SAFETY: The caller's output slot is still valid. Ownership transfers to C.
@@ -286,6 +316,19 @@ pub unsafe extern "C" fn blazecore_probe_outbound_json(
         Ok(Err(status)) => status,
         Err(_) => INTERNAL_FAILURE,
     }
+}
+
+unsafe fn try_probe(
+    request_json: *const u8,
+    request_len: usize,
+    cancel: ProbeCancelCallback,
+    context: *mut c_void,
+) -> std::thread::Result<Result<CString, i32>> {
+    catch_unwind(|| {
+        // SAFETY: The input meets the caller contract, and the length is bounded above.
+        let input = unsafe { std::slice::from_raw_parts(request_json, request_len) };
+        run_request(input, cancel, context)
+    })
 }
 
 fn run_request(

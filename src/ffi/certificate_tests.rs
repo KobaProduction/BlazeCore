@@ -48,39 +48,44 @@ async fn invalid_tun_count_rejects_before_preparing_acme_resources() {
             "Multiple TUN configs found - only one is allowed for mobile",
         ),
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        let state_dir = directory.path().join("state");
-        // An early attempt to bind either configured listener must fail with AddrInUse.
-        let challenge = TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = managed_http01_config(
-            &state_dir,
-            challenge.local_addr().unwrap(),
-            proxy.local_addr().unwrap(),
-            tunnel_fds,
-        );
-        let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-        let error = tokio::time::timeout(
-            Duration::from_secs(15),
-            start_from_config(&config, shutdown_rx),
-        )
-        .await
-        .expect("invalid mobile startup stalled")
-        .unwrap_err();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-        assert_eq!(error.to_string(), expected);
-        assert!(
-            !state_dir.join("lock").try_exists().unwrap(),
-            "ACME lock created"
-        );
-        assert!(
-            !state_dir.try_exists().unwrap(),
-            "ACME state directory created"
-        );
+        reject_count(tunnel_fds, expected).await;
     }
 }
+async fn reject_count(tunnel_fds: &[RawFd], expected: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let state_dir = directory.path().join("state");
+    // An early attempt to bind either configured listener must fail with AddrInUse.
+    let challenge = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = managed_http01_config(
+        &state_dir,
+        challenge.local_addr().unwrap(),
+        proxy.local_addr().unwrap(),
+        tunnel_fds,
+    );
+    check_rejection(&config, expected, &state_dir).await;
+}
+async fn check_rejection(config: &str, expected: &str, state_dir: &Path) {
+    let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let error = tokio::time::timeout(
+        Duration::from_secs(15),
+        start_from_config(config, shutdown_rx),
+    )
+    .await
+    .expect("invalid mobile startup stalled")
+    .unwrap_err();
 
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    assert_eq!(error.to_string(), expected);
+    assert!(
+        !state_dir.join("lock").try_exists().unwrap(),
+        "ACME lock created"
+    );
+    assert!(
+        !state_dir.try_exists().unwrap(),
+        "ACME state directory created"
+    );
+}
 #[test]
 fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
     const CHILD: &str = "BLAZECORE_FFI_CERTIFICATES_CHILD";
@@ -96,53 +101,71 @@ fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
         .enable_all()
         .build()
         .unwrap();
+    run_case(runtime, rollback());
+}
+fn run_case(runtime: tokio::runtime::Runtime, work: impl std::future::Future<Output = ()>) {
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let directory = tempfile::tempdir().unwrap();
-            let (_wire, tun) = UnixDatagram::pair().unwrap();
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let proxy = listener.local_addr().unwrap();
-            let challenge = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let config = managed_http01_config(
-                &directory.path().join("state"),
-                challenge,
-                proxy,
-                &[tun.as_raw_fd()],
-            );
-            let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-            assert!(start_from_config(&config, shutdown_rx).await.is_err());
-            assert!(std::net::TcpListener::bind(challenge).is_ok());
-            drop(listener);
-
-            for _ in 0..2 {
-                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-                let config = config.clone();
-                let service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                    start_from_config(&config, shutdown_rx).await
-                }));
-                let mut connection = loop {
-                    if let Ok(connection) = tokio::net::TcpStream::connect(challenge).await {
-                        break connection;
-                    }
-                    assert!(!service.is_finished(), "FFI startup failed");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                };
-                connection.write_all(b"GET /.well-known/acme-challenge/unknown HTTP/1.1\r\nHost: proxy.test\r\n\r\n").await.unwrap();
-                let mut response = String::new();
-                connection.read_to_string(&mut response).await.unwrap();
-                assert!(response.starts_with("HTTP/1.1 404"));
-                assert!(tokio::net::TcpStream::connect(proxy).await.is_ok());
-                shutdown.send(()).unwrap();
-                service.await.unwrap().unwrap();
-                assert!(std::net::TcpListener::bind(challenge).is_ok());
-                assert!(std::net::TcpListener::bind(proxy).is_ok());
-                assert!(unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0);
-            }
-        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), work)
+            .await
+            .unwrap()
     });
+}
+async fn rollback() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_wire, tun) = UnixDatagram::pair().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let challenge = reserve_proxy();
+    let config = managed_http01_config(
+        &directory.path().join("state"),
+        challenge,
+        proxy,
+        &[tun.as_raw_fd()],
+    );
+    reject_start(&config, challenge).await;
+    drop(listener);
+    for _ in 0..2 {
+        restart(config.clone(), challenge, proxy, &tun).await;
+    }
+}
+async fn reject_start(config: &str, challenge: SocketAddr) {
+    let (_shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    assert!(start_from_config(config, shutdown_rx).await.is_err());
+    assert!(std::net::TcpListener::bind(challenge).is_ok());
+}
+type Service = tokio_util::task::AbortOnDropHandle<std::io::Result<()>>;
+fn launch(config: String) -> (tokio::sync::oneshot::Sender<()>, Service) {
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        start_from_config(&config, shutdown_rx).await
+    }));
+    (shutdown, service)
+}
+async fn connect(address: SocketAddr, service: &Service) -> tokio::net::TcpStream {
+    loop {
+        if let Ok(connection) = tokio::net::TcpStream::connect(address).await {
+            break connection;
+        }
+        assert!(!service.is_finished(), "FFI startup failed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+async fn restart(config: String, challenge: SocketAddr, proxy: SocketAddr, tun: &UnixDatagram) {
+    let (shutdown, service) = launch(config);
+    let mut connection = connect(challenge, &service).await;
+    connection
+        .write_all(b"GET /.well-known/acme-challenge/unknown HTTP/1.1\r\nHost: proxy.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"));
+    assert!(tokio::net::TcpStream::connect(proxy).await.is_ok());
+    shutdown.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    assert!(std::net::TcpListener::bind(challenge).is_ok());
+    assert!(std::net::TcpListener::bind(proxy).is_ok());
+    assert!(unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0);
 }
 
 #[test]
@@ -160,84 +183,113 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let directory = tempfile::tempdir().unwrap();
-            let cert_path = directory.path().join("cert.pem");
-            let key_path = directory.path().join("key.pem");
-            let first = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
-            let second = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
-            std::fs::write(&cert_path, first.cert.pem()).unwrap();
-            std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
-            let (_wire, tun) = UnixDatagram::pair().unwrap();
-            let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
-            let config = blazecore_test_support::config::to_string(&serde_json::json!([
-                {"certificate_source":"shared", "type":"files", "cert":cert_path, "key":key_path},
-                {"device_fd":tun.as_raw_fd(), "packet_information":false, "rules":["block-all"]},
-                {"address":address.to_string(), "protocol":{"type":"tls", "default_tls_target":{
-                    "certificate_source":"shared", "protocol":{"type":"socks"}
-                }}}
-            ]))
-            .unwrap();
-            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-            let service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                start_from_config(&config, shutdown_rx).await
-            }));
-            while tokio::net::TcpStream::connect(address).await.is_err() {
-                assert!(!service.is_finished(), "FFI startup failed");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(first.cert.der().clone()).unwrap();
-            roots.add(second.cert.der().clone()).unwrap();
-            let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
-            let connect = || async {
-                connector
-                    .connect(
-                        "proxy.test".try_into().unwrap(),
-                        tokio::net::TcpStream::connect(address).await.unwrap(),
-                    )
-                    .await
-                    .unwrap()
-            };
-            let mut old = connect().await;
-            assert_eq!(
-                old.get_ref().1.peer_certificates().unwrap()[0],
-                *first.cert.der()
-            );
-            std::fs::write(&cert_path, second.cert.pem()).unwrap();
-            std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let stream = connect().await;
-                    if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            old.write_all(&[5, 1, 0]).await.unwrap();
-            let mut response = [0; 2];
-            old.read_exact(&mut response).await.unwrap();
-            assert_eq!(response, [5, 0]);
-            drop(old);
-            shutdown.send(()).unwrap();
-            service.await.unwrap().unwrap();
-            assert!(std::net::TcpListener::bind(address).is_ok());
-            assert!(unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0);
-        })
+    run_case(runtime, rotate());
+}
+type Certificate = rcgen::CertifiedKey<rcgen::KeyPair>;
+struct Paths {
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+}
+impl Paths {
+    fn write(&self, key: &Certificate) {
+        std::fs::write(&self.cert, key.cert.pem()).unwrap();
+        std::fs::write(&self.key, key.signing_key.serialize_pem()).unwrap();
+    }
+    fn config(&self, tun: &UnixDatagram, address: SocketAddr) -> String {
+        blazecore_test_support::config::to_string(&serde_json::json!([
+            {"certificate_source":"shared", "type":"files", "cert":self.cert, "key":self.key},
+            {"device_fd":tun.as_raw_fd(), "packet_information":false, "rules":["block-all"]},
+            {"address":address.to_string(), "protocol":{"type":"tls", "default_tls_target":{
+                "certificate_source":"shared", "protocol":{"type":"socks"}
+            }}}
+        ]))
+        .unwrap()
+    }
+}
+async fn rotate() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let first = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+    let second = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+    let paths = Paths {
+        cert: directory.path().join("cert.pem"),
+        key: directory.path().join("key.pem"),
+    };
+    paths.write(&first);
+    let (_wire, tun) = UnixDatagram::pair().unwrap();
+    let address = reserve_proxy();
+    let (shutdown, service) = launch(paths.config(&tun, address));
+    drop(connect(address, &service).await);
+    check_rotation(&paths, address, &first, &second).await;
+    shutdown.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    assert!(std::net::TcpListener::bind(address).is_ok());
+    assert!(unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0);
+}
+
+fn reserve_proxy() -> SocketAddr {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    reserved.local_addr().unwrap()
+}
+fn connector(first: &Certificate, second: &Certificate) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(first.cert.der().clone()).unwrap();
+    roots.add(second.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+}
+async fn tls(
+    connector: &tokio_rustls::TlsConnector,
+    address: SocketAddr,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    connector
+        .connect(
+            "proxy.test".try_into().unwrap(),
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        )
         .await
-        .unwrap();
-    });
+        .unwrap()
+}
+async fn check_rotation(
+    paths: &Paths,
+    address: SocketAddr,
+    first: &Certificate,
+    second: &Certificate,
+) {
+    let connector = connector(first, second);
+    let mut old = tls(&connector, address).await;
+    assert_eq!(
+        old.get_ref().1.peer_certificates().unwrap()[0],
+        *first.cert.der()
+    );
+    paths.write(second);
+    wait_rotation(&connector, address, second).await;
+    old.write_all(&[5, 1, 0]).await.unwrap();
+    let mut response = [0; 2];
+    old.read_exact(&mut response).await.unwrap();
+    assert_eq!(response, [5, 0]);
+    drop(old);
+}
+async fn wait_rotation(
+    connector: &tokio_rustls::TlsConnector,
+    address: SocketAddr,
+    second: &Certificate,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let stream = tls(connector, address).await;
+            if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

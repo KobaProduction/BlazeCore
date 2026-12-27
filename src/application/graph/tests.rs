@@ -1,4 +1,5 @@
 use super::*;
+use blazecore_domain::graph::DatagramSupport::{Independent, RequiresPrefix, Unavailable};
 use blazecore_domain::graph::{ChoiceKind, Layout, LeafRestrictions};
 
 fn leaf(key: usize) -> Node {
@@ -77,8 +78,6 @@ fn unsupported_udp_preflight_does_not_advance_earlier_rr() {
 }
 #[test]
 fn udp_relay_requires_a_datagram_prefix_across_pooled_hops() {
-    use blazecore_domain::graph::DatagramSupport::{Independent, RequiresPrefix, Unavailable};
-
     let root = Node::sequence(vec![
         choice(0, "", ChoiceKind::RoundRobin, vec![leaf(0), leaf(1)]),
         leaf(2),

@@ -16,7 +16,7 @@ use rustls::{
     NamedGroup,
     pki_types::{CertificateDer, pem::PemObject},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{net::UdpSocket, sync::Notify, time::timeout};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
@@ -95,14 +95,7 @@ impl RetryRelay {
         origin: SocketAddr,
     ) -> Option<(SocketAddr, &'a [u8])> {
         if source == origin {
-            if let Some(token) = retry_token(packet) {
-                assert!(!token.is_empty());
-                assert!(
-                    token != self.cold_token.as_ref(),
-                    "expected a distinct Retry token"
-                );
-                assert!(self.server_token.replace(token.to_vec()).is_none());
-            }
+            self.record_retry(packet);
             return self.peer.map(|peer| (peer, packet));
         }
         assert_eq!(*self.peer.get_or_insert(source), source);
@@ -172,6 +165,10 @@ impl RetryRelay {
             self.copy_forwarded = true;
             return true;
         }
+        Self::admit_later_initial(self, packet)
+    }
+
+    fn admit_later_initial(&mut self, packet: &[u8]) -> bool {
         if !self.copy_forwarded {
             // A new packet number must not recover the selected loss in this test.
             return false;
@@ -208,116 +205,16 @@ async fn observe(
         let received = tokio::select! {
             biased;
             _ = done.cancelled() => return relay,
-            _received = socket.recv_from(&mut buffer) => _received,
+            datagram = socket.recv_from(&mut buffer) => datagram,
         };
-        let (length, source) = match received {
-            Ok(received) => received,
-            Err(error) if error.kind() == ErrorKind::ConnectionReset && relay.copy_forwarded => {
-                continue;
-            }
-            Err(error) => panic!("Retry relay receive failed: {error}"),
+        let Some((length, source)) = received_datagram(received, relay.copy_forwarded) else {
+            continue;
         };
         let packet = &buffer[..length];
         if let Some((destination, payload)) = relay.forward(packet, source, origin) {
             socket.send_to(payload, destination).await.unwrap();
         }
     }
-}
-
-pub(super) fn client(ca: &str, group: NamedGroup, ip: IpAddr) -> quinn::Endpoint {
-    client_configured(ca, group, ip, None, |_| {})
-}
-
-pub(super) fn client_configured(
-    ca: &str,
-    group: NamedGroup,
-    ip: IpAddr,
-    token_store: Option<Arc<dyn quinn_proto::TokenStore>>,
-    configure: impl FnOnce(&mut rustls::ClientConfig),
-) -> quinn::Endpoint {
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
-        .unwrap();
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider
-        .kx_groups
-        .retain(|supported| supported.name() == group);
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    if token_store.is_some() {
-        tls.resumption = rustls::client::Resumption::disabled();
-    }
-    configure(&mut tls);
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    if let Some(token_store) = token_store {
-        config.token_store(token_store);
-    }
-    let mut transport = quinn::TransportConfig::default();
-    transport
-        .initial_mtu(INITIAL_MTU)
-        .min_mtu(INITIAL_MTU)
-        .mtu_discovery_config(None);
-    config.transport_config(Arc::new(transport));
-    // Keep an explicit IPv6 loopback bind single-family on Winsock.
-    let socket = std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).unwrap();
-    let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .unwrap();
-    endpoint.set_default_client_config(config);
-    endpoint
-}
-
-pub(super) async fn get(
-    endpoint: &quinn::Endpoint,
-    bridge: SocketAddr,
-    origin: SocketAddr,
-    expected_body: &[u8],
-) {
-    let connection = endpoint.connect(bridge, PROTECTED).unwrap().await.unwrap();
-    let (mut driver, mut client) = h3::client::new(h3_quinn::Connection::new(connection))
-        .await
-        .unwrap();
-    let _driver = AbortOnDropHandle::new(tokio::spawn(async move {
-        std::future::poll_fn(|cx| driver.poll_close(cx)).await
-    }));
-    let request = http::Request::builder()
-        .method(http::Method::GET)
-        .uri(format!(
-            "https://{PROTECTED}:{}/test?phase=http3",
-            origin.port()
-        ))
-        .body(())
-        .unwrap();
-    let mut stream = client.send_request(request).await.unwrap();
-    stream.finish().await.unwrap();
-    loop {
-        let response = stream.recv_response().await.unwrap();
-        if !response.status().is_informational() {
-            assert_eq!(response.status(), http::StatusCode::OK);
-            break;
-        }
-    }
-    let mut body = Vec::new();
-    while body.len() < expected_body.len() {
-        let mut data = stream
-            .recv_data()
-            .await
-            .unwrap()
-            .expect("missing response body");
-        let length = data.remaining();
-        body.extend_from_slice(&data.copy_to_bytes(length));
-    }
-    assert_eq!(body, expected_body);
 }
 
 pub(super) async fn serve_retry(
@@ -381,6 +278,22 @@ async fn run_profiled_retry_exchange(
     profile: serde_json::Value,
     observation: RetryRelay,
 ) -> RetryRelay {
+    let (path, _proxy, _directory) = retry_path(origin, endpoint, profile).await;
+    let origin_addr = path.origin_addr;
+    let evidence = timeout(
+        FIXTURE_TIMEOUT,
+        path.exchange(origin, endpoint, observation),
+    )
+    .await
+    .expect("HTTP/3 GET stalled waiting for the byte-identical Retry Initial copy");
+    check_evidence(evidence, origin_addr)
+}
+
+async fn retry_path(
+    origin: &quinn::Endpoint,
+    endpoint: &quinn::Endpoint,
+    profile: Value,
+) -> (RetryPath, Process, tempfile::TempDir) {
     let client_addr = endpoint.local_addr().unwrap();
     let origin_addr = origin.local_addr().unwrap();
     let ingress = SocketAddr::new(client_addr.ip(), 0);
@@ -388,59 +301,38 @@ async fn run_profiled_retry_exchange(
         .await
         .unwrap();
     let relay_addr = relay.local_addr().unwrap();
+    let (proxy_addr, proxy, directory) = launch_retry(ingress, relay_addr, profile).await;
+
+    let bridge = UdpSocket::bind(ingress).await.unwrap();
+    let path = RetryPath {
+        bridge,
+        relay,
+        proxy_addr,
+        client_addr,
+        origin_addr,
+        relay_addr,
+    };
+    (path, proxy, directory)
+}
+
+async fn launch_retry(
+    ingress: SocketAddr,
+    relay_addr: SocketAddr,
+    profile: Value,
+) -> (SocketAddr, Process, tempfile::TempDir) {
     let reservation = std::net::TcpListener::bind(ingress).unwrap();
     let proxy_addr = reservation.local_addr().unwrap();
-    let config = json!([
-        {"global_settings": {"anti_dpi_profiles": {"repeat": profile}}},
-        {
-            "address": proxy_addr,
-            "protocol": {"type": "socks"},
-            "sniff": false,
-            "rules": [{
-                "conditions": {"network": "udp"},
-                "client_chain": "direct",
-                "anti_dpi": "repeat",
-                "override_address": relay_addr,
-            }],
-        },
-    ]);
+    let config = retry_config(proxy_addr, relay_addr, profile);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("stand.json");
-    std::fs::write(
-        &path,
-        blazecore_test_support::config::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    super::write_stand(&path, &config);
     drop(reservation);
     let mut proxy = Process::start(&path, &["--no-reload"]);
     proxy.wait_for("Servers ready").await;
+    (proxy_addr, proxy, directory)
+}
 
-    let bridge = UdpSocket::bind(ingress).await.unwrap();
-    let done = CancellationToken::new();
-    let server_done = Notify::new();
-    let (_, _, _, evidence) = timeout(FIXTURE_TIMEOUT, async {
-        let socks = Socks5UdpAssociation::connect(&proxy_addr.ip().to_string(), proxy_addr.port())
-            .await
-            .unwrap();
-        tokio::join!(
-            async {
-                get(
-                    endpoint,
-                    bridge.local_addr().unwrap(),
-                    origin_addr,
-                    RESPONSE,
-                )
-                .await;
-                done.cancel();
-                server_done.notify_one();
-            },
-            serve_retry(origin, relay_addr, RESPONSE, &server_done),
-            bridge_socks(&bridge, client_addr, &socks, origin_addr, &done),
-            observe(relay, origin_addr, observation, &done),
-        )
-    })
-    .await
-    .expect("HTTP/3 GET stalled waiting for the byte-identical Retry Initial copy");
+fn check_evidence(evidence: RetryRelay, origin_addr: SocketAddr) -> RetryRelay {
     assert_eq!(
         evidence.peer.expect("observed native UDP peer").ip(),
         origin_addr.ip()
@@ -453,109 +345,9 @@ async fn run_profiled_retry_exchange(
     evidence
 }
 
-#[derive(Default)]
-struct CapturedValidationToken {
-    token: Mutex<Option<Bytes>>,
-    received: Notify,
-}
-
-impl TokenStore for CapturedValidationToken {
-    fn insert(&self, server_name: &str, token: Bytes) {
-        assert_eq!(server_name, PROTECTED);
-        assert!(!token.is_empty());
-        // The test compares the server-issued bytes in memory and never logs them.
-        *self.token.lock().unwrap() = Some(token);
-        self.received.notify_one();
-    }
-
-    fn take(&self, server_name: &str) -> Option<Bytes> {
-        assert_eq!(server_name, PROTECTED);
-        self.token.lock().unwrap().take()
-    }
-}
-
-#[derive(Default)]
-struct ValidationTokenLog(Mutex<HashSet<u128>>);
-
-impl TokenLog for ValidationTokenLog {
-    fn check_and_insert(
-        &self,
-        nonce: u128,
-        _: SystemTime,
-        _: Duration,
-    ) -> Result<(), TokenReuseError> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(nonce)
-            .then_some(())
-            .ok_or(TokenReuseError)
-    }
-}
-
-#[derive(Default)]
-struct ValidationClock {
-    expired: AtomicBool,
-}
-
-impl TimeSource for ValidationClock {
-    fn now(&self) -> SystemTime {
-        let seconds = if self.expired.load(Ordering::Relaxed) {
-            3
-        } else {
-            1
-        };
-        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
-    }
-}
-
-async fn capture_validation_token(
-    origin: &quinn::Endpoint,
-    client: &quinn::Endpoint,
-    tokens: &CapturedValidationToken,
-) -> Bytes {
-    let connect = client
-        .connect(origin.local_addr().unwrap(), PROTECTED)
-        .unwrap();
-    let accept = async {
-        let incoming = origin.accept().await.unwrap();
-        assert!(!incoming.remote_address_validated());
-        assert_eq!(incoming.remote_address(), client.local_addr().unwrap());
-        incoming.await.unwrap()
-    };
-    let (connected, _server) = tokio::join!(connect, accept);
-    let _client = connected.unwrap();
-    tokens.received.notified().await;
-    tokens.token.lock().unwrap().as_ref().unwrap().clone()
-}
-
 #[tokio::test]
 async fn anti_dpi_http3_recovers_retry_initial_loss_after_expired_new_token() {
-    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let clock = Arc::new(ValidationClock::default());
-    let (origin, ca) = origin_configured(ip, |server| {
-        let mut validation = ValidationTokenConfig::default();
-        validation
-            .sent(1)
-            .lifetime(Duration::from_secs(1))
-            .log(Arc::new(ValidationTokenLog::default()));
-        server
-            .validation_token_config(validation)
-            .time_source(clock.clone());
-    });
-    let tokens = Arc::new(CapturedValidationToken::default());
-    let endpoint = client_configured(&ca, NamedGroup::X25519, ip, Some(tokens.clone()), |_| {});
-    let token = timeout(
-        FIXTURE_TIMEOUT,
-        capture_validation_token(&origin, &endpoint, &tokens),
-    )
-    .await
-    .expect("the trusted origin did not issue a validation token");
-    // Expire only the genuine NEW_TOKEN. The new Retry is issued at the new time.
-    clock.expired.store(true, Ordering::Relaxed);
-
-    let mut observation = RetryRelay::new(1, Some(1));
-    observation.cold_token = token;
+    let (origin, endpoint, observation) = expired_token_setup().await;
     let evidence = run_profiled_retry_exchange(
         &origin,
         &endpoint,
@@ -590,4 +382,104 @@ async fn anti_dpi_http3_retry_shares_repeat_payload_budget_across_flights() {
 async fn anti_dpi_http3_recovers_fragmented_hybrid_retry_initial_loss_over_socks() {
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     run_retry_exchange(NamedGroup::X25519MLKEM768, 2, ip, ip).await;
+}
+
+impl RetryRelay {
+    fn record_retry(&mut self, packet: &[u8]) {
+        if let Some(token) = retry_token(packet) {
+            assert!(!token.is_empty());
+            assert!(
+                token != self.cold_token.as_ref(),
+                "expected a distinct Retry token"
+            );
+            assert!(self.server_token.replace(token.to_vec()).is_none());
+        }
+    }
+}
+
+fn retry_config(proxy_addr: SocketAddr, relay_addr: SocketAddr, profile: Value) -> Value {
+    json!([
+        {"global_settings": {"anti_dpi_profiles": {"repeat": profile}}},
+        {
+            "address": proxy_addr,
+            "protocol": {"type": "socks"},
+            "sniff": false,
+            "rules": [{
+                "conditions": {"network": "udp"},
+                "client_chain": "direct",
+                "anti_dpi": "repeat",
+                "override_address": relay_addr,
+            }],
+        },
+    ])
+}
+
+async fn request_and_finish(
+    endpoint: &quinn::Endpoint,
+    bridge: &UdpSocket,
+    origin_addr: SocketAddr,
+    done: &CancellationToken,
+    server_done: &Notify,
+) {
+    get(
+        endpoint,
+        bridge.local_addr().unwrap(),
+        origin_addr,
+        RESPONSE,
+    )
+    .await;
+    done.cancel();
+    server_done.notify_one();
+}
+
+struct RetryPath {
+    bridge: UdpSocket,
+    relay: UdpSocket,
+    proxy_addr: SocketAddr,
+    client_addr: SocketAddr,
+    origin_addr: SocketAddr,
+    relay_addr: SocketAddr,
+}
+impl RetryPath {
+    async fn exchange(
+        self,
+        origin: &quinn::Endpoint,
+        endpoint: &quinn::Endpoint,
+        observation: RetryRelay,
+    ) -> RetryRelay {
+        let done = CancellationToken::new();
+        let server_done = Notify::new();
+        let proxy = self.proxy_addr;
+        let socks = Socks5UdpAssociation::connect(&proxy.ip().to_string(), proxy.port())
+            .await
+            .unwrap();
+        let bridge = &self.bridge;
+        let target = self.origin_addr;
+        let (_, _, _, evidence) = tokio::join!(
+            request_and_finish(endpoint, bridge, target, &done, &server_done),
+            serve_retry(origin, self.relay_addr, RESPONSE, &server_done),
+            bridge_socks(bridge, self.client_addr, &socks, target, &done),
+            observe(self.relay, target, observation, &done),
+        );
+        evidence
+    }
+}
+
+#[path = "http3_retry/tokens.rs"]
+mod tokens;
+use tokens::*;
+
+#[path = "http3_retry/transport.rs"]
+mod transport;
+pub(super) use transport::{client, client_configured, get};
+
+fn received_datagram(
+    received: std::io::Result<(usize, SocketAddr)>,
+    copy_forwarded: bool,
+) -> Option<(usize, SocketAddr)> {
+    match received {
+        Ok(received) => Some(received),
+        Err(error) if error.kind() == ErrorKind::ConnectionReset && copy_forwarded => None,
+        Err(error) => panic!("Retry relay receive failed: {error}"),
+    }
 }

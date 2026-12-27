@@ -50,18 +50,22 @@ impl GroupPlan {
             may_direct: false,
         };
         for chain in chains {
-            if chain.udp {
-                plan.udp.push(plan.count);
-            }
-            plan.count += 1;
-            plan.direct_only &= chain.direct_only;
-            plan.may_direct |= chain.may_direct;
+            plan.add(chain);
         }
         if plan.count == 0 {
             return Err(GroupError::Empty);
         }
         Ok(plan)
     }
+    fn add(&mut self, chain: ChainCapabilities) {
+        if chain.udp {
+            self.udp.push(self.count);
+        }
+        self.count += 1;
+        self.direct_only &= chain.direct_only;
+        self.may_direct |= chain.may_direct;
+    }
+
     pub fn udp_indices(&self) -> &[usize] {
         &self.udp
     }

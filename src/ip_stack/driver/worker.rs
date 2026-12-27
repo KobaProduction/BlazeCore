@@ -40,46 +40,57 @@ pub(super) struct Channels {
     pub(super) inbound_udp: mpsc::Sender<PacketBuffer>,
 }
 
+pub(super) struct State {
+    pub(super) running: Arc<AtomicBool>,
+    pub(super) wake: Wake,
+    pub(super) counts: Arc<FlowCounts>,
+}
 pub(super) fn run(
     mut device: QueueDevice,
     settings: Settings,
     mut channels: Channels,
-    running: Arc<AtomicBool>,
-    wake: Wake,
-    counts: Arc<FlowCounts>,
+    state: State,
 ) {
-    let mut iface = interface(&mut device, &settings.addresses, settings.inbound);
-    let mut flows = FlowTable::new(settings.addresses, settings.limits, wake);
-    while running.load(Ordering::Acquire) {
-        if channels.wake_rx.drain().is_err() {
+    let inbound = settings.inbound;
+    let mut iface = interface(&mut device, &settings.addresses, inbound);
+    let mut flows = FlowTable::new(settings.addresses, settings.limits, state.wake);
+    while state.running.load(Ordering::Acquire) && channels.wake_rx.drain().is_ok() {
+        let work = process_batch(&mut channels, &mut iface, &mut flows, &mut device, inbound);
+        let local_work = flows.reconcile(&state.counts);
+        if !state.running.load(Ordering::Acquire) {
             break;
         }
-        drain_commands(&mut channels.commands, &mut iface, &mut flows, &device);
-        iface.poll_maintenance(now());
-        let received = receive_batch(
-            &mut channels,
-            &mut iface,
-            &mut flows,
-            &mut device,
-            settings.inbound,
-        );
-        flows.pump(&device);
-        let replied = emit_replies(&mut channels.replies, &device);
-        flows.flush_egress(&mut iface, &mut device);
-        let local_work = flows.reconcile(&counts);
-        if !running.load(Ordering::Acquire) {
-            break;
-        }
-        if received + replied >= QUEUE_CAPACITY || !channels.commands.is_empty() || local_work {
+        if work >= QUEUE_CAPACITY || local_work || !channels.commands.is_empty() {
             continue;
         }
-        let delay = flows.next_delay(&mut iface, now());
-        if let Err(error) = channels.wake_rx.wait(-1, delay.map(Into::into))
-            && error.kind() != io::ErrorKind::Interrupted
-        {
+        if !wait(&channels, &mut flows, &mut iface) {
             break;
         }
     }
+}
+fn wait(channels: &Channels, flows: &mut FlowTable, iface: &mut Interface) -> bool {
+    let delay = flows.next_delay(iface, now());
+    if let Err(error) = channels.wake_rx.wait(-1, delay.map(Into::into))
+        && error.kind() != io::ErrorKind::Interrupted
+    {
+        return false;
+    }
+    true
+}
+fn process_batch(
+    channels: &mut Channels,
+    iface: &mut Interface,
+    flows: &mut FlowTable,
+    device: &mut QueueDevice,
+    inbound: bool,
+) -> usize {
+    drain_commands(&mut channels.commands, iface, flows, device);
+    iface.poll_maintenance(now());
+    let received = receive_batch(channels, iface, flows, device, inbound);
+    flows.pump(device);
+    let replied = emit_replies(&mut channels.replies, device);
+    flows.flush_egress(iface, device);
+    received + replied
 }
 
 fn interface(device: &mut QueueDevice, addresses: &[IpAddr], inbound: bool) -> Interface {
@@ -131,36 +142,33 @@ fn receive_batch(
             break;
         };
         work += 1;
-        receive_packet(packet, channels, iface, flows, device, inbound);
+        receive_packet(packet, inbound.then_some(&*channels), iface, flows, device);
     }
     work
 }
 
 fn receive_packet(
     mut packet: PacketBuffer,
-    channels: &Channels,
+    channels: Option<&Channels>,
     iface: &mut Interface,
     flows: &mut FlowTable,
     device: &mut QueueDevice,
-    inbound: bool,
 ) {
+    if packet.len() <= device.mtu && device.probes.receive(&packet) {
+        return;
+    }
     let Some(info) = packet_info(&packet).filter(|_| packet.len() <= device.mtu) else {
         device.drops.fetch_add(1, Ordering::Relaxed);
         return;
     };
     packet.retain_range(0..info.length);
     if info.protocol == IpProtocol::Udp {
-        if flows.receive_udp(packet, info, inbound.then_some(&channels.inbound_udp)) {
+        if flows.receive_udp(packet, info, channels.map(|c| &c.inbound_udp)) {
             device.drops.fetch_add(1, Ordering::Relaxed);
         }
     } else {
-        flows.receive_tcp(
-            packet,
-            info,
-            iface,
-            device,
-            inbound.then_some(&channels.accepted),
-        );
+        let accepted = channels.map(|c| &c.accepted);
+        flows.receive_tcp(packet, info, iface, device, accepted);
     }
 }
 

@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 fn compile(configs: Value) -> std::io::Result<ValidatedConfigs> {
     create_server_configs(serde_json::from_value(configs).unwrap())
 }
+#[cfg(all(any(unix, windows), feature = "wireguard"))]
+mod carriers;
 
-#[test]
-fn resolved_auto_profile_validates_named_ca_and_preserves_wire_format() {
+fn auto_profile() -> (Value, Value) {
     let rule = json!({
         "conditions": {"network": "tcp"},
         "anti_dpi_auto": {
@@ -21,7 +22,7 @@ fn resolved_auto_profile_validates_named_ca_and_preserves_wire_format() {
             "ca_pem": "probe-ca",
         },
     });
-    let mut configs = json!([
+    let configs = json!([
         {"pem": "probe-ca", "data": "missing certificate"},
         {"global_settings": {"anti_dpi_profiles": {
             "split": {"strategy": "tls_record_split", "record_split_offsets": [4]},
@@ -29,7 +30,11 @@ fn resolved_auto_profile_validates_named_ca_and_preserves_wire_format() {
         {"rule_group": "auto", "rules": [rule.clone()]},
         {"address": "127.0.0.1:1080", "protocol": {"type": "socks"}, "rules": "auto"},
     ]);
-
+    (rule, configs)
+}
+#[test]
+fn resolved_auto_profile_validates_named_ca_and_preserves_wire_format() {
+    let (rule, mut configs) = auto_profile();
     let error = compile(configs.clone()).err().expect("invalid probe CA");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
@@ -70,11 +75,8 @@ fn resolved_routes_preserve_identity_serialization_shape() {
     assert!(value.get("Choice").is_none());
 }
 
-#[test]
-fn resolved_client_protocol_serialization_matches_source_bytes() {
-    use crate::config::test_support::Inline;
-
-    for protocol in [
+fn client_protocols() -> [Value; 17] {
+    [
         json!({"type":"direct"}),
         json!({"type":"http"}),
         json!({"type":"socks5","username":"user","password":"secret"}),
@@ -92,25 +94,23 @@ fn resolved_client_protocol_serialization_matches_source_bytes() {
         json!({"type":"noop"}),
         json!({"type":"anytls","password":"secret","udp_enabled":false}),
         json!({"type":"naive","username":"user","password":"secret","padding":false}),
-    ] {
+    ]
+}
+#[test]
+fn resolved_client_protocol_serialization_matches_source_bytes() {
+    use crate::config::test_support::Inline;
+    for protocol in client_protocols() {
         let source: crate::config::ClientProxyConfig = serde_json::from_value(protocol).unwrap();
         let resolved = ResolvedClientProxyConfig::inline(source.clone());
         assert_eq!(
             serde_json::to_string(&source).unwrap(),
             serde_json::to_string(&resolved).unwrap()
         );
-        assert_eq!(
-            serde_json::to_string(&source).unwrap(),
-            serde_json::to_string(&resolved).unwrap()
-        );
+        assert_eq!(source.protocol_name(), resolved.protocol_name());
     }
 }
-
-#[test]
-fn resolved_server_protocol_serialization_matches_source_bytes() {
-    use crate::config::test_support::Inline;
-
-    for protocol in [
+fn server_protocols() -> [Value; 17] {
+    [
         json!({"type":"http"}),
         json!({"type":"socks5","udp_enabled":false}),
         json!({"type":"ss","cipher":"aes-128-gcm","password":"secret"}),
@@ -128,17 +128,19 @@ fn resolved_server_protocol_serialization_matches_source_bytes() {
         json!({"type":"tuic","uuid":"test","password":"secret"}),
         json!({"type":"http+socks"}),
         json!({"type":"naive","user":{"username":"user","password":"secret"}}),
-    ] {
+    ]
+}
+#[test]
+fn resolved_server_protocol_serialization_matches_source_bytes() {
+    use crate::config::test_support::Inline;
+    for protocol in server_protocols() {
         let source: crate::config::ServerProxyConfig = serde_json::from_value(protocol).unwrap();
         let resolved = ResolvedServerProxyConfig::inline(source.clone());
         assert_eq!(
             serde_json::to_string(&source).unwrap(),
             serde_json::to_string(&resolved).unwrap()
         );
-        assert_eq!(
-            serde_json::to_string(&source).unwrap(),
-            serde_json::to_string(&resolved).unwrap()
-        );
+        assert_eq!(source.to_string(), resolved.to_string());
     }
 }
 
@@ -156,15 +158,12 @@ fn resolved_choice_payloads_are_not_source_syntax() {
     );
 }
 
-#[test]
-fn lowering_preserves_defined_validation_precedence() {
-    let invalid_client = json!({"address":"192.0.2.1:443",
-        "protocol":{"type":"tls","protocol":{"type":"direct"}}});
-    let server = |chain: Value| {
-        json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},
+fn server(chain: Value) -> Value {
+    json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},
         "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":chain}]})
-    };
-    for (configs, expected) in [
+}
+fn chain_errors(invalid_client: &Value) -> [(Value, &'static str); 4] {
+    [
         (
             json!([server(json!([invalid_client, "missing"]))]),
             "direct cannot be used as an inner",
@@ -181,6 +180,11 @@ fn lowering_preserves_defined_validation_precedence() {
             json!([server(json!([{"pool":["missing", invalid_client]}]))]),
             "direct cannot be used as an inner",
         ),
+    ]
+}
+
+fn server_errors(invalid_client: &Value) -> [(Value, &'static str); 2] {
+    [
         (
             json!([{"address":"127.0.0.1:0","protocol":{"type":"snell","cipher":"invalid","password":"secret"},
             "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":"missing"}]}]),
@@ -195,13 +199,25 @@ fn lowering_preserves_defined_validation_precedence() {
             ]),
             "rule override overlaps",
         ),
-    ] {
+    ]
+}
+#[test]
+fn lowering_preserves_defined_validation_precedence() {
+    let invalid_client = json!({"address":"192.0.2.1:443",
+        "protocol":{"type":"tls","protocol":{"type":"direct"}}});
+    for (configs, expected) in chain_errors(&invalid_client)
+        .into_iter()
+        .chain(server_errors(&invalid_client))
+    {
         let error = compile(configs).err().unwrap();
         assert!(
             error.to_string().contains(expected),
             "{error}, expected {expected}"
         );
     }
+    assert_node_limit_precedes_invalid_client(invalid_client);
+}
+fn assert_node_limit_precedes_invalid_client(invalid_client: Value) {
     let mut groups = vec![json!({"client_group":"g0","client_chains":invalid_client})];
     for index in 1..15 {
         let previous = format!("g{}", index - 1);
@@ -224,191 +240,6 @@ fn wireguard() -> Value {
     }})
 }
 
-#[cfg(all(any(unix, windows), feature = "wireguard"))]
-#[test]
-fn catalog_only_carriers_obey_complete_client_node_and_depth_limits() {
-    for depth_limit in [false, true] {
-        for over_limit in [false, true] {
-            let mut configs = vec![
-                json!({"clash_api_address":"127.0.0.1:0","secret":"test"}),
-                json!({"client_group":"g0","client_chain":"direct"}),
-            ];
-            let levels = if depth_limit {
-                63 + usize::from(over_limit)
-            } else {
-                13
-            };
-            for index in 1..=levels {
-                let previous = format!("g{}", index - 1);
-                configs.push(if depth_limit {
-                    json!({"client_group":format!("g{index}"),"type":"selector","client_chain":previous})
-                } else {
-                    json!({"client_group":format!("g{index}"),"client_chains":[
-                        {"chain":[previous]},{"chain":[previous]}
-                    ]})
-                });
-            }
-            let mut carrier = vec![json!(format!("g{levels}"))];
-            if !depth_limit && over_limit {
-                carrier.push(json!({"address":"192.0.2.1:443","protocol":{
-                    "type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"
-                }}));
-            }
-            let mut client = wireguard();
-            client["protocol"]["peer_client_chain"] = json!(carrier);
-            configs.push(json!({"rule_group":"unused","rules":[{
-                "masks":"0.0.0.0/0","client_chain":client
-            }]}));
-            let result = compile(json!(configs));
-            if over_limit {
-                let error = result
-                    .err()
-                    .expect("catalog leaf exceeds the complete route limit");
-                let expected = if depth_limit {
-                    "64 levels"
-                } else {
-                    "16384 nodes"
-                };
-                assert!(error.to_string().contains(expected), "{error}");
-            } else {
-                let validated = result.unwrap();
-                assert!(validated.wireguard_endpoints.is_empty());
-                let route = validated.catalog.unwrap().route("vpn").unwrap();
-                crate::config::composition::validate(&route.hops).unwrap();
-            }
-        }
-    }
-}
-
-#[cfg(all(any(unix, windows), feature = "wireguard"))]
-#[test]
-fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leaves() {
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let client = wireguard();
-    let rule = json!({"masks":"0.0.0.0/0","action":"allow","client_chain":client});
-    let dns = json!({"url":"tcp://192.0.2.53","client_chain":client});
-    let mut sources = vec![
-        json!({"client_group":"out","client_chain":client}),
-        json!({"client_group":"out","client_chain":{"name":"relay","chain":[client]}}),
-        json!({"client_group":"out","client_chain":{"name":"relay","chain":[{"pool":[client]}]}}),
-        json!({"rule_group":"unused","rules":[rule]}),
-        json!({"dns_group":"dns","dns_servers":[dns]}),
-        json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},"rules":[rule]}),
-        json!({"address":"127.0.0.1:0","protocol":{"type":"socks"},"dns":{"servers":[dns]}}),
-        tun_config_for_platform(json!({"device_fd":42,"rules":[rule]})),
-        tun_config_for_platform(json!({"device_fd":42,"dns":{"servers":[dns]}})),
-    ];
-    let target = json!({"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),
-        "protocol":{"type":"socks"},"override_rules":[rule]});
-    for protocol in [
-        json!({"type":"tls","default_target":target}),
-        json!({"type":"tls","tls_targets":{"localhost":target}}),
-        json!({"type":"tls","shadowtls_targets":{"localhost":{
-            "password":"secret","protocol":{"type":"socks"},
-            "handshake":{"address":"localhost:443","client_chain":[client]}
-        }}}),
-        json!({"type":"tls","reality_targets":{"localhost":{
-            "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","dest":"localhost:443",
-            "protocol":{"type":"socks"},"dest_client_chain":[client]
-        }}}),
-        json!({"type":"websocket","targets":[{"protocol":{"type":"socks"},"override_rules":[rule]}]}),
-        json!({"type":"sudoku_mask","protocol":{"type":"websocket",
-            "targets":[{"protocol":{"type":"socks"},"override_rules":[rule]}]}}),
-        json!({"type":"xhttp","protocol":{"type":"websocket",
-            "targets":[{"protocol":{"type":"socks"},"override_rules":[rule]}]}}),
-    ] {
-        sources.push(json!({"address":"127.0.0.1:0","protocol":protocol}));
-    }
-    for source in sources {
-        let mut validated = compile(json!([
-            {"clash_api_address":"127.0.0.1:0","secret":"test"},
-            {"client_group":"carrier","type":"selector","client_chains":["direct"]},
-            source
-        ]))
-        .unwrap_or_else(|error| panic!("{source}: {error}"));
-        let catalog = validated.catalog.as_ref().unwrap();
-        let CatalogNode::Leaf(client) = &catalog.nodes["vpn"] else {
-            panic!("expected leaf")
-        };
-        let ResolvedClientProxyConfig::Wireguard(wg) = &client.protocol else {
-            panic!("expected WireGuard")
-        };
-        let chain = wg.peer_client_chain.as_ref().unwrap();
-        let HopPlan::Choice(choice) = chain.hops.iter().next().unwrap() else {
-            panic!("policy boundary lost")
-        };
-        assert_eq!(choice.name, "carrier");
-        assert_eq!(choice.labels, ["DIRECT"]);
-        assert!(wg.connector.is_none());
-        assert!(catalog.route("vpn").is_ok());
-        let mut found = 0;
-        validated
-            .visit_clients(&mut |client| {
-                if let ResolvedClientProxyConfig::Wireguard(wg) = &client.protocol {
-                    assert!(wg.peer_client_chain.is_some());
-                    found += 1;
-                }
-                Ok(())
-            })
-            .unwrap();
-        if validated.configs.is_empty() {
-            assert!(
-                validated.wireguard_endpoints.is_empty(),
-                "unused leaf activated a device"
-            );
-        } else {
-            assert!(found > 0, "runtime traversal missed {source}");
-        }
-    }
-}
-
-#[cfg(all(any(unix, windows), feature = "wireguard"))]
-#[test]
-fn invalid_wireguard_placement_and_settings_precede_hidden_references() {
-    let client = wireguard();
-    let mut invalid = client.clone();
-    invalid["protocol"]["peer_client_chain"] = json!("missing");
-    let invalid_inline = json!({"address":"192.0.2.1:443",
-        "protocol":{"type":"tls","protocol":{"type":"direct"}}});
-    let error = compile(json!([{"address":"127.0.0.1:0","protocol":{"type":"socks"},
-    "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":[
-        {"pool":[invalid_inline, invalid]}
-    ]}]}]))
-    .err()
-    .unwrap();
-    assert!(
-        error.to_string().contains("Unknown client group: missing"),
-        "{error}"
-    );
-    let wrapped = json!({"address":"192.0.2.1:443","protocol":{
-        "type":"tls","protocol":invalid["protocol"]
-    }});
-    let error = compile(json!([{"address":"127.0.0.1:0","protocol":{"type":"socks"},
-        "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":wrapped}]}]))
-    .err()
-    .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("WireGuard cannot be used as an inner"),
-        "{error}"
-    );
-
-    let mut server = json!({"protocol":{"type":"wireguard",
-        "private_key":client["protocol"]["private_key"],"addresses":["10.77.0.1/32"],"mtu":1200,
-        "peer_client_chain":"missing","peers":[{"public_key":client["protocol"]["public_key"],
-        "endpoint":"192.0.2.1:51820","allowed_ips":["10.77.0.2/32"],"persistent_keepalive":25}]},
-        "rules":"block-all"});
-    let error = compile(json!([server])).err().unwrap();
-    assert!(error.to_string().contains("MTU must be"), "{error}");
-    server["protocol"]["mtu"] = json!(1280);
-    let error = compile(json!([server])).err().unwrap();
-    assert!(
-        error.to_string().contains("Unknown client group: missing"),
-        "{error}"
-    );
-}
-
 #[cfg(any(unix, windows))]
 #[test]
 fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles() {
@@ -426,6 +257,11 @@ fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles()
     };
     config.endpoint_id = "generation-local".into();
     assert_eq!(before, serde_json::to_value(&resolved).unwrap());
+    attach_carrier_choice(&mut resolved);
+    assert_ne!(before, serde_json::to_value(&resolved).unwrap());
+}
+#[cfg(any(unix, windows))]
+fn attach_carrier_choice(resolved: &mut ResolvedClientConfig) {
     let ResolvedClientProxyConfig::Wireguard(config) = &mut resolved.protocol else {
         panic!("expected WireGuard")
     };
@@ -440,5 +276,4 @@ fn carrier_identity_serialization_is_flat_complete_and_ignores_runtime_handles()
             ],
         }))),
     });
-    assert_ne!(before, serde_json::to_value(&resolved).unwrap());
 }

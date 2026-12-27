@@ -10,8 +10,6 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     address::NetLocation,
     async_stream::AsyncStream,
-    client_proxy_selector::ClientProxySelector,
-    resolver::Resolver,
     tcp::ingress::{
         IngressCapability, IngressService, InspectedTcp, PreparedTcp, RoutedTcp, TcpRoute,
         deadline::Deadline,
@@ -20,23 +18,41 @@ use crate::{
 
 const SETUP_PHASE_BUDGET: Duration = Duration::from_secs(30);
 
+use super::PacketRoute;
+
 /// Handle a TCP connection by forwarding it through the proxy chain.
 pub(crate) async fn handle_tcp_connection<T: AsyncStream>(
     mut connection: T,
     target: NetLocation,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    mut route: PacketRoute,
     source: Option<SocketAddr>,
     resources: &Arc<crate::resources::ResourceScope>,
 ) -> io::Result<()> {
     let _permit = resources
         .try_stream()
         .ok_or_else(crate::resources::exhausted)?;
-    let service = IngressCapability::from(proxy_selector).bind(resolver);
-    let connected = ingress::setup(&mut PacketSetup {
-        service: &service,
-        connection: &mut connection,
-        target: &target,
+    route.refresh();
+    let service = IngressCapability::from(route.selector).bind(route.resolver);
+    let connected = setup(&service, &mut connection, &target, source).await?;
+    drop(service);
+    let Some(routed) = connected else {
+        debug!("TCP connection blocked by rules");
+        return Ok(());
+    };
+    relay(connection, routed).await;
+    Ok(())
+}
+
+async fn setup<T: AsyncStream>(
+    service: &IngressService,
+    connection: &mut T,
+    target: &NetLocation,
+    source: Option<SocketAddr>,
+) -> io::Result<Option<RoutedTcp>> {
+    ingress::setup(&mut PacketSetup {
+        service,
+        connection,
+        target,
         source,
         deadline: None,
     })
@@ -46,13 +62,10 @@ pub(crate) async fn handle_tcp_connection<T: AsyncStream>(
             warn!("Failed to connect to {}: {}", target, failure.error);
         }
         failure.error
-    })?;
-    drop(service);
+    })
+}
 
-    let Some(routed) = connected else {
-        debug!("TCP connection blocked by rules");
-        return Ok(());
-    };
+async fn relay<T: AsyncStream>(mut connection: T, routed: RoutedTcp) {
     let wire_destination = routed.wire_destination;
     let mut remote = routed
         .setup
@@ -69,6 +82,21 @@ pub(crate) async fn handle_tcp_connection<T: AsyncStream>(
             wire_destination, sent, received,
         ),
         Err(error) => debug!("TCP connection to {} error: {}", wire_destination, error),
+    }
+}
+
+async fn replay<T: AsyncStream>(
+    connection: &mut T,
+    setup: &mut crate::tcp::tcp_handler::TcpClientSetupResult,
+    prefix: &[u8],
+) -> io::Result<()> {
+    if let Some(data) = setup.early_data.take() {
+        connection.write_all(&data).await?;
+        connection.flush().await?;
+    }
+    if !prefix.is_empty() {
+        setup.client_stream.write_all(prefix).await?;
+        setup.client_stream.flush().await?;
     }
     Ok(())
 }
@@ -152,22 +180,11 @@ impl<'a, T: AsyncStream> Context for PacketSetup<'a, T> {
             .as_mut()
             .expect("acquired routes have a stream");
         let flow = setup.client_stream.flow().cloned();
-        let connection = &mut self.connection;
         self.deadline
             .unwrap()
             .run(crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
-                async {
-                    if let Some(data) = setup.early_data.take() {
-                        connection.write_all(&data).await?;
-                        connection.flush().await?;
-                    }
-                    if !routed.prefix.is_empty() {
-                        setup.client_stream.write_all(&routed.prefix).await?;
-                        setup.client_stream.flush().await?;
-                    }
-                    Ok(())
-                },
+                replay(self.connection, setup, &routed.prefix),
             ))
             .await?;
         drop(std::mem::take(&mut routed.prefix));

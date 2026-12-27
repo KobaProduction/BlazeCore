@@ -76,18 +76,9 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
     let Some(protect_callback) = protect_callback else {
         return -1;
     };
-    if write.is_none() || in_callback() {
+
+    let Some((device, input)) = flow(callbacks) else {
         return -1;
-    }
-    if context != 0 && release.is_none() {
-        return -1;
-    }
-    let (device, input) = match PacketFlowDevice::new(move |packet| callbacks.write(packet)) {
-        Ok(flow) => flow,
-        Err(error) => {
-            log::error!("Cannot create Apple packet flow: {error}");
-            return -1;
-        }
     };
     unsafe {
         start_apple(
@@ -96,6 +87,22 @@ pub unsafe extern "C" fn blazecore_start_packet_flow(
             TunnelSource::PacketFlow(device),
             Some(input),
         )
+    }
+}
+
+fn flow(callbacks: Callbacks) -> Option<(PacketFlowDevice, PacketFlowInput)> {
+    if callbacks.write.is_none() || in_callback() {
+        return None;
+    }
+    if callbacks.context != 0 && callbacks.release.is_none() {
+        return None;
+    }
+    match PacketFlowDevice::new(move |packet| callbacks.write(packet)) {
+        Ok(flow) => Some(flow),
+        Err(error) => {
+            log::error!("Cannot create Apple packet flow: {error}");
+            None
+        }
     }
 }
 

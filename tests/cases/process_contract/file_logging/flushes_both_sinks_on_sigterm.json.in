@@ -1,0 +1,21 @@
+{{
+  "version": 1,
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0000": {{
+      "protocol": {{
+        "type": "socks"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

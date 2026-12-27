@@ -185,8 +185,20 @@ pub async fn run_curl(url: &str, options: CurlOptions) -> std::io::Result<Output
 }
 
 fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
-    use std::process::Stdio;
+    let mut cmd = base_command();
+    configure_connection(&mut cmd, options);
 
+    configure_curl_tls(&mut cmd, options);
+    configure_request(&mut cmd, options);
+    configure_output(&mut cmd, options);
+
+    configure_curl_http(&mut cmd, options);
+
+    cmd.arg(url);
+    cmd
+}
+
+fn base_command() -> tokio::process::Command {
     let curl = std::env::var_os("BLAZECORE_TEST_CURL_BIN").unwrap_or_else(|| {
         if std::path::Path::new("/usr/bin/curl").is_file() {
             "/usr/bin/curl".into()
@@ -196,7 +208,11 @@ fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
     });
     let mut cmd = tokio::process::Command::new(curl);
     cmd.arg("-q").kill_on_drop(true);
+    clear_proxies(&mut cmd);
+    cmd
+}
 
+fn clear_proxies(cmd: &mut tokio::process::Command) {
     // Explicitly unset proxy environment variables to prevent interference
     // as setting --noproxy is not sufficient
     cmd.env_remove("http_proxy")
@@ -207,7 +223,9 @@ fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
         .env_remove("ALL_PROXY")
         .env_remove("no_proxy")
         .env_remove("NO_PROXY");
+}
 
+fn configure_connection(cmd: &mut tokio::process::Command, options: &CurlOptions) {
     if let Some(proxy) = &options.proxy {
         cmd.arg("--proxy").arg(proxy);
     }
@@ -215,9 +233,10 @@ fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
     if let Some(iface) = &options.interface {
         cmd.arg("--interface").arg(iface);
     }
+}
 
-    configure_curl_tls(&mut cmd, options);
-
+fn configure_request(cmd: &mut tokio::process::Command, options: &CurlOptions) {
+    use std::process::Stdio;
     for (name, value) in &options.headers {
         cmd.arg("-H").arg(format!("{}: {}", name, value));
     }
@@ -234,7 +253,9 @@ fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
         cmd.arg("--data-binary").arg("@-");
         cmd.stdin(Stdio::piped());
     }
+}
 
+fn configure_output(cmd: &mut tokio::process::Command, options: &CurlOptions) {
     cmd.arg("--silent")
         .arg("--show-error")
         .arg("--no-buffer") // Disable output buffering for more realistic traffic patterns
@@ -249,11 +270,6 @@ fn curl_command(url: &str, options: &CurlOptions) -> tokio::process::Command {
         let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
         cmd.arg("-o").arg(null_device);
     }
-
-    configure_curl_http(&mut cmd, options);
-
-    cmd.arg(url);
-    cmd
 }
 
 fn configure_curl_tls(cmd: &mut tokio::process::Command, options: &CurlOptions) {
@@ -295,7 +311,6 @@ async fn run_curl_command(
     data: Option<Vec<u8>>,
 ) -> std::io::Result<Output> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
 
     let Some(data) = data else {
         return cmd.stdin(Stdio::null()).output().await;
@@ -303,7 +318,12 @@ async fn run_curl_command(
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    send_body(&mut child, data).await?;
+    child.wait_with_output().await
+}
 
+async fn send_body(child: &mut tokio::process::Child, data: Vec<u8>) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     if let Some(mut stdin) = child.stdin.take() {
         let written = async {
             stdin.write_all(&data).await?;
@@ -317,7 +337,7 @@ async fn run_curl_command(
             return Err(error);
         }
     }
-    child.wait_with_output().await
+    Ok(())
 }
 
 /// Extracts the last HTTP status from headers emitted by curl.
@@ -473,230 +493,5 @@ pub async fn curl_post_https_tls12_via_proxy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    fn run_fake_curl_child(name: &str, marker: &str, script_contents: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("curl");
-        std::fs::write(&script, script_contents).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(marker, "1")
-            .env("BLAZECORE_TEST_CURL_BIN", script)
-            .env("BLAZECORE_TEST_CURL_PID", directory.path().join("pid"))
-            .output()
-            .unwrap();
-        crate::isolated::assert_one_test_passed(&output);
-    }
-
-    #[tokio::test]
-    async fn post_body_closes_stdin_and_preserves_response_bytes() {
-        let server = crate::test_servers::start_local_http_server("0.0.0.0", 0)
-            .await
-            .unwrap();
-        let payload: Vec<_> = (0..131071).map(|index| (index * 37) as u8).collect();
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run_curl(
-                &format!("http://127.0.0.1:{}/echo", server.local_addr().port()),
-                CurlOptions::new()
-                    .post_data(payload.clone())
-                    .fail_on_http_error(true)
-                    .timeout(5),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, payload);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cancellation_terminates_curl_during_output_and_stdin_waits() {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        use std::time::Duration;
-
-        const CHILD: &str = "BLAZECORE_CURL_CANCEL_CHILD";
-        const PID: &str = "BLAZECORE_TEST_CURL_PID";
-        if std::env::var_os(CHILD).is_none() {
-            run_fake_curl_child(
-                "curl::tests::cancellation_terminates_curl_during_output_and_stdin_waits",
-                CHILD,
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$BLAZECORE_TEST_CURL_PID\"\nexec sleep 30\n",
-            );
-            return;
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let pid_file = std::path::PathBuf::from(std::env::var_os(PID).unwrap());
-        for post in [false, true] {
-            const BODY_SIZE: usize = 2 << 20;
-            let options = if post {
-                CurlOptions::new().post_data(vec![0; BODY_SIZE])
-            } else {
-                CurlOptions::new()
-            };
-            let mut request = Box::pin(run_curl("http://127.0.0.1/", options));
-            let pid: libc::pid_t = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::select! {
-                        _result = &mut request => panic!("curl exited before cancellation: {_result:?}"),
-                        _pid = async {
-                            loop {
-                                if let Ok(value) = std::fs::read_to_string(&pid_file)
-                                    && let Some(value) = value.strip_suffix('\n')
-                                    && let Ok(pid) = value.parse() {
-                                    break pid;
-                                }
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        } => _pid,
-                    }
-                }).await.unwrap()
-            });
-            let capacity = post.then(|| {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(format!("/proc/{pid}/fd/0"))
-                    .map(|stdin| unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETPIPE_SZ) })
-            });
-            let pending = runtime.block_on(async { futures::poll!(&mut request).is_pending() });
-            drop(request);
-            let exited = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-                        let result = unsafe {
-                            libc::waitid(
-                                libc::P_PID,
-                                pid as libc::id_t,
-                                information.as_mut_ptr(),
-                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                            )
-                        };
-                        if result != 0 {
-                            break std::io::Error::last_os_error().raw_os_error()
-                                == Some(libc::ECHILD);
-                        }
-                        if unsafe { information.assume_init().si_pid() } == pid {
-                            break true;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-            });
-            // Reaps the observed exit, or disposes the still-owned child before failing.
-            let mut status = 0;
-            if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
-                }
-            }
-            assert!(
-                pending,
-                "post={post}: request completed before cancellation"
-            );
-            if let Some(capacity) = capacity {
-                let capacity = capacity.unwrap();
-                assert!(capacity > 0 && (capacity as usize) < BODY_SIZE);
-            }
-            assert_eq!(exited, Ok(true), "post={post}: curl survived cancellation");
-            std::fs::remove_file(&pid_file).unwrap();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn post_stdin_failure_terminates_and_reaps_curl() {
-        use std::time::{Duration, Instant};
-
-        const CHILD: &str = "BLAZECORE_CURL_STDIN_FAILURE_CHILD";
-        const PID: &str = "BLAZECORE_TEST_CURL_PID";
-        if std::env::var_os(CHILD).is_none() {
-            run_fake_curl_child(
-                "curl::tests::post_stdin_failure_terminates_and_reaps_curl",
-                CHILD,
-                "#!/bin/sh\nprintf '%s' \"$$\" > \"$BLAZECORE_TEST_CURL_PID\"\nexec 0<&-\nexec sleep 30\n",
-            );
-            return;
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let started = Instant::now();
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                run_curl(
-                    "http://127.0.0.1/",
-                    CurlOptions::new().post_data(vec![0; 1 << 20]),
-                ),
-            )
-            .await
-        });
-        let elapsed = started.elapsed();
-        let pid: libc::pid_t = std::fs::read_to_string(std::env::var_os(PID).unwrap())
-            .unwrap()
-            .parse()
-            .unwrap();
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        let wait_error = std::io::Error::last_os_error().raw_os_error();
-        // Cleans up the deliberately persistent fixture even when testing a broken helper.
-        if waited == 0 {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &mut status, 0);
-            }
-        }
-        assert_eq!(
-            result
-                .expect("curl stdin failure stalled")
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
-        assert!(!alive, "curl child survived the stdin error");
-        assert_eq!(waited, -1, "curl child was not reaped before helper return");
-        assert_eq!(wait_error, Some(libc::ECHILD));
-        assert!(elapsed < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn extracts_last_response_status() {
-        let headers = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\n";
-        assert_eq!(
-            response_status_from_headers(headers.split(|b| *b == b'\n')),
-            Some(200)
-        );
-    }
-
-    #[test]
-    fn ignores_non_header_numbers() {
-        let headers = b"response 500\ncurl completed in 200ms";
-        assert_eq!(
-            response_status_from_headers(headers.split(|b| *b == b'\n')),
-            None
-        );
-    }
-}
+#[path = "curl/tests.rs"]
+mod tests;

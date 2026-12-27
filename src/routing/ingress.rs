@@ -12,8 +12,6 @@ use blazecore_domain::datagram_setup::{EarlyAction, PeekLimit, ReplyFormat};
 use blazecore_domain::endpoint::ResolvedEndpoint;
 
 use crate::address::NetLocation;
-#[cfg(test)]
-use crate::address::ResolvedLocation;
 use crate::anti_dpi::UdpFirstProtocol;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_chain::ClientChainGroup;
@@ -229,7 +227,7 @@ impl<'a> Context for AddressedContext<'a> {
         udp::inspect_for_route(
             datagram,
             self.selector.wants_hostname_hint(),
-            self.retain_partial_quic,
+            self.retain_partial_quic.into(),
             self.auto_authority,
         )
     }
@@ -319,142 +317,11 @@ pub(crate) fn is_policy_block(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) enum UdpRoute<'a> {
-    Local(UdpSetup),
-    Forward {
-        chain: &'a ClientChainGroup,
-        target: ResolvedLocation,
-        reply_identity: NetLocation,
-        info: crate::control::flows::FlowInfo,
-    },
-}
-
+mod support;
 #[cfg(test)]
-impl UdpRoute<'_> {
-    pub(crate) async fn connect(self, resolver: &Arc<dyn Resolver>) -> io::Result<UdpSetup> {
-        match self {
-            Self::Local(setup) => Ok(setup),
-            Self::Forward {
-                chain,
-                target,
-                reply_identity,
-                info,
-            } => Ok(UdpSetup {
-                stream: chain.connect_udp_with_info(resolver, target, info).await?,
-                reply_identity,
-                disposition: Disposition::Forwarding,
-            }),
-        }
-    }
-}
-
+use support::{UdpRoute, connect_prepared_udp, connect_udp_packet, route_prepared_udp};
 #[cfg(test)]
-pub(crate) async fn route_udp<'a>(
-    selector: &'a ClientProxySelector,
-    destination: NetLocation,
-    resolver: &'a Arc<dyn Resolver>,
-) -> io::Result<UdpRoute<'a>> {
-    route_prepared_udp(
-        selector,
-        selector.prepare(destination.into())?,
-        resolver,
-        false,
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(crate) async fn connect_udp(
-    selector: &ClientProxySelector,
-    destination: NetLocation,
-    resolver: &Arc<dyn Resolver>,
-    source: Option<SocketAddr>,
-) -> io::Result<Box<dyn AsyncMessageStream>> {
-    connect_udp_packet(selector, destination, resolver, source, &[]).await
-}
-
-#[cfg(test)]
-async fn connect_udp_packet(
-    selector: &ClientProxySelector,
-    destination: NetLocation,
-    resolver: &Arc<dyn Resolver>,
-    source: Option<SocketAddr>,
-    packet: &[u8],
-) -> io::Result<Box<dyn AsyncMessageStream>> {
-    DatagramCapability::new(selector, resolver)
-        .connect_packet(destination, source, packet)
-        .await
-}
-
-#[cfg(test)]
-fn existing_target(target: IngressTarget) -> DatagramTarget {
-    let hint = match &target {
-        IngressTarget::Forward(target) => target.traffic.protocol,
-        IngressTarget::LocalDns { .. } => None,
-    };
-    let hint = hint.map(|protocol| DatagramHint {
-        protocol,
-        hostname: None,
-        pending_initial: None,
-        auto_initial: None,
-    });
-    DatagramTarget {
-        buffered: BufferedTarget::new(split_target(target), hint),
-        first: None,
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn connect_prepared_udp(
-    selector: &ClientProxySelector,
-    target: IngressTarget,
-    resolver: &Arc<dyn Resolver>,
-    require_ip_reply: bool,
-    source: Option<SocketAddr>,
-) -> io::Result<UdpSetup> {
-    DatagramCapability::new(selector, resolver)
-        .connect(existing_target(target), require_ip_reply, source)
-        .await
-}
-
-#[cfg(test)]
-async fn route_prepared_udp<'a>(
-    selector: &'a ClientProxySelector,
-    target: IngressTarget,
-    resolver: &'a Arc<dyn Resolver>,
-    require_ip_reply: bool,
-) -> io::Result<UdpRoute<'a>> {
-    let mut context = DatagramCapability::new(selector, resolver).context(None);
-    let routed = datagram_setup::route_buffered(
-        &mut context,
-        existing_target(target).buffered,
-        reply_format(require_ip_reply),
-    )
-    .await
-    .map_err(fixed::into_io_error)?;
-    Ok(match routed {
-        datagram_setup::Routed::Local(stream, reply_identity) => UdpRoute::Local(UdpSetup {
-            stream,
-            reply_identity,
-            disposition: Disposition::Forwarding,
-        }),
-        datagram_setup::Routed::Rejected(stream, reply_identity) => UdpRoute::Local(UdpSetup {
-            stream,
-            reply_identity,
-            disposition: Disposition::Rejected,
-        }),
-        datagram_setup::Routed::Forward {
-            route,
-            target,
-            reply_identity,
-        } => UdpRoute::Forward {
-            chain: route.chain,
-            info: route.info,
-            target: target.into(),
-            reply_identity,
-        },
-    })
-}
+pub(crate) use support::{connect_udp, route_udp};
 
 struct ForwardRoute<'a> {
     chain: &'a ClientChainGroup,
@@ -466,7 +333,7 @@ async fn select_udp_target<'a>(
     selector: &'a ClientProxySelector,
     resolver: &Arc<dyn Resolver>,
     mut target: PreparedDestination,
-    mut hint: Option<DatagramHint>,
+    hint: Option<DatagramHint>,
 ) -> io::Result<Option<Forward<NetLocation, ForwardRoute<'a>>>> {
     target.traffic.network = crate::rules::Network::Udp;
     target.traffic.protocol = hint.as_ref().map(|hint| hint.protocol);
@@ -474,6 +341,20 @@ async fn select_udp_target<'a>(
         .as_ref()
         .and_then(|hint| hint.hostname.as_deref())
         .filter(|_| selector.should_sniff(&target));
+    let info = flow_info(selector, &target, hostname);
+    let routing_resolver =
+        connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
+    let routed = selector
+        .judge_prepared_with_notes(target, hostname, &routing_resolver, info.notes.as_deref())
+        .await?;
+    forward_route(routed, hint, info, routing_resolver)
+}
+
+fn flow_info(
+    selector: &ClientProxySelector,
+    target: &PreparedDestination,
+    hostname: Option<&str>,
+) -> crate::control::flows::FlowInfo {
     let mut info = if selector.tracks_flows() {
         let mut info = target.flow_info();
         info.sniff_host = hostname.map(str::to_owned);
@@ -483,11 +364,15 @@ async fn select_udp_target<'a>(
     };
     info.sniff_protocol = target.traffic.protocol;
     info.notes = selector.start_notes();
-    let routing_resolver =
-        connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
-    let routed = selector
-        .judge_prepared_with_notes(target, hostname, &routing_resolver, info.notes.as_deref())
-        .await?;
+    info
+}
+
+fn forward_route<'a>(
+    routed: crate::client_proxy_selector::RoutedDestination<'a>,
+    hint: Option<DatagramHint>,
+    info: crate::control::flows::FlowInfo,
+    routing_resolver: Arc<dyn Resolver>,
+) -> io::Result<Option<Forward<NetLocation, ForwardRoute<'a>>>> {
     let ConnectDecision::Allow {
         chain_group,
         remote_location,
@@ -495,6 +380,22 @@ async fn select_udp_target<'a>(
     else {
         return Ok(None);
     };
+    verify_initial(chain_group, hint)?;
+    Ok(Some(Forward {
+        wire: routed.wire_destination,
+        target: remote_location.into(),
+        route: ForwardRoute {
+            chain: chain_group,
+            info,
+            routing_resolver,
+        },
+    }))
+}
+
+fn verify_initial(
+    chain_group: &ClientChainGroup,
+    mut hint: Option<DatagramHint>,
+) -> io::Result<()> {
     if let Some((authority, version)) = chain_group.auto_quic_target()
         && !hint
             .as_mut()
@@ -505,15 +406,7 @@ async fn select_udp_target<'a>(
             "anti_dpi_auto http3 requires verified QUIC Initial evidence for its configured version and authority",
         ));
     }
-    Ok(Some(Forward {
-        wire: routed.wire_destination,
-        target: remote_location.into(),
-        route: ForwardRoute {
-            chain: chain_group,
-            info,
-            routing_resolver,
-        },
-    }))
+    Ok(())
 }
 
 #[cfg(test)]

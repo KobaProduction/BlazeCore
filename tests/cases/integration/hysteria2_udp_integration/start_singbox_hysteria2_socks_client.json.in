@@ -1,0 +1,25 @@
+{{
+  "log": {{"level": "trace"}},
+  "inbounds": [{{
+    "type": "socks",
+    "tag": "socks-in",
+    "listen": "{}",
+    "listen_port": {},
+    "udp_timeout": "30s"
+  }}],
+  "outbounds": [{{
+    "type": "hysteria2",
+    "tag": "hy2-out",
+    "server": "{}",
+    "server_port": {},
+    "password": "{}",
+    "tls": {{
+      "enabled": true,
+      "insecure": true,
+      "alpn": ["h3"]
+    }}
+  }}],
+  "route": {{
+    "final": "hy2-out"
+  }}
+}}

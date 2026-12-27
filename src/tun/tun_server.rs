@@ -93,22 +93,10 @@ pub struct TunServerConfig {
 
 impl Default for TunServerConfig {
     fn default() -> Self {
-        // Platform-specific MTU defaults based on sing-box research:
-        // - iOS Network Extension: 4064 max (4096 - 32 byte UTUN_IF_HEADROOM_SIZE)
-        //   Performance drops significantly above this value
-        // - Android: 9000 (some devices report ENOBUFS with 65535)
-        // - Other platforms: 1500 (standard Ethernet MTU)
-        #[cfg(target_os = "ios")]
-        let default_mtu = 4064;
-        #[cfg(target_os = "android")]
-        let default_mtu = 9000;
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let default_mtu = 1500;
-
         Self {
             segmentation_offload: None,
             resource_limits: Default::default(),
-            mtu: default_mtu,
+            mtu: default_mtu(),
             tcp_enabled: true,
             udp_enabled: true,
             icmp_enabled: true,
@@ -121,6 +109,20 @@ impl Default for TunServerConfig {
             packet_information: false,
         }
     }
+}
+fn default_mtu() -> u16 {
+    // Platform-specific MTU defaults based on sing-box research:
+    // - iOS Network Extension: 4064 max (4096 - 32 byte UTUN_IF_HEADROOM_SIZE)
+    //   Performance drops significantly above this value
+    // - Android: 9000 (some devices report ENOBUFS with 65535)
+    // - Other platforms: 1500 (standard Ethernet MTU)
+    #[cfg(target_os = "ios")]
+    let default_mtu = 4064;
+    #[cfg(target_os = "android")]
+    let default_mtu = 9000;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let default_mtu = 1500;
+    default_mtu
 }
 
 impl TunServerConfig {
@@ -270,49 +272,18 @@ impl TunServerConfig {
         config.mtu(self.mtu);
 
         #[cfg(target_os = "linux")]
-        {
-            if let Some(ref name) = self.tun_name {
-                config.tun_name(name);
-            }
-            if let Some(addr) = self.address {
-                config.address(addr);
-            }
-            if let Some(mask) = self.netmask {
-                config.netmask(mask);
-            }
-            if let Some(dest) = self.destination {
-                config.destination(dest);
-            }
-            config.platform_config(|p| {
-                p.ensure_root_privileges(true);
-                p.vnet_hdr(offload);
-            });
-            config.up();
-        }
-
+        self.configure_linux(&mut config, offload);
         #[cfg(target_os = "ios")]
-        {
-            config.platform_config(|p| {
-                p.packet_information(self.packet_information);
-            });
-        }
-
+        config.platform_config(|p| {
+            p.packet_information(self.packet_information);
+        });
         #[cfg(target_os = "android")]
-        {
-            // Android requires raw_fd from VpnService.Builder.establish()
-            if fd.is_none() {
-                return Err(std::io::Error::other(
-                    "Android requires raw_fd from VpnService.Builder.establish()",
-                ));
-            }
-            if let Some(addr) = self.address {
-                config.address(addr);
-            }
-            if let Some(mask) = self.netmask {
-                config.netmask(mask);
-            }
-        }
+        self.configure_android(&mut config, fd.as_ref())?;
 
+        Self::open_device(config, fd)
+    }
+
+    fn open_device(mut config: TunConfiguration, fd: Option<OwnedFd>) -> std::io::Result<Device> {
         if let Some(fd) = fd {
             // The pinned tun constructors on descriptor-supported platforms wrap the
             // descriptor before any fallible operations and close it on drop.
@@ -323,6 +294,48 @@ impl TunServerConfig {
 
         tun::create(&config)
             .map_err(|e| std::io::Error::other(format!("Failed to create TUN device: {}", e)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn configure_linux(&self, config: &mut TunConfiguration, offload: bool) {
+        if let Some(ref name) = self.tun_name {
+            config.tun_name(name);
+        }
+        if let Some(addr) = self.address {
+            config.address(addr);
+        }
+        if let Some(mask) = self.netmask {
+            config.netmask(mask);
+        }
+        if let Some(dest) = self.destination {
+            config.destination(dest);
+        }
+        config.platform_config(|p| {
+            p.ensure_root_privileges(true);
+            p.vnet_hdr(offload);
+        });
+        config.up();
+    }
+
+    #[cfg(target_os = "android")]
+    fn configure_android(
+        &self,
+        config: &mut TunConfiguration,
+        fd: Option<&OwnedFd>,
+    ) -> std::io::Result<()> {
+        // Android requires raw_fd from VpnService.Builder.establish()
+        if fd.is_none() {
+            return Err(std::io::Error::other(
+                "Android requires raw_fd from VpnService.Builder.establish()",
+            ));
+        }
+        if let Some(addr) = self.address {
+            config.address(addr);
+        }
+        if let Some(mask) = self.netmask {
+            config.netmask(mask);
+        }
+        Ok(())
     }
 }
 
@@ -376,18 +389,9 @@ mod tests {
         use std::{
             io::{Read, Write},
             os::fd::AsRawFd,
-            os::unix::net::UnixStream,
-            time::Duration,
         };
-
-        let (mut moved_peer, moved) = UnixStream::pair().unwrap();
-        let (mut retained_peer, mut retained) = UnixStream::pair().unwrap();
-        moved_peer
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        retained_peer
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        let (mut moved_peer, moved) = socket_pair();
+        let (mut retained_peer, mut retained) = socket_pair();
         let config = TunServerConfig::new().raw_fd(retained.as_raw_fd());
 
         let error = config
@@ -401,6 +405,16 @@ mod tests {
         retained_peer.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"x");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn socket_pair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (peer, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        (peer, socket)
+    }
 
     #[test]
     fn offload_selection_never_mutates_provided_descriptors() {
@@ -413,6 +427,13 @@ mod tests {
                 .offload_enabled()
                 .unwrap()
         );
+        check_supplied_descriptors(&owned);
+        let framed = owned.packet_information(true);
+        assert!(!framed.offload_enabled().unwrap());
+        assert!(framed.segmentation_offload(true).offload_enabled().is_err());
+    }
+
+    fn check_supplied_descriptors(owned: &TunServerConfig) {
         for close in [false, true] {
             let provided = owned.clone().raw_fd(-1).close_fd_on_drop(close);
             assert!(!provided.offload_enabled().unwrap());
@@ -423,8 +444,5 @@ mod tests {
                     .is_err()
             );
         }
-        let framed = owned.packet_information(true);
-        assert!(!framed.offload_enabled().unwrap());
-        assert!(framed.segmentation_offload(true).offload_enabled().is_err());
     }
 }

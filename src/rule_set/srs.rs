@@ -53,83 +53,97 @@ fn default_rule(reader: &mut Reader<'_>, version: u8) -> io::Result<Expression> 
         if std::mem::replace(&mut seen[tag as usize], true) {
             return Err(invalid(format!("duplicate SRS tag {tag}")));
         }
-        match tag {
-            2 => {
-                let mut exact = Vec::new();
-                let mut suffix = Vec::new();
-                let keys = reader.domain_keys(false)?;
-                if keys.is_empty() {
-                    return Err(invalid("empty SRS domain set"));
-                }
-                for key in keys {
-                    match key.as_bytes().first() {
-                        Some(b'\n') if version >= 2 => suffix.push(key[1..].to_owned()),
-                        Some(b'\r') if key.starts_with("\r.") => suffix.push(key[1..].to_owned()),
-                        Some(b'\n' | b'\r') => {
-                            return Err(invalid("invalid SRS domain marker/version"));
-                        }
-                        _ => exact.push(key),
-                    }
-                }
-                if !exact.is_empty() {
-                    parts.address.push(literals(exact, LiteralKind::Exact)?);
-                }
-                if !suffix.is_empty() {
-                    parts.address.push(literals(suffix, LiteralKind::Suffix)?);
-                }
-            }
-            3 => {
-                let strings = reader.strings()?;
-                if !strings.is_empty() {
-                    parts.address.push(literals(strings, LiteralKind::Keyword)?);
-                }
-            }
-            4 => {
-                let strings = reader.strings()?;
-                if !strings.is_empty() {
-                    parts.address.push(Expression::DomainRegex(strings));
-                }
-            }
-            6 => {
-                if reader.byte()? != 1 {
-                    return Err(invalid("unsupported SRS IP-set version"));
-                }
-                let count = reader.count(true, MAX_ENTRIES, 2)?;
-                if count == 0 {
-                    return Err(invalid("empty SRS IP set"));
-                }
-                reader.charge(count * 64)?;
-                let mut ranges = IpRanges::default();
-                for _ in 0..count {
-                    let a = reader.count(false, 16, 1)?;
-                    let from = reader.take(a)?;
-                    let b = reader.count(false, 16, 1)?;
-                    let to = reader.take(b)?;
-                    ranges.add_encoded(from, to, false).map_err(invalid_error)?;
-                }
-                parts.address.push(Expression::Ranges(ranges, false));
-            }
-            9 => {
-                let count = reader.count(false, MAX_ENTRIES, 2)?;
-                reader.charge(count * 8)?;
-                let mut ports = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let port = reader.u16()?;
-                    ports.push((port, port));
-                }
-                if count != 0 {
-                    parts.ports.push(Expression::PortRanges(ports));
-                }
-            }
-            10 => {
-                let strings = reader.strings()?;
-                if !strings.is_empty() {
-                    parts.ports.push(port_ranges(strings)?);
-                }
-            }
-            _ => return Err(invalid(format!("unsupported SRS predicate tag {tag}"))),
-        }
+        read_part(reader, tag, version, &mut parts)?;
     }
+}
+fn read_part(reader: &mut Reader<'_>, tag: u8, version: u8, parts: &mut Parts) -> io::Result<()> {
+    match tag {
+        2 => domains(reader, version, parts)?,
+        3 | 4 | 10 => string_part(reader, tag, parts)?,
+        6 => parts.address.push(ip_ranges(reader)?),
+        9 => ports(reader, parts)?,
+        _ => return Err(invalid(format!("unsupported SRS predicate tag {tag}"))),
+    }
+    Ok(())
+}
+fn string_part(reader: &mut Reader<'_>, tag: u8, parts: &mut Parts) -> io::Result<()> {
+    let strings = reader.strings()?;
+    if strings.is_empty() {
+        return Ok(());
+    }
+    match tag {
+        3 => parts.address.push(literals(strings, LiteralKind::Keyword)?),
+        4 => parts.address.push(Expression::DomainRegex(strings)),
+        10 => parts.ports.push(port_ranges(strings)?),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+fn domains(reader: &mut Reader<'_>, version: u8, parts: &mut Parts) -> io::Result<()> {
+    let mut exact = Vec::new();
+    let mut suffix = Vec::new();
+    let keys = reader.domain_keys(false)?;
+    if keys.is_empty() {
+        return Err(invalid("empty SRS domain set"));
+    }
+    for key in keys {
+        classify(key, version, &mut suffix, &mut exact)?;
+    }
+    if !exact.is_empty() {
+        parts.address.push(literals(exact, LiteralKind::Exact)?);
+    }
+    if !suffix.is_empty() {
+        parts.address.push(literals(suffix, LiteralKind::Suffix)?);
+    }
+    Ok(())
+}
+fn classify(
+    key: String,
+    version: u8,
+    suffix: &mut Vec<String>,
+    exact: &mut Vec<String>,
+) -> io::Result<()> {
+    match key.as_bytes().first() {
+        Some(b'\n') if version >= 2 => suffix.push(key[1..].to_owned()),
+        Some(b'\r') if key.starts_with("\r.") => suffix.push(key[1..].to_owned()),
+        Some(b'\n' | b'\r') => {
+            return Err(invalid("invalid SRS domain marker/version"));
+        }
+        _ => exact.push(key),
+    }
+    Ok(())
+}
+fn ip_ranges(reader: &mut Reader<'_>) -> io::Result<Expression> {
+    if reader.byte()? != 1 {
+        return Err(invalid("unsupported SRS IP-set version"));
+    }
+    let count = reader.count(true, MAX_ENTRIES, 2)?;
+    if count == 0 {
+        return Err(invalid("empty SRS IP set"));
+    }
+    reader.charge(count * 64)?;
+    let mut ranges = IpRanges::default();
+    for _ in 0..count {
+        let a = reader.count(false, 16, 1)?;
+        let from = reader.take(a)?;
+        let b = reader.count(false, 16, 1)?;
+        let to = reader.take(b)?;
+        ranges.add_encoded(from, to, false).map_err(invalid_error)?;
+    }
+    Ok(Expression::Ranges(ranges, false))
+}
+fn ports(reader: &mut Reader<'_>, parts: &mut Parts) -> io::Result<()> {
+    let count = reader.count(false, MAX_ENTRIES, 2)?;
+    reader.charge(count * 8)?;
+    let mut ports = Vec::with_capacity(count);
+    for _ in 0..count {
+        let port = reader.u16()?;
+        ports.push((port, port));
+    }
+    if count != 0 {
+        parts.ports.push(Expression::PortRanges(ports));
+    }
+    Ok(())
 }
 
 fn logical_rule(
@@ -191,35 +205,48 @@ mod tests {
             let actual = Compiler::default()
                 .compile(decode(&bytes).unwrap())
                 .unwrap();
-            for name in [
-                None,
-                Some("exact.example"),
-                Some("a.exact.example"),
-                Some("suffix.example"),
-                Some("a.suffix.example"),
-                Some("strict.example"),
-                Some("a.strict.example"),
-                Some("upper.example"),
-                Some("keyword.example"),
-                Some("regex27.example"),
-                Some("case.example"),
-                Some("not.example"),
-            ] {
-                for ip in [
-                    None,
-                    Some("192.0.2.1".parse().unwrap()),
-                    Some("2001:db8::1".parse().unwrap()),
-                    Some("203.0.113.7".parse().unwrap()),
-                ] {
-                    for port in [80, 443, 8000, 8002, 8443] {
-                        assert_eq!(
-                            actual.evaluate(name, ip, port),
-                            expected.evaluate(name, ip, port)
-                        );
-                    }
-                }
+            compare(&actual, &expected);
+        }
+        check_invalid(bytes);
+    }
+    fn compare(actual: &crate::rules::Predicate, expected: &crate::rules::Predicate) {
+        for name in [
+            None,
+            Some("exact.example"),
+            Some("a.exact.example"),
+            Some("suffix.example"),
+            Some("a.suffix.example"),
+            Some("strict.example"),
+            Some("a.strict.example"),
+            Some("upper.example"),
+            Some("keyword.example"),
+            Some("regex27.example"),
+            Some("case.example"),
+            Some("not.example"),
+        ] {
+            compare_ports(actual, expected, name);
+        }
+    }
+    fn compare_ports(
+        actual: &crate::rules::Predicate,
+        expected: &crate::rules::Predicate,
+        name: Option<&str>,
+    ) {
+        for ip in [
+            None,
+            Some("192.0.2.1".parse().unwrap()),
+            Some("2001:db8::1".parse().unwrap()),
+            Some("203.0.113.7".parse().unwrap()),
+        ] {
+            for port in [80, 443, 8000, 8002, 8443] {
+                assert_eq!(
+                    actual.evaluate(name, ip, port),
+                    expected.evaluate(name, ip, port)
+                );
             }
         }
+    }
+    fn check_invalid(bytes: &[u8]) {
         for n in 0..bytes.len() {
             assert!(decode(&bytes[..n]).is_err(), "accepted truncation at {n}");
         }
@@ -293,6 +320,9 @@ mod tests {
                 .unwrap();
             assert_eq!(p.evaluate(Some("a"), None, 443), Outcome::Match);
         }
+        check_empty_indexes();
+    }
+    fn check_empty_indexes() {
         let mut empty_ips = vec![1, 0, 6, 1];
         empty_ips.extend(0u64.to_be_bytes());
         empty_ips.extend([9, 1, 1, 187, 255, 1]);
@@ -334,6 +364,9 @@ mod tests {
                 .to_string()
                 .contains("mapped")
         );
+        check_bad_tries();
+    }
+    fn check_bad_tries() {
         for (index, byte) in [(9, 0x80), (18, 0x80), (18, 1)] {
             let mut trie = chain(b"a");
             trie[index] = byte;

@@ -59,15 +59,27 @@ impl RealityServerConfig {
         let peer = shares.authentication_public_key()?;
         let shared = Zeroizing::new(perform_ecdh(&self.private_key, peer)?);
         let auth_key = Zeroizing::new(derive_auth_key(&shared, &random[..20], b"REALITY")?);
-        let session: &[u8; 32] = session.try_into().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "Invalid REALITY session ID")
-        })?;
+        let session = Self::session_bytes(session)?;
         let mut aad = hello[5..].to_vec();
         aad[39..71].fill(0);
         let metadata = Zeroizing::new(
             decrypt_session_id(session, &auth_key, &random[20..], &aad)
                 .map_err(|_| denied("REALITY session authentication failed"))?,
         );
+        self.validate(&metadata, clock)?;
+        Ok(AuthenticatedClientHello {
+            config: self,
+            record: hello.to_vec(),
+            auth_key,
+        })
+    }
+
+    fn session_bytes(session: &[u8]) -> io::Result<&[u8; 32]> {
+        session
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid REALITY session ID"))
+    }
+    fn validate(&self, metadata: &[u8; 16], clock: &RuntimeClock) -> io::Result<()> {
         let version: [u8; 3] = metadata[..3].try_into().unwrap();
         let short_id: [u8; 8] = metadata[8..16].try_into().unwrap();
         if !self
@@ -82,6 +94,9 @@ impl RealityServerConfig {
         {
             return Err(denied("Unsupported REALITY client version"));
         }
+        self.validate_time(metadata, clock)
+    }
+    fn validate_time(&self, metadata: &[u8; 16], clock: &RuntimeClock) -> io::Result<()> {
         if let Some(max_ms) = self.max_time_diff {
             let timestamp = u32::from_be_bytes(metadata[4..8].try_into().unwrap()) as u64;
             let now = clock.unix_seconds()?;
@@ -89,11 +104,7 @@ impl RealityServerConfig {
                 return Err(denied("REALITY timestamp outside allowed window"));
             }
         }
-        Ok(AuthenticatedClientHello {
-            config: self,
-            record: hello.to_vec(),
-            auth_key,
-        })
+        Ok(())
     }
 }
 
@@ -112,16 +123,39 @@ impl AuthenticatedClientHello {
         let crypto = provider(&self.config.cipher_suites);
         let hello = &self.record[5..];
         let prepared = rustls::reality::PreparedServerHello::new(hello, &records[0][5..], &crypto)
-            .map_err(|error| match error {
-                rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare) => {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Unsupported REALITY peer key share",
-                    )
-                }
-                error => tls_error(error),
-            })?
+            .map_err(preparation_error)?
             .with_flight_plan(plan);
+        let key = self.certified_key(hello, prepared.server_hello())?;
+        let config = server_config(crypto, clock, key)?;
+        let expected_hello = prepared.server_hello().to_vec();
+        let server =
+            rustls::ServerConnection::new_reality(Arc::new(config), prepared).map_err(tls_error)?;
+        // Stage the complete flight without socket access. On failure even queued alerts are discarded.
+        let mut staged = TlsConnection::new_reality(server);
+        staged
+            .feed(&self.hello_records(hello))
+            .map_err(staging_error)?;
+        stage(staged, records, &expected_hello)
+    }
+    fn certified_key(
+        &self,
+        hello: &[u8],
+        server_hello: &[u8],
+    ) -> io::Result<rustls::sign::CertifiedKey> {
+        let hostname = self.hostname()?;
+        let mldsa = self
+            .config
+            .mldsa65_key
+            .as_deref()
+            .map(|key| (key, hello, server_hello));
+        let (certificate, key) = generate_hmac_certificate(&self.auth_key, hostname, mldsa)?;
+        let key = rustls::sign::CertifiedKey::new(
+            vec![certificate.der().clone()],
+            Arc::new(RealitySigningKey::new(key)),
+        );
+        Ok(key)
+    }
+    fn hostname(&self) -> io::Result<&str> {
         let hostname = match self.config.dest.address() {
             Address::Hostname(hostname) => hostname,
             _ => {
@@ -131,27 +165,9 @@ impl AuthenticatedClientHello {
                 ));
             }
         };
-        let mldsa = self
-            .config
-            .mldsa65_key
-            .as_deref()
-            .map(|key| (key, hello, prepared.server_hello()));
-        let (certificate, key) = generate_hmac_certificate(&self.auth_key, hostname, mldsa)?;
-        let key = rustls::sign::CertifiedKey::new(
-            vec![certificate.der().clone()],
-            Arc::new(RealitySigningKey::new(key)),
-        );
-        let config =
-            rustls::ServerConfig::builder_with_details(Arc::new(crypto), clock.time_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(tls_error)?
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
-        let expected_hello = prepared.server_hello().to_vec();
-        let server =
-            rustls::ServerConnection::new_reality(Arc::new(config), prepared).map_err(tls_error)?;
-        // Stage the complete flight without socket access. On failure even queued alerts are discarded.
-        let mut staged = TlsConnection::new_reality(server);
+        Ok(hostname)
+    }
+    fn hello_records(&self, hello: &[u8]) -> Vec<u8> {
         // A ClientHello reassembled from several records can exceed one record's limit.
         let mut hello_records = Vec::with_capacity(self.record.len() + 5 * (hello.len() / 16384));
         for fragment in hello.chunks(16384) {
@@ -159,26 +175,55 @@ impl AuthenticatedClientHello {
             hello_records.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
             hello_records.extend_from_slice(fragment);
         }
-        staged.feed(&hello_records).map_err(|error| {
-            if error.kind() == io::ErrorKind::Unsupported {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Unsupported REALITY target or insufficient capacity",
-                )
-            } else {
-                error
-            }
-        })?;
-        let mut wire = Vec::new();
-        while staged.wants_write() {
-            if staged.write_tls(&mut wire)? == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-        }
-        verify_staged_flight(&wire, records, &expected_hello)?;
-        staged.set_staged_output(wire.into());
-        Ok(staged)
+        hello_records
     }
+}
+fn preparation_error(error: rustls::Error) -> io::Error {
+    match error {
+        rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unsupported REALITY peer key share",
+        ),
+        error => tls_error(error),
+    }
+}
+fn server_config(
+    crypto: rustls::crypto::CryptoProvider,
+    clock: &Arc<RuntimeClock>,
+    key: rustls::sign::CertifiedKey,
+) -> io::Result<rustls::ServerConfig> {
+    let config =
+        rustls::ServerConfig::builder_with_details(Arc::new(crypto), clock.time_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+    Ok(config)
+}
+fn staging_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Unsupported {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unsupported REALITY target or insufficient capacity",
+        )
+    } else {
+        error
+    }
+}
+fn stage(
+    mut staged: TlsConnection,
+    records: &[Bytes],
+    expected_hello: &[u8],
+) -> io::Result<TlsConnection> {
+    let mut wire = Vec::new();
+    while staged.wants_write() {
+        if staged.write_tls(&mut wire)? == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+    }
+    verify_staged_flight(&wire, records, expected_hello)?;
+    staged.set_staged_output(wire.into());
+    Ok(staged)
 }
 
 fn denied(message: &'static str) -> io::Error {

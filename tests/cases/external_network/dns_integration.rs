@@ -14,6 +14,7 @@
 /// - system - Native system resolver
 use blazecore_test_support as common;
 
+use common::port_helper::PortHelper;
 use common::test_fixture::start_blazecore_server;
 use std::path::Path;
 use std::time::Duration;
@@ -29,134 +30,23 @@ const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 /// 3. The entire flow works end-to-end
 #[tokio::test]
 async fn test_dns_through_vless_tcp() -> Result<(), Box<dyn std::error::Error>> {
-    use common::test_servers::generate_test_cert;
-
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (vless_ip, vless_port) = port_helper.get_listener_port();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!(
-        "[TEST] Using ports: VLESS={}, HTTP Proxy={}",
-        vless_port, http_proxy_port
+    let mut ports = PortHelper::new();
+    let (vless_ip, vless_port) = ports.get_listener_port();
+    let (http_proxy_ip, http_proxy_port) = ports.get_listener_port();
+    let (vless_cert, vless_key) = common::test_servers::generate_test_cert()?;
+    let config = through_vless_tcp_config(
+        (vless_ip, vless_port),
+        (&vless_cert, &vless_key),
+        (&http_proxy_ip, http_proxy_port),
     );
-
-    // Generate certificates for VLESS TLS
-    let (vless_cert, vless_key) = generate_test_cert()?;
-
-    // blazecore config with:
-    // 1. VLESS+TLS server (acts as DNS proxy tunnel)
-    // 2. HTTP proxy server with dns_group that routes DNS through VLESS
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "dns.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    }}
-  }},
-  {{
-    "client_group": "vless-dns-tunnel",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "tls",
-          "sni_hostname": "dns.local",
-          "verify": false,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    ]
-  }},
-  {{
-    "dns_group": "proxied-dns",
-    "dns_servers": [
-      {{
-        "url": "tcp://8.8.8.8",
-        "client_chain": "vless-dns-tunnel"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "proxied-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        vless_ip,
-        vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
-        TEST_UUID,
-        vless_ip,
-        vless_port,
-        TEST_UUID,
-        http_proxy_ip,
-        http_proxy_port
-    );
-
-    // Start blazecore server
-    eprintln!("[DEBUG] Starting blazecore server with DNS config...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    // Additional wait for DNS setup
-    sleep(Duration::from_millis(500)).await;
-
-    // Test: Make HTTP request to example.com through the proxy
-    // DNS resolution should go through VLESS -> 8.8.8.8
-    eprintln!("[TEST] Making HTTP request to example.com (DNS via VLESS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
-    .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed with exit code: {:?}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify we got a valid response from example.com
+    let proxy = start_proxy(ports, http_proxy_ip, http_proxy_port, config, 500).await?;
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com: {}",
         &response_text[..std::cmp::min(500, response_text.len())]
     );
-
-    eprintln!("[TEST] Successfully resolved and fetched example.com via DNS through VLESS");
-    eprintln!("[TEST] Response length: {} bytes", output.stdout.len());
-
     Ok(())
 }
 
@@ -167,120 +57,17 @@ async fn test_dns_through_vless_tcp() -> Result<(), Box<dyn std::error::Error>> 
 ///
 #[tokio::test]
 async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> {
-    use common::test_servers::generate_test_cert;
-
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (vless_ip, vless_port) = port_helper.get_listener_port();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!(
-        "[TEST] Using ports: VLESS={}, HTTP Proxy={}",
-        vless_port, http_proxy_port
+    let mut ports = PortHelper::new();
+    let (vless_ip, vless_port) = ports.get_listener_port();
+    let (http_proxy_ip, http_proxy_port) = ports.get_listener_port();
+    let (vless_cert, vless_key) = common::test_servers::generate_test_cert()?;
+    let config = through_vless_dot_config(
+        (vless_ip, vless_port),
+        (&vless_cert, &vless_key),
+        (&http_proxy_ip, http_proxy_port),
     );
-
-    let (vless_cert, vless_key) = generate_test_cert()?;
-
-    // blazecore config with DoT (DNS-over-TLS) through VLESS
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "dns.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    }}
-  }},
-  {{
-    "client_group": "vless-dns-tunnel",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "tls",
-          "sni_hostname": "dns.local",
-          "verify": false,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    ]
-  }},
-  {{
-    "dns_group": "proxied-dot-dns",
-    "dns_servers": [
-      {{
-        "url": "tls://8.8.8.8",
-        "client_chain": "vless-dns-tunnel",
-        "server_name": "dns.google"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "proxied-dot-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        vless_ip,
-        vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
-        TEST_UUID,
-        vless_ip,
-        vless_port,
-        TEST_UUID,
-        http_proxy_ip,
-        http_proxy_port
-    );
-
-    // Start blazecore server
-    eprintln!("[DEBUG] Starting blazecore server with DoT DNS config...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Test: Make HTTP request to google.com through the proxy
-    eprintln!("[TEST] Making HTTP request to google.com (DoT DNS via VLESS)");
-    let output = common::curl::run_curl(
-        "http://www.google.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
-    .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed with exit code: {:?}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // Verify we got a valid response
+    let proxy = start_proxy(ports, http_proxy_ip, http_proxy_port, config, 500).await?;
+    let output = proxy.fetch("www.google.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("google")
@@ -289,10 +76,6 @@ async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> 
         "Response doesn't look like google.com: {}",
         &response_text[..std::cmp::min(500, response_text.len())]
     );
-
-    eprintln!("[TEST] Successfully resolved and fetched google.com via DoT DNS through VLESS");
-    eprintln!("[TEST] Response length: {} bytes", output.stdout.len());
-
     Ok(())
 }
 
@@ -304,75 +87,19 @@ async fn test_dns_through_vless_dot() -> Result<(), Box<dyn std::error::Error>> 
 /// with a bootstrap resolver to resolve the hostname first.
 #[tokio::test]
 async fn test_dns_h3_direct() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "h3-dns",
-    "dns_servers": [
-      {{
-        "url": "h3://dns.google/dns-query",
-        "bootstrap_url": "udp://8.8.8.8"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "h3-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with H3 DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (H3 DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(500, |ip, port| {
+        format!(
+            include_str!("dns_integration/h3_direct_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com"
     );
-
-    eprintln!(
-        "[TEST] Successfully resolved via H3 DNS ({} bytes)",
-        output.stdout.len()
-    );
-
     Ok(())
 }
 
@@ -381,75 +108,19 @@ async fn test_dns_h3_direct() -> Result<(), Box<dyn std::error::Error>> {
 /// Exercises endpoint compatibility with GREASE disabled.
 #[tokio::test]
 async fn test_dns_h3_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "h3-cloudflare",
-    "dns_servers": [
-      {{
-        "url": "h3://cloudflare-dns.com/dns-query",
-        "bootstrap_url": "udp://1.1.1.1"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "h3-cloudflare"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with Cloudflare H3 DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (Cloudflare H3 DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(500, |ip, port| {
+        format!(
+            include_str!("dns_integration/h3_cloudflare_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com"
     );
-
-    eprintln!(
-        "[TEST] Successfully resolved via Cloudflare H3 DNS ({} bytes)",
-        output.stdout.len()
-    );
-
     Ok(())
 }
 
@@ -460,125 +131,22 @@ async fn test_dns_h3_cloudflare() -> Result<(), Box<dyn std::error::Error>> {
 ///
 #[tokio::test]
 async fn test_dns_through_vless_doh() -> Result<(), Box<dyn std::error::Error>> {
-    use common::test_servers::generate_test_cert;
-
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (vless_ip, vless_port) = port_helper.get_listener_port();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!(
-        "[TEST] Using ports: VLESS={}, HTTP Proxy={}",
-        vless_port, http_proxy_port
+    let mut ports = PortHelper::new();
+    let (vless_ip, vless_port) = ports.get_listener_port();
+    let (http_proxy_ip, http_proxy_port) = ports.get_listener_port();
+    let (vless_cert, vless_key) = common::test_servers::generate_test_cert()?;
+    let config = through_vless_doh_config(
+        (vless_ip, vless_port),
+        (&vless_cert, &vless_key),
+        (&http_proxy_ip, http_proxy_port),
     );
-
-    let (vless_cert, vless_key) = generate_test_cert()?;
-
-    // blazecore config with DoH through VLESS
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "dns.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    }}
-  }},
-  {{
-    "client_group": "vless-dns-tunnel",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "tls",
-          "sni_hostname": "dns.local",
-          "verify": false,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    ]
-  }},
-  {{
-    "dns_group": "proxied-doh",
-    "dns_servers": [
-      {{
-        "url": "https://1.1.1.1/dns-query",
-        "client_chain": "vless-dns-tunnel"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "proxied-doh"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        vless_ip,
-        vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
-        TEST_UUID,
-        vless_ip,
-        vless_port,
-        TEST_UUID,
-        http_proxy_ip,
-        http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with DoH DNS config...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Test with example.com
-    eprintln!("[TEST] Making HTTP request to example.com (DoH via VLESS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
-    .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed with exit code: {:?}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let proxy = start_proxy(ports, http_proxy_ip, http_proxy_port, config, 500).await?;
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com"
     );
-
-    eprintln!("[TEST] Successfully resolved and fetched example.com via DoH through VLESS");
-
     Ok(())
 }
 
@@ -587,126 +155,19 @@ async fn test_dns_through_vless_doh() -> Result<(), Box<dyn std::error::Error>> 
 /// Configures multiple DNS servers in the group to test failover behavior.
 #[tokio::test]
 async fn test_dns_through_vless_multiple_servers() -> Result<(), Box<dyn std::error::Error>> {
-    use common::test_servers::generate_test_cert;
-
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (vless_ip, vless_port) = port_helper.get_listener_port();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!(
-        "[TEST] Using ports: VLESS={}, HTTP Proxy={}",
-        vless_port, http_proxy_port
+    let mut ports = PortHelper::new();
+    let (vless_ip, vless_port) = ports.get_listener_port();
+    let (http_proxy_ip, http_proxy_port) = ports.get_listener_port();
+    let (vless_cert, vless_key) = common::test_servers::generate_test_cert()?;
+    let config = through_vless_multiple_servers_config(
+        (vless_ip, vless_port),
+        (&vless_cert, &vless_key),
+        (&http_proxy_ip, http_proxy_port),
     );
-
-    let (vless_cert, vless_key) = generate_test_cert()?;
-
-    // blazecore config with multiple DNS servers through VLESS
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "dns.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    }}
-  }},
-  {{
-    "client_group": "vless-dns-tunnel",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "tls",
-          "sni_hostname": "dns.local",
-          "verify": false,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    ]
-  }},
-  {{
-    "dns_group": "multi-dns",
-    "dns_servers": [
-      {{
-        "url": "tcp://8.8.8.8",
-        "client_chain": "vless-dns-tunnel"
-      }},
-      {{
-        "url": "tcp://1.1.1.1",
-        "client_chain": "vless-dns-tunnel"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "multi-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        vless_ip,
-        vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
-        TEST_UUID,
-        vless_ip,
-        vless_port,
-        TEST_UUID,
-        http_proxy_ip,
-        http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with multiple DNS servers...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Test multiple domains to exercise DNS resolution
+    let proxy = start_proxy(ports, http_proxy_ip, http_proxy_port, config, 500).await?;
     for domain in &["example.com", "www.google.com"] {
-        eprintln!(
-            "[TEST] Making HTTP request to {} (multi-DNS via VLESS)",
-            domain
-        );
-        let url = format!("http://{}", domain);
-        let output = common::curl::run_curl(
-            &url,
-            common::curl::CurlOptions::new()
-                .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-                .timeout(30),
-        )
-        .await?;
-
-        assert!(
-            output.status.success(),
-            "HTTP request to {} failed: {}",
-            domain,
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        eprintln!(
-            "[TEST] Successfully fetched {} ({} bytes)",
-            domain,
-            output.stdout.len()
-        );
+        proxy.fetch(domain).await?;
     }
-
-    eprintln!("[TEST] All DNS resolutions through VLESS succeeded");
-
     Ok(())
 }
 
@@ -720,71 +181,19 @@ async fn test_dns_through_vless_multiple_servers() -> Result<(), Box<dyn std::er
 /// dns_group with udp:// works correctly for direct resolution.
 #[tokio::test]
 async fn test_dns_udp_direct() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "udp-dns",
-    "dns_servers": [
-      {{
-        "url": "udp://8.8.8.8",
-        "ip_strategy": "ipv4_only"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "udp-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with UDP DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (UDP DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/udp_direct_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com"
     );
-
-    eprintln!(
-        "[TEST] Successfully resolved via UDP DNS ({} bytes)",
-        output.stdout.len()
-    );
-
     Ok(())
 }
 
@@ -793,59 +202,14 @@ async fn test_dns_udp_direct() -> Result<(), Box<dyn std::error::Error>> {
 /// TCP DNS is used for larger responses or when UDP fails.
 #[tokio::test]
 async fn test_dns_tcp_direct() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "tcp-dns",
-    "dns_servers": [
-      {{
-        "url": "tcp://8.8.8.8"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "tcp-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with TCP DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (TCP DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/tcp_direct_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via TCP DNS ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -854,60 +218,14 @@ async fn test_dns_tcp_direct() -> Result<(), Box<dyn std::error::Error>> {
 /// DNS-over-TLS provides encrypted DNS queries.
 #[tokio::test]
 async fn test_dns_dot_direct() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "dot-dns",
-    "dns_servers": [
-      {{
-        "url": "tls://8.8.8.8",
-        "server_name": "dns.google"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "dot-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with DoT DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (DoT DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/dot_direct_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via DoT DNS ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -916,59 +234,14 @@ async fn test_dns_dot_direct() -> Result<(), Box<dyn std::error::Error>> {
 /// DNS-over-HTTPS provides encrypted DNS queries over HTTP/2.
 #[tokio::test]
 async fn test_dns_doh_direct() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "doh-dns",
-    "dns_servers": [
-      {{
-        "url": "https://1.1.1.1/dns-query"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "doh-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with DoH DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (DoH DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/doh_direct_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via DoH DNS ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -977,59 +250,14 @@ async fn test_dns_doh_direct() -> Result<(), Box<dyn std::error::Error>> {
 /// Uses the native system resolver (reads /etc/resolv.conf on Linux).
 #[tokio::test]
 async fn test_dns_system_resolver() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "system-dns",
-    "dns_servers": [
-      {{
-        "url": "system"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with system DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (system DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/system_resolver_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via system DNS ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -1039,77 +267,16 @@ async fn test_dns_system_resolver() -> Result<(), Box<dyn std::error::Error>> {
 /// to secondary servers if the primary fails.
 #[tokio::test]
 async fn test_dns_mixed_protocols() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "mixed-dns",
-    "dns_servers": [
-      {{
-        "url": "udp://8.8.8.8",
-        "ip_strategy": "ipv4_only"
-      }},
-      {{
-        "url": "tcp://1.1.1.1",
-        "ip_strategy": "ipv4_only"
-      }},
-      {{
-        "url": "tls://8.8.4.4",
-        "server_name": "dns.google",
-        "ip_strategy": "ipv4_only"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "mixed-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with mixed DNS protocols...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    // Test multiple domains
-    for domain in &["example.com", "www.google.com", "github.com"] {
-        eprintln!("[TEST] Making HTTP request to {} (mixed DNS)", domain);
-        let url = format!("http://{}", domain);
-        let output = common::curl::run_curl(
-            &url,
-            common::curl::CurlOptions::new()
-                .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-                .timeout(30),
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/mixed_protocols_blazecore.json.in"),
+            ip, port
         )
-        .await?;
-
-        assert!(
-            output.status.success(),
-            "HTTP request to {} failed: {}",
-            domain,
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        eprintln!(
-            "[TEST] Successfully fetched {} ({} bytes)",
-            domain,
-            output.stdout.len()
-        );
+    })
+    .await?;
+    for domain in &["example.com", "www.google.com", "github.com"] {
+        proxy.fetch(domain).await?;
     }
-
-    eprintln!("[TEST] All mixed DNS resolutions succeeded");
-
     Ok(())
 }
 
@@ -1120,65 +287,14 @@ async fn test_dns_mixed_protocols() -> Result<(), Box<dyn std::error::Error>> {
 /// the bootstrap_url functionality.
 #[tokio::test]
 async fn test_dns_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "bootstrapped-dns",
-    "dns_servers": [
-      {{
-        "url": "tls://dns.google",
-        "bootstrap_url": "udp://1.1.1.1"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "bootstrapped-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with bootstrapped DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (bootstrapped DoT DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/with_bootstrap_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via bootstrapped DNS ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -1187,60 +303,14 @@ async fn test_dns_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
 /// Similar to DoT bootstrap test but using DNS-over-HTTPS.
 #[tokio::test]
 async fn test_dns_doh_with_bootstrap() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "bootstrapped-doh",
-    "dns_servers": [
-      {{
-        "url": "https://cloudflare-dns.com/dns-query",
-        "bootstrap_url": "tcp://8.8.8.8"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "bootstrapped-doh"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with bootstrapped DoH...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (bootstrapped DoH)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/doh_with_bootstrap_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved via bootstrapped DoH ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
 
@@ -1250,153 +320,25 @@ async fn test_dns_doh_with_bootstrap() -> Result<(), Box<dyn std::error::Error>>
 /// Traffic flows: DNS query -> SOCKS5 proxy -> VLESS proxy -> upstream DNS
 #[tokio::test]
 async fn test_dns_two_hop_chain() -> Result<(), Box<dyn std::error::Error>> {
-    use common::test_servers::generate_test_cert;
-
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (socks_ip, socks_port) = port_helper.get_listener_port();
-    let (vless_ip, vless_port) = port_helper.get_listener_port();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!(
-        "[TEST] Using ports: SOCKS5={}, VLESS={}, HTTP Proxy={}",
-        socks_port, vless_port, http_proxy_port
+    let mut ports = PortHelper::new();
+    let (socks_ip, socks_port) = ports.get_listener_port();
+    let (vless_ip, vless_port) = ports.get_listener_port();
+    let (http_proxy_ip, http_proxy_port) = ports.get_listener_port();
+    let (vless_cert, vless_key) = common::test_servers::generate_test_cert()?;
+    let config = two_hop_chain_config(
+        (socks_ip, socks_port),
+        (vless_ip, vless_port),
+        (&vless_cert, &vless_key),
+        (&http_proxy_ip, http_proxy_port),
     );
-
-    let (vless_cert, vless_key) = generate_test_cert()?;
-
-    // Config with 2-hop chain: SOCKS5 -> VLESS+TLS
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }},
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "exit.local": {{
-          "cert": {},
-          "key": {},
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    }}
-  }},
-  {{
-    "client_group": "socks-hop",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "socks"
-        }}
-      }}
-    ]
-  }},
-  {{
-    "client_group": "vless-hop",
-    "client_chains": [
-      {{
-        "address": "{}:{}",
-        "protocol": {{
-          "type": "tls",
-          "sni_hostname": "exit.local",
-          "verify": false,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}"
-          }}
-        }}
-      }}
-    ]
-  }},
-  {{
-    "dns_group": "two-hop-dns",
-    "dns_servers": [
-      {{
-        "url": "tcp://8.8.8.8",
-        "client_chain": {{
-          "chain": [
-            "socks-hop",
-            "vless-hop"
-          ]
-        }}
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "two-hop-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        socks_ip,
-        socks_port,
-        vless_ip,
-        vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_cert)),
-        serde_json::json!(AsRef::<Path>::as_ref(&vless_key)),
-        TEST_UUID,
-        socks_ip,
-        socks_port,
-        vless_ip,
-        vless_port,
-        TEST_UUID,
-        http_proxy_ip,
-        http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with 2-hop DNS chain...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    eprintln!("[TEST] Making HTTP request to example.com (DNS via SOCKS5 -> VLESS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
-    .await?;
-
-    eprintln!(
-        "[TEST] curl completed with status: {:?}",
-        output.status.code()
-    );
-
-    if !output.status.success() {
-        eprintln!("[TEST] stderr: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed with exit code: {:?}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let proxy = start_proxy(ports, http_proxy_ip, http_proxy_port, config, 500).await?;
+    let output = proxy.fetch("example.com").await?;
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com: {}",
         &response_text[..std::cmp::min(500, response_text.len())]
     );
-
-    eprintln!("[TEST] Successfully resolved example.com via 2-hop DNS chain");
-    eprintln!("[TEST] Response length: {} bytes", output.stdout.len());
-
     Ok(())
 }
 
@@ -1407,80 +349,21 @@ async fn test_dns_two_hop_chain() -> Result<(), Box<dyn std::error::Error>> {
 /// the expected time budget.
 #[tokio::test]
 async fn test_dns_timeout_with_fallback() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-    eprintln!("[TEST] Using port: HTTP Proxy={}", http_proxy_port);
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "timeout-test-dns",
-    "dns_servers": [
-      {{
-        "url": "udp://10.255.255.1",
-        "timeout_secs": 2,
-        "attempts": 1,
-        "ip_strategy": "ipv4_only"
-      }},
-      {{
-        "url": "udp://8.8.8.8",
-        "timeout_secs": 5,
-        "attempts": 1,
-        "ip_strategy": "ipv4_only"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "timeout-test-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with timeout test DNS...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    let start = std::time::Instant::now();
-
-    eprintln!("[TEST] Making HTTP request (DNS timeout + fallback)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/timeout_with_fallback_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    let elapsed = start.elapsed();
-    eprintln!("[TEST] Request completed in {:?}", elapsed);
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let start = std::time::Instant::now();
+    let output = proxy.fetch("example.com").await?;
+    eprintln!("[TEST] Request completed in {:?}", start.elapsed());
     let response_text = String::from_utf8_lossy(&output.stdout);
     assert!(
         response_text.contains("Example Domain") || response_text.contains("example"),
         "Response doesn't look like example.com"
     );
-
-    eprintln!(
-        "[TEST] Successfully resolved with timeout+fallback in {:?} ({} bytes)",
-        elapsed,
-        output.stdout.len()
-    );
-
     Ok(())
 }
 
@@ -1489,61 +372,73 @@ async fn test_dns_timeout_with_fallback() -> Result<(), Box<dyn std::error::Erro
 /// Verifies that the new config fields are accepted and the server starts.
 #[tokio::test]
 async fn test_dns_custom_attempts_and_connect_timeout() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (http_proxy_ip, http_proxy_port) = port_helper.get_listener_port();
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "dns_group": "tuned-dns",
-    "dns_servers": [
-      {{
-        "url": "udp://8.8.8.8",
-        "timeout_secs": 3,
-        "connect_timeout_secs": 1,
-        "attempts": 1,
-        "ip_strategy": "ipv4_only"
-      }}
-    ]
-  }},
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "tuned-dns"
-    }},
-    "protocol": {{
-      "type": "http"
-    }}
-  }}
-]"#,
-        http_proxy_ip, http_proxy_port
-    );
-
-    eprintln!("[DEBUG] Starting blazecore server with tuned DNS config...");
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    port_helper.wait_for_all_ports().await?;
-
-    sleep(Duration::from_millis(300)).await;
-
-    eprintln!("[TEST] Making HTTP request (tuned DNS)");
-    let output = common::curl::run_curl(
-        "http://example.com",
-        common::curl::CurlOptions::new()
-            .proxy(format!("http://{}:{}", http_proxy_ip, http_proxy_port))
-            .timeout(30),
-    )
+    let proxy = direct_proxy(300, |ip, port| {
+        format!(
+            include_str!("dns_integration/custom_attempts_and_connect_timeout_blazecore.json.in"),
+            ip, port
+        )
+    })
     .await?;
-
-    assert!(
-        output.status.success(),
-        "HTTP request failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    eprintln!(
-        "[TEST] Successfully resolved with tuned DNS config ({} bytes)",
-        output.stdout.len()
-    );
-
+    proxy.fetch("example.com").await?;
     Ok(())
 }
+
+struct Proxy {
+    _guard: common::test_fixture::ProcessGuard,
+    _config: tempfile::NamedTempFile,
+    address: String,
+}
+
+async fn direct_proxy(
+    delay_ms: u64,
+    config: impl FnOnce(&str, u16) -> String,
+) -> std::io::Result<Proxy> {
+    let mut ports = PortHelper::new();
+    let (ip, port) = ports.get_listener_port();
+    let config = config(&ip, port);
+    start_proxy(ports, ip, port, config, delay_ms).await
+}
+
+async fn start_proxy(
+    mut ports: PortHelper,
+    ip: String,
+    port: u16,
+    config: String,
+    delay_ms: u64,
+) -> std::io::Result<Proxy> {
+    let (_guard, _config) = start_blazecore_server(&config)?;
+    ports.wait_for_all_ports().await?;
+    sleep(Duration::from_millis(delay_ms)).await;
+    Ok(Proxy {
+        _guard,
+        _config,
+        address: format!("http://{ip}:{port}"),
+    })
+}
+
+impl Proxy {
+    async fn fetch(&self, domain: &str) -> std::io::Result<std::process::Output> {
+        let output = common::curl::run_curl(
+            &format!("http://{domain}"),
+            common::curl::CurlOptions::new()
+                .proxy(self.address.clone())
+                .timeout(30),
+        )
+        .await?;
+        assert!(
+            output.status.success(),
+            "HTTP request to {domain} failed with status {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!(
+            "[TEST] Successfully fetched {domain} ({} bytes)",
+            output.stdout.len()
+        );
+        Ok(output)
+    }
+}
+
+#[path = "dns_integration/config.rs"]
+mod config;
+use config::*;

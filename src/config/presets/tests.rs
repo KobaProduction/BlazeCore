@@ -2,38 +2,46 @@ use serde_json::{Value, json};
 
 use super::expand;
 
-#[test]
-fn expands_nested_presets_and_selects_one_key_set() {
-    let source = json!({
+fn edge() -> Value {
+    json!({
+        "params": {
+            "identity": {"type": "string"},
+            "site": {"type": "string", "enum": ["primary", "reserve"]}
+        },
+        "body": {
+            "type": "reality",
+            "public_key": {
+                "$select": {
+                    "on": {"$param": "site"},
+                    "cases": {"primary": "primary-key", "reserve": "reserve-key"}
+                }
+            },
+            "protocol": {"$use": "vless", "args": {"identity": {"$param": "identity"}}}
+        }
+    })
+}
+
+fn nested_presets() -> Value {
+    json!({
         "version": 1,
         "presets": {
             "vless": {
                 "params": {"identity": {"type": "string"}},
                 "body": {"type": "vless", "user_id": {"$param": "identity"}}
             },
-            "edge": {
-                "params": {
-                    "identity": {"type": "string"},
-                    "site": {"type": "string", "enum": ["primary", "reserve"]}
-                },
-                "body": {
-                    "type": "reality",
-                    "public_key": {
-                        "$select": {
-                            "on": {"$param": "site"},
-                            "cases": {"primary": "primary-key", "reserve": "reserve-key"}
-                        }
-                    },
-                    "protocol": {"$use": "vless", "args": {"identity": {"$param": "identity"}}}
-                }
-            }
+            "edge": edge()
         },
         "outbounds": {
             "example": {
                 "protocol": {"$use": "edge", "args": {"identity": "fixture", "site": "reserve"}}
             }
         }
-    });
+    })
+}
+
+#[test]
+fn expands_nested_presets_and_selects_one_key_set() {
+    let source = nested_presets();
     let expanded = expand(&source.to_string()).unwrap();
     assert!(expanded.get("presets").is_none());
     assert_eq!(
@@ -59,37 +67,38 @@ fn keeps_parameter_types_and_uses_defaults() {
     assert_eq!(result["value"]["enabled"], Value::Bool(false));
 }
 
+const INVALID_DOCUMENTS: &[(&str, &str)] = &[
+    (r#"{"version":1,"version":1}"#, "duplicate_json_key"),
+    (r#"{"version":2}"#, "unsupported_config_version"),
+    (
+        r#"{"version":1,"presets":{"p":{"params":{"x":{"type":"string","default":null}},"body":{"$param":"x"}}}}"#,
+        "invalid_parameter_default",
+    ),
+    (
+        r#"{"version":1,"value":{"$use":"missing"}}"#,
+        "unknown_preset",
+    ),
+    (
+        r#"{"version":1,"value":{"$param":"missing"}}"#,
+        "unknown_parameter",
+    ),
+    (
+        r#"{"version":1,"value":{"$use":"p","args":{"x":"secret-fixture"}},"presets":{"p":{"params":{"x":{"type":"boolean"}},"body":{"$param":"x"}}}}"#,
+        "invalid_preset_argument_type",
+    ),
+    (
+        r#"{"version":1,"value":{"$use":"p"},"presets":{"p":{"params":{"x":{"type":"boolean"}},"body":{"$param":"x"}}}}"#,
+        "missing_preset_argument",
+    ),
+    (
+        r#"{"version":1,"value":{"$select":{"on":"a","cases":{"b":1}}}}"#,
+        "no_select_case",
+    ),
+];
+
 #[test]
 fn rejects_bad_references_types_and_duplicates() {
-    let cases = [
-        (r#"{"version":1,"version":1}"#, "duplicate_json_key"),
-        (r#"{"version":2}"#, "unsupported_config_version"),
-        (
-            r#"{"version":1,"presets":{"p":{"params":{"x":{"type":"string","default":null}},"body":{"$param":"x"}}}}"#,
-            "invalid_parameter_default",
-        ),
-        (
-            r#"{"version":1,"value":{"$use":"missing"}}"#,
-            "unknown_preset",
-        ),
-        (
-            r#"{"version":1,"value":{"$param":"missing"}}"#,
-            "unknown_parameter",
-        ),
-        (
-            r#"{"version":1,"value":{"$use":"p","args":{"x":"secret-fixture"}},"presets":{"p":{"params":{"x":{"type":"boolean"}},"body":{"$param":"x"}}}}"#,
-            "invalid_preset_argument_type",
-        ),
-        (
-            r#"{"version":1,"value":{"$use":"p"},"presets":{"p":{"params":{"x":{"type":"boolean"}},"body":{"$param":"x"}}}}"#,
-            "missing_preset_argument",
-        ),
-        (
-            r#"{"version":1,"value":{"$select":{"on":"a","cases":{"b":1}}}}"#,
-            "no_select_case",
-        ),
-    ];
-    for (source, expected) in cases {
+    for &(source, expected) in INVALID_DOCUMENTS {
         let detail = expand(source).unwrap_err().to_string();
         assert!(detail.starts_with(expected), "{detail}");
         assert!(!detail.contains("secret-fixture"));

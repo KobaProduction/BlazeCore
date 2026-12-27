@@ -1,0 +1,42 @@
+{{
+  "version": 1,
+  "outbounds": {{
+    "anytls-client": {{
+      "protocol": {{
+        "type": "tls",
+        "verify": false,
+        "sni_hostname": "{2}",
+        "protocol": {{
+          "type": "anytls",
+          "password": {3:?}
+        }}
+      }},
+      "server": "{0}:{1}"
+    }}
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [
+        {{
+          "match": "0.0.0.0/0",
+          "action": {{
+            "type": "route",
+            "target": "anytls-client"
+          }}
+        }}
+      ],
+      "default": {{
+        "type": "reject"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "http"
+      }},
+      "listen": "{4}:{5}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

@@ -14,13 +14,28 @@ use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::shadow_tls::{ParsedClientHello, parse_server_hello};
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerSetupResult};
+use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tls_server_handler::InnerProtocol;
 use crate::util::{allocate_vec, write_all};
 
 use super::RealityServerConfig;
 use super::reality_hello::validate_server_key_share;
 
+mod fallback;
+mod flight;
+use super::reality_server::AuthenticatedClientHello;
+use crate::clock::RuntimeClock;
+use crate::crypto::TlsConnection;
+use fallback::start_forward_to_dest;
+use flight::{TargetFlight, read_target_flight};
+use std::io;
+type Stream = Box<dyn AsyncStream>;
+struct Setup<'a> {
+    target: &'a RealityServerTarget,
+    resolver: &'a Arc<dyn Resolver>,
+    clock: &'a Arc<RuntimeClock>,
+    egress: &'a crate::socket_util::EgressSockets,
+}
 #[derive(Debug)]
 pub struct RealityServerTarget {
     pub mldsa65_key: Option<Arc<aws_lc_rs::signature::PqdsaKeyPair>>,
@@ -79,341 +94,204 @@ pub(crate) async fn setup_reality_server_stream_at(
     target: &RealityServerTarget,
     parsed_client_hello: ParsedClientHello,
     resolver: &Arc<dyn Resolver>,
-    clock: &Arc<crate::clock::RuntimeClock>,
+    clock: &Arc<RuntimeClock>,
     egress: &crate::socket_util::EgressSockets,
 ) -> std::io::Result<TcpServerSetupResult> {
-    let client_hello_frame = &parsed_client_hello.client_hello_frame;
     let client_pending = Bytes::copy_from_slice(parsed_client_hello.client_reader.unparsed_data());
-    log::debug!(
-        "REALITY ClientHello frame length: {}",
-        client_hello_frame.len()
-    );
-
-    // Connect to dest before auth processing to minimize timing differences
-    let TcpClientSetupResult {
-        client_stream: mut dest_stream,
-        early_data,
-    } = target
-        .dest_client_chain
-        .connect_tcp(target.dest.clone().into(), resolver)
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                format!("REALITY: Failed to connect to dest {}: {}", target.dest, e),
-            )
-        })?;
-
-    debug_assert!(
-        early_data.is_none(),
-        "unexpected early_data from dest connection"
-    );
-
-    log::debug!(
-        "REALITY: Connected to dest {}, forwarding ClientHello ({} bytes)",
-        target.dest,
-        client_hello_frame.len()
-    );
-
-    write_all(&mut dest_stream, client_hello_frame).await?;
-    dest_stream.flush().await?;
-
-    if !parsed_client_hello.supports_tls13 {
-        log::warn!("REALITY: Client does not support TLS 1.3, falling back to dest");
-        return Ok(start_forward_to_dest(
-            server_stream,
-            dest_stream,
-            vec![],
-            Bytes::new(),
-            client_pending,
-        ));
-    }
-
-    let reality_config = RealityServerConfig {
-        mldsa65_key: target.mldsa65_key.clone(),
-        private_key: target.private_key,
-        short_ids: target.short_ids.clone(),
-        dest: target.dest.clone(),
-        max_time_diff: target.max_time_diff,
-        min_client_version: target.min_client_version,
-        max_client_version: target.max_client_version,
-        cipher_suites: target.cipher_suites.clone(),
-    };
-
-    let auth_result = reality_config
-        .authenticate_client_hello_at(&parsed_client_hello.client_hello_record, clock);
-
-    let TargetFlight {
-        records: dest_records,
-        remaining: remaining_data,
-        usable,
-    } = read_target_flight(&mut *dest_stream, &target.dest, auth_result.is_ok()).await?;
-    if !usable {
-        return Ok(start_forward_to_dest(
-            server_stream,
-            dest_stream,
-            dest_records,
-            remaining_data,
-            client_pending,
-        ));
-    }
-
-    // Delay authentication rejection until target collection so probes follow the same read path.
-    let authenticated = match auth_result {
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::UnexpectedEof
-            ) =>
-        {
-            log::warn!(
-                "REALITY: Auth failed ({}), forwarding to dest transparently",
-                e
-            );
-            return Ok(start_forward_to_dest(
-                server_stream,
-                dest_stream,
-                dest_records,
-                remaining_data,
-                client_pending,
-            ));
-        }
-
-        Err(e) => {
-            log::error!("REALITY: Unexpected error during auth: {}", e);
-            return Err(e);
-        }
-
-        Ok(authenticated) => authenticated,
-    };
-
-    log::debug!("REALITY: Auth succeeded, building response matching dest structure");
-
-    let Some(connection) =
-        forward_unsupported(authenticated.into_connection_at(&dest_records, clock))?
-    else {
-        return Ok(start_forward_to_dest(
-            server_stream,
-            dest_stream,
-            dest_records,
-            remaining_data,
-            client_pending,
-        ));
-    };
-    drop(dest_stream);
-
-    finish_reality_handshake(
-        server_stream,
-        connection,
+    let setup = Setup {
         target,
         resolver,
-        &client_pending,
+        clock,
         egress,
-    )
-    .await
-}
-
-async fn finish_reality_handshake(
-    server_stream: Box<dyn AsyncStream>,
-    connection: crate::crypto::TlsConnection,
-    target: &RealityServerTarget,
-    resolver: &Arc<dyn Resolver>,
-    client_pending: &[u8],
-    egress: &crate::socket_util::EgressSockets,
-) -> std::io::Result<TcpServerSetupResult> {
-    let mode = match target.inner_protocol {
-        InnerProtocol::VisionVless(_) => TlsReadMode::PreserveRecords,
-        _ => TlsReadMode::Stream,
     };
-    let tls_stream =
-        CryptoTlsStream::handshake(server_stream, connection, mode, client_pending).await?;
-    log::debug!(
-        "REALITY: TLS 1.3 handshake completed successfully, negotiated_group={:?}",
-        tls_stream.negotiated_group()
-    );
-
-    let mut setup_result = match &target.inner_protocol {
-        InnerProtocol::Normal(handler) => handler.setup_server_stream(Box::new(tls_stream)).await,
-        InnerProtocol::VisionVless(vision_cfg) => {
-            crate::vless::vless_server_handler::setup_tls_vision_with_egress(
-                tls_stream,
-                vision_cfg,
-                target.effective_selector.clone(),
-                resolver,
-                egress,
-            )
-            .await
-        }
-        InnerProtocol::Naive(naive_cfg) => {
-            crate::naiveproxy::setup_naive_server_stream(
-                tls_stream,
-                naive_cfg,
-                target.effective_selector.clone(),
-                resolver.clone(),
-                &naive_cfg.resources,
-            )
-            .await
-        }
-    }?;
-    setup_result.set_need_initial_flush(true);
-    Ok(setup_result)
+    let mut dest = setup
+        .connect(&parsed_client_hello.client_hello_frame)
+        .await?;
+    let (flight, connection) = setup.negotiate(&parsed_client_hello, &mut dest).await?;
+    let Some(connection) = connection else {
+        return Ok(flight.forward(server_stream, dest, client_pending));
+    };
+    drop(dest);
+    setup
+        .finish(server_stream, connection, &client_pending)
+        .await
 }
 
-struct TargetFlight {
-    records: Vec<Bytes>,
-    remaining: Bytes,
-    usable: bool,
-}
-
-async fn read_target_flight(
-    dest_stream: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
-    dest: &NetLocation,
-    authenticated: bool,
-) -> std::io::Result<TargetFlight> {
-    // Read dest response until we have enough records. Use 512-byte heuristic like XTLS/REALITY:
-    // first encrypted record > 512 bytes = combined mode, <= 512 bytes = separate mode
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut deframer = TlsDeframer::new();
-    let mut dest_records: Vec<Bytes> = Vec::new();
-    let mut buf = allocate_vec(8192).into_boxed_slice();
-    let mut dest_handshake_success = false;
-
-    'collect: loop {
-        let first_read = dest_records.is_empty();
-        match timeout_at(deadline, dest_stream.read(&mut buf)).await {
-            Ok(Ok(0)) => {
-                break;
-            }
-            Ok(Ok(n)) => {
-                deframer.feed(&buf[..n]);
-                if collect_target_records(&mut deframer, &mut dest_records) {
-                    break 'collect;
-                }
-            }
-            Ok(Err(e)) => {
-                return Err(std::io::Error::other(format!(
-                    "REALITY: Error reading from dest: {}",
-                    e
-                )));
-            }
-            Err(_) => {
-                log::debug!("REALITY: Timeout reading from dest");
-                break;
-            }
-        };
-
-        // When we get the first record (ServerHello), check if dest supports TLS 1.3
-        if first_read
-            && !dest_records.is_empty()
-            && !target_supports_tls13(&dest_records[0], dest, authenticated)
-        {
-            return Ok(TargetFlight {
-                records: dest_records,
-                remaining: deframer.into_remaining_data(),
-                usable: false,
-            });
-        }
-
-        // Separate mode: first encrypted record is small, need more records
-        // Keep reading until we have 6 records (SH + CCS + 4 encrypted) or timeout
-        // Mirror an already observed seventh record; do not add a target probe or wait for one.
-        if dest_records.len() >= 6 && dest_records[2].len() <= 512 {
-            // Finish an already observed optional record across TCP reads, without
-            // waiting for a record whose header has not arrived.
-            if dest_records.len() == 6 && deframer.pending_bytes() != 0 {
-                continue;
-            }
-            log::debug!(
-                "REALITY: Separate mode detected, got {} records",
-                dest_records.len()
-            );
-            dest_handshake_success = true;
-            break;
-        } else if dest_records.len() >= 3 {
-            // Check if we have enough records using the 512-byte heuristic
-            // Records: [0]=ServerHello, [1]=CCS, [2..]=encrypted handshake
-            let first_encrypted = &dest_records[2];
-            if first_encrypted.len() > 512 {
-                // Combined mode: first encrypted record > 512 bytes contains all messages
-                log::debug!(
-                    "REALITY: Combined mode detected (first encrypted record {} bytes > 512)",
-                    first_encrypted.len()
-                );
-                dest_handshake_success = true;
-                break;
-            }
-        }
+impl TargetFlight {
+    fn forward(
+        self,
+        server_stream: Stream,
+        dest: Stream,
+        client_pending: Bytes,
+    ) -> TcpServerSetupResult {
+        start_forward_to_dest(
+            server_stream,
+            dest,
+            self.records,
+            self.remaining,
+            client_pending,
+        )
     }
-
-    let remaining_data = deframer.into_remaining_data();
-    let usable = dest_handshake_success && remaining_data.is_empty();
-    if !usable {
-        log::warn!(
-            "REALITY: Dest handshake failed (got {} records), falling back to transparent forward",
-            dest_records.len()
-        );
-    } else {
+}
+impl Setup<'_> {
+    async fn connect(&self, client_hello_frame: &[u8]) -> io::Result<Stream> {
         log::debug!(
-            "REALITY: Read {} records from dest ({} bytes remaining)",
-            dest_records.len(),
-            remaining_data.len()
+            "REALITY ClientHello frame length: {}",
+            client_hello_frame.len()
         );
-    }
-    Ok(TargetFlight {
-        records: dest_records,
-        remaining: remaining_data,
-        usable,
-    })
-}
+        // Connect to dest before auth processing to minimize timing differences
+        let mut dest_stream = self.open().await?;
+        let target = self.target;
+        log::debug!(
+            "REALITY: Connected to dest {}, forwarding ClientHello ({} bytes)",
+            target.dest,
+            client_hello_frame.len()
+        );
 
-fn target_supports_tls13(record: &[u8], dest: &NetLocation, authenticated: bool) -> bool {
-    let level = if authenticated {
-        log::Level::Warn
-    } else {
-        log::Level::Debug
-    };
-    match parse_server_hello(record) {
-        Ok(parsed) => {
-            if !parsed.is_tls13 || validate_server_key_share(record).is_err() {
-                log::log!(
-                    level,
-                    "REALITY: Dest {} has an unsupported TLS hello, forwarding transparently",
-                    dest
+        write_all(&mut dest_stream, client_hello_frame).await?;
+        dest_stream.flush().await?;
+        Ok(dest_stream)
+    }
+    async fn open(&self) -> io::Result<Stream> {
+        let target = self.target;
+        let setup = target
+            .dest_client_chain
+            .connect_tcp(target.dest.clone().into(), self.resolver)
+            .await
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("REALITY: Failed to connect to dest {}: {}", target.dest, e),
+                )
+            })?;
+
+        debug_assert!(
+            setup.early_data.is_none(),
+            "unexpected early_data from dest connection"
+        );
+        Ok(setup.client_stream)
+    }
+    fn config(&self) -> RealityServerConfig {
+        let target = self.target;
+        RealityServerConfig {
+            mldsa65_key: target.mldsa65_key.clone(),
+            private_key: target.private_key,
+            short_ids: target.short_ids.clone(),
+            dest: target.dest.clone(),
+            max_time_diff: target.max_time_diff,
+            min_client_version: target.min_client_version,
+            max_client_version: target.max_client_version,
+            cipher_suites: target.cipher_suites.clone(),
+        }
+    }
+    async fn negotiate(
+        &self,
+        parsed: &ParsedClientHello,
+        dest: &mut Stream,
+    ) -> io::Result<(TargetFlight, Option<TlsConnection>)> {
+        if !parsed.supports_tls13 {
+            log::warn!("REALITY: Client does not support TLS 1.3, falling back to dest");
+            return Ok((TargetFlight::passthrough(), None));
+        }
+        let auth = self
+            .config()
+            .authenticate_client_hello_at(&parsed.client_hello_record, self.clock);
+        let flight = read_target_flight(&mut **dest, &self.target.dest, auth.is_ok()).await?;
+        if !flight.usable {
+            return Ok((flight, None));
+        }
+        let connection = self.terminate(auth, &flight.records)?;
+        Ok((flight, connection))
+    }
+    fn terminate(
+        &self,
+        auth: io::Result<AuthenticatedClientHello>,
+        records: &[Bytes],
+    ) -> io::Result<Option<TlsConnection>> {
+        // Delay authentication rejection until target collection so probes follow the same read path.
+        match auth {
+            Ok(hello) => {
+                log::debug!("REALITY: Auth succeeded, building response matching dest structure");
+                forward_unsupported(hello.into_connection_at(records, self.clock))
+            }
+            Err(e) if rejection(e.kind()) => {
+                log::warn!(
+                    "REALITY: Auth failed ({}), forwarding to dest transparently",
+                    e
                 );
-                return false;
+                Ok(None)
             }
-            log::debug!("REALITY: Dest confirmed TLS 1.3");
-            true
+            Err(e) => {
+                log::error!("REALITY: Unexpected error during auth: {}", e);
+                Err(e)
+            }
         }
-        Err(error) => {
-            log::log!(
-                level,
-                "REALITY: Failed to parse dest ServerHello: {}, forwarding transparently",
-                error
-            );
-            false
+    }
+    async fn finish(
+        &self,
+        server_stream: Stream,
+        connection: TlsConnection,
+        client_pending: &[u8],
+    ) -> io::Result<TcpServerSetupResult> {
+        let target = self.target;
+        let mode = match target.inner_protocol {
+            InnerProtocol::VisionVless(_) => TlsReadMode::PreserveRecords,
+            _ => TlsReadMode::Stream,
+        };
+        let tls_stream =
+            CryptoTlsStream::handshake(server_stream, connection, mode, client_pending).await?;
+        log::debug!(
+            "REALITY: TLS 1.3 handshake completed successfully, negotiated_group={:?}",
+            tls_stream.negotiated_group()
+        );
+        let mut setup_result = self.dispatch(tls_stream).await?;
+        setup_result.set_need_initial_flush(true);
+        Ok(setup_result)
+    }
+    async fn dispatch(
+        &self,
+        tls_stream: CryptoTlsStream<Stream>,
+    ) -> io::Result<TcpServerSetupResult> {
+        let target = self.target;
+        let resolver = self.resolver;
+        match &target.inner_protocol {
+            InnerProtocol::Normal(handler) => {
+                handler.setup_server_stream(Box::new(tls_stream)).await
+            }
+            InnerProtocol::VisionVless(config) => self.vision(tls_stream, config).await,
+            InnerProtocol::Naive(naive_cfg) => {
+                crate::naiveproxy::setup_naive_server_stream(
+                    tls_stream,
+                    naive_cfg,
+                    target.effective_selector.clone(),
+                    resolver.clone(),
+                    &naive_cfg.resources,
+                )
+                .await
+            }
         }
+    }
+
+    async fn vision(
+        &self,
+        tls_stream: CryptoTlsStream<Stream>,
+        vision_cfg: &crate::tls_server_handler::VisionVlessConfig,
+    ) -> io::Result<TcpServerSetupResult> {
+        crate::vless::vless_server_handler::setup_tls_vision_with_egress(
+            tls_stream,
+            vision_cfg,
+            self.target.effective_selector.clone(),
+            self.resolver,
+            self.egress,
+        )
+        .await
     }
 }
-
-fn collect_target_records(deframer: &mut TlsDeframer, records: &mut Vec<Bytes>) -> bool {
-    loop {
-        match deframer.next_record() {
-            Ok(Some(record)) => {
-                records.push(record);
-                if records.len() > 7 {
-                    return true;
-                }
-            }
-            Ok(None) => return false,
-            Err(error) => {
-                log::debug!("REALITY: Invalid target record: {error}");
-                return true;
-            }
-        }
-    }
+fn rejection(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn forward_unsupported<T>(response: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -426,77 +304,6 @@ fn forward_unsupported<T>(response: std::io::Result<T>) -> std::io::Result<Optio
         }
         Err(e) => Err(e),
     }
-}
-
-/// Return an owned fallback transfer after forwarding the ClientHello.
-fn start_forward_to_dest(
-    client_stream: Box<dyn AsyncStream>,
-    mut dest_stream: Box<dyn AsyncStream>,
-    dest_records: Vec<Bytes>,
-    remaining_data: Bytes,
-    client_pending: Bytes,
-) -> TcpServerSetupResult {
-    TcpServerSetupResult::Session(Box::pin(async move {
-        // Replay preread bytes through the bidirectional pump so a blocked client
-        // write cannot prevent the destination's response from reaching the client.
-        let mut client_stream = PrependStream::new(
-            client_stream,
-            (!client_pending.is_empty()).then(|| client_pending.to_vec().into_boxed_slice()),
-        );
-
-        for record in &dest_records {
-            if let Err(e) = write_all(&mut client_stream, record).await {
-                log::debug!("REALITY FALLBACK: Error forwarding record: {}", e);
-                futures::join!(
-                    crate::util::shutdown_stream(&mut client_stream),
-                    crate::util::shutdown_stream(&mut dest_stream),
-                );
-                return;
-            }
-            if let Err(e) = client_stream.flush().await {
-                log::debug!("REALITY FALLBACK: Error flushing record: {}", e);
-                futures::join!(
-                    crate::util::shutdown_stream(&mut client_stream),
-                    crate::util::shutdown_stream(&mut dest_stream),
-                );
-                return;
-            }
-        }
-
-        if !remaining_data.is_empty()
-            && let Err(e) = write_all(&mut client_stream, &remaining_data).await
-        {
-            log::debug!("REALITY FALLBACK: Error forwarding remaining data: {}", e);
-            futures::join!(
-                crate::util::shutdown_stream(&mut client_stream),
-                crate::util::shutdown_stream(&mut dest_stream),
-            );
-            return;
-        }
-
-        log::debug!(
-            "REALITY FALLBACK: Forwarded {} records + {} remaining bytes, starting bidirectional copy",
-            dest_records.len(),
-            remaining_data.len()
-        );
-
-        let result = crate::copy_bidirectional::copy_bidirectional(
-            &mut client_stream,
-            &mut dest_stream,
-            !remaining_data.is_empty(), // flush the client if we wrote remaining data
-            false,
-        )
-        .await;
-
-        futures::join!(
-            crate::util::shutdown_stream(&mut client_stream),
-            crate::util::shutdown_stream(&mut dest_stream),
-        );
-
-        if let Err(e) = result {
-            log::debug!("REALITY FALLBACK: Connection ended with error: {}", e);
-        }
-    }))
 }
 
 #[cfg(test)]

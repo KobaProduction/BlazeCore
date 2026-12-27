@@ -4,6 +4,12 @@ use std::task::{Context, Poll, Waker};
 use blazecore_domain::routing::Outcome;
 
 use super::*;
+use blazecore_domain::route_preparation::CacheRules;
+
+const INSPECT: HostInspection = HostInspection {
+    enabled: true,
+    has_hostname_rules: true,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
@@ -134,6 +140,16 @@ fn forwarded(effects: &Effects, endpoint: ResolvedEndpoint) -> PreparedDestinati
     prepared
 }
 
+fn first_rule_target(decision: RoutingDecision<Endpoint>) -> ResolvedEndpoint {
+    let RoutingDecision::Forward {
+        rule_index: 0,
+        target,
+    } = decision
+    else {
+        panic!("the first rule should forward")
+    };
+    target
+}
 fn poll_route(
     effects: &Effects,
     cache: CachePolicy,
@@ -164,11 +180,10 @@ fn local_dns_keeps_numeric_wire_hostname_without_restoring_or_validating_ip() {
     );
     assert!(effects.take_events().is_empty());
 
-    let error = prepare(
-        &effects,
-        ResolvedEndpoint::new(hostname("invalid name", 53)),
-    )
-    .unwrap_err();
+    assert_invalid_dns_name(&effects);
+}
+fn assert_invalid_dns_name(effects: &Effects) {
+    let error = prepare(effects, ResolvedEndpoint::new(hostname("invalid name", 53))).unwrap_err();
     assert_eq!(error, "invalid hostname");
     assert_eq!(
         effects.take_events(),
@@ -176,6 +191,18 @@ fn local_dns_keeps_numeric_wire_hostname_without_restoring_or_validating_ip() {
     );
 }
 
+fn assert_restored(effects: &Effects, target: &PreparedDestination<Endpoint>) {
+    assert_eq!(target.origin(), DestinationOrigin::FakeDns);
+    assert!(target.should_sniff(INSPECT));
+    assert!(!target.should_sniff(HostInspection {
+        has_hostname_rules: false,
+        ..INSPECT
+    }));
+    assert_eq!(
+        effects.take_events(),
+        [Event::Restore(FAKE.parse().unwrap())]
+    );
+}
 #[test]
 fn valid_hint_bypasses_cache_and_resolution_uses_the_restored_target_once() {
     let effects = Effects {
@@ -185,24 +212,14 @@ fn valid_hint_bypasses_cache_and_resolution_uses_the_restored_target_once() {
     };
     let wire = hostname(FAKE, 8443);
     let target = forwarded(&effects, ResolvedEndpoint::new(wire.clone()));
-    assert_eq!(target.origin(), DestinationOrigin::FakeDns);
-    assert!(target.should_sniff(true, true));
-    assert!(!target.should_sniff(true, false));
-    assert_eq!(
-        effects.take_events(),
-        [Event::Restore(FAKE.parse().unwrap())]
-    );
-
-    let cache = CachePolicy::new(1, 10, true, false, false);
+    assert_restored(&effects, &target);
+    let cache = CachePolicy::new(1, 10, true, CacheRules::default());
     let result = poll_route(&effects, cache, target, Some("hint.example")).unwrap();
     assert_eq!(result.wire_destination, wire);
-    let RoutingDecision::Forward {
-        rule_index: 0,
-        target,
-    } = result.decision
-    else {
-        panic!("the first rule should forward");
-    };
+    let target = first_rule_target(result.decision);
+    assert_resolution(&effects, target);
+}
+fn assert_resolution(effects: &Effects, target: ResolvedEndpoint) {
     let restored = hostname("restored.example", 8443);
     let real = REAL.parse::<IpAddr>().unwrap();
     assert_eq!(target.endpoint(), &restored);
@@ -230,36 +247,33 @@ fn cache_hit_reuses_rule_index_and_keeps_current_pin_until_override() {
         let wire = hostname("supplied.example", 443);
         let pin = SocketAddr::new(REAL.parse().unwrap(), 443);
         let target = forwarded(&effects, ResolvedEndpoint::with_resolved(wire.clone(), pin));
-        assert!(!target.should_sniff(true, true));
+        assert!(!target.should_sniff(INSPECT));
         effects.take_events();
 
-        let result = poll_route(
-            &effects,
-            CachePolicy::new(17, 10, false, false, false),
-            target,
-            None,
-        )
-        .unwrap();
+        let cache = CachePolicy::new(17, 10, false, CacheRules::default());
+        let result = poll_route(&effects, cache, target, None).unwrap();
         assert_eq!(result.wire_destination, wire);
-        let RoutingDecision::Forward {
-            rule_index: 0,
-            target,
-        } = result.decision
-        else {
-            panic!("cached rule should forward");
-        };
-        if effects.replacement.is_some() {
-            assert_eq!(target.endpoint(), &hostname("override.example", 443));
-            assert_eq!(target.resolved_addr(), None);
-            assert_eq!(effects.take_events(), [Event::ReadCache]);
-        } else {
-            assert_eq!(target.endpoint(), &wire);
-            assert_eq!(target.resolved_addr(), Some(pin));
-            assert_eq!(
-                effects.take_events(),
-                [Event::ReadCache, Event::Outbound(pin.ip())]
-            );
-        }
+        let target = first_rule_target(result.decision);
+        assert_cached_target(&effects, target, wire, pin);
+    }
+}
+fn assert_cached_target(
+    effects: &Effects,
+    target: ResolvedEndpoint,
+    wire: Endpoint,
+    pin: SocketAddr,
+) {
+    if effects.replacement.is_some() {
+        assert_eq!(target.endpoint(), &hostname("override.example", 443));
+        assert_eq!(target.resolved_addr(), None);
+        assert_eq!(effects.take_events(), [Event::ReadCache]);
+    } else {
+        assert_eq!(target.endpoint(), &wire);
+        assert_eq!(target.resolved_addr(), Some(pin));
+        assert_eq!(
+            effects.take_events(),
+            [Event::ReadCache, Event::Outbound(pin.ip())]
+        );
     }
 }
 
@@ -277,11 +291,21 @@ fn synthetic_ip_answers_fail_preparation_or_outbound_validation() {
     let target = forwarded(&effects, ResolvedEndpoint::new(wire));
     effects.take_events();
 
-    let cache = CachePolicy::new(17, 10, false, false, true);
+    let cache = ip_rules_cache();
     assert_eq!(
         poll_route(&effects, cache, target, None).unwrap_err(),
         "synthetic outbound"
     );
+    assert_synthetic_rejected(&effects, fake);
+}
+fn ip_rules_cache() -> CachePolicy {
+    let rules = CacheRules {
+        has_ip_rules: true,
+        ..CacheRules::default()
+    };
+    CachePolicy::new(17, 10, false, rules)
+}
+fn assert_synthetic_rejected(effects: &Effects, fake: IpAddr) {
     assert_eq!(
         effects.take_events(),
         [
@@ -304,7 +328,15 @@ fn cache_enablement_obeys_rule_threshold_force_capacity_and_traffic() {
         (17, 0, true, false, false),
         (17, 10, true, true, false),
     ] {
-        let policy = CachePolicy::new(rules, capacity, force, traffic, false);
+        let policy = CachePolicy::new(
+            rules,
+            capacity,
+            force,
+            CacheRules {
+                traffic_dependent: traffic,
+                ..CacheRules::default()
+            },
+        );
         assert_eq!(policy.capacity().is_some(), enabled);
         assert_eq!(policy.use_for(&endpoint, false), enabled);
     }

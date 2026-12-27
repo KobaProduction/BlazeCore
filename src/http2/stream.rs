@@ -78,6 +78,37 @@ impl H2MultiStream {
         let send = self.send.clone();
         move || send.lock().finish()
     }
+    fn drain(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<()> {
+        let count = self.recv_buf.len().min(buf.remaining());
+        buf.put_slice(&self.recv_buf.split_to(count));
+        self.recv
+            .flow_control()
+            .release_capacity(count)
+            .map_err(|error| self.map_error(error))
+    }
+    fn send_buffer(
+        &self,
+        send: &mut h2::SendStream<Bytes>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let wanted = buf.len().min(16 * 1024);
+        send.reserve_capacity(wanted);
+        loop {
+            let capacity = send.capacity();
+            if capacity != 0 {
+                let count = wanted.min(capacity);
+                send.send_data(Bytes::copy_from_slice(&buf[..count]), false)
+                    .map_err(|error| self.map_error(error))?;
+                return Poll::Ready(Ok(count));
+            }
+            match std::task::ready!(send.poll_capacity(cx)) {
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Poll::Ready(Err(self.map_error(e))),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+    }
 }
 
 impl AsyncRead for H2MultiStream {
@@ -92,13 +123,7 @@ impl AsyncRead for H2MultiStream {
         // Empty DATA is not EOF. Bound work per poll even for a padding-only peer.
         for _ in 0..32 {
             if !self.recv_buf.is_empty() {
-                let count = self.recv_buf.len().min(buf.remaining());
-                buf.put_slice(&self.recv_buf.split_to(count));
-                self.recv
-                    .flow_control()
-                    .release_capacity(count)
-                    .map_err(|error| self.map_error(error))?;
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(self.drain(buf));
             }
             match std::task::ready!(self.recv.poll_data(cx)) {
                 Some(Ok(data)) => self.recv_buf = data,
@@ -124,23 +149,7 @@ impl AsyncWrite for H2MultiStream {
         if send.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let send = &mut send.stream;
-        let wanted = buf.len().min(16 * 1024);
-        send.reserve_capacity(wanted);
-        loop {
-            let capacity = send.capacity();
-            if capacity != 0 {
-                let count = wanted.min(capacity);
-                send.send_data(Bytes::copy_from_slice(&buf[..count]), false)
-                    .map_err(|error| self.map_error(error))?;
-                return Poll::Ready(Ok(count));
-            }
-            match std::task::ready!(send.poll_capacity(cx)) {
-                Some(Ok(_)) => continue,
-                Some(Err(e)) => return Poll::Ready(Err(self.map_error(e))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
-        }
+        self.send_buffer(&mut send.stream, cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -188,17 +197,7 @@ mod tests {
     async fn pair() -> (H2MultiStream, H2MultiStream, tokio::task::JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(8192);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let driver = tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server).await.unwrap();
-            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            let send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
-            tx.send(H2MultiStream::new(send, request.into_body()))
-                .ok()
-                .unwrap();
-            while connection.accept().await.is_some() {}
-        });
+        let driver = tokio::spawn(drive_server(server, tx));
         let mut session = super::super::client::H2ClientSession::new(Box::new(client))
             .await
             .unwrap();
@@ -215,11 +214,41 @@ mod tests {
         (client, rx.await.unwrap(), driver)
     }
 
+    async fn drive_server(
+        server: tokio::io::DuplexStream,
+        tx: tokio::sync::oneshot::Sender<H2MultiStream>,
+    ) {
+        let mut connection = h2::server::handshake(server).await.unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        let send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        tx.send(H2MultiStream::new(send, request.into_body()))
+            .ok()
+            .unwrap();
+        while connection.accept().await.is_some() {}
+    }
     #[tokio::test]
     async fn empty_data_small_reads_and_half_close() {
         let (mut client, mut server, driver) = pair().await;
         assert_eq!(client.write(&[]).await.unwrap(), 0);
         assert_eq!(client.read(&mut []).await.unwrap(), 0);
+        send_empty_frames(&server);
+        consume_small_reads(&mut client).await;
+        client.write_all(b"tail").await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(
+            client.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let mut tail = Vec::new();
+        server.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"tail");
+        driver.abort();
+        let _ = driver.await;
+    }
+
+    fn send_empty_frames(server: &H2MultiStream) {
         for _ in 0..64 {
             server
                 .send
@@ -234,6 +263,8 @@ mod tests {
             .stream
             .send_data(Bytes::from_static(b"hello"), true)
             .unwrap();
+    }
+    async fn consume_small_reads(client: &mut H2MultiStream) {
         let mut first = [0; 1];
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -249,47 +280,41 @@ mod tests {
         client.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"ello");
         assert_eq!(client.recv.flow_control().used_capacity(), 0);
-        client.write_all(b"tail").await.unwrap();
-        client.shutdown().await.unwrap();
-        assert_eq!(
-            client.write(b"x").await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        let mut tail = Vec::new();
-        server.read_to_end(&mut tail).await.unwrap();
-        assert_eq!(tail, b"tail");
-        driver.abort();
-        let _ = driver.await;
     }
-
     #[tokio::test]
     async fn flow_control_blocks_until_consumption_and_writes_are_bounded() {
         let (mut client, mut server, driver) = pair().await;
+        transfer(&mut client, &mut server).await;
+        driver.abort();
+        let _ = driver.await;
+    }
+    async fn transfer(client: &mut H2MultiStream, server: &mut H2MultiStream) {
         let data = vec![42; 1024 * 1024];
         let count = client.write(&data).await.unwrap();
         assert!(count > 0 && count <= 16 * 1024);
-        let write = async {
-            client.write_all(&data[count..]).await.unwrap();
-            client.shutdown().await.unwrap();
-        };
+        let write = send_remaining(client, &data[count..]);
         tokio::pin!(write);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), &mut write)
                 .await
                 .is_err()
         );
-        let read = async {
-            let mut received = Vec::new();
-            server.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, data);
-        };
+        let read = receive(server, &data);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(&mut write, read);
         })
         .await
         .unwrap();
-        driver.abort();
-        let _ = driver.await;
+    }
+    async fn send_remaining(client: &mut H2MultiStream, remaining: &[u8]) {
+        client.write_all(remaining).await.unwrap();
+        client.shutdown().await.unwrap();
+    }
+
+    async fn receive(server: &mut H2MultiStream, data: &[u8]) {
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, data);
     }
 
     #[tokio::test]

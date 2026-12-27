@@ -109,26 +109,30 @@ async fn run_member<E: ProbeEffects>(
     let Admitted::Acquired { permit, waited } = effects.admit(admission).await else {
         return None;
     };
-    let request = match timing {
-        Timing::Request(deadline) => {
-            if !request_open(effects, deadline) {
-                return None;
-            }
-            ScheduledAttempt {
-                kind: AttemptKind::Request {
-                    queued: waited || ordinal >= PROBE_CONCURRENCY,
-                },
-                deadline,
-            }
-        }
-        Timing::Automatic(timeout) => ScheduledAttempt {
-            kind: AttemptKind::Automatic,
-            deadline: effects.sample_time() + timeout,
-        },
-    };
+    let request = scheduled_attempt(effects, timing, waited, ordinal)?;
     let result = effects.attempt(member, request).await;
     drop(permit);
     Some(result)
+}
+
+fn scheduled_attempt(
+    effects: &impl ProbeEffects,
+    timing: Timing,
+    waited: bool,
+    ordinal: usize,
+) -> Option<ScheduledAttempt> {
+    match timing {
+        Timing::Request(deadline) => request_open(effects, deadline).then_some(ScheduledAttempt {
+            kind: AttemptKind::Request {
+                queued: waited || ordinal >= PROBE_CONCURRENCY,
+            },
+            deadline,
+        }),
+        Timing::Automatic(timeout) => Some(ScheduledAttempt {
+            kind: AttemptKind::Automatic,
+            deadline: effects.sample_time() + timeout,
+        }),
+    }
 }
 
 fn request_open(effects: &impl ProbeEffects, deadline: Instant) -> bool {
@@ -140,6 +144,24 @@ pub enum RequestOutcome {
     Unavailable,
     NoSuccessfulAttempt,
     Success,
+}
+
+impl RequestOutcome {
+    fn observe<E>(
+        &mut self,
+        member: usize,
+        result: Option<Result<u16, E>>,
+        success: &mut impl FnMut(usize, u16),
+    ) {
+        match result {
+            Some(Ok(delay)) => {
+                success(member, delay);
+                *self = Self::Success;
+            }
+            Some(Err(_)) if *self == Self::Unavailable => *self = Self::NoSuccessfulAttempt,
+            _ => {}
+        }
+    }
 }
 
 pub struct RequestRound {
@@ -181,16 +203,7 @@ pub async fn run_request<E: ProbeEffects>(
             PROBE_CONCURRENCY,
             round.members.into_iter().enumerate(),
             &work,
-            |(member, result)| match result {
-                Some(Ok(delay)) => {
-                    success(member, delay);
-                    outcome = RequestOutcome::Success;
-                }
-                Some(Err(_)) if outcome == RequestOutcome::Unavailable => {
-                    outcome = RequestOutcome::NoSuccessfulAttempt;
-                }
-                _ => {}
-            },
+            |(member, result)| outcome.observe(member, result, &mut success),
         )
         .await;
     outcome
@@ -412,111 +425,8 @@ impl<T> RecentUrls<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistorySample<T> {
-    pub at: T,
-    pub delay: u16,
-}
-
-pub struct History<T> {
-    members: HashMap<String, MemberHistory<T>>,
-}
-
-impl<T> Default for History<T> {
-    fn default() -> Self {
-        Self {
-            members: HashMap::new(),
-        }
-    }
-}
-
-impl<T: Copy> History<T> {
-    pub fn record(&mut self, member: &str, url: &str, at: T, observation: Observation) {
-        if let Some(history) = self.members.get_mut(member) {
-            history.record(url, at, observation);
-        } else {
-            let mut history = MemberHistory::default();
-            history.record(url, at, observation);
-            self.members.insert(member.into(), history);
-        }
-    }
-
-    pub fn member(&self, member: &str) -> Option<&MemberHistory<T>> {
-        self.members.get(member)
-    }
-
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-}
-
-pub struct MemberHistory<T> {
-    pub alive: bool,
-    pub samples: VecDeque<HistorySample<T>>,
-    urls: RecentUrls<UrlHistory<T>>,
-}
-
-impl<T> Default for MemberHistory<T> {
-    fn default() -> Self {
-        Self {
-            alive: false,
-            samples: VecDeque::new(),
-            urls: RecentUrls::default(),
-        }
-    }
-}
-
-pub struct UrlHistory<T> {
-    pub alive: bool,
-    pub samples: VecDeque<HistorySample<T>>,
-}
-
-impl<T: Copy> MemberHistory<T> {
-    pub fn url(&self, url: &str) -> Option<&UrlHistory<T>> {
-        self.urls.get(url)
-    }
-
-    pub fn urls(&self) -> impl Iterator<Item = (&str, &UrlHistory<T>)> {
-        self.urls
-            .entries
-            .iter()
-            .map(|(key, history)| (key.as_str(), history))
-    }
-
-    fn record(&mut self, url: &str, at: T, observation: Observation) {
-        self.alive = observation.delay != 0;
-        push_sample(
-            &mut self.samples,
-            HistorySample {
-                at,
-                delay: observation.delay,
-            },
-        );
-        self.urls.update(url, |previous| {
-            let mut samples = previous.map(|value| value.samples).unwrap_or_default();
-            let alive = observation.satisfied;
-            push_sample(
-                &mut samples,
-                HistorySample {
-                    at,
-                    delay: if alive { observation.delay } else { 0 },
-                },
-            );
-            UrlHistory { alive, samples }
-        });
-    }
-}
-
-fn push_sample<T>(samples: &mut VecDeque<HistorySample<T>>, sample: HistorySample<T>) {
-    if samples.len() == SAMPLE_LIMIT {
-        samples.pop_front();
-    }
-    samples.push_back(sample);
-}
+mod history;
+pub use history::{History, HistorySample, MemberHistory, UrlHistory};
 
 #[cfg(test)]
 mod tests;

@@ -19,6 +19,20 @@ impl ValidatedConfigs {
     }
 
     fn describe_data_plane_plan(&self, mut report: impl FnMut(fmt::Arguments<'_>)) {
+        #[cfg(any(target_os = "linux", windows))]
+        self.describe_native(&mut report);
+        if let Some(plan) = &self.packet_plan {
+            report(format_args!(
+                "Data-plane plan: address-preserving IP routing for {} packet ports",
+                plan.port_count(),
+            ));
+        }
+
+        self.describe_flows(&mut report);
+        self.describe_flow_fallbacks(report);
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    fn describe_native(&self, report: &mut impl FnMut(fmt::Arguments<'_>)) {
         #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
         report(format_args!(
             "Data-plane build: Linux flow-stack is disabled"
@@ -37,14 +51,8 @@ impl ValidatedConfigs {
                 "Data-plane plan: Windows WireGuardNT requested; adapter and driver availability require runtime verification",
             ));
         }
-
-        if let Some(plan) = &self.packet_plan {
-            report(format_args!(
-                "Data-plane plan: address-preserving IP routing for {} packet ports",
-                plan.port_count(),
-            ));
-        }
-
+    }
+    fn describe_flows(&self, report: &mut impl FnMut(fmt::Arguments<'_>)) {
         let flow_tuns = self
             .configs
             .iter()
@@ -62,36 +70,40 @@ impl ValidatedConfigs {
                 "Data-plane plan: smoltcp flow stack for {flow_tuns} flow TUN configuration(s) and {flow_endpoints} routed WireGuard/AmneziaWG endpoint(s)",
             ));
         }
-        self.describe_flow_fallbacks(report);
     }
-
     fn describe_flow_fallbacks(&self, mut report: impl FnMut(fmt::Arguments<'_>)) {
         for (index, endpoint) in self.wireguard_endpoints.iter().enumerate() {
-            if endpoint.backend != WireguardBackendPolicy::PreferNative {
-                continue;
-            }
-            let role = if endpoint.inbound.is_some() {
-                Role::Server
-            } else {
-                Role::Client
-            };
-            // Repeat only the pure selection for an explicit native preference.
-            if let Ok(plan) = resolve_backend(
-                endpoint.backend,
-                endpoint.amnezia.is_some(),
-                endpoint.peer_client_chain.is_some(),
-                role,
-            ) && let Some(rejected) = plan.fallback_from
-            {
-                report(format_args!(
-                    "Data-plane plan: routed endpoint {} selects userspace {:?} after native preference fell back ({})",
-                    index + 1,
-                    plan.provider,
-                    backend_rejection_reason(rejected.reason),
-                ));
+            if endpoint.backend == WireguardBackendPolicy::PreferNative {
+                describe_endpoint(endpoint, index + 1, &mut report);
             }
         }
     }
+}
+
+fn describe_endpoint(
+    endpoint: &crate::config::types::wireguard::WireguardDeviceConfig,
+    number: usize,
+    report: &mut impl FnMut(fmt::Arguments<'_>),
+) {
+    let role = endpoint_role(endpoint.inbound.is_some());
+    // Repeat only the pure selection for an explicit native preference.
+    if let Ok(plan) = resolve_backend(
+        endpoint.backend,
+        endpoint.amnezia.as_ref(),
+        endpoint.peer_client_chain.is_some(),
+        role,
+    ) && let Some(rejected) = plan.fallback_from
+    {
+        report(format_args!(
+            "Data-plane plan: routed endpoint {} selects userspace {:?} after native preference fell back ({})",
+            number,
+            plan.provider,
+            backend_rejection_reason(rejected.reason),
+        ));
+    }
+}
+fn endpoint_role(inbound: bool) -> Role {
+    if inbound { Role::Server } else { Role::Client }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "wireguard"))]
@@ -100,8 +112,7 @@ mod tests {
 
     use crate::{config::create_server_configs, wireguard::test_support};
 
-    #[test]
-    fn raw_check_reports_selected_provider_and_fallback_without_endpoint_details() {
+    fn raw_peer() -> serde_json::Value {
         let mut peer = test_support::client(51820)["client_chains"][0].clone();
         peer["address"] = json!("192.0.2.17:51820");
         peer["bind_interface"] = json!("diagnostic-fixture");
@@ -109,6 +120,10 @@ mod tests {
         peer["protocol"]["allowed_ips"] = json!(["198.51.100.0/24"]);
         peer["protocol"]["traffic"] = json!("raw_ip");
         peer["protocol"]["backend"] = json!("prefer_native");
+        peer
+    }
+    fn report() -> String {
+        let peer = raw_peer();
         let source = serde_json::to_value(json!([{
             "device_fd": 7,
             "stack": "raw_ip",
@@ -124,7 +139,11 @@ mod tests {
 
         let mut lines = Vec::new();
         validated.describe_data_plane_plan(|message| lines.push(message.to_string()));
-        let report = lines.join("\n");
+        lines.join("\n")
+    }
+    #[test]
+    fn raw_check_reports_selected_provider_and_fallback_without_endpoint_details() {
+        let report = report();
 
         assert!(report.contains("address-preserving IP routing for 2 packet ports"));
         assert!(report.contains(

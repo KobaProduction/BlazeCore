@@ -102,10 +102,171 @@ pub(crate) enum Kind {
     Ports(Box<[(u16, u16)]>),
     Networks(u8),
     Protocols(u8),
-    ByPort(Box<[(u16, Arc<Predicate>)]>),
+    ByPort(Box<[PortCase]>),
     Any(Box<[Arc<Predicate>]>),
     All(Box<[Arc<Predicate>]>),
     Not(Arc<Predicate>),
+}
+
+impl Kind {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Kind::Domains(names, _) => names.retained_bytes(),
+            Kind::Keywords(matcher) => matcher.memory_usage(),
+            Kind::Regex(matcher) => matcher.memory_usage(),
+            Kind::Ips(ranges, _) => ranges.v4.capacity() * 8 + ranges.v6.capacity() * 32,
+            Kind::Ports(ports) => ports.len() * 4,
+            _ => self.child_bytes(),
+        }
+    }
+    fn child_bytes(&self) -> usize {
+        match self {
+            Kind::ByPort(children) => children.iter().map(|(_, p)| p.retained_bytes() + 16).sum(),
+            Kind::Any(children) | Kind::All(children) => {
+                children.iter().map(|p| p.retained_bytes() + 8).sum()
+            }
+            Kind::Not(p) => p.retained_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn evaluation_work(&self) -> usize {
+        // Count repeated references, not unique allocations: matching traverses the DAG.
+        match self {
+            Kind::Any(ps) | Kind::All(ps) => ps
+                .iter()
+                .fold(1usize, |work, p| work.saturating_add(p.evaluation_work)),
+            Kind::ByPort(ps) => ps.iter().fold(1usize, |work, (_, p)| {
+                work.saturating_add(p.evaluation_work)
+            }),
+            Kind::Not(p) => p.evaluation_work.saturating_add(1),
+            _ => 1,
+        }
+    }
+
+    fn dependencies(&self) -> Dependencies {
+        match self {
+            Self::Not(p) => p.dependencies,
+            Self::Any(ps) | Self::All(ps) => Predicate::union(ps.iter().map(|p| p.dependencies)),
+            Self::ByPort(ps) => Predicate::union(ps.iter().map(|(_, p)| p.dependencies)),
+            _ => self.leaf_dependencies(),
+        }
+    }
+
+    fn leaf_dependencies(&self) -> Dependencies {
+        let protocols = match self {
+            Self::Protocols(mask) => *mask,
+            _ => 0,
+        };
+        Dependencies {
+            hostname: matches!(
+                self,
+                Self::Domains(..) | Self::Keywords(..) | Self::Regex(..)
+            ),
+            ip: matches!(self, Self::Ips(..)),
+            network: matches!(self, Self::Networks(_)),
+            protocol: matches!(self, Self::Protocols(_)),
+            tcp_protocol: protocols & TCP_PROTOCOLS != 0,
+            udp_protocol: protocols & UDP_PROTOCOLS != 0,
+        }
+    }
+}
+
+fn outcome(matched: bool) -> Outcome {
+    if matched {
+        Outcome::Match
+    } else {
+        Outcome::Miss
+    }
+}
+
+impl TrafficProjection {
+    fn project(self, kind: &Kind) -> Outcome {
+        match kind {
+            Kind::Constant(value) => outcome(*value),
+            Kind::Networks(values) => outcome(values & (1 << self.network() as u8) != 0),
+            Kind::Protocols(values) => self.protocols(*values),
+            _ => Outcome::Unknown { may_resolve: false },
+        }
+    }
+
+    fn protocols(self, mask: u8) -> Outcome {
+        let possible = match self {
+            Self::Network(Network::Tcp) => TCP_PROTOCOLS,
+            Self::Network(Network::Udp) => UDP_PROTOCOLS,
+            Self::Classified(traffic) => {
+                return outcome(traffic.protocol.is_some_and(|p| mask & (1 << p as u8) != 0));
+            }
+        };
+        if possible & mask == 0 {
+            Outcome::Miss
+        } else {
+            Outcome::Unknown { may_resolve: false }
+        }
+    }
+}
+
+struct Destination<'a> {
+    name: Option<&'a str>,
+    ip: Option<IpAddr>,
+    port: u16,
+    traffic: Option<Traffic>,
+}
+
+type PortCase = (u16, Arc<Predicate>);
+
+impl Destination<'_> {
+    fn evaluate(&self, predicate: &Predicate) -> Outcome {
+        let evaluate = |p: &Arc<Predicate>| self.evaluate(p);
+        match &predicate.kind {
+            Kind::Any(children) => Outcome::any(children.iter().map(evaluate)),
+            Kind::All(children) => Outcome::all(children.iter().map(evaluate)),
+            Kind::Not(p) => evaluate(p).negate(),
+            Kind::ByPort(cases) => self.by_port(cases),
+            _ => self.leaf(&predicate.kind),
+        }
+    }
+
+    fn by_port(&self, cases: &[PortCase]) -> Outcome {
+        let unrestricted = cases.first().filter(|(p, _)| *p == 0);
+        let selected = cases
+            .binary_search_by_key(&self.port, |(p, _)| *p)
+            .ok()
+            .map(|i| &cases[i])
+            .filter(|(p, _)| *p != 0);
+        Outcome::any(
+            unrestricted
+                .into_iter()
+                .chain(selected)
+                .map(|(_, p)| self.evaluate(p)),
+        )
+    }
+
+    fn leaf(&self, kind: &Kind) -> Outcome {
+        match kind {
+            Kind::Ips(ranges, no_resolve) => self.ip.map_or(
+                Outcome::Unknown {
+                    may_resolve: !no_resolve,
+                },
+                |ip| outcome(ranges.contains(ip)),
+            ),
+            Kind::Ports(ports) => outcome(contains_sorted(ports, self.port)),
+            Kind::Constant(value) => outcome(*value),
+            Kind::Networks(_) | Kind::Protocols(_) => self.traffic.map_or(Outcome::Miss, |t| {
+                TrafficProjection::Classified(t).project(kind)
+            }),
+            _ => outcome(self.name.is_some_and(|name| matches_name(kind, name))),
+        }
+    }
+}
+
+fn matches_name(kind: &Kind, name: &str) -> bool {
+    match kind {
+        Kind::Domains(names, domain_kind) => names.matches(name, *domain_kind),
+        Kind::Keywords(keywords) => keywords.is_match(name),
+        Kind::Regex(regex) => regex.is_match(name.as_bytes()),
+        _ => unreachable!("only name predicates reach the hostname evaluator"),
+    }
 }
 
 impl Predicate {
@@ -129,23 +290,7 @@ impl Predicate {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        core::mem::size_of::<Self>()
-            + 32
-            + match &self.kind {
-                Kind::Domains(names, _) => names.retained_bytes(),
-                Kind::Keywords(matcher) => matcher.memory_usage(),
-                Kind::Regex(matcher) => matcher.memory_usage(),
-                Kind::Ips(ranges, _) => ranges.v4.capacity() * 8 + ranges.v6.capacity() * 32,
-                Kind::Ports(ports) => ports.len() * 4,
-                Kind::ByPort(children) => {
-                    children.iter().map(|(_, p)| p.retained_bytes() + 16).sum()
-                }
-                Kind::Any(children) | Kind::All(children) => {
-                    children.iter().map(|p| p.retained_bytes() + 8).sum()
-                }
-                Kind::Not(p) => p.retained_bytes(),
-                Kind::Constant(_) | Kind::Networks(_) | Kind::Protocols(_) => 0,
-            }
+        core::mem::size_of::<Self>() + 32 + self.kind.retained_bytes()
     }
 
     pub fn any(children: Vec<Arc<Self>>) -> Arc<Self> {
@@ -165,45 +310,10 @@ impl Predicate {
         }
     }
     pub(crate) fn new(kind: Kind) -> Arc<Self> {
-        // Count repeated references, not unique allocations: matching traverses the DAG.
-        let evaluation_work = match &kind {
-            Kind::Any(ps) | Kind::All(ps) => ps
-                .iter()
-                .fold(1usize, |work, p| work.saturating_add(p.evaluation_work)),
-            Kind::ByPort(ps) => ps.iter().fold(1usize, |work, (_, p)| {
-                work.saturating_add(p.evaluation_work)
-            }),
-            Kind::Not(p) => p.evaluation_work.saturating_add(1),
-            _ => 1,
-        };
-        let dependencies = match &kind {
-            Kind::Domains(..) | Kind::Keywords(..) | Kind::Regex(..) => Dependencies {
-                hostname: true,
-                ..Dependencies::default()
-            },
-            Kind::Ips(..) => Dependencies {
-                ip: true,
-                ..Dependencies::default()
-            },
-            Kind::Networks(_) => Dependencies {
-                network: true,
-                ..Dependencies::default()
-            },
-            Kind::Protocols(protocols) => Dependencies {
-                protocol: true,
-                tcp_protocol: protocols & TCP_PROTOCOLS != 0,
-                udp_protocol: protocols & UDP_PROTOCOLS != 0,
-                ..Dependencies::default()
-            },
-            Kind::Not(p) => p.dependencies,
-            Kind::Any(ps) | Kind::All(ps) => Self::union(ps.iter().map(|p| p.dependencies)),
-            Kind::ByPort(ps) => Self::union(ps.iter().map(|(_, p)| p.dependencies)),
-            _ => Dependencies::default(),
-        };
         Arc::new(Self {
+            dependencies: kind.dependencies(),
+            evaluation_work: kind.evaluation_work(),
             kind,
-            dependencies,
-            evaluation_work,
         })
     }
 
@@ -237,44 +347,12 @@ impl Predicate {
     }
 
     fn traffic_outcome(&self, traffic: TrafficProjection) -> Outcome {
-        let unknown = Outcome::Unknown { may_resolve: false };
-        let matched = match &self.kind {
-            Kind::Constant(value) => *value,
-            Kind::Networks(values) => values & (1 << traffic.network() as u8) != 0,
-            Kind::Protocols(values) => match traffic {
-                TrafficProjection::Classified(traffic) => traffic
-                    .protocol
-                    .is_some_and(|protocol| values & (1 << protocol as u8) != 0),
-                TrafficProjection::Network(network) => {
-                    let protocols = match network {
-                        Network::Tcp => TCP_PROTOCOLS,
-                        Network::Udp => UDP_PROTOCOLS,
-                    };
-                    return if values & protocols != 0 {
-                        unknown
-                    } else {
-                        Outcome::Miss
-                    };
-                }
-            },
-            Kind::Any(children) => {
-                return Outcome::any(children.iter().map(|p| p.traffic_outcome(traffic)));
-            }
-            Kind::All(children) => {
-                return Outcome::all(children.iter().map(|p| p.traffic_outcome(traffic)));
-            }
-            Kind::Not(predicate) => return predicate.traffic_outcome(traffic).negate(),
-            Kind::Domains(..)
-            | Kind::Keywords(_)
-            | Kind::Regex(_)
-            | Kind::Ips(..)
-            | Kind::Ports(_)
-            | Kind::ByPort(_) => return unknown,
-        };
-        if matched {
-            Outcome::Match
-        } else {
-            Outcome::Miss
+        let evaluate = |p: &Arc<Predicate>| p.traffic_outcome(traffic);
+        match &self.kind {
+            Kind::Any(children) => Outcome::any(children.iter().map(evaluate)),
+            Kind::All(children) => Outcome::all(children.iter().map(evaluate)),
+            Kind::Not(predicate) => evaluate(predicate).negate(),
+            _ => traffic.project(&self.kind),
         }
     }
 
@@ -285,59 +363,13 @@ impl Predicate {
         port: u16,
         traffic: Option<Traffic>,
     ) -> Outcome {
-        let matched = match &self.kind {
-            Kind::Constant(value) => *value,
-            Kind::Networks(values) => traffic.is_some_and(|t| values & (1 << t.network as u8) != 0),
-            Kind::Protocols(values) => traffic
-                .and_then(|t| t.protocol)
-                .is_some_and(|p| values & (1 << p as u8) != 0),
-            Kind::Domains(names, kind) => name.is_some_and(|name| names.matches(name, *kind)),
-            Kind::Keywords(keywords) => name.is_some_and(|name| keywords.is_match(name)),
-            Kind::Regex(regex) => name.is_some_and(|name| regex.is_match(name.as_bytes())),
-            Kind::Ips(ranges, no_resolve) => match ip {
-                Some(ip) => ranges.contains(ip),
-                None => {
-                    return Outcome::Unknown {
-                        may_resolve: !no_resolve,
-                    };
-                }
-            },
-            Kind::Ports(ports) => contains_sorted(ports, port),
-            Kind::ByPort(cases) => {
-                let unrestricted = cases.first().filter(|(p, _)| *p == 0).map(|(_, p)| p);
-                let selected = cases
-                    .binary_search_by_key(&port, |(p, _)| *p)
-                    .ok()
-                    .filter(|i| cases[*i].0 != 0)
-                    .map(|i| &cases[i].1);
-                return Outcome::any(
-                    unrestricted
-                        .into_iter()
-                        .chain(selected)
-                        .map(|p| p.evaluate_with_traffic(name, ip, port, traffic)),
-                );
-            }
-            Kind::Any(children) => {
-                return Outcome::any(
-                    children
-                        .iter()
-                        .map(|p| p.evaluate_with_traffic(name, ip, port, traffic)),
-                );
-            }
-            Kind::All(children) => {
-                return Outcome::all(
-                    children
-                        .iter()
-                        .map(|p| p.evaluate_with_traffic(name, ip, port, traffic)),
-                );
-            }
-            Kind::Not(p) => return p.evaluate_with_traffic(name, ip, port, traffic).negate(),
-        };
-        if matched {
-            Outcome::Match
-        } else {
-            Outcome::Miss
+        Destination {
+            name,
+            ip,
+            port,
+            traffic,
         }
+        .evaluate(self)
     }
 }
 
@@ -350,16 +382,19 @@ pub(crate) fn contains_sorted<T: Ord>(ranges: &[(T, T)], value: T) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn traffic_projection_matches_exact_protocol_and_absent_classifications() {
+    fn tls_or_unclassified_tcp() -> Arc<Predicate> {
         let tls = Predicate::new(Kind::Protocols(1 << Protocol::Tls as u8));
         let http = Predicate::new(Kind::Protocols(1 << Protocol::Http as u8));
         let unclassified = Predicate::new(Kind::Not(Predicate::any(vec![tls.clone(), http])));
         let tcp = Predicate::new(Kind::Networks(1 << Network::Tcp as u8));
-        let predicate = Predicate::new(Kind::All(
+        Predicate::new(Kind::All(
             vec![tcp, Predicate::any(vec![tls, unclassified])].into(),
-        ));
+        ))
+    }
 
+    #[test]
+    fn traffic_projection_matches_exact_protocol_and_absent_classifications() {
+        let predicate = tls_or_unclassified_tcp();
         for (protocol, matches) in [
             (Some(Protocol::Tls), true),
             (Some(Protocol::Http), false),

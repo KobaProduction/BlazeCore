@@ -65,14 +65,7 @@ pub fn preflight<B>(request: &Request<B>, config: &ClashApiConfig) -> Result<(),
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(StatusCode::FORBIDDEN);
     }
-    if let Some(value) = request.headers().get("access-control-request-headers") {
-        let value = value.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        if value.split(',').any(|name| {
-            !["authorization", "content-type"].contains(&name.trim().to_ascii_lowercase().as_str())
-        }) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
+    check_headers(request.headers())?;
     if request
         .headers()
         .get("access-control-request-private-network")
@@ -80,6 +73,18 @@ pub fn preflight<B>(request: &Request<B>, config: &ClashApiConfig) -> Result<(),
         && !config.allow_private_network
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+fn check_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
+    if let Some(value) = headers.get("access-control-request-headers") {
+        let value = value.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if value.split(',').any(|name| {
+            !["authorization", "content-type"].contains(&name.trim().to_ascii_lowercase().as_str())
+        }) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
     Ok(())
 }
@@ -120,10 +125,14 @@ mod tests {
             .headers_mut()
             .insert("origin", "https://other.example".parse().unwrap());
         assert_eq!(origin(&request, &config), Err(StatusCode::FORBIDDEN));
+        reject_invalid_origin(&mut request, &config);
+    }
+
+    fn reject_invalid_origin(request: &mut Request<()>, config: &ClashApiConfig) {
         request
             .headers_mut()
             .insert("origin", HeaderValue::from_bytes(b"\xff").unwrap());
-        assert_eq!(origin(&request, &config), Err(StatusCode::FORBIDDEN));
+        assert_eq!(origin(request, config), Err(StatusCode::FORBIDDEN));
     }
 
     #[test]
@@ -142,11 +151,12 @@ mod tests {
             .headers_mut()
             .append("origin", "https://other.example".parse().unwrap());
         assert_eq!(origin(&request, &config), Err(StatusCode::FORBIDDEN));
-        request
-            .headers_mut()
-            .insert("origin", HeaderValue::from_bytes(b"\xff").unwrap());
-        assert_eq!(origin(&request, &config), Err(StatusCode::FORBIDDEN));
+        reject_invalid_origin(&mut request, &config);
 
+        check_disabled(config, request);
+    }
+
+    fn check_disabled(mut config: ClashApiConfig, mut request: Request<()>) {
         config.cors_origins.clear();
         request
             .headers_mut()
@@ -192,6 +202,10 @@ mod tests {
                 .unwrap();
             assert_eq!(preflight(&request, &config()), expected);
         }
+        check_malformed();
+    }
+
+    fn check_malformed() {
         let request = Request::builder()
             .header("access-control-request-method", "GET")
             .header(

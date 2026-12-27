@@ -39,9 +39,10 @@ impl ReservedFile {
     }
 }
 
+type ReadTask = JoinHandle<io::Result<(ReservedFile, Bytes)>>;
 pub(super) struct FileBody {
     file: Option<ReservedFile>,
-    pending: Option<JoinHandle<io::Result<(ReservedFile, Bytes)>>>,
+    pending: Option<ReadTask>,
     remaining: u64,
 }
 
@@ -56,6 +57,13 @@ impl FileBody {
             remaining: length,
         }
     }
+    fn task(&mut self) -> &mut ReadTask {
+        self.pending.get_or_insert_with(|| {
+            let file = self.file.take().expect("fallback file between reads");
+            let size = self.remaining.min(READ_CHUNK_BYTES) as usize;
+            spawn_blocking(move || file.read_chunk(size))
+        })
+    }
 }
 
 impl Body for FileBody {
@@ -66,29 +74,19 @@ impl Body for FileBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        let Self {
-            file,
-            pending,
-            remaining,
-        } = self.as_mut().get_mut();
-        if *remaining == 0 {
+        if self.remaining == 0 {
             return Poll::Ready(None);
         }
-        let task = pending.get_or_insert_with(|| {
-            let file = file.take().expect("fallback file between reads");
-            let size = (*remaining).min(READ_CHUNK_BYTES) as usize;
-            spawn_blocking(move || file.read_chunk(size))
-        });
-        let result = ready!(Pin::new(task).poll(cx));
-        *pending = None;
+        let result = ready!(Pin::new(self.task()).poll(cx));
+        self.pending = None;
         match result.map_err(io::Error::other).and_then(|result| result) {
             Ok((opened, bytes)) => {
-                *remaining -= bytes.len() as u64;
-                *file = Some(opened);
+                self.remaining -= bytes.len() as u64;
+                self.file = Some(opened);
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             Err(error) => {
-                *remaining = 0;
+                self.remaining = 0;
                 Poll::Ready(Some(Err(error)))
             }
         }
@@ -159,34 +157,36 @@ fn forbidden() -> io::Error {
 fn options(directory: bool) -> OpenOptions {
     let mut options = File::options();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if directory {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let search = libc::O_PATH;
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let search = 0;
-            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | search);
-        } else {
-            // Opening a FIFO must not block while checking the file type.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        if directory {
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-        }
-    }
+    #[cfg(any(unix, windows))]
+    configure(&mut options, directory);
     #[cfg(not(any(unix, windows)))]
     let _ = directory;
     options
+}
+#[cfg(unix)]
+fn configure(options: &mut OpenOptions, directory: bool) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if directory {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let search = libc::O_PATH;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let search = 0;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | search);
+    } else {
+        // Opening a FIFO must not block while checking the file type.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+}
+#[cfg(windows)]
+fn configure(options: &mut OpenOptions, directory: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    if directory {
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
 }
 
 fn open_candidate(root: &File, root_path: &Path, relative: &Path) -> io::Result<File> {
@@ -210,16 +210,8 @@ fn open_candidate(root: &File, root_path: &Path, relative: &Path) -> io::Result<
 
 #[cfg(target_os = "linux")]
 fn open_beneath(root: &File, relative: &Path) -> io::Result<File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = if relative.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        relative
-    };
-    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| forbidden())?;
+    use std::os::fd::AsRawFd;
+    let path = relative_path(relative)?;
     // All fields of the extendible kernel ABI are integers, with zero padding.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
@@ -234,6 +226,23 @@ fn open_beneath(root: &File, relative: &Path) -> io::Result<File> {
             std::mem::size_of_val(&how),
         )
     };
+    owned_file(fd)
+}
+#[cfg(target_os = "linux")]
+fn relative_path(relative: &Path) -> io::Result<std::ffi::CString> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = if relative.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        relative
+    };
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| forbidden())
+}
+#[cfg(target_os = "linux")]
+fn owned_file(fd: libc::c_long) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
     if fd < 0 {
         let error = io::Error::last_os_error();
         return Err(match error.raw_os_error() {
@@ -269,22 +278,10 @@ fn handle_path(file: &File) -> io::Result<PathBuf> {
 #[cfg(windows)]
 fn handle_path(file: &File) -> io::Result<PathBuf> {
     use std::ffi::OsString;
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
-    };
-
+    use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0; 512];
     loop {
-        // The open handle and writable UTF-16 buffer remain live for the call.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        } as usize;
+        let length = final_path(file, &mut buffer);
         match length {
             0 => return Err(io::Error::last_os_error()),
             length if length < buffer.len() => {
@@ -295,6 +292,22 @@ fn handle_path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn final_path(file: &File, buffer: &mut [u16]) -> usize {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    // The open handle and writable UTF-16 buffer remain live for the call.
+    (unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    }) as usize
+}
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",

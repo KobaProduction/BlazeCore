@@ -27,6 +27,15 @@ struct Fake {
     events: Vec<Event>,
 }
 impl Fake {
+    fn assert_once(&self, expected: Event) {
+        assert_eq!(
+            self.events
+                .iter()
+                .filter(|event| **event == expected)
+                .count(),
+            1
+        );
+    }
     fn new(timing: RouteBudgetStart) -> Self {
         Self {
             timing,
@@ -137,23 +146,27 @@ fn both_time_profiles_share_one_route_phase_then_a_fresh_connect_phase() {
         context.optimistic = true;
         let result = run(&mut context).unwrap().unwrap();
         assert!(result.prefix.is_empty());
-        let mut expected = vec![Event::Prepare, Event::EarlyAck];
-        if timing == RouteBudgetStart::BeforePrepare {
-            expected.insert(0, Event::Phase(SetupPhase::Route));
-        } else {
-            expected.push(Event::Phase(SetupPhase::Route));
-        }
-        expected.extend([
-            Event::Inspect,
-            Event::Evaluate,
-            Event::Phase(SetupPhase::Connect),
-            Event::Connect,
-            Event::EarlyData,
-            Event::Prefix(b"prefix".to_vec()),
-        ]);
-        assert_eq!(context.events, expected);
+        assert_eq!(context.events, connection_events(timing));
     }
 }
+fn connection_events(timing: RouteBudgetStart) -> Vec<Event> {
+    let mut expected = vec![Event::Prepare, Event::EarlyAck];
+    if timing == RouteBudgetStart::BeforePrepare {
+        expected.insert(0, Event::Phase(SetupPhase::Route));
+    } else {
+        expected.push(Event::Phase(SetupPhase::Route));
+    }
+    expected.extend([
+        Event::Inspect,
+        Event::Evaluate,
+        Event::Phase(SetupPhase::Connect),
+        Event::Connect,
+        Event::EarlyData,
+        Event::Prefix(b"prefix".to_vec()),
+    ]);
+    expected
+}
+
 #[test]
 fn partial_optimistic_write_commits_before_any_failure_can_be_reported() {
     let mut context = Fake::new(RouteBudgetStart::BeforePrepare);
@@ -179,27 +192,23 @@ fn setup_failures_reply_only_while_pending_and_cleanup_once() {
             SetupStage::Evaluate,
             SetupStage::Connect,
         ] {
-            let mut context = Fake::new(RouteBudgetStart::AfterEarlyAck);
-            context.optimistic = optimistic;
-            context.fail = Some(stage);
-            assert_eq!(run(&mut context).err().unwrap().stage, stage);
-            let committed = optimistic && stage != SetupStage::Prepare;
-            assert_eq!(context.events.contains(&Event::Failure), !committed);
-            assert_eq!(
-                context
-                    .events
-                    .iter()
-                    .filter(|event| **event == Event::Cleanup)
-                    .count(),
-                1
-            );
-            if matches!(
-                stage,
-                SetupStage::Prepare | SetupStage::Inspect | SetupStage::Evaluate
-            ) {
-                assert!(!context.events.contains(&Event::Connect));
-            }
+            assert_failed_stage(stage, optimistic);
         }
+    }
+}
+fn assert_failed_stage(stage: SetupStage, optimistic: bool) {
+    let mut context = Fake::new(RouteBudgetStart::AfterEarlyAck);
+    context.optimistic = optimistic;
+    context.fail = Some(stage);
+    assert_eq!(run(&mut context).err().unwrap().stage, stage);
+    let committed = optimistic && stage != SetupStage::Prepare;
+    assert_eq!(context.events.contains(&Event::Failure), !committed);
+    context.assert_once(Event::Cleanup);
+    if matches!(
+        stage,
+        SetupStage::Prepare | SetupStage::Inspect | SetupStage::Evaluate
+    ) {
+        assert!(!context.events.contains(&Event::Connect));
     }
 }
 #[test]
@@ -215,36 +224,23 @@ fn blocked_routes_never_acquire_and_optimistic_routes_never_send_another_status(
     }
 }
 
+use std::sync::{Arc, Mutex};
+
+struct RecordDrop {
+    name: &'static str,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+impl Drop for RecordDrop {
+    fn drop(&mut self) {
+        self.events.lock().unwrap().push(self.name);
+    }
+}
+
 #[test]
 fn dropped_admitted_work_releases_permits_last() {
-    use std::sync::{Arc, Mutex};
-
-    struct RecordDrop {
-        name: &'static str,
-        events: Arc<Mutex<Vec<&'static str>>>,
-    }
-    impl Drop for RecordDrop {
-        fn drop(&mut self) {
-            self.events.lock().unwrap().push(self.name);
-        }
-    }
-
     for start in [false, true] {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let record = |name| RecordDrop {
-            name,
-            events: events.clone(),
-        };
-        let operation = record("operation");
-        let work = async move {
-            let _operation = operation;
-            std::future::pending::<()>().await;
-        };
-        let mut admitted = Box::pin(run_admitted(
-            record("permits"),
-            std::future::pending::<()>(),
-            work,
-        ));
+        let mut admitted = Box::pin(pending_work(&events));
         if start {
             assert!(
                 admitted
@@ -258,6 +254,20 @@ fn dropped_admitted_work_releases_permits_last() {
         assert_eq!(&*events.lock().unwrap(), &["operation", "permits"]);
     }
 }
+
+fn pending_work(events: &Arc<Mutex<Vec<&'static str>>>) -> impl Future<Output = Option<()>> {
+    let record = |name| RecordDrop {
+        name,
+        events: events.clone(),
+    };
+    let operation = record("operation");
+    let work = async move {
+        let _operation = operation;
+        std::future::pending::<()>().await;
+    };
+    run_admitted(record("permits"), std::future::pending::<()>(), work)
+}
+
 #[test]
 fn failure_reply_errors_propagate_and_cleanup_once() {
     let mut context = Fake::new(RouteBudgetStart::AfterEarlyAck);
@@ -267,22 +277,8 @@ fn failure_reply_errors_propagate_and_cleanup_once() {
         run(&mut context).err().unwrap().stage,
         SetupStage::FailureReply
     );
-    assert_eq!(
-        context
-            .events
-            .iter()
-            .filter(|event| **event == Event::Failure)
-            .count(),
-        1
-    );
-    assert_eq!(
-        context
-            .events
-            .iter()
-            .filter(|event| **event == Event::Cleanup)
-            .count(),
-        1
-    );
+    context.assert_once(Event::Failure);
+    context.assert_once(Event::Cleanup);
 }
 
 #[test]

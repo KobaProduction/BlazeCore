@@ -47,9 +47,16 @@ mod selection;
     target_os = "ios",
     all(target_os = "macos", feature = "ffi")
 ))]
+pub use common::live::{blazecore_free_runtime_json, blazecore_runtime_config};
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", feature = "ffi")
+))]
 pub use selection::{
-    BLAZECORE_CAP_NETWORK_CHANGE, BLAZECORE_CAP_SELECTOR_CONTROL, SelectorStatus,
-    blazecore_get_capabilities, blazecore_select_outbound,
+    BLAZECORE_CAP_NETWORK_CHANGE, BLAZECORE_CAP_RUNTIME_CONFIG, BLAZECORE_CAP_SELECTOR_CONTROL,
+    SelectorStatus, blazecore_get_capabilities, blazecore_select_outbound,
 };
 
 mod outbound_capabilities;

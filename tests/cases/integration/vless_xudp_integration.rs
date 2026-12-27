@@ -61,114 +61,8 @@ async fn start_reality_decoy() -> std::io::Result<(TestServer, String)> {
 /// Test UDP through VLESS VISION XUDP with manual VLESS encoding
 #[tokio::test]
 async fn test_blazecore_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
-    // Allocate random ports
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate test certificate
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    // blazecore VLESS+VISION server with XUDP enabled
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    // sing-box VLESS inbound (non-vision) -> VLESS outbound (vision + xudp)
-    // The inbound accepts our manual VLESS UDP requests (command 0x02)
-    // The outbound connects to blazecore with VISION flow and xudp encoding
-    // sing-box will automatically use CommandXudp (0x03) for xudp with vision
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    // Start blazecore VLESS server
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box proxy
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    // Connect to sing-box VLESS inbound and send manual VLESS UDP request
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
+    let (_servers, proxy, echo) = start_vless_vision_xudp_udp_echo().await?;
+    let mut client = connect(&proxy, &echo).await?;
 
     // Send UDP packet through VLESS
     let test_message = b"Hello, UDP XUDP!";
@@ -191,119 +85,9 @@ async fn test_blazecore_vless_vision_xudp_udp_echo() -> Result<(), Box<dyn std::
 /// Test multiple sequential UDP packets over the same XUDP connection
 #[tokio::test]
 async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Send 10 sequential packets
-    for i in 1..=10 {
-        let test_message = format!("Packet {}", i);
-        eprintln!("[TEST] Sending packet {}: {:?}", i, test_message);
-        client.send_packet(test_message.as_bytes()).await?;
-        let payload = client
-            .recv_packet(Duration::from_secs(2))
-            .await
-            .map_err(|e| format!("Failed to read packet {}: {}", i, e))?;
-        assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
-
-        // Small delay between packets
-        sleep(Duration::from_millis(100)).await;
-    }
+    let (_servers, proxy, echo) = start_vless_xudp_multiple_packets().await?;
+    let client = connect(&proxy, &echo).await?;
+    exchange_packets(client, "", 2).await?;
 
     eprintln!("[TEST] ✓ All 10 packets sent and received successfully!");
     Ok(())
@@ -312,124 +96,9 @@ async fn test_vless_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Er
 /// Test large UDP payloads (1KB, 5KB, 10KB) over XUDP
 #[tokio::test]
 async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, b"").await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Test with different payload sizes: 1KB, 3KB, 6KB
-    // Note: UDP typically has ~65KB theoretical limit, but practical limits are lower
-    // Keeping under 8KB to avoid fragmentation issues in testing
-    for size in [1024, 3 * 1024, 6 * 1024] {
-        // Create payload with recognizable pattern
-        let mut test_message = Vec::with_capacity(size);
-        for i in 0..size {
-            test_message.push((i % 256) as u8);
-        }
-
-        eprintln!("[TEST] Sending {} byte payload", size);
-        client.send_packet(&test_message).await?;
-        let response = client
-            .recv_packet(Duration::from_secs(if size > 5000 { 10 } else { 5 }))
-            .await?;
-        assert_eq!(response, test_message);
-
-        sleep(Duration::from_millis(200)).await;
-    }
+    let (_servers, proxy, echo) = start_vless_xudp_large_payloads().await?;
+    let client = connect(&proxy, &echo).await?;
+    verify_payload_sizes(client).await?;
 
     eprintln!("[TEST] ✓ All large payload tests passed!");
     Ok(())
@@ -438,154 +107,8 @@ async fn test_vless_xudp_large_payloads() -> Result<(), Box<dyn std::error::Erro
 /// Test concurrent XUDP connections
 #[tokio::test]
 async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    // Spawn 5 concurrent connections
-    let mut handles = Vec::new();
-    for conn_id in 0..5 {
-        let singbox_ip = singbox_vless_ip.clone();
-        let singbox_port = singbox_vless_port;
-        let udp_ip = udp_echo_ip.clone();
-        let echo_port = udp_echo_port;
-
-        let handle = tokio::spawn(async move {
-            eprintln!("[TEST-{}] Starting connection", conn_id);
-
-            let stream = TcpStream::connect(format!("{}:{}", singbox_ip, singbox_port))
-                .await
-                .map_err(|e| format!("Connect failed: {}", e))?;
-            let mut client = connect_vless_udp(stream, &udp_ip, echo_port)
-                .await
-                .map_err(|e| format!("VLESS handshake failed: {}", e))?;
-
-            // Each connection sends 3 packets
-            for i in 1..=3 {
-                let test_message = format!("Conn-{} Packet-{}", conn_id, i);
-                client
-                    .send_packet(test_message.as_bytes())
-                    .await
-                    .map_err(|e| format!("Write failed: {}", e))?;
-                let payload = client
-                    .recv_packet(Duration::from_secs(3))
-                    .await
-                    .map_err(|e| format!("Conn {} read error at packet {}: {}", conn_id, i, e))?;
-                let expected = [test_message.as_bytes(), b" [ECHO]"].concat();
-                if payload != expected {
-                    return Err(format!(
-                        "Wrong response for conn {} packet {}: got {:?}",
-                        conn_id, i, payload
-                    ));
-                }
-            }
-
-            eprintln!("[TEST-{}] ✓ Completed successfully", conn_id);
-            Ok::<(), String>(())
-        });
-
-        handles.push(handle);
-    }
-
-    // Wait for all connections to complete
-    for (i, handle) in handles.into_iter().enumerate() {
-        match handle.await {
-            Ok(Ok(())) => eprintln!("[TEST] Connection {} succeeded", i),
-            Ok(Err(e)) => return Err(format!("Connection {} failed: {}", i, e).into()),
-            Err(e) => return Err(format!("Connection {} panicked: {:?}", i, e).into()),
-        }
-    }
+    let (_servers, proxy, echo) = start_vless_xudp_multiple_packets().await?;
+    concurrent(proxy, echo, 5, false).await?;
 
     eprintln!("[TEST] ✓ All 5 concurrent connections completed successfully!");
     Ok(())
@@ -594,104 +117,8 @@ async fn test_vless_xudp_concurrent_connections() -> Result<(), Box<dyn std::err
 /// Test rapid burst of UDP packets
 #[tokio::test]
 async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
+    let (_servers, proxy, echo) = start_vless_xudp_multiple_packets().await?;
+    let mut client = connect(&proxy, &echo).await?;
 
     // Send 30 packets rapidly (minimal delay for buffering)
     eprintln!("[TEST] Sending burst of 30 packets...");
@@ -703,24 +130,7 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
         }
     }
     eprintln!("[TEST] All packets sent, waiting for responses...");
-
-    let mut responses = std::collections::HashSet::new();
-
-    // Read all 30 responses
-    for i in 1..=30 {
-        let payload = client.recv_packet(Duration::from_secs(5)).await?;
-        if !responses.insert(payload.clone()) {
-            return Err(format!("Duplicate response: {:?}", payload).into());
-        }
-
-        if i % 10 == 0 {
-            eprintln!("[TEST] Received {} responses...", i);
-        }
-    }
-    let expected = (1..=30)
-        .map(|i| format!("Burst-{i} [ECHO]").into_bytes())
-        .collect();
-    assert_eq!(responses, expected);
+    receive_burst(&mut client, 30, 10, 5, "").await?;
 
     eprintln!("[TEST] ✓ All 30 burst packets sent and received successfully!");
     Ok(())
@@ -729,148 +139,15 @@ async fn test_vless_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>>
 /// Test concurrent VLESS UDP requests to different destinations.
 #[tokio::test]
 async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-
-    // Start 3 different UDP echo servers on different ports
-    let (udp_echo_ip_1, udp_echo_port_1) = port_helper.get_port(); // UDP server - don't track
-    let (udp_echo_ip_2, udp_echo_port_2) = port_helper.get_port(); // UDP server - don't track
-    let (udp_echo_ip_3, udp_echo_port_3) = port_helper.get_port(); // UDP server - don't track
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echos={},{},{}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port_1, udp_echo_port_2, udp_echo_port_3
-    );
-
-    let _echo_server_1 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip_1, udp_echo_port_1, b" [ECHO-1]").await?;
-    let _echo_server_2 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip_2, udp_echo_port_2, b" [ECHO-2]").await?;
-    let _echo_server_3 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip_3, udp_echo_port_3, b" [ECHO-3]").await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Creating 3 connections to different UDP destinations...");
-
-    // Connection 1 -> UDP echo server 1
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client_1 = connect_vless_udp(stream, &udp_echo_ip_1, udp_echo_port_1).await?;
-
-    // Connection 2 -> UDP echo server 2
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client_2 = connect_vless_udp(stream, &udp_echo_ip_2, udp_echo_port_2).await?;
-
-    // Connection 3 -> UDP echo server 3
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client_3 = connect_vless_udp(stream, &udp_echo_ip_3, udp_echo_port_3).await?;
+    let (_servers, proxy, targets) = start_vless_xudp_multiple_destinations().await?;
+    let mut clients = Vec::new();
+    for target in targets {
+        clients.push(connect(&proxy, &target).await?);
+    }
 
     sleep(Duration::from_millis(100)).await;
-
     for round in 1..=3 {
-        eprintln!("[TEST] Round {}: Sending to all 3 destinations", round);
-
-        // Send to destination 1
-        let msg_1 = format!("Round-{} to Server-1", round);
-        client_1.send_packet(msg_1.as_bytes()).await?;
-
-        // Send to destination 2
-        let msg_2 = format!("Round-{} to Server-2", round);
-        client_2.send_packet(msg_2.as_bytes()).await?;
-
-        // Send to destination 3
-        let msg_3 = format!("Round-{} to Server-3", round);
-        client_3.send_packet(msg_3.as_bytes()).await?;
-
-        let response_1 = client_1.recv_packet(Duration::from_secs(3)).await?;
-        let response_2 = client_2.recv_packet(Duration::from_secs(3)).await?;
-        let response_3 = client_3.recv_packet(Duration::from_secs(3)).await?;
-        assert_eq!(response_1, [msg_1.as_bytes(), b" [ECHO-1]"].concat());
-        assert_eq!(response_2, [msg_2.as_bytes(), b" [ECHO-2]"].concat());
-        assert_eq!(response_3, [msg_3.as_bytes(), b" [ECHO-3]"].concat());
-
+        check_round(&mut clients, round).await?;
         sleep(Duration::from_millis(100)).await;
     }
 
@@ -882,103 +159,8 @@ async fn test_vless_xudp_multiple_destinations() -> Result<(), Box<dyn std::erro
 /// This verifies that XUDP works independently of VISION
 #[tokio::test]
 async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port(); // UDP server - don't track for TCP readiness
-
-    eprintln!(
-        "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_vless_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    // blazecore VLESS server with TLS but NO VISION requirement for XUDP
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    // sing-box with XUDP but NO VISION flow
-    // This will use TLS + XUDP without VISION padding
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (singbox_vless_ip, singbox_vless_port), (udp_echo_ip, udp_echo_port)) =
+        start_vless_non_vision_mux().await?;
     eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
     let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
     let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
@@ -1005,18 +187,9 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Generate REALITY x25519 keypair for testing
 fn generate_reality_keypair() -> (String, String) {
-    use aws_lc_rs::{
-        agreement,
-        rand::{SecureRandom, SystemRandom},
-    };
+    use aws_lc_rs::agreement;
     use base64::engine::{Engine as _, general_purpose::URL_SAFE_NO_PAD};
-
-    let rng = SystemRandom::new();
-
-    // Generate raw private key bytes
-    let mut private_bytes = [0u8; 32];
-    rng.fill(&mut private_bytes)
-        .expect("Failed to generate random bytes");
+    let private_bytes = random_private_bytes();
 
     // Create private key from bytes
     let private_key = agreement::PrivateKey::from_private_key(&agreement::X25519, &private_bytes)
@@ -1035,129 +208,8 @@ fn generate_reality_keypair() -> (String, String) {
 /// Chain: manual VLESS UDP -> sing-box VLESS inbound -> blazecore REALITY+Vision+XUDP server -> UDP echo
 #[tokio::test]
 async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    // Generate REALITY keypair
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    // blazecore REALITY+Vision server with XUDP enabled
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    // sing-box VLESS inbound -> REALITY+Vision outbound with XUDP
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    // Start blazecore REALITY server
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box proxy
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (singbox_vless_ip, singbox_vless_port), (udp_echo_ip, udp_echo_port)) =
+        start_reality_vision_xudp_udp_echo().await?;
     // Connect and send UDP via VLESS
     eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
     let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
@@ -1181,139 +233,9 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
 /// Test REALITY + Vision + XUDP with multiple sequential packets
 #[tokio::test]
 async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Send 10 sequential packets
-    for i in 1..=10 {
-        let test_message = format!("REALITY Packet {}", i);
-        eprintln!("[TEST] Sending packet {}: {:?}", i, test_message);
-        client.send_packet(test_message.as_bytes()).await?;
-        let payload = client
-            .recv_packet(Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("Failed to read packet {}: {}", i, e))?;
-        assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
-
-        sleep(Duration::from_millis(100)).await;
-    }
+    let (_servers, proxy, echo) = start_reality_vision_xudp_multiple_packets().await?;
+    let client = connect(&proxy, &echo).await?;
+    exchange_packets(client, "REALITY ", 5).await?;
 
     eprintln!("[TEST] ✓ REALITY + Vision + XUDP multiple packets test passed!");
     Ok(())
@@ -1322,132 +244,12 @@ async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::
 /// Test REALITY + Vision + XUDP with large UDP payloads (1KB, 3KB, 6KB)
 #[tokio::test]
 async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, b"").await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
+    let (_servers, proxy, echo) = start_reality_vision_xudp_large_payloads().await?;
+    let mut client = connect(&proxy, &echo).await?;
 
     // Test with different payload sizes
     for size in [1024, 3 * 1024, 6 * 1024] {
-        let mut test_message = Vec::with_capacity(size);
-        for i in 0..size {
-            test_message.push((i % 256) as u8);
-        }
+        let test_message: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
 
         eprintln!("[TEST] Sending {} byte payload over REALITY", size);
         client.send_packet(&test_message).await?;
@@ -1464,125 +266,8 @@ async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::er
 /// Test REALITY + Vision + XUDP rapid burst
 #[tokio::test]
 async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
+    let (_servers, proxy, echo) = start_reality_vision_xudp_multiple_packets().await?;
+    let mut client = connect(&proxy, &echo).await?;
 
     // Send 20 packets rapidly
     eprintln!("[TEST] Sending burst of 20 packets over REALITY...");
@@ -1594,24 +279,7 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
         }
     }
     eprintln!("[TEST] All packets sent, waiting for responses...");
-
-    let mut responses = std::collections::HashSet::new();
-
-    // Read all 20 responses
-    for i in 1..=20 {
-        let payload = client.recv_packet(Duration::from_secs(10)).await?;
-        if !responses.insert(payload.clone()) {
-            return Err(format!("Duplicate response: {:?}", payload).into());
-        }
-
-        if i % 5 == 0 {
-            eprintln!("[TEST] Received {} responses...", i);
-        }
-    }
-    let expected = (1..=20)
-        .map(|i| format!("REALITY-Burst-{i} [ECHO]").into_bytes())
-        .collect();
-    assert_eq!(responses, expected);
+    receive_burst(&mut client, 20, 5, 10, "REALITY-").await?;
 
     eprintln!("[TEST] ✓ REALITY + Vision + XUDP rapid burst test passed!");
     Ok(())
@@ -1622,131 +290,9 @@ async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error
 /// can handle multiple connections correctly.
 #[tokio::test]
 async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    // Test 3 sequential connections - each establishes a separate REALITY handshake
+    let (_servers, proxy, echo) = start_reality_vision_xudp_multiple_packets().await?;
     for conn_id in 0..3 {
-        eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
-
-        let stream =
-            TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-        let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-        // Each connection sends 3 packets
+        let mut client = connect(&proxy, &echo).await?;
         for i in 1..=3 {
             let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
             client.send_packet(test_message.as_bytes()).await?;
@@ -1769,179 +315,49 @@ async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::
 #[tokio::test]
 async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn std::error::Error>>
 {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_reality_ip, blazecore_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Using ports: blazecore REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        blazecore_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "dns": {{
-      "servers": "system"
-    }},
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_reality_ip,
-        blazecore_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    // Spawn 3 concurrent connections with slight stagger to avoid handshake overlap
-    let mut handles = Vec::new();
-    for conn_id in 0..3 {
-        let singbox_ip = singbox_vless_ip.clone();
-        let singbox_port = singbox_vless_port;
-        let udp_ip = udp_echo_ip.clone();
-        let echo_port = udp_echo_port;
-
-        let handle = tokio::spawn(async move {
-            // Stagger connections to let REALITY handshakes complete without overlap
-            // REALITY handshakes can be slow due to the TLS1.3 handshake complexity
-            sleep(Duration::from_millis(conn_id as u64 * 500)).await;
-            eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
-
-            let stream = TcpStream::connect(format!("{}:{}", singbox_ip, singbox_port))
-                .await
-                .map_err(|e| format!("Connect failed: {}", e))?;
-            let mut client = connect_vless_udp(stream, &udp_ip, echo_port)
-                .await
-                .map_err(|e| format!("VLESS handshake failed: {}", e))?;
-
-            // Each connection sends 3 packets
-            for i in 1..=3 {
-                let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
-                client
-                    .send_packet(test_message.as_bytes())
-                    .await
-                    .map_err(|e| format!("Write failed: {}", e))?;
-                let payload = client
-                    .recv_packet(Duration::from_secs(15))
-                    .await
-                    .map_err(|e| format!("Read failed: {}", e))?;
-                let expected = [test_message.as_bytes(), b" [ECHO]"].concat();
-                if payload != expected {
-                    return Err(format!(
-                        "Wrong response for conn {} packet {}: {:?}",
-                        conn_id, i, payload
-                    ));
-                }
-            }
-
-            eprintln!("[TEST-{}] ✓ Completed successfully", conn_id);
-            Ok::<(), String>(())
-        });
-
-        handles.push(handle);
-    }
-
-    // Wait for all connections
-    for (i, handle) in handles.into_iter().enumerate() {
-        match handle.await {
-            Ok(Ok(())) => eprintln!("[TEST] Connection {} succeeded", i),
-            Ok(Err(e)) => return Err(format!("Connection {} failed: {}", i, e).into()),
-            Err(e) => return Err(format!("Connection {} panicked: {:?}", i, e).into()),
-        }
-    }
+    let (_servers, proxy, echo) = start_reality_vision_xudp_multiple_packets().await?;
+    concurrent(proxy, echo, 3, true).await?;
 
     eprintln!("[TEST] ✓ REALITY + Vision + XUDP concurrent connections test passed!");
     Ok(())
 }
+
+type RelayAddress = (String, u16);
+struct Servers {
+    _proxies: Vec<(
+        blazecore_test_support::process::ProcessGuard,
+        tempfile::NamedTempFile,
+    )>,
+    _certs: Vec<tempfile::TempPath>,
+    _echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+}
+
+#[path = "vless_xudp_integration/config.rs"]
+mod config;
+use config::*;
+
+#[path = "vless_xudp_integration/fixtures.rs"]
+mod fixtures;
+use fixtures::*;
+
+type Client = VlessUdpClient<TcpStream>;
+async fn connect(proxy: &RelayAddress, echo: &RelayAddress) -> std::io::Result<Client> {
+    let stream = TcpStream::connect(format!("{}:{}", proxy.0, proxy.1)).await?;
+    connect_vless_udp(stream, &echo.0, echo.1).await
+}
+
+fn random_private_bytes() -> [u8; 32] {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+
+    let rng = SystemRandom::new();
+
+    // Generate raw private key bytes
+    let mut private_bytes = [0u8; 32];
+    rng.fill(&mut private_bytes)
+        .expect("Failed to generate random bytes");
+    private_bytes
+}
+
+#[path = "vless_xudp_integration/traffic.rs"]
+mod traffic;
+use traffic::*;

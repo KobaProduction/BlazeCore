@@ -104,22 +104,7 @@ async fn test_blazecore_socks_client_with_auth_to_singbox() -> Result<(), Box<dy
     let (_, inbound_port) = ports.get_localhost_listener_port();
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = common::test_servers::start_tcp_stream_echo_server("127.0.0.1", echo_port).await?;
-    let (_singbox, _singbox_config) = common::test_fixture::start_singbox_server(&format!(
-        r#"{{
-  "log": {{ "level": "debug" }},
-  "inbounds": [
-    {{
-      "type": "socks",
-      "tag": "socks-in",
-      "listen": "127.0.0.1",
-      "listen_port": {singbox_port},
-      "users": [{{ "username": "user", "password": "pass" }}]
-    }}
-  ],
-  "outbounds": [{{ "type": "direct", "tag": "direct" }}],
-  "route": {{ "final": "direct" }}
-}}"#
-    ))?;
+    let (_singbox, _singbox_config) = start_authenticated_peer(singbox_port)?;
     let config = socks_chain_document(
         inbound_port,
         singbox_port,
@@ -134,6 +119,17 @@ async fn test_blazecore_socks_client_with_auth_to_singbox() -> Result<(), Box<dy
         echo_through_socks_inbound(inbound_port, echo_port),
     )
     .await?
+}
+
+#[cfg(feature = "optional-peer-tests")]
+fn start_authenticated_peer(
+    singbox_port: u16,
+) -> common::TestResult<(common::process::ProcessGuard, tempfile::NamedTempFile)> {
+    let (_singbox, _singbox_config) = common::test_fixture::start_singbox_server(&format!(
+        include_str!("socks_integration/blazecore_socks_client_with_auth_to_singbox.json.in"),
+        singbox_port = singbox_port
+    ))?;
+    Ok((_singbox, _singbox_config))
 }
 
 #[tokio::test]
@@ -165,51 +161,78 @@ async fn test_blazecore_socks_to_socks_with_auth() -> Result<(), Box<dyn std::er
 async fn test_blazecore_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Error>> {
     let (cert_path, key_path) = common::certs::generate_test_cert_files()?;
     for authenticated in [false, true] {
-        let mut ports = common::port_helper::PortHelper::new();
-        let (_, server_port) = ports.get_localhost_listener_port();
-        let (_, inbound_port) = ports.get_localhost_listener_port();
-        let (_, echo_port) = ports.get_localhost_listener_port();
-        let _echo =
-            common::test_servers::start_tcp_stream_echo_server("127.0.0.1", echo_port).await?;
-        let mut socks = serde_json::json!({"type":"socks"});
-        if authenticated {
-            socks["username"] = "user".into();
-            socks["password"] = "pass".into();
-        }
-        let mut config = socks_chain_document(
-            inbound_port,
-            server_port,
-            serde_json::json!({
-                "type":"shadowtls","password":"shadowtls-pass","sni_hostname":"test.local",
-                "protocol":socks
-            }),
-        );
-        config["inbounds"]["upstream"] = serde_json::json!({
-            "listen":format!("127.0.0.1:{server_port}"),
-            "routing":"direct",
-            "protocol":{
-                "type":"tls",
-                "shadowtls_targets":{
-                    "test.local":{
-                        "password":"shadowtls-pass",
-                        "handshake":{
-                            "cert":AsRef::<std::path::Path>::as_ref(&cert_path),
-                            "key":AsRef::<std::path::Path>::as_ref(&key_path)
-                        },
-                        "protocol":socks
-                    }
-                }
-            }
-        });
-        let (_blazecore, _blazecore_config) =
-            common::test_fixture::start_blazecore_server(&config.to_string())?;
-        ports.wait_for_all_ports().await?;
-
-        tokio::time::timeout(
-            SOCKS_TEST_TIMEOUT,
-            echo_through_socks_inbound(inbound_port, echo_port),
-        )
-        .await??;
+        shadowtls_case(authenticated, &cert_path, &key_path).await?;
     }
     Ok(())
+}
+
+async fn shadowtls_case(
+    authenticated: bool,
+    cert_path: &tempfile::TempPath,
+    key_path: &tempfile::TempPath,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ports = common::port_helper::PortHelper::new();
+    let (_, server_port) = ports.get_localhost_listener_port();
+    let (_, inbound_port) = ports.get_localhost_listener_port();
+    let (_, echo_port) = ports.get_localhost_listener_port();
+    let _echo = common::test_servers::start_tcp_stream_echo_server("127.0.0.1", echo_port).await?;
+    let (mut config, socks) = shadowtls_chain(authenticated, inbound_port, server_port);
+    set_shadowtls_target(&mut config, socks, server_port, cert_path, key_path);
+    let (_blazecore, _blazecore_config) =
+        common::test_fixture::start_blazecore_server(&config.to_string())?;
+    ports.wait_for_all_ports().await?;
+
+    tokio::time::timeout(
+        SOCKS_TEST_TIMEOUT,
+        echo_through_socks_inbound(inbound_port, echo_port),
+    )
+    .await??;
+    Ok(())
+}
+
+fn shadowtls_chain(
+    authenticated: bool,
+    inbound_port: u16,
+    server_port: u16,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut socks = serde_json::json!({"type":"socks"});
+    if authenticated {
+        socks["username"] = "user".into();
+        socks["password"] = "pass".into();
+    }
+    let config = socks_chain_document(
+        inbound_port,
+        server_port,
+        serde_json::json!({
+            "type":"shadowtls","password":"shadowtls-pass","sni_hostname":"test.local",
+            "protocol":socks
+        }),
+    );
+    (config, socks)
+}
+
+fn set_shadowtls_target(
+    config: &mut serde_json::Value,
+    socks: serde_json::Value,
+    server_port: u16,
+    cert_path: &tempfile::TempPath,
+    key_path: &tempfile::TempPath,
+) {
+    config["inbounds"]["upstream"] = serde_json::json!({
+        "listen":format!("127.0.0.1:{server_port}"),
+        "routing":"direct",
+        "protocol":{
+            "type":"tls",
+            "shadowtls_targets":{
+                "test.local":{
+                    "password":"shadowtls-pass",
+                    "handshake":{
+                        "cert":AsRef::<std::path::Path>::as_ref(cert_path),
+                        "key":AsRef::<std::path::Path>::as_ref(key_path)
+                    },
+                    "protocol":socks
+                }
+            }
+        }
+    });
 }

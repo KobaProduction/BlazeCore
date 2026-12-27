@@ -92,36 +92,36 @@ impl Stream for UdpReader {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reader_skips_invalid_packets_before_pending_delivery_and_eof() {
-        let (sender, from_stack_rx) = tokio::sync::mpsc::channel(2);
-        let mut reader = UdpReader { from_stack_rx };
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-
+    use crate::ip_stack::wake::WakeReceiver;
+    use std::time::Duration;
+    fn invalid(sender: &Sender<PacketBuffer>) {
         sender
             .try_send(PacketBuffer::copy_from_slice(&[0]))
             .unwrap();
-        assert!(Pin::new(&mut reader).poll_next(&mut cx).is_pending());
-
+    }
+    fn check_delivery(reader: &mut UdpReader, cx: &mut Context<'_>, sender: &Sender<PacketBuffer>) {
         let src = "192.0.2.1:1234".parse().unwrap();
         let dst = "198.51.100.1:53".parse().unwrap();
-        sender
-            .try_send(PacketBuffer::copy_from_slice(&[0]))
-            .unwrap();
+        invalid(sender);
         sender
             .try_send(build_udp_packet(b"payload", src, dst).unwrap())
             .unwrap();
-        let Poll::Ready(Some((payload, actual_src, actual_dst))) =
-            Pin::new(&mut reader).poll_next(&mut cx)
+        let Poll::Ready(Some((payload, actual_src, actual_dst))) = Pin::new(reader).poll_next(cx)
         else {
             panic!("queued UDP packet was not delivered");
         };
         assert_eq!(&*payload, b"payload");
         assert_eq!((actual_src, actual_dst), (src, dst));
-
-        sender
-            .try_send(PacketBuffer::copy_from_slice(&[0]))
-            .unwrap();
+    }
+    #[test]
+    fn reader_skips_invalid_packets_before_pending_delivery_and_eof() {
+        let (sender, from_stack_rx) = tokio::sync::mpsc::channel(2);
+        let mut reader = UdpReader { from_stack_rx };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        invalid(&sender);
+        assert!(Pin::new(&mut reader).poll_next(&mut cx).is_pending());
+        check_delivery(&mut reader, &mut cx, &sender);
+        invalid(&sender);
         drop(sender);
         assert!(matches!(
             Pin::new(&mut reader).poll_next(&mut cx),
@@ -129,25 +129,18 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn only_successful_response_enqueues_notify_the_stack() {
-        use std::time::Duration;
-        use tokio::sync::mpsc;
-
-        let (wake, mut receiver) = Wake::new().unwrap();
-        let (_, input) = mpsc::channel(1);
-        let (output, mut queued) = mpsc::channel(1);
-        let (_, writer) = UdpHandler::new(input, output, wake).split();
-        let message = || {
-            (
-                PacketBuffer::copy_from_slice(b"reply"),
-                "1.1.1.1:53".parse().unwrap(),
-                "10.0.0.2:1000".parse().unwrap(),
-            )
-        };
-        writer.send(message()).await.unwrap();
-        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
-        receiver.drain().unwrap();
+    fn message() -> UdpMessage {
+        (
+            PacketBuffer::copy_from_slice(b"reply"),
+            "1.1.1.1:53".parse().unwrap(),
+            "10.0.0.2:1000".parse().unwrap(),
+        )
+    }
+    async fn check_backpressure(
+        writer: &UdpWriter,
+        receiver: &mut WakeReceiver,
+        queued: &mut Receiver<PacketBuffer>,
+    ) {
         let send = writer.send(message());
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());
@@ -158,6 +151,19 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
         receiver.drain().unwrap();
+    }
+    #[tokio::test]
+    async fn only_successful_response_enqueues_notify_the_stack() {
+        use tokio::sync::mpsc;
+
+        let (wake, mut receiver) = Wake::new().unwrap();
+        let (_, input) = mpsc::channel(1);
+        let (output, mut queued) = mpsc::channel(1);
+        let (_, writer) = UdpHandler::new(input, output, wake).split();
+        writer.send(message()).await.unwrap();
+        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+        receiver.drain().unwrap();
+        check_backpressure(&writer, &mut receiver, &mut queued).await;
         let send = writer.send(message());
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());

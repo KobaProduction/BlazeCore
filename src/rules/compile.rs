@@ -118,27 +118,42 @@ impl Project for Expression {
     fn project(self) -> Form<Self> {
         match self {
             Self::AnyDestination(value) => Form::AnyDestination(value),
+            Self::RuleSourceGroup(value) => Form::RuleSourceGroup(value),
+            Self::All(value) => Form::All(value),
+            Self::Any(value) => Form::Any(value),
+            Self::Not(value) => Form::Not(value),
+            Self::Source(value) => Form::Source(value),
+            Self::Legacy(masks) => Form::Legacy(match masks {
+                OneOrSome::One(mask) => LegacyMasks::One(mask),
+                OneOrSome::Some(masks) => LegacyMasks::Many(masks),
+            }),
+            Self::Never => Form::Never,
+            leaf => leaf.project_network(),
+        }
+    }
+}
+impl Expression {
+    fn project_domain(self) -> Form<Self> {
+        match self {
             Self::Domain(value) => Form::Domain(value),
             Self::DomainSuffix(value) => Form::DomainSuffix(value),
             Self::Subdomains(value) => Form::Subdomains(value),
             Self::DomainPattern(value) => Form::DomainPattern(value),
             Self::DomainKeyword(value) => Form::DomainKeyword(value),
             Self::DomainRegex(value) => Form::DomainRegex(value),
+            _ => unreachable!("expected a domain predicate"),
+        }
+    }
+    fn project_network(self) -> Form<Self> {
+        match self {
             Self::IpCidr(value) => Form::IpCidr(value),
             Self::DestinationPort(value) => Form::DestinationPort(value),
             Self::DestinationPortRange(value) => Form::DestinationPortRange(value),
             Self::Network(value) => Form::Network(value),
             Self::Protocol(value) => Form::Protocol(value),
-            Self::RuleSourceGroup(value) => Form::RuleSourceGroup(value),
-            Self::All(value) => Form::All(value),
-            Self::Any(value) => Form::Any(value),
-            Self::Not(value) => Form::Not(value),
             Self::PortRanges(value) => Form::PortRanges(value),
-            Self::Source(value) => Form::Source(value),
-            Self::Legacy(OneOrSome::One(mask)) => Form::Legacy(LegacyMasks::One(mask)),
-            Self::Legacy(OneOrSome::Some(masks)) => Form::Legacy(LegacyMasks::Many(masks)),
             Self::Ranges(ranges, no_resolve) => Form::Ranges(ranges, no_resolve),
-            Self::Never => Form::Never,
+            domain => domain.project_domain(),
         }
     }
 }
@@ -246,7 +261,13 @@ mod tests {
         let predicate = Compiler::default()
             .compile(Expression::Any(expressions))
             .unwrap();
-        for (name, ip, port, expected) in [
+        for (name, ip, port, expected) in mask_cases() {
+            assert_eq!(predicate.evaluate(name, ip, port), expected);
+        }
+    }
+    type MaskCase = (Option<&'static str>, Option<std::net::IpAddr>, u16, Outcome);
+    fn mask_cases() -> Vec<MaskCase> {
+        let mut cases = vec![
             (Some("sub.example.com"), None, 443, Outcome::Match),
             (Some("other.example"), None, 80, Outcome::Match),
             (
@@ -255,6 +276,12 @@ mod tests {
                 443,
                 Outcome::Unknown { may_resolve: true },
             ),
+        ];
+        cases.extend(resolved_cases());
+        cases
+    }
+    fn resolved_cases() -> Vec<MaskCase> {
+        vec![
             (
                 Some("other.example"),
                 Some("198.51.100.1".parse().unwrap()),
@@ -267,9 +294,7 @@ mod tests {
                 443,
                 Outcome::Match,
             ),
-        ] {
-            assert_eq!(predicate.evaluate(name, ip, port), expected);
-        }
+        ]
     }
 
     #[test]
@@ -283,6 +308,14 @@ mod tests {
                     .collect(),
             )
             .unwrap();
+        assert_ports(&p);
+        assert!(
+            compiler
+                .legacy(vec![NetLocationMask::from("*.x").unwrap()])
+                .is_err()
+        );
+    }
+    fn assert_ports(p: &Predicate) {
         assert_eq!(p.evaluate(Some("a.example"), None, 80), Outcome::Match);
         assert_eq!(p.evaluate(Some("b.example"), None, 80), Outcome::Miss);
         assert_eq!(p.evaluate(Some("b.example"), None, 443), Outcome::Match);
@@ -291,11 +324,6 @@ mod tests {
             Outcome::Unknown { may_resolve: true }
         );
         assert_eq!(p.evaluate(None, None, 22), Outcome::Miss);
-        assert!(
-            compiler
-                .legacy(vec![NetLocationMask::from("*.x").unwrap()])
-                .is_err()
-        );
     }
 
     #[test]
@@ -306,42 +334,48 @@ mod tests {
             .collect();
         let indexed = Compiler::default().legacy(raw.clone()).unwrap();
         for i in 0..200 {
-            for port in [0, 80, 443, 9000] {
-                for ip in [None, Some(format!("10.0.{i}.7").parse().unwrap())] {
-                    let name = format!("a.h{i}.example");
-                    let expected = Outcome::combine(
-                        raw.iter().map(|m| {
-                            if m.port != 0 && m.port != port {
-                                return Outcome::Miss;
-                            }
-                            let matched = match &m.address_mask.address {
-                                Address::Hostname(base) => {
-                                    name == *base
-                                        || name
-                                            .strip_suffix(base)
-                                            .is_some_and(|prefix| prefix.ends_with('.'))
-                                }
-                                Address::Ipv4(base) => match ip {
-                                    None => return Outcome::Unknown { may_resolve: true },
-                                    Some(std::net::IpAddr::V4(ip)) => {
-                                        (u32::from(ip) & m.address_mask.netmask as u32)
-                                            == (u32::from(*base) & m.address_mask.netmask as u32)
-                                    }
-                                    _ => false,
-                                },
-                                Address::Ipv6(_) => unreachable!(),
-                            };
-                            if matched {
-                                Outcome::Match
-                            } else {
-                                Outcome::Miss
-                            }
-                        }),
-                        false,
-                    );
-                    assert_eq!(indexed.evaluate(Some(&name), ip, port), expected);
-                }
+            assert_membership(i, &raw, &indexed);
+        }
+    }
+    fn assert_membership(i: usize, raw: &[NetLocationMask], indexed: &Predicate) {
+        for port in [0, 80, 443, 9000] {
+            for ip in [None, Some(format!("10.0.{i}.7").parse().unwrap())] {
+                let name = format!("a.h{i}.example");
+                let expected =
+                    Outcome::combine(raw.iter().map(|m| linear(m, &name, ip, port)), false);
+                assert_eq!(indexed.evaluate(Some(&name), ip, port), expected);
             }
+        }
+    }
+    fn linear(m: &NetLocationMask, name: &str, ip: Option<std::net::IpAddr>, port: u16) -> Outcome {
+        if m.port != 0 && m.port != port {
+            return Outcome::Miss;
+        }
+        let matched = match &m.address_mask.address {
+            Address::Hostname(base) => {
+                name == base
+                    || name
+                        .strip_suffix(base)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }
+            Address::Ipv4(base) => return ipv4(*base, ip, m.address_mask.netmask),
+            Address::Ipv6(_) => unreachable!(),
+        };
+        if matched {
+            Outcome::Match
+        } else {
+            Outcome::Miss
+        }
+    }
+    fn ipv4(base: std::net::Ipv4Addr, ip: Option<std::net::IpAddr>, mask: u128) -> Outcome {
+        match ip {
+            None => Outcome::Unknown { may_resolve: true },
+            Some(std::net::IpAddr::V4(ip))
+                if u32::from(ip) & mask as u32 == u32::from(base) & mask as u32 =>
+            {
+                Outcome::Match
+            }
+            _ => Outcome::Miss,
         }
     }
 
@@ -356,12 +390,23 @@ mod tests {
             .unwrap();
         assert_eq!(p.evaluate(Some("hello"), None, 443), Outcome::Match);
         assert_eq!(p.evaluate(Some("a.example"), None, 443), Outcome::Match);
+        assert_empty(&mut c);
+        assert_invalid(&mut c);
+        let deep = (0..102).fold(Expression::AnyDestination(true), |e, _| {
+            Expression::Not(Box::new(e))
+        });
+        assert!(c.compile(deep).is_err());
+        assert!(c.charge(MAX_BYTES, 0).is_err());
+    }
+    fn assert_empty(c: &mut Compiler) {
         assert_eq!(
             c.compile(Expression::IpCidr(vec![]))
                 .unwrap()
                 .evaluate(None, None, 0),
             Outcome::Miss
         );
+    }
+    fn assert_invalid(c: &mut Compiler) {
         assert!(
             c.compile(Expression::DomainRegex(vec!["(?=a)".into()]))
                 .is_err()
@@ -371,11 +416,6 @@ mod tests {
                 .is_err()
         );
         assert!(c.compile(Expression::All(vec![])).is_err());
-        let deep = (0..102).fold(Expression::AnyDestination(true), |e, _| {
-            Expression::Not(Box::new(e))
-        });
-        assert!(c.compile(deep).is_err());
-        assert!(c.charge(MAX_BYTES, 0).is_err());
     }
 
     #[test]

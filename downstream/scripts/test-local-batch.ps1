@@ -23,15 +23,14 @@ try {
     if ($IsWindows) {
         Restore-BlazeCoreWintun -Target $target -CargoTargetRoot (Get-BlazeCoreCargoTargetRoot)
     }
-    $cargoArguments = @('--workspace', '--locked', '--features', 'ffi', '--target', $target,
-        '--config', 'profile.dev.incremental=true')
+    $cargoArguments = @('--workspace', '--locked', '--features', 'ffi', '--target', $target)
     $filterArguments = if ($Filter) { @('-E', $Filter, '--no-tests=fail') } else { @() }
-    & cargo "+$script:Toolchain" nextest run @cargoArguments --no-fail-fast --test-threads $TestThreads @filterArguments
+    Invoke-BlazeCoreCargo (@('nextest', 'run') + $cargoArguments + @('--no-fail-fast', '--test-threads', $TestThreads.ToString()) + $filterArguments)
     $nextestExit = $LASTEXITCODE
 
     $doctestExit = 0
     if (!$Filter) {
-        & cargo "+$script:Toolchain" test @cargoArguments --doc --no-fail-fast -- "--test-threads=$TestThreads"
+        Invoke-BlazeCoreCargo (@('test') + $cargoArguments + @('--doc', '--no-fail-fast', '--', "--test-threads=$TestThreads"))
         $doctestExit = $LASTEXITCODE
     }
     if ($nextestExit -ne 0 -or $doctestExit -ne 0) {

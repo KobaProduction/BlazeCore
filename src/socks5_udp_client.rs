@@ -69,6 +69,10 @@ fn relay_location(
     {
         return Ok(NetLocation::from_ip_addr(address.ip().to_canonical(), port));
     }
+    control_relay(carrier, port)
+}
+
+fn control_relay(carrier: &dyn CarrierDialer, port: u16) -> io::Result<NetLocation> {
     let target = carrier.target().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,

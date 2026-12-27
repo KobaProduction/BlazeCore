@@ -35,27 +35,35 @@ async fn abandoned_pipe_clients_do_not_stop_the_service() -> io::Result<()> {
             move || ServerOptions::new().create(&name)
         })));
 
-    let mut partial = wire::timeout(TEST_TIMEOUT, transport::open_when_idle(&name)).await?;
-    partial.write_all(&[5, 0, wire::OPEN]).await?;
-    drop(partial);
-
-    let next = wire::timeout(TEST_TIMEOUT, transport::open_when_idle(&name)).await?;
-    let mut next = wire::framed(next);
-    wire::send(&mut next, wire::VERIFY, &[]).await?;
-    timeout(TEST_TIMEOUT, wire::read(&mut next))
-        .await
-        .map_err(|_| io::Error::other("replacement pipe did not reject a command before OPEN"))?
-        .expect_err("the server accepted a command before OPEN");
+    reject_incomplete_clients(&name).await?;
 
     let idle = wire::timeout(TEST_TIMEOUT, transport::open_when_idle(&name)).await?;
     stop.cancel();
     timeout(TEST_TIMEOUT, serving)
         .await
         .map_err(|_| io::Error::other("pipe server did not stop"))???;
+    check_shutdown(idle).await
+}
+async fn check_shutdown(idle: tokio::net::windows::named_pipe::NamedPipeClient) -> io::Result<()> {
     timeout(TEST_TIMEOUT, wire::read(&mut wire::framed(idle)))
         .await
         .map_err(|_| io::Error::other("idle client did not observe service shutdown"))?
         .expect_err("the stopping service sent an unexpected frame");
+    Ok(())
+}
+
+async fn reject_incomplete_clients(name: &str) -> io::Result<()> {
+    let mut partial = wire::timeout(TEST_TIMEOUT, transport::open_when_idle(name)).await?;
+    partial.write_all(&[5, 0, wire::OPEN]).await?;
+    drop(partial);
+
+    let next = wire::timeout(TEST_TIMEOUT, transport::open_when_idle(name)).await?;
+    let mut next = wire::framed(next);
+    wire::send(&mut next, wire::VERIFY, &[]).await?;
+    timeout(TEST_TIMEOUT, wire::read(&mut next))
+        .await
+        .map_err(|_| io::Error::other("replacement pipe did not reject a command before OPEN"))?
+        .expect_err("the server accepted a command before OPEN");
     Ok(())
 }
 
@@ -98,25 +106,28 @@ impl PacketIo for TestDevice {
 #[test]
 fn dropping_the_reader_unblocks_a_full_queue_and_an_idle_device() {
     for fill in [false, true] {
-        let (entered, ready) = sync_mpsc::channel();
-        let reader = PacketReader::start(TestDevice {
-            fill,
-            reads: 0,
-            entered,
-        })
-        .unwrap();
-        ready.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert_eq!(
-            reader.packets.len(),
-            if fill { PACKET_QUEUE_CAPACITY } else { 0 }
-        );
-
-        let (done, stopped) = sync_mpsc::channel();
-        let close = thread::spawn(move || {
-            drop(reader);
-            let _ = done.send(());
-        });
-        stopped.recv_timeout(TEST_TIMEOUT).unwrap();
-        close.join().unwrap();
+        check_reader_drop(fill);
     }
+}
+fn check_reader_drop(fill: bool) {
+    let (entered, ready) = sync_mpsc::channel();
+    let reader = PacketReader::start(TestDevice {
+        fill,
+        reads: 0,
+        entered,
+    })
+    .unwrap();
+    ready.recv_timeout(TEST_TIMEOUT).unwrap();
+    assert_eq!(
+        reader.packets.len(),
+        if fill { PACKET_QUEUE_CAPACITY } else { 0 }
+    );
+
+    let (done, stopped) = sync_mpsc::channel();
+    let close = thread::spawn(move || {
+        drop(reader);
+        let _ = done.send(());
+    });
+    stopped.recv_timeout(TEST_TIMEOUT).unwrap();
+    close.join().unwrap();
 }

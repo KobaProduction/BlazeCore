@@ -23,6 +23,21 @@ pub(super) async fn request(
     strategy: Strategy,
     dial: impl Future<Output = io::Result<TcpClientSetupResult>>,
 ) -> io::Result<()> {
+    let (session, hello) = client_hello(plan)?;
+    let mut stream = connect(dial, strategy, hello).await?;
+    stream.flush().await.map_err(upstream_handshake_error)?;
+    let tls = CryptoTlsStream::handshake(
+        stream,
+        TlsConnection::new(session),
+        TlsReadMode::Stream,
+        &[],
+    )
+    .await
+    .map_err(upstream_handshake_error)?;
+    sample(plan, Box::new(tls)).await
+}
+
+fn client_hello(plan: &ProbePlan) -> io::Result<(rustls::ClientConnection, Vec<u8>)> {
     let host = plan.url.host_str().expect("validated HTTPS authority");
     let server = rustls::pki_types::ServerName::try_from(
         host.trim_matches(['[', ']'])
@@ -38,18 +53,12 @@ pub(super) async fn request(
             return Err(io::ErrorKind::WriteZero.into());
         }
     }
-    let mut stream = connect(dial, strategy, hello).await?;
-    stream.flush().await.map_err(upstream_handshake_error)?;
-    let tls = CryptoTlsStream::handshake(
-        stream,
-        TlsConnection::new(session),
-        TlsReadMode::Stream,
-        &[],
-    )
-    .await
-    .map_err(upstream_handshake_error)?;
+    Ok((session, hello))
+}
+
+async fn sample(plan: &ProbePlan, stream: Box<dyn AsyncStream>) -> io::Result<()> {
     let response = request_handshaken_http_sample(
-        Box::new(tls),
+        stream,
         &plan.url,
         HttpVersion::Http1,
         BodySampling::FirstChunk,
@@ -70,6 +79,20 @@ async fn connect(
     strategy: Strategy,
     hello: Vec<u8>,
 ) -> io::Result<Box<dyn AsyncStream>> {
+    let (hello, prepared) = prepare(strategy, hello).await?;
+    let budget = limited(dial.await?)?;
+    let mut stream = crate::anti_dpi::wrap_tcp(Box::new(budget), strategy, prepared, None);
+    stream
+        .write_all(&hello)
+        .await
+        .map_err(upstream_handshake_error)?;
+    Ok(stream)
+}
+
+async fn prepare(
+    strategy: Strategy,
+    hello: Vec<u8>,
+) -> io::Result<(Vec<u8>, crate::anti_dpi::PreparedSplits)> {
     let result = StreamProbe::from_prefix(hello)
         .finish(&mut tokio::io::empty(), Duration::ZERO)
         .await?;
@@ -80,26 +103,39 @@ async fn connect(
         )
     })?;
     let mut hello = result.prefix;
-    let prepared = crate::anti_dpi::prepare_auto_tcp(
+    let prepared = prepare_splits(strategy, &mut hello, validated)?;
+    Ok((hello, prepared))
+}
+
+fn prepare_splits(
+    strategy: Strategy,
+    hello: &mut Vec<u8>,
+    validated: crate::sniff::ValidatedTls,
+) -> io::Result<crate::anti_dpi::PreparedSplits> {
+    crate::anti_dpi::prepare_auto_tcp(
         strategy,
         TcpPrefix {
-            bytes: &mut hello,
+            bytes: hello,
             http_head_fields: None,
             tls: Some(validated),
             protocol: Some(TcpProtocol::Tls),
         },
     )
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::Unsupported {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                super::IncompatibleCandidate::BeforeDial,
-            )
-        } else {
-            error
-        }
-    })?;
-    let setup = dial.await?;
+    .map_err(candidate_error)
+}
+
+fn candidate_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Unsupported {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            super::IncompatibleCandidate::BeforeDial,
+        )
+    } else {
+        error
+    }
+}
+
+fn limited(setup: TcpClientSetupResult) -> io::Result<BudgetStream> {
     if setup
         .early_data
         .as_ref()
@@ -110,17 +146,11 @@ async fn connect(
             "unsolicited HTTPS probe data",
         ));
     }
-    let budget = BudgetStream {
+    Ok(BudgetStream {
         inner: setup.client_stream,
         read: MAX_READ_BYTES,
         write: MAX_WRITE_BYTES,
-    };
-    let mut stream = crate::anti_dpi::wrap_tcp(Box::new(budget), strategy, prepared, None);
-    stream
-        .write_all(&hello)
-        .await
-        .map_err(upstream_handshake_error)?;
-    Ok(stream)
+    })
 }
 
 fn upstream_handshake_error(error: io::Error) -> io::Error {

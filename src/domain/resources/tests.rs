@@ -67,7 +67,16 @@ fn packet_boundaries_apply_to_every_admission_limit() {
             Ok(())
         );
     }
-    let invalid = [
+    let invalid = invalid_tcp_limits(base)
+        .into_iter()
+        .chain(invalid_udp_limits(base));
+    for policy in invalid {
+        assert_eq!(policy.validate(), Err(InvalidPacketPolicy));
+    }
+}
+
+fn invalid_tcp_limits(base: PacketPolicy) -> [PacketPolicy; 4] {
+    [
         PacketPolicy {
             tcp_buffer_size: 1023,
             ..base
@@ -84,6 +93,11 @@ fn packet_boundaries_apply_to_every_admission_limit() {
             max_tcp_connections: Some(0),
             ..base
         },
+    ]
+}
+
+fn invalid_udp_limits(base: PacketPolicy) -> [PacketPolicy; 4] {
+    [
         PacketPolicy {
             max_udp_sessions: Some(0),
             ..base
@@ -100,10 +114,12 @@ fn packet_boundaries_apply_to_every_admission_limit() {
             max_udp_queued_bytes: Some(65534),
             ..base
         },
-    ];
-    for policy in invalid {
-        assert_eq!(policy.validate(), Err(InvalidPacketPolicy));
-    }
+    ]
+}
+
+#[test]
+fn udp_limit_accepts_one_maximum_datagram() {
+    let base = policy();
     assert_eq!(
         PacketPolicy {
             max_udp_queued_bytes: Some(65535),

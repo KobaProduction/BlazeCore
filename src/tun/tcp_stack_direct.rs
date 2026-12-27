@@ -36,6 +36,14 @@ use super::tcp_conn::{TcpConnection, TcpConnectionControl, TcpSocketState};
 use super::wake::{Wake, WakeReceiver};
 use crate::ip_stack::{direct_device::DirectDevice, packet_io::PacketIo, tcp_conn::stack};
 
+mod driver;
+mod ingress;
+#[cfg(all(unix, test))]
+use ingress::should_filter_packet;
+use ingress::{StackPacket, read_ingress_batch};
+type PendingResponses = Arc<Mutex<Option<Receiver<PacketBuffer>>>>;
+type Admission = Arc<tokio::sync::Semaphore>;
+type Permit = tokio::sync::OwnedSemaphorePermit;
 #[derive(Clone)]
 pub(super) struct StackConfig {
     pub mtu: u16,
@@ -88,11 +96,26 @@ pub struct NewTcpConnection {
     pub remote_addr: SocketAddr,
 }
 
+impl StackChannels {
+    fn new(
+        admission: Option<Admission>,
+        udp: Sender<PacketBuffer>,
+        tcp: mpsc::UnboundedSender<NewTcpConnection>,
+        ready: oneshot::Sender<()>,
+    ) -> Self {
+        Self {
+            admission,
+            udp,
+            tcp,
+            ready: Some(ready),
+        }
+    }
+}
 struct StackChannels {
     admission: Option<Arc<tokio::sync::Semaphore>>,
     udp: Sender<PacketBuffer>,
     tcp: mpsc::UnboundedSender<NewTcpConnection>,
-    ready: oneshot::Sender<()>,
+    ready: Option<oneshot::Sender<()>>,
 }
 
 /// Direct TCP Stack Manager.
@@ -110,7 +133,7 @@ pub struct TcpStackDirect {
     ready: Option<oneshot::Receiver<()>>,
     completion: oneshot::Receiver<io::Result<()>>,
     /// Receiver waiting for handoff to the stack thread.
-    pending_udp_response_rx: Arc<Mutex<Option<Receiver<PacketBuffer>>>>,
+    pending_udp_response_rx: PendingResponses,
 }
 
 impl Drop for TcpStackDirect {
@@ -141,74 +164,37 @@ impl TcpStackDirect {
         admission: Option<Arc<tokio::sync::Semaphore>>,
         (wake, wake_rx): (Wake, WakeReceiver),
     ) -> io::Result<Self> {
+        let (mut stack, channels, completion_tx) = Self::channels(wake, admission);
+        let worker = driver::Worker {
+            channels,
+            running: stack.running.clone(),
+            pending: stack.pending_udp_response_rx.clone(),
+            wake: stack.wake.clone(),
+            reader: wake_rx,
+        };
+        stack.thread_handle = Some(worker.spawn(device, config, completion_tx)?);
+        Ok(stack)
+    }
+    fn channels(
+        wake: Wake,
+        admission: Option<Admission>,
+    ) -> (Self, StackChannels, oneshot::Sender<io::Result<()>>) {
         let (udp_tx, udp_rx) = mpsc::channel(UDP_INGRESS_QUEUE_CAPACITY);
         let (tcp_tx, tcp_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (completion_tx, completion) = oneshot::channel();
-
-        let running = Arc::new(AtomicBool::new(true));
-        let pending_udp_response_rx = Arc::new(Mutex::new(None));
-
-        let thread_handle = {
-            let running = running.clone();
-            let pending_udp_response_rx = pending_udp_response_rx.clone();
-            let stack_wake = wake.clone();
-
-            thread::Builder::new()
-                .name("blazecore-smoltcp-direct".to_owned())
-                .spawn(move || {
-                    // Publish completion before dropping the UDP return channel, so a
-                    // worker's channel error cannot hide the stack's exit result.
-                    let mut udp_response_rx = None;
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                        let device = DirectDevice::with_io(device, usize::from(config.mtu));
-                        run_direct_stack_thread(
-                            device,
-                            config,
-                            StackChannels {
-                                admission,
-                                udp: udp_tx,
-                                tcp: tcp_tx,
-                                ready: ready_tx,
-                            },
-                            running.clone(),
-                            &pending_udp_response_rx,
-                            &mut udp_response_rx,
-                            (stack_wake, wake_rx),
-                        )
-                    }));
-
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(panic_info) => {
-                            let msg = if let Some(s) = panic_info.downcast_ref::<&str>() {
-                                s.to_string()
-                            } else if let Some(s) = panic_info.downcast_ref::<String>() {
-                                s.clone()
-                            } else {
-                                "Unknown panic".to_string()
-                            };
-                            Err(io::Error::other(format!(
-                                "TUN stack thread panicked: {msg}"
-                            )))
-                        }
-                    };
-
-                    running.store(false, Ordering::Relaxed);
-                    let _ = completion_tx.send(result);
-                })?
-        };
-
-        Ok(Self {
-            thread_handle: Some(thread_handle),
+        let channels = StackChannels::new(admission, udp_tx, tcp_tx, ready_tx);
+        let stack = Self {
+            thread_handle: None,
             wake,
-            running,
+            running: Arc::new(AtomicBool::new(true)),
             udp_rx: Some(udp_rx),
             tcp_rx: Some(tcp_rx),
             ready: Some(ready_rx),
             completion,
-            pending_udp_response_rx,
-        })
+            pending_udp_response_rx: Arc::new(Mutex::new(None)),
+        };
+        (stack, channels, completion_tx)
     }
 
     pub fn wake_handle(&self) -> Wake {
@@ -257,248 +243,15 @@ impl TcpStackDirect {
 const MAX_PACKET_BATCH: usize = 64;
 const MAX_EGRESS_SWEEPS: usize = 8;
 
-/// Run the direct smoltcp stack thread.
-fn run_direct_stack_thread(
-    mut device: DirectDevice<impl PacketIo>,
-    config: StackConfig,
-    channels: StackChannels,
-    running: Arc<AtomicBool>,
-    pending_udp_response_rx: &Mutex<Option<Receiver<PacketBuffer>>>,
-    udp_response_rx: &mut Option<Receiver<PacketBuffer>>,
-    (stack_wake, mut wake_rx): (Wake, WakeReceiver),
-) -> io::Result<()> {
-    let StackChannels {
-        admission,
-        udp: udp_tx,
-        tcp: tcp_tx,
-        ready,
-    } = channels;
-    let mut ready = Some(ready);
-    info!("smoltcp direct stack thread initializing...");
-
-    let mut iface = direct_interface(&mut device);
-    let mut flows = TcpFlows {
-        set: SocketSet::new(vec![]),
-        sockets: HashMap::new(),
-        active: HashMap::new(),
-    };
-
-    let mut poll_count: u64 = 0;
-    let mut last_log_time = std::time::Instant::now();
-
-    let mut wait_error_count: u32 = 0;
-    info!("smoltcp direct stack thread started, entering main loop");
-
-    while running.load(Ordering::Relaxed) {
-        wake_rx.drain()?;
-        if let Ok(mut pending) = pending_udp_response_rx.lock()
-            && let Some(rx) = pending.take()
-        {
-            *udp_response_rx = Some(rx);
-        }
-        let responses_written = flush_udp_responses(&device, udp_response_rx.as_mut())?;
-        let (packets_read, stack_packets) = read_ingress_batch(&mut device, &config, &udp_tx)?;
-
-        if packets_read > 0 {
-            wait_error_count = 0;
-        }
-
-        if !running.load(Ordering::Relaxed) {
-            break;
-        }
-
-        iface.poll_maintenance(stack_now());
-        for (pkt, flow) in stack_packets {
-            flows.ingest(
-                &mut iface,
-                &mut device,
-                (pkt, flow),
-                &config,
-                admission.as_ref(),
-                &stack_wake,
-            )?;
-        }
-
-        for (&handle, info) in &mut flows.sockets {
-            info.pump(
-                handle,
-                flows.set.get_mut::<TcpSocket>(handle),
-                &tcp_tx,
-                stack_now(),
-            );
-        }
-
-        flush_stack_egress(&mut iface, &mut device, &mut flows.set)?;
-        let has_local_work =
-            reconcile_sockets(&mut flows.sockets, &mut flows.set, &mut flows.active);
-        if let Some(ready) = ready.take() {
-            let _ = ready.send(());
-        }
-
-        poll_count += 1;
-        if last_log_time.elapsed() >= Duration::from_secs(30) {
-            debug!(
-                "smoltcp direct stack: polls={}, active_sockets={}",
-                poll_count,
-                flows.sockets.len()
-            );
-            last_log_time = std::time::Instant::now();
-        }
-
-        if packets_read >= MAX_PACKET_BATCH
-            || responses_written >= MAX_PACKET_BATCH
-            || has_local_work
-        {
-            continue;
-        }
-
-        let now = stack_now();
-        let delay = stack::tcp_poll_delay(
-            now,
-            iface.poll_delay(now, &flows.set),
-            flows.sockets.values().map(|info| &*info.control),
-        );
-        wait_for_stack(
-            &device,
-            &mut wake_rx,
-            delay.map(Into::into),
-            &mut wait_error_count,
-        )?;
-    }
-
-    // The managed device outlives the stack. Notify established clients before releasing it.
-    for handle in flows.sockets.keys() {
-        flows.set.get_mut::<TcpSocket>(*handle).abort();
-    }
-    let _ = flush_stack_egress(&mut iface, &mut device, &mut flows.set);
-    info!("smoltcp direct stack thread stopped");
-    Ok(())
+struct FlowInput<'a> {
+    config: &'a StackConfig,
+    admission: Option<&'a Admission>,
+    wake: &'a Wake,
 }
-
-fn wait_for_stack(
-    device: &DirectDevice<impl PacketIo>,
-    wake: &mut WakeReceiver,
-    delay: Option<Duration>,
-    consecutive_errors: &mut u32,
-) -> io::Result<()> {
-    const MAX_WAIT_ERRORS: u32 = 10;
-
-    #[cfg(all(unix, test))]
-    if let Some(gate) = wake.before_wait.take() {
-        assert!(delay.is_none(), "idle test must not rely on a timer wakeup");
-        gate.pause();
-    }
-    match device.wait(wake, delay) {
-        Ok(_) => *consecutive_errors = 0,
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-        Err(error) => {
-            *consecutive_errors += 1;
-            if *consecutive_errors >= MAX_WAIT_ERRORS {
-                return Err(error);
-            }
-            warn!("TUN poll error ({consecutive_errors}): {error}");
-        }
-    }
-    Ok(())
+struct PendingOpen {
+    incoming: CreatedTcpConnection,
+    permit: Option<Permit>,
 }
-
-fn direct_interface(device: &mut DirectDevice<impl PacketIo>) -> Interface {
-    let mut iface_config = InterfaceConfig::new(HardwareAddress::Ip);
-    iface_config.random_seed = rand::random();
-
-    let mut iface = Interface::new(iface_config, device, stack_now());
-
-    iface.update_ip_addrs(|addrs| {
-        if let Err(e) = addrs.push(IpCidr::new(IpAddress::v4(0, 0, 0, 1), 0)) {
-            warn!("Failed to add IPv4 address: {:?}", e);
-        }
-        if let Err(e) = addrs.push(IpCidr::new(IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1), 0)) {
-            warn!("Failed to add IPv6 address: {:?}", e);
-        }
-    });
-
-    if let Err(e) = iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1))
-    {
-        warn!("Failed to add IPv4 route: {:?}", e);
-    }
-    if let Err(e) = iface
-        .routes_mut()
-        .add_default_ipv6_route(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1))
-    {
-        warn!("Failed to add IPv6 route: {:?}", e);
-    }
-
-    iface.set_any_ip(true);
-    iface
-}
-
-fn flush_udp_responses(
-    device: &DirectDevice<impl PacketIo>,
-    udp_response_rx: Option<&mut Receiver<PacketBuffer>>,
-) -> io::Result<usize> {
-    let mut responses_written = 0;
-    if let Some(udp_rx) = udp_response_rx {
-        for _ in 0..MAX_PACKET_BATCH {
-            let Ok(pkt) = udp_rx.try_recv() else { break };
-            responses_written += 1;
-            device.write_packet(&pkt)?;
-        }
-    }
-    Ok(responses_written)
-}
-
-type TcpFlow = (SocketAddr, SocketAddr, bool);
-type StackPacket = (PacketBuffer, Option<TcpFlow>);
-
-fn read_ingress_batch(
-    device: &mut DirectDevice<impl PacketIo>,
-    config: &StackConfig,
-    udp_tx: &Sender<PacketBuffer>,
-) -> io::Result<(usize, Vec<StackPacket>)> {
-    let mut stack_packets = Vec::new();
-    let mut packets_read = 0;
-
-    while packets_read < MAX_PACKET_BATCH {
-        let Some(pkt) = device.try_recv()? else {
-            break;
-        };
-        packets_read += 1;
-
-        if should_filter_packet(&pkt) {
-            trace!("Filtered packet, len={}", pkt.len());
-            continue;
-        }
-
-        let Some(protocol) = get_ip_protocol(&pkt) else {
-            continue;
-        };
-        trace!(
-            "Received packet: protocol={:?}, len={}",
-            protocol,
-            pkt.len()
-        );
-        match protocol {
-            IpProtocol::Tcp if config.tcp_enabled => {
-                if let Some(flow) = extract_tcp_info(&pkt) {
-                    stack_packets.push((pkt, Some(flow)));
-                }
-            }
-            IpProtocol::Icmp | IpProtocol::Icmpv6 if config.icmp_enabled => {
-                stack_packets.push((pkt, None));
-            }
-            IpProtocol::Udp if config.udp_enabled => {
-                let _ = udp_tx.try_send(pkt);
-            }
-            _ => {
-                trace!("ignoring packet with protocol {:?}", protocol);
-            }
-        }
-    }
-    Ok((packets_read, stack_packets))
-}
-
 struct TcpFlows {
     set: SocketSet<'static>,
     sockets: HashMap<SocketHandle, SocketInfo>,
@@ -511,65 +264,82 @@ impl TcpFlows {
         iface: &mut Interface,
         device: &mut DirectDevice<impl PacketIo>,
         (packet, flow): StackPacket,
-        config: &StackConfig,
-        admission: Option<&Arc<tokio::sync::Semaphore>>,
-        stack_wake: &Wake,
+        input: &FlowInput<'_>,
     ) -> io::Result<()> {
         let known = flow.and_then(|(src, dst, _)| self.active.get(&(src, dst)).copied());
         let incoming = match (flow, known) {
             (Some((src, dst, true)), None) => {
-                if config
-                    .resource_limits
-                    .tcp_connection_limit()
-                    .is_some_and(|limit| self.sockets.len() >= limit)
-                {
+                let Ok(permit) = self.admit(input) else {
                     return Ok(());
-                }
-                let permit = match admission {
-                    Some(admission) => match admission.clone().try_acquire_owned() {
-                        Ok(permit) => Some(permit),
-                        Err(_) => return Ok(()),
-                    },
-                    None => None,
                 };
-                create_tcp_connection(
-                    src,
-                    dst,
-                    &mut self.set,
-                    stack_wake,
-                    config.resource_limits.tcp_buffer_size,
-                )
-                .map(|connection| (src, dst, connection, permit))
+                self.listen(src, dst, input, permit)
             }
             _ => None,
         };
+        self.poll_packet(iface, device, packet)?;
+        if let Some(open) = incoming {
+            self.register(open);
+        } else if let Some(handle) = known {
+            self.remove_reset_open(handle);
+        }
+        Ok(())
+    }
+
+    fn poll_packet(
+        &mut self,
+        iface: &mut Interface,
+        device: &mut DirectDevice<impl PacketIo>,
+        packet: PacketBuffer,
+    ) -> io::Result<()> {
         device.store_packet(packet);
         iface.poll_ingress_single(stack_now(), device, &mut self.set);
         if let Some(error) = device.take_send_error() {
             return Err(error);
         }
-        if let Some((src_addr, dst_addr, incoming, permit)) = incoming {
-            let handle = incoming.handle;
-            // Admission follows smoltcp's TCP flag and option validation.
-            if self.set.get::<TcpSocket>(handle).state() != TcpState::SynReceived {
-                self.set.remove(handle);
-                return Ok(());
-            }
-            self.sockets.insert(
-                handle,
-                SocketInfo {
-                    _permit: permit,
-                    control: incoming.control,
-                    src_addr,
-                    dst_addr,
-                    pending: Some(incoming.connection),
-                },
-            );
-            self.active.insert((src_addr, dst_addr), handle);
-        } else if let Some(handle) = known {
-            self.remove_reset_open(handle);
-        }
         Ok(())
+    }
+
+    fn admit(&self, input: &FlowInput<'_>) -> Result<Option<Permit>, ()> {
+        let limit = input.config.resource_limits.tcp_connection_limit();
+        if limit.is_some_and(|limit| self.sockets.len() >= limit) {
+            return Err(());
+        }
+        input
+            .admission
+            .map(|pool| pool.clone().try_acquire_owned().map_err(|_| ()))
+            .transpose()
+    }
+    fn listen(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        input: &FlowInput<'_>,
+        permit: Option<Permit>,
+    ) -> Option<PendingOpen> {
+        let buffer = input.config.resource_limits.tcp_buffer_size;
+        let incoming = create_tcp_connection(src, dst, &mut self.set, input.wake, buffer)?;
+        Some(PendingOpen { incoming, permit })
+    }
+    fn register(&mut self, PendingOpen { incoming, permit }: PendingOpen) {
+        let handle = incoming.handle;
+        // Admission follows smoltcp's TCP flag and option validation.
+        if self.set.get::<TcpSocket>(handle).state() != TcpState::SynReceived {
+            self.set.remove(handle);
+            return;
+        }
+        let src_addr = incoming.connection.source_addr;
+        let dst_addr = incoming.connection.remote_addr;
+        self.sockets.insert(
+            handle,
+            SocketInfo {
+                _permit: permit,
+                control: incoming.control,
+                src_addr,
+                dst_addr,
+                pending: Some(incoming.connection),
+            },
+        );
+        self.active.insert((src_addr, dst_addr), handle);
     }
 
     fn remove_reset_open(&mut self, handle: SocketHandle) {
@@ -624,17 +394,19 @@ fn reconcile_sockets(
             socket_set.remove(*handle);
             return false;
         }
-        let control = &info.control;
-        has_local_work |= (!is_closed && control.should_abort())
-            || (socket.can_recv() && !control.recv_buffer_full())
-            || (socket.can_send() && !control.send_buffer_empty())
-            || (!is_closed
-                && control.send_state() == TcpSocketState::Close
-                && control.send_buffer_empty()
-                && socket.send_queue() == 0);
+        has_local_work |= pending_io(socket, &info.control, is_closed);
         true
     });
     has_local_work
+}
+fn pending_io(socket: &TcpSocket<'_>, control: &TcpConnectionControl, is_closed: bool) -> bool {
+    (!is_closed && control.should_abort())
+        || (socket.can_recv() && !control.recv_buffer_full())
+        || (socket.can_send() && !control.send_buffer_empty())
+        || (!is_closed
+            && control.send_state() == TcpSocketState::Close
+            && control.send_buffer_empty()
+            && socket.send_queue() == 0)
 }
 
 struct CreatedTcpConnection {
@@ -651,13 +423,7 @@ fn create_tcp_connection(
     wake: &Wake,
     buffer_size: usize,
 ) -> Option<CreatedTcpConnection> {
-    let mut socket = stack::tcp_socket(buffer_size);
-    socket.set_timeout(Some(stack::TCP_HANDSHAKE_TIMEOUT));
-
-    if let Err(e) = socket.listen(dst_addr) {
-        warn!("Failed to listen on socket for {}: {:?}", dst_addr, e);
-        return None;
-    }
+    let socket = listening_socket(dst_addr, buffer_size)?;
 
     debug!("Creating TCP connection: {} -> {}", src_addr, dst_addr);
 
@@ -677,143 +443,15 @@ fn create_tcp_connection(
     })
 }
 
-/// Extract IP protocol from a raw IP packet.
-fn get_ip_protocol(packet: &[u8]) -> Option<IpProtocol> {
-    if packet.is_empty() {
+fn listening_socket(dst_addr: SocketAddr, buffer_size: usize) -> Option<TcpSocket<'static>> {
+    let mut socket = stack::tcp_socket(buffer_size);
+    socket.set_timeout(Some(stack::TCP_HANDSHAKE_TIMEOUT));
+
+    if let Err(e) = socket.listen(dst_addr) {
+        warn!("Failed to listen on socket for {}: {:?}", dst_addr, e);
         return None;
     }
-
-    let version = packet[0] >> 4;
-    match version {
-        4 => Ipv4Packet::new_checked(packet)
-            .ok()
-            .map(|p| p.next_header()),
-        6 => Ipv6Packet::new_checked(packet)
-            .ok()
-            .map(|p| p.next_header()),
-        _ => None,
-    }
-}
-
-/// Extract TCP connection info from a raw IP packet.
-fn extract_tcp_info(packet: &[u8]) -> Option<TcpFlow> {
-    if packet.is_empty() {
-        return None;
-    }
-
-    let version = packet[0] >> 4;
-    match version {
-        4 => {
-            let ip = Ipv4Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Tcp || ip.frag_offset() != 0 || ip.more_frags() {
-                return None;
-            }
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-            let src_addr = SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip.src_addr().octets())),
-                tcp.src_port(),
-            );
-            let dst_addr = SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip.dst_addr().octets())),
-                tcp.dst_port(),
-            );
-            let is_syn = tcp.syn() && !tcp.ack();
-            Some((src_addr, dst_addr, is_syn))
-        }
-        6 => {
-            let ip = Ipv6Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Tcp {
-                return None;
-            }
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-            let src_addr = SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip.src_addr().octets())),
-                tcp.src_port(),
-            );
-            let dst_addr = SocketAddr::new(
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip.dst_addr().octets())),
-                tcp.dst_port(),
-            );
-            let is_syn = tcp.syn() && !tcp.ack();
-            Some((src_addr, dst_addr, is_syn))
-        }
-        _ => None,
-    }
-}
-
-/// Check if an IP packet should be filtered.
-fn should_filter_packet(packet: &[u8]) -> bool {
-    if packet.is_empty() {
-        return true;
-    }
-
-    let version = packet[0] >> 4;
-    match version {
-        4 => {
-            if let Ok(ip) = Ipv4Packet::new_checked(packet) {
-                let src = ip.src_addr();
-                let dst = ip.dst_addr();
-
-                let src_bytes = src.octets();
-                let dst_bytes = dst.octets();
-
-                // Filter unspecified source
-                if src_bytes == [0, 0, 0, 0] {
-                    return true;
-                }
-                // Filter multicast source
-                if src_bytes[0] >= 224 && src_bytes[0] <= 239 {
-                    return true;
-                }
-                // Filter broadcast destination
-                if dst_bytes == [255, 255, 255, 255] {
-                    return true;
-                }
-                // Filter multicast destination
-                if dst_bytes[0] >= 224 && dst_bytes[0] <= 239 {
-                    return true;
-                }
-                // Filter unspecified destination
-                if dst_bytes == [0, 0, 0, 0] {
-                    return true;
-                }
-
-                false
-            } else {
-                true
-            }
-        }
-        6 => {
-            if let Ok(ip) = Ipv6Packet::new_checked(packet) {
-                let src = ip.src_addr();
-                let dst = ip.dst_addr();
-                if src.to_ipv4_mapped().is_some() || dst.to_ipv4_mapped().is_some() {
-                    return true;
-                }
-
-                let src_bytes = src.octets();
-                let dst_bytes = dst.octets();
-
-                // Filter unspecified source
-                if src_bytes == [0u8; 16] {
-                    return true;
-                }
-                // Filter multicast destination
-                if dst_bytes[0] == 0xff {
-                    return true;
-                }
-                // Filter unspecified destination
-                if dst_bytes == [0u8; 16] {
-                    return true;
-                }
-
-                false
-            } else {
-                true
-            }
-        }
-        _ => true,
-    }
+    Some(socket)
 }
 
 #[cfg(all(unix, test))]

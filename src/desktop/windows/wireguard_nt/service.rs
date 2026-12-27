@@ -74,30 +74,34 @@ fn serve(service: &Service, handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        verify_configuration(&service.sid)?;
-        let identity = super::identity::Identity::current()?;
-        identity.verify_current()?;
-        let generation = server::recover().await?;
-        let listener = pipe::listen(pipe::NAME, &service.sid, true)?;
-        report(
-            handle,
-            SERVICE_RUNNING,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
-            false,
-        )?;
-        let task = server::run(listener, generation, service.stop.clone(), || {
-            pipe::listen(pipe::NAME, &service.sid, false)
-        });
-        tokio::pin!(task);
-        tokio::select! {
-            _result = &mut task => _result,
-            _ = service.stop.cancelled() => {
-                let status = report(handle, SERVICE_STOP_PENDING, 0, false);
-                task.await.and(status)
-            }
+    runtime.block_on(serve_async(service, handle))
+}
+async fn serve_async(service: &Service, handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+    verify_configuration(&service.sid)?;
+    let identity = super::identity::Identity::current()?;
+    identity.verify_current()?;
+    let generation = server::recover().await?;
+    let listener = pipe::listen(pipe::NAME, &service.sid, true)?;
+    report_running(handle)?;
+    let task = server::run(listener, generation, service.stop.clone(), || {
+        pipe::listen(pipe::NAME, &service.sid, false)
+    });
+    tokio::pin!(task);
+    tokio::select! {
+        _result = &mut task => _result,
+        _ = service.stop.cancelled() => {
+            let status = report(handle, SERVICE_STOP_PENDING, 0, false);
+            task.await.and(status)
         }
-    })
+    }
+}
+fn report_running(handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+    report(
+        handle,
+        SERVICE_RUNNING,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        false,
+    )
 }
 
 unsafe extern "system" fn control(
@@ -169,6 +173,17 @@ pub(in crate::desktop::windows) fn running_pid() -> io::Result<Option<u32>> {
         }
         Err(error) => return Err(error),
     };
+    let status = query_status(&service)?;
+    if status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "BlazeCoreNativeGuard is installed but not running",
+        ));
+    }
+    Ok(Some(status.dwProcessId))
+}
+
+fn query_status(service: &Handle) -> io::Result<SERVICE_STATUS_PROCESS> {
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0;
     let result = unsafe {
@@ -183,13 +198,7 @@ pub(in crate::desktop::windows) fn running_pid() -> io::Result<Option<u32>> {
     if result == 0 {
         return Err(io::Error::last_os_error());
     }
-    if status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "BlazeCoreNativeGuard is installed but not running",
-        ));
-    }
-    Ok(Some(status.dwProcessId))
+    Ok(status)
 }
 
 pub(super) fn verify_peer(pipe: &NamedPipeClient, expected: u32) -> io::Result<()> {
@@ -217,6 +226,13 @@ fn verify_configuration(operator: &str) -> io::Result<()> {
     let service = Handle::checked(unsafe {
         OpenServiceW(manager.0, wide(NAME).as_ptr(), SERVICE_QUERY_CONFIG)
     })?;
+    let data = query_config(&service)?;
+    let config = unsafe { &*data.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    validate_config(config, operator)?;
+    verify_sid(&service)
+}
+fn query_config(service: &Handle) -> io::Result<Vec<u64>> {
+    use windows_sys::Win32::System::Services::QueryServiceConfigW;
     let mut needed = 0;
     unsafe { QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed) };
     if needed == 0 || needed > 65536 {
@@ -227,7 +243,13 @@ fn verify_configuration(operator: &str) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    let config = unsafe { &*data.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    Ok(data)
+}
+fn validate_config(
+    config: &windows_sys::Win32::System::Services::QUERY_SERVICE_CONFIGW,
+    operator: &str,
+) -> io::Result<()> {
+    use windows_sys::Win32::System::Services::*;
     let expected = format!(
         "\"{}\" windows-native-guard-service {}",
         super::loader::system_directory()?
@@ -245,6 +267,25 @@ fn verify_configuration(operator: &str) -> io::Result<()> {
             "native guard SCM configuration differs from the protected service contract",
         ));
     }
+    Ok(())
+}
+fn verify_sid(service: &Handle) -> io::Result<()> {
+    use windows_sys::Win32::System::Services::*;
+    let sid = read_sid(service)?;
+    if sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "native guard service SID must be enabled",
+        ));
+    }
+    Ok(())
+}
+
+fn read_sid(
+    service: &Handle,
+) -> io::Result<windows_sys::Win32::System::Services::SERVICE_SID_INFO> {
+    use windows_sys::Win32::System::Services::*;
+    let mut needed = 0;
     let mut sid = SERVICE_SID_INFO::default();
     if unsafe {
         QueryServiceConfig2W(
@@ -258,13 +299,7 @@ fn verify_configuration(operator: &str) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    if sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "native guard service SID must be enabled",
-        ));
-    }
-    Ok(())
+    Ok(sid)
 }
 fn read_string(value: *const u16) -> io::Result<String> {
     if value.is_null() {

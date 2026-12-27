@@ -13,6 +13,14 @@ use super::selection::ConfigSelection;
 use super::server::ServerConfig;
 use super::tun::TunConfig;
 
+#[cfg(test)]
+mod decode;
+#[cfg(test)]
+mod group_type_tests;
+mod named_pem;
+mod rule_groups;
+use rule_groups::{policy_rules, serialize_source_rules, source_rules};
+
 /// A named group of client proxies.
 ///
 /// Groups can reference other groups using `ConfigSelection::GroupName`.
@@ -152,6 +160,13 @@ impl ClientGroupMember {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainFields {
+    name: Option<String>,
+    chain: OneOrSome<ClientChainHop>,
+}
+
 impl<'de> Deserialize<'de> for ClientGroupMember {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -160,13 +175,7 @@ impl<'de> Deserialize<'de> for ClientGroupMember {
             .as_object()
             .is_some_and(|map| map.contains_key("chain"))
         {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Fields {
-                name: Option<String>,
-                chain: OneOrSome<ClientChainHop>,
-            }
-            let fields: Fields = serde_json::from_value(value).map_err(D::Error::custom)?;
+            let fields: ChainFields = serde_json::from_value(value).map_err(D::Error::custom)?;
             Ok(Self::from_chain(
                 fields.name,
                 ClientChain { hops: fields.chain },
@@ -255,62 +264,79 @@ fn default_group_type() -> String {
 impl TryFrom<RawClientGroup> for ClientConfigGroup {
     type Error = String;
 
-    fn try_from(raw: RawClientGroup) -> Result<Self, Self::Error> {
-        let client_chains = match (raw.client_chains, raw.client_proxies) {
-            (Some(_), Some(_)) => {
-                return Err("cannot specify both client_proxy/client_proxies and client_chain/client_chains in a client group".into());
-            }
-            (Some(chains), None) => chains,
-            (None, Some(proxies)) => {
-                log::warn!(
-                    "client_proxy/client_proxies is deprecated; use client_chain/client_chains. \
-                     Preserve group alternatives with explicit wrappers: [{{chain: [a]}}, {{chain: [b]}}]; \
-                     a bare [a, b] now specifies sequential hops."
-                );
-                match proxies {
-                    OneOrSome::One(proxy) => OneOrSome::One(ClientGroupMember::Client(proxy)),
-                    OneOrSome::Some(proxies) => OneOrSome::Some(
-                        proxies.into_iter().map(ClientGroupMember::Client).collect(),
-                    ),
-                }
-            }
-            (None, None) => return Err("client group requires client_chain/client_chains".into()),
-        };
-        let kind = raw.kind.as_str();
-        if kind != "selector" && raw.default.is_some() {
-            return Err("default is only valid for selector groups".into());
-        }
-        if kind != "url-test"
-            && (raw.url.is_some()
-                || raw.interval.is_some()
-                || raw.timeout.is_some()
-                || raw.tolerance.is_some()
-                || raw.lazy.is_some())
-        {
-            return Err("url, interval, timeout, tolerance and lazy require type: url-test".into());
-        }
-        let group_type = match kind {
-            "round-robin" => GroupType::RoundRobin,
-            "selector" => GroupType::Selector,
-            "url-test" => {
-                let config = UrlTestConfig {
-                    url: raw.url.ok_or("url-test requires url")?,
-                    interval: raw.interval.unwrap_or(300),
-                    timeout: raw.timeout.unwrap_or(5000),
-                    tolerance: raw.tolerance.unwrap_or(50),
-                    lazy: raw.lazy.unwrap_or(true),
-                };
-                config.validate().map_err(|error| error.to_string())?;
-                GroupType::UrlTest(config)
-            }
-            _ => return Err(format!("unknown client group type: {kind}")),
-        };
+    fn try_from(mut raw: RawClientGroup) -> Result<Self, Self::Error> {
+        let client_chains = raw.take_chains()?;
+        let group_type = raw.group_type()?;
         Ok(Self {
             client_group: raw.client_group,
             group_type,
             default: raw.default,
             client_chains,
         })
+    }
+}
+
+impl RawClientGroup {
+    fn take_chains(&mut self) -> Result<OneOrSome<ClientGroupMember>, String> {
+        let chains = match (self.client_chains.take(), self.client_proxies.take()) {
+            (Some(_), Some(_)) => {
+                return Err("cannot specify both client_proxy/client_proxies and client_chain/client_chains in a client group".into());
+            }
+            (Some(chains), None) => chains,
+            (None, Some(proxies)) => legacy_members(proxies),
+            (None, None) => return Err("client group requires client_chain/client_chains".into()),
+        };
+        Ok(chains)
+    }
+    fn group_type(&mut self) -> Result<GroupType, String> {
+        let kind = self.kind.as_str();
+        if kind != "selector" && self.default.is_some() {
+            return Err("default is only valid for selector groups".into());
+        }
+        if kind != "url-test" && self.has_probe_settings() {
+            return Err("url, interval, timeout, tolerance and lazy require type: url-test".into());
+        }
+        let group_type = match kind {
+            "round-robin" => GroupType::RoundRobin,
+            "selector" => GroupType::Selector,
+            "url-test" => GroupType::UrlTest(self.url_test()?),
+            _ => return Err(format!("unknown client group type: {kind}")),
+        };
+        Ok(group_type)
+    }
+    fn has_probe_settings(&self) -> bool {
+        self.url.is_some()
+            || self.interval.is_some()
+            || self.timeout.is_some()
+            || self.tolerance.is_some()
+            || self.lazy.is_some()
+    }
+    fn url_test(&mut self) -> Result<UrlTestConfig, String> {
+        let config = UrlTestConfig {
+            url: self.url.take().ok_or("url-test requires url")?,
+            interval: self.interval.unwrap_or(300),
+            timeout: self.timeout.unwrap_or(5000),
+            tolerance: self.tolerance.unwrap_or(50),
+            lazy: self.lazy.unwrap_or(true),
+        };
+        config.validate().map_err(|error| error.to_string())?;
+        Ok(config)
+    }
+}
+
+fn legacy_members(
+    proxies: OneOrSome<ConfigSelection<ClientConfig>>,
+) -> OneOrSome<ClientGroupMember> {
+    log::warn!(
+        "client_proxy/client_proxies is deprecated; use client_chain/client_chains. \
+                     Preserve group alternatives with explicit wrappers: [{{chain: [a]}}, {{chain: [b]}}]; \
+                     a bare [a, b] now specifies sequential hops."
+    );
+    match proxies {
+        OneOrSome::One(proxy) => OneOrSome::One(ClientGroupMember::Client(proxy)),
+        OneOrSome::Some(proxies) => {
+            OneOrSome::Some(proxies.into_iter().map(ClientGroupMember::Client).collect())
+        }
     }
 }
 
@@ -336,245 +362,12 @@ impl UrlTestConfig {
     }
 }
 
-#[cfg(test)]
-mod group_type_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn automatic_policy_errors_name_url_test() {
-        let automatic = UrlTestConfig {
-            url: "http://127.0.0.1/".into(),
-            interval: 30,
-            timeout: 1000,
-            tolerance: 50,
-            lazy: true,
-        };
-        let error = automatic.validate().unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "url-test URL is denied by probe destination policy"
-        );
-    }
-
-    #[test]
-    fn removed_fallback_type_and_health_check_are_rejected() {
-        let base = json!({"client_group":"out", "type":"fallback", "client_proxies":["direct"]});
-        let error = serde_json::from_value::<ClientConfigGroup>(base.clone()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown client group type: fallback")
-        );
-        for kind in ["fallback", "round-robin", "selector", "url-test"] {
-            for check in [
-                None,
-                Some(json!(null)),
-                Some(json!({
-                    "url":"https://probe.invalid/", "interval_secs":30
-                })),
-            ] {
-                let mut raw = base.clone();
-                raw["type"] = json!(kind);
-                if kind == "url-test" {
-                    raw["url"] = json!("https://probe.invalid/");
-                }
-                let rejected = kind == "fallback" || check.is_some();
-                if let Some(check) = check {
-                    raw["health_check"] = check;
-                }
-                assert_eq!(
-                    serde_json::from_value::<ClientConfigGroup>(raw.clone()).is_err(),
-                    rejected,
-                    "JSON {raw}"
-                );
-                assert_eq!(
-                    serde_json::from_str::<ClientConfigGroup>(
-                        &serde_json::to_string(&raw).unwrap()
-                    )
-                    .is_err(),
-                    rejected,
-                    "YAML {raw}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn url_test_defaults_and_serialization_use_only_type() {
-        let raw = json!({"client_group":"auto", "type":"url-test", "url":"http://probe.invalid/", "client_chains":["direct"]});
-        let group: ClientConfigGroup = serde_json::from_value(raw).unwrap();
-        assert_eq!(
-            group.group_type,
-            GroupType::UrlTest(UrlTestConfig {
-                url: "http://probe.invalid/".into(),
-                interval: 300,
-                timeout: 5000,
-                tolerance: 50,
-                lazy: true,
-            })
-        );
-        let encoded = serde_json::to_value(&group).unwrap();
-        assert_eq!(encoded["type"], "url-test");
-        assert!(encoded.get("strategy").is_none());
-        assert_eq!(
-            serde_json::from_value::<ClientConfigGroup>(encoded)
-                .unwrap()
-                .group_type,
-            group.group_type
-        );
-        let group: ClientConfigGroup =
-            serde_json::from_value(json!({"client_group":"rr", "client_chains":["direct"]}))
-                .unwrap();
-        assert_eq!(group.group_type, GroupType::RoundRobin);
-    }
-
-    #[test]
-    fn legacy_group_fields_keep_alternatives_and_serialize_unambiguously() {
-        for field in ["client_proxy", "client_proxies"] {
-            let group: ClientConfigGroup = serde_json::from_value(json!({
-                "client_group": "rr", field: ["a", "b"]
-            }))
-            .unwrap();
-            assert_eq!(group.client_chains.len(), 2);
-            let encoded = serde_json::to_value(&group).unwrap();
-            assert!(encoded.get(field).is_none());
-            let decoded: ClientConfigGroup = serde_json::from_value(encoded).unwrap();
-            assert_eq!(decoded.client_chains.len(), 2);
-            for (member, expected) in decoded.client_chains.iter().zip(["a", "b"]) {
-                assert_eq!(member.explicit_name(), Some(expected));
-            }
-        }
-        let group: ClientConfigGroup = serde_json::from_value(json!({
-            "client_group": "rr",
-            "client_chains": ["direct"]
-        }))
-        .unwrap();
-        assert_eq!(group.group_type, GroupType::RoundRobin);
-        assert!(group.default.is_none());
-        assert_eq!(
-            serde_json::to_value(group).unwrap(),
-            json!({
-                "client_group": "rr",
-                "type": "round-robin",
-                "client_chains": {"chain": ["direct"]}
-            })
-        );
-    }
-
-    #[test]
-    fn url_test_rejects_removed_unknown_and_incompatible_group_settings() {
-        let base = json!({"client_group":"auto", "type":"url-test", "url":"http://probe.invalid/", "client_chains":["direct"]});
-        for (field, value) in [
-            ("strategy", json!("url-test")),
-            ("type", json!("urltest")),
-            ("type", json!(null)),
-            ("type", json!("fallback")),
-            ("default", json!("DIRECT")),
-            ("url", json!("ftp://probe.invalid/")),
-            ("url", json!("http://u:p@probe.invalid/")),
-            ("url", json!("http://127.0.0.1/")),
-            ("url", json!("http://[::ffff:127.0.0.1]/")),
-            ("url", json!("http://169.254.1.1/")),
-            ("url", json!("http://198.18.0.1/")),
-            ("url", json!("http://[::]/")),
-            ("url", json!("http://224.0.0.1/")),
-            ("interval", json!(0)),
-            ("interval", json!(86401)),
-            ("interval", json!(1)),
-            ("timeout", json!(0)),
-            ("timeout", json!(60001)),
-            ("tolerance", json!(-1)),
-            ("tolerance", json!(65536)),
-            ("lazy", json!("true")),
-            ("typo", json!(true)),
-        ] {
-            let mut raw = base.clone();
-            raw[field] = value;
-            assert!(
-                serde_json::from_value::<ClientConfigGroup>(raw.clone()).is_err(),
-                "{raw}"
-            );
-        }
-        for kind in ["round-robin", "selector"] {
-            for (field, value) in [
-                ("url", json!("http://probe.invalid/")),
-                ("interval", json!(10)),
-                ("timeout", json!(10)),
-                ("tolerance", json!(0)),
-                ("lazy", json!(false)),
-                ("strategy", json!(kind)),
-            ] {
-                let mut raw =
-                    json!({"client_group":"test", "type":kind, "client_chains":["direct"]});
-                raw[field] = value;
-                assert!(
-                    serde_json::from_value::<ClientConfigGroup>(raw.clone()).is_err(),
-                    "{raw}"
-                );
-            }
-        }
-        for members in [
-            json!([]),
-            json!([{"chain":["direct"]}, {"chain":["direct"]}]),
-        ] {
-            let mut raw = base.clone();
-            raw["client_chains"] = members;
-            let configs = serde_json::from_value(json!([raw]));
-            assert!(
-                configs.is_err() || crate::config::create_server_configs(configs.unwrap()).is_err()
-            );
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConfigGroup {
     pub rule_group: String,
     #[serde(alias = "rule", deserialize_with = "policy_rules")]
     pub rules: OneOrSome<RuleConfig>,
-}
-
-fn policy_rules<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<OneOrSome<RuleConfig>, D::Error> {
-    use serde::de::Error;
-    use serde_json::Value;
-
-    let value = Value::deserialize(deserializer)?;
-    let is_list = value.is_array();
-    let values = match value {
-        Value::Array(values) => values,
-        value => vec![value],
-    };
-    if values.is_empty() {
-        return Err(Error::custom("rule group cannot be empty"));
-    }
-    let mut policies = Vec::new();
-    for (index, value) in values.into_iter().enumerate() {
-        let context = |error| {
-            if is_list {
-                D::Error::custom(format!("rules[{index}]: {error}"))
-            } else {
-                D::Error::custom(format!("rules: {error}"))
-            }
-        };
-        let policy = if value.is_string() {
-            Err(serde_json::Error::custom(
-                "action-free file sources moved to rule_source_group; rule_group requires policy objects",
-            ))
-        } else {
-            serde_json::from_value(value)
-        };
-        policies.push(policy.map_err(context)?);
-    }
-    Ok(if is_list {
-        OneOrSome::Some(policies)
-    } else {
-        OneOrSome::One(policies.pop().unwrap())
-    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -589,47 +382,6 @@ pub struct RuleSourceGroup {
     pub rules: Vec<crate::rules::Expression>,
 }
 
-fn source_rules<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<crate::rules::Expression>, D::Error> {
-    use serde::de::Error;
-    use serde_json::Value;
-    let value = Value::deserialize(deserializer)?;
-    let is_list = value.is_array();
-    let values = match value {
-        Value::Array(values) => values,
-        value => vec![value],
-    };
-    if values.is_empty() {
-        return Err(Error::custom("rule source group cannot be empty"));
-    }
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| match value {
-            Value::String(path) => Ok(crate::rules::Expression::Source(
-                crate::rule_set::RuleSource::from_path(path.into()),
-            )),
-            value => crate::rules::Expression::from_config(value).map_err(|error| {
-                if is_list {
-                    Error::custom(format!("rules[{index}]: {error}"))
-                } else {
-                    Error::custom(format!("rules: {error}"))
-                }
-            }),
-        })
-        .collect()
-}
-
-fn serialize_source_rules<S: serde::Serializer>(
-    rules: &[crate::rules::Expression],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serde_json::to_value(rules)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
-}
-
 #[derive(Debug, Clone)]
 pub struct NamedPem {
     pub pem: String, // The name identifier
@@ -642,115 +394,14 @@ pub enum PemSource {
     Data(String),
 }
 
-impl<'de> Deserialize<'de> for NamedPem {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::de::Deserializer<'de>,
-    {
-        use serde::de::{Error, MapAccess, Visitor};
-        use std::fmt;
-
-        struct NamedPemVisitor;
-
-        impl<'de> Visitor<'de> for NamedPemVisitor {
-            type Value = NamedPem;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a NamedPem with 'pem' and either 'path' or 'data' fields")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut pem_name: Option<String> = None;
-                let mut path: Option<String> = None;
-                let mut data: Option<String> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "pem" => {
-                            if pem_name.is_some() {
-                                return Err(Error::duplicate_field("pem"));
-                            }
-                            pem_name = Some(map.next_value()?);
-                        }
-                        "path" => {
-                            if path.is_some() {
-                                return Err(Error::duplicate_field("path"));
-                            }
-                            path = Some(map.next_value()?);
-                        }
-                        "data" => {
-                            if data.is_some() {
-                                return Err(Error::duplicate_field("data"));
-                            }
-                            data = Some(map.next_value()?);
-                        }
-                        _ => {
-                            return Err(Error::unknown_field(&key, &["pem", "path", "data"]));
-                        }
-                    }
-                }
-
-                let pem_name = pem_name.ok_or_else(|| Error::missing_field("pem"))?;
-
-                let source = match (path, data) {
-                    (Some(p), None) => PemSource::Path(p),
-                    (None, Some(d)) => PemSource::Data(d),
-                    (Some(_), Some(_)) => {
-                        return Err(Error::custom(
-                            "NamedPem cannot have both 'path' and 'data' fields",
-                        ));
-                    }
-                    (None, None) => {
-                        return Err(Error::custom(
-                            "NamedPem must have either 'path' or 'data' field",
-                        ));
-                    }
-                };
-
-                Ok(NamedPem {
-                    pem: pem_name,
-                    source,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(NamedPemVisitor)
-    }
-}
-
-impl Serialize for NamedPem {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::ser::Serializer,
-    {
-        use serde::ser::SerializeMap;
-
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("pem", &self.pem)?;
-
-        match &self.source {
-            PemSource::Path(path) => {
-                map.serialize_entry("path", path)?;
-            }
-            PemSource::Data(data) => {
-                map.serialize_entry("data", data)?;
-            }
-        }
-
-        map.end()
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Config {
     ClashApi(super::ClashApiConfig),
     CacheFile(super::CacheFileConfig),
     CertificateSource(crate::certificates::NamedSource),
-    GlobalSettings(GlobalSettings),
+    GlobalSettings(#[serde(serialize_with = "serialize_global")] GlobalSettings),
     Server(ServerConfig),
     /// TUN device server - accepts IP packets from a TUN device.
     /// This is separate from Server because TUN doesn't use bind_location or transport.
@@ -763,177 +414,14 @@ pub enum Config {
     NamedPem(NamedPem),
 }
 
-#[cfg(test)]
-impl<'de> serde::de::Deserialize<'de> for Config {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::de::Deserializer<'de>,
-    {
-        use serde::de::Error;
-        use serde_json::Value;
-
-        // First deserialize to a generic Value to inspect the structure
-        let value = Value::deserialize(deserializer)?;
-
-        // Check if it's a mapping (as all our configs should be)
-        let map = value.as_object().ok_or_else(|| {
-            Error::custom("Expected a JSON object for Config, but found a different type")
-        })?;
-
-        if map.contains_key("rule_cache_dir") {
-            return Err(Error::custom(
-                "rule_cache_dir must be inside global_settings",
-            ));
-        }
-        if map.contains_key("global_settings") || map.contains_key("global_limits") {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct GlobalSettingsEntry {
-                #[serde(alias = "global_limits")]
-                global_settings: Option<GlobalSettings>,
-            }
-            let legacy = map.contains_key("global_limits");
-            let entry = serde_json::from_value::<GlobalSettingsEntry>(value)
-                .map_err(|e| Error::custom(format!("invalid global settings: {e}")))?;
-            if legacy {
-                log::warn!(
-                    "global_limits will be deprecated in the next version; rename it to global_settings"
-                );
-            }
-            return Ok(Config::GlobalSettings(
-                entry.global_settings.unwrap_or_default(),
-            ));
-        }
-        if map.contains_key("clash_api_address") || map.contains_key("clash_api_path") {
-            return serde_json::from_value(value)
-                .map(Config::ClashApi)
-                .map_err(Error::custom);
-        }
-        if map.contains_key("cache_file_path") {
-            return serde_json::from_value(value)
-                .map(Config::CacheFile)
-                .map_err(Error::custom);
-        }
-
-        // Look for discriminating fields
-        let has_client_group = map.contains_key("client_group");
-        let has_rule_group = map.contains_key("rule_group");
-        let has_dns_group = map.contains_key("dns_group");
-        let has_address = map.contains_key("address");
-        let has_addresses = map.contains_key("addresses");
-        let has_path_field = map.contains_key("path");
-        let has_pem = map.contains_key("pem");
-
-        // These fields identify TUN, including managed profiles with an unnamed adapter.
-        let is_tun_config = ["device_name", "device_fd", "auto_route"]
-            .into_iter()
-            .any(|key| map.contains_key(key));
-
-        // Try to determine which variant based on fields
-        if map.contains_key("rule_set") {
-            Err(Error::custom(
-                "rule_set was replaced by rule_source_group with file paths in rules",
-            ))
-        } else if map.contains_key("certificate_source") {
-            serde_json::from_value(value)
-                .map(Config::CertificateSource)
-                .map_err(|e| {
-                    Error::custom(format!("invalid certificate source configuration: {e}"))
-                })
-        } else if has_pem {
-            // NamedPem (pem field is unique to NamedPem)
-            serde_json::from_value(value)
-                .map(Config::NamedPem)
-                .map_err(|e| Error::custom(format!("invalid named PEM config: {e}")))
-        } else if has_client_group
-            && (map.contains_key("anti_dpi")
-                || map.contains_key("max_segment_size")
-                || map.contains_key("receive_window_clamp")
-                || map.contains_key("udp_dont_fragment")
-                || map.contains_key("udp_allow_ipv4_fragmentation")
-                || map.contains_key("udp_ipv4_option_padding_bytes")
-                || map.contains_key("udp_hop_limit")
-                || map.contains_key("udp_hop_limit_datagrams")
-                || map.contains_key("tcp_hop_limit")
-                || map.contains_key("tcp_user_timeout_ms")
-                || map.contains_key("tcp_notsent_lowat_bytes")
-                || map.contains_key("ip_family")
-                || map.contains_key("tcp_inspection_timeout_ms")
-                || map.contains_key("tcp_inspection_max_bytes")
-                || map.contains_key("tcp_reject_before_dial"))
-        {
-            serde_json::from_value(value)
-                .map(Config::DirectOutbound)
-                .map_err(|e| Error::custom(format!("invalid profiled Direct outbound: {e}")))
-        } else if has_client_group {
-            // ClientConfigGroup
-            serde_json::from_value(value)
-                .map(Config::ClientConfigGroup)
-                .map_err(|e| Error::custom(format!("invalid client config group: {e}")))
-        } else if map.contains_key("rule_source_group") {
-            serde_json::from_value(value)
-                .map(Config::RuleSourceGroup)
-                .map_err(|e| Error::custom(format!("invalid rule source group: {e}")))
-        } else if has_rule_group {
-            // RuleConfigGroup
-            serde_json::from_value(value)
-                .map(Config::RuleConfigGroup)
-                .map_err(|e| Error::custom(format!("invalid rule config group: {e}")))
-        } else if has_dns_group {
-            // DnsConfigGroup
-            serde_json::from_value(value)
-                .map(Config::DnsConfigGroup)
-                .map_err(|e| Error::custom(format!("invalid DNS config group: {e}")))
-        } else if is_tun_config {
-            serde_json::from_value(value)
-                .map(Config::TunServer)
-                .map_err(|e| Error::custom(format!("invalid TUN config: {e}")))
-        } else if has_address || has_addresses || has_path_field || map.contains_key("protocol") {
-            // ServerConfig - its custom deserializer validates unknown fields
-            serde_json::from_value(value)
-                .map(Config::Server)
-                .map_err(|e| Error::custom(format!("invalid server config: {e}")))
-        } else {
-            // Provide a helpful error message listing what fields we found
-            let found_fields: Vec<String> = map.keys().cloned().collect();
-
-            Err(Error::custom(format!(
-                "Unable to determine config type. Found fields: {found_fields:?}. Expected one of:\n\
-                - Server config: must have 'address', 'addresses', or 'path' field\n\
-                - Client config group: must have 'client_group' field\n\
-                - Rule config group: must have 'rule_group' field\n\
-                - DNS config group: must have 'dns_group' field\n\
-                - Global settings: must have 'global_settings' field"
-            )))
-        }
-    }
-}
-
-impl serde::ser::Serialize for Config {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::ser::Serializer,
-    {
-        match self {
-            Config::ClashApi(config) => config.serialize(serializer),
-            Config::CacheFile(config) => config.serialize(serializer),
-            Config::CertificateSource(source) => source.serialize(serializer),
-            Config::GlobalSettings(settings) => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("global_settings", settings)?;
-                map.end()
-            }
-            Config::Server(server) => server.serialize(serializer),
-            Config::TunServer(tun) => tun.serialize(serializer),
-            Config::ClientConfigGroup(group) => group.serialize(serializer),
-            Config::DirectOutbound(outbound) => outbound.serialize(serializer),
-            Config::RuleConfigGroup(group) => group.serialize(serializer),
-            Config::RuleSourceGroup(group) => group.serialize(serializer),
-            Config::DnsConfigGroup(group) => group.serialize(serializer),
-            Config::NamedPem(pem) => pem.serialize(serializer),
-        }
-    }
+fn serialize_global<S: serde::Serializer>(
+    settings: &GlobalSettings,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry("global_settings", settings)?;
+    map.end()
 }
 
 #[cfg(test)]

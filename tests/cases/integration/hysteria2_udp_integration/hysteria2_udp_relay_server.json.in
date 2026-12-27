@@ -1,0 +1,19 @@
+[
+  {{
+    "address": "{}:{}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "{}",
+      "udp_enabled": true
+    }}
+  }}
+]

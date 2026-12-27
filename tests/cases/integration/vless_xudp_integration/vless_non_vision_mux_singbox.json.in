@@ -1,0 +1,36 @@
+{{
+  "log": {{
+    "level": "info"
+  }},
+  "inbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "{}",
+      "listen_port": {},
+      "users": [
+        {{
+          "uuid": "{}"
+        }}
+      ]
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-out",
+      "server": "{}",
+      "server_port": {},
+      "uuid": "{}",
+      "tls": {{
+        "enabled": true,
+        "server_name": "test.local",
+        "insecure": true
+      }},
+      "packet_encoding": "xudp"
+    }}
+  ],
+  "route": {{
+    "final": "vless-out"
+  }}
+}}

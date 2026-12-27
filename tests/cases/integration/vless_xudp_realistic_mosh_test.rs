@@ -26,14 +26,70 @@ use common::certs::generate_test_cert_files as generate_test_cert;
 #[tokio::test]
 async fn test_xudp_with_localhost_hostname() -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = common::port_helper::PortHelper::new();
-    let (blazecore_vless_ip, blazecore_vless_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
+    let (core_ip, core_port) = port_helper.get_listener_port();
+    let (peer_ip, peer_port) = port_helper.get_listener_port();
+    let (_v6, _v4, udp_echo_port) = localhost_echoes().await?;
+    log_ports(core_port, peer_port, udp_echo_port);
 
+    let (cert, key) = generate_test_cert()?;
+    let blazecore_config = core_config(&core_ip, core_port, &cert, &key);
+    let singbox_config = peer_config(&core_ip, core_port, &peer_ip, peer_port);
+
+    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
+
+    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
+
+    // Wait for both servers to be ready
+    port_helper.wait_for_all_ports().await?;
+    check_mosh(peer_ip, peer_port, udp_echo_port).await
+}
+
+async fn localhost_echoes() -> common::TestResult<(
+    common::test_servers::TestServer,
+    common::test_servers::TestServer,
+    u16,
+)> {
     let echo_v6 = start_udp_echo_server_with_suffix("::1", 0, b" [ECHOED]").await?;
     let udp_echo_port = echo_v6.local_addr().port();
     let _echo_v4 =
         start_udp_echo_server_with_suffix("127.0.0.1", udp_echo_port, b" [ECHOED]").await?;
+    Ok((echo_v6, _echo_v4, udp_echo_port))
+}
 
+fn core_config(
+    blazecore_vless_ip: &str,
+    blazecore_vless_port: u16,
+    cert_temp_path: &tempfile::TempPath,
+    key_temp_path: &tempfile::TempPath,
+) -> String {
+    format!(
+        include_str!("vless_integration/vision_tls_server.json.in"),
+        blazecore_vless_ip,
+        blazecore_vless_port,
+        serde_json::json!(AsRef::<Path>::as_ref(cert_temp_path)),
+        serde_json::json!(AsRef::<Path>::as_ref(key_temp_path)),
+        TEST_UUID
+    )
+}
+
+fn peer_config(
+    blazecore_vless_ip: &str,
+    blazecore_vless_port: u16,
+    singbox_vless_ip: &str,
+    singbox_vless_port: u16,
+) -> String {
+    format!(
+        include_str!("vless_xudp_integration/blazecore_vless_vision_xudp_udp_echo_singbox.json.in"),
+        singbox_vless_ip,
+        singbox_vless_port,
+        TEST_UUID,
+        blazecore_vless_ip,
+        blazecore_vless_port,
+        TEST_UUID
+    )
+}
+
+fn log_ports(blazecore_vless_port: u16, singbox_vless_port: u16, udp_echo_port: u16) {
     eprintln!(
         "[TEST] Using ports: blazecore VLESS={}, sing-box VLESS inbound={}, UDP Echo={}",
         blazecore_vless_port, singbox_vless_port, udp_echo_port
@@ -43,90 +99,13 @@ async fn test_xudp_with_localhost_hostname() -> Result<(), Box<dyn std::error::E
         "[TEST] Started UDP echo servers on localhost:{}",
         udp_echo_port
     );
+}
 
-    let (cert_temp_path, key_temp_path) = generate_test_cert()?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "tls_targets": {{
-        "test.local": {{
-          "cert": {},
-          "key": {},
-          "vision": true,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": true
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        serde_json::json!(AsRef::<Path>::as_ref(&cert_temp_path)),
-        serde_json::json!(AsRef::<Path>::as_ref(&key_temp_path)),
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "test.local",
-        "insecure": true
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        blazecore_vless_ip,
-        blazecore_vless_port,
-        TEST_UUID
-    );
-
-    let (_blazecore_guard, _blazecore_config_file) = start_blazecore_server(&blazecore_config)?;
-
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    // Wait for both servers to be ready
-    port_helper.wait_for_all_ports().await?;
-
+async fn check_mosh(
+    singbox_vless_ip: String,
+    singbox_vless_port: u16,
+    udp_echo_port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
     let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
     let mut client = VlessUdpClient::connect(

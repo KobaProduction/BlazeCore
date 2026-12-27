@@ -22,18 +22,7 @@ pub fn server(port: u16) -> Value {
                 "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
             }],
         },
-        "rules": [
-            {
-                "masks": ["fd88::1/128", "::1/128"],
-                "action": "allow",
-                "override_address": "[::1]:0",
-            },
-            {
-                "masks": ["0.0.0.0/0"],
-                "action": "allow",
-                "override_address": "127.0.0.1:0",
-            },
-        ],
+        "rules": server_rules(),
     })
 }
 pub fn client(port: u16) -> Value {
@@ -62,4 +51,19 @@ pub fn socks(port: u16) -> Value {
             "client_chain": ["wg"],
         }],
     })
+}
+
+fn server_rules() -> Value {
+    json!([
+        {
+            "masks": ["fd88::1/128", "::1/128"],
+            "action": "allow",
+            "override_address": "[::1]:0",
+        },
+        {
+            "masks": ["0.0.0.0/0"],
+            "action": "allow",
+            "override_address": "127.0.0.1:0",
+        },
+    ])
 }

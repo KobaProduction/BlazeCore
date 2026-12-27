@@ -14,11 +14,7 @@ pub(super) fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u
     let mut chunk = [0; 8192];
     loop {
         let input = decoder.total_in() as usize;
-        let output = decoder.total_out();
-        let status = decoder
-            .decompress(&bytes[input..], &mut chunk, flate2::FlushDecompress::None)
-            .map_err(|e| invalid(format!("invalid zlib stream: {e}")))?;
-        let written = (decoder.total_out() - output) as usize;
+        let (status, written) = inflate_chunk(&mut decoder, &bytes[input..], &mut chunk)?;
         append_inflated(&mut result, &chunk[..written], budget)?;
         if status == flate2::Status::StreamEnd {
             if decoder.total_in() as usize != bytes.len() {
@@ -32,6 +28,18 @@ pub(super) fn inflate(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<u
     }
 }
 
+fn inflate_chunk(
+    decoder: &mut flate2::Decompress,
+    input: &[u8],
+    chunk: &mut [u8],
+) -> io::Result<(flate2::Status, usize)> {
+    let output = decoder.total_out();
+    let status = decoder
+        .decompress(input, chunk, flate2::FlushDecompress::None)
+        .map_err(|e| invalid(format!("invalid zlib stream: {e}")))?;
+    let written = (decoder.total_out() - output) as usize;
+    Ok((status, written))
+}
 pub(super) fn append_inflated(
     output: &mut Vec<u8>,
     bytes: &[u8],
@@ -148,17 +156,8 @@ impl<'a> Reader<'a> {
         if self.byte()? != u8::from(mrs) {
             return Err(invalid("unsupported domain-set encoding version"));
         }
-        let words = |r: &mut Self| -> io::Result<Vec<u64>> {
-            let len = r.count(mrs, MAX_INFLATED / 8, 8)?;
-            r.charge(len * 8)?;
-            let mut words = Vec::with_capacity(len);
-            for _ in 0..len {
-                words.push(r.u64()?);
-            }
-            Ok(words)
-        };
-        let leaves = words(self)?;
-        let bitmap = words(self)?;
+        let leaves = self.words(mrs)?;
+        let bitmap = self.words(mrs)?;
         let len = self.count(mrs, MAX_INFLATED / 16, 1)?;
         let labels = self.take(len)?;
         if !labels.is_ascii() {
@@ -168,67 +167,94 @@ impl<'a> Reader<'a> {
         if bitmap.len() > (2 * nodes).div_ceil(64) || leaves.len() > nodes.div_ceil(64) {
             return Err(invalid("oversized domain bitmap padding"));
         }
-        let bit =
-            |words: &[u64], i: usize| words.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0);
         // The wire format numbers nodes breadth-first. Each zero is an edge;
         // each one ends a node's children. No rank/select matcher is needed.
         self.charge(nodes * 4)?;
-        let mut parents = vec![0u32; nodes];
-        let mut next = 1;
-        let mut cursor = 0;
+        let mut trie = DomainTrie::new(labels, &bitmap);
+        trie.connect(&leaves)?;
+        trie.keys(&leaves, self.budget)
+    }
+    fn words(&mut self, mrs: bool) -> io::Result<Vec<u64>> {
+        let len = self.count(mrs, MAX_INFLATED / 8, 8)?;
+        self.charge(len * 8)?;
+        let mut words = Vec::with_capacity(len);
+        for _ in 0..len {
+            words.push(self.u64()?);
+        }
+        Ok(words)
+    }
+}
+fn bit(words: &[u64], i: usize) -> bool {
+    words.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+}
+struct DomainTrie<'a> {
+    labels: &'a [u8],
+    parents: Vec<u32>,
+    next: usize,
+    cursor: usize,
+    bitmap: &'a [u64],
+}
+impl<'a> DomainTrie<'a> {
+    fn new(labels: &'a [u8], bitmap: &'a [u64]) -> Self {
+        Self {
+            labels,
+            parents: vec![0; labels.len() + 1],
+            next: 1,
+            cursor: 0,
+            bitmap,
+        }
+    }
+    fn connect(&mut self, leaves: &[u64]) -> io::Result<()> {
+        let nodes = self.parents.len();
         for parent in 0..nodes {
-            if parent >= next {
+            if parent >= self.next {
                 return Err(invalid("disconnected domain trie"));
             }
-            let mut previous = None;
-            loop {
-                if cursor >= bitmap.len() * 64 {
-                    return Err(invalid("truncated domain bitmap"));
-                }
-                let terminal = bit(&bitmap, cursor);
-                cursor += 1;
-                if terminal {
-                    break;
-                }
-                if next >= nodes {
-                    return Err(invalid("too many domain edges"));
-                }
-                let label = labels[next - 1];
-                if previous.is_some_and(|p| p >= label) {
-                    return Err(invalid("unordered or duplicate domain edges"));
-                }
-                previous = Some(label);
-                parents[next] = parent as u32;
-                next += 1;
-            }
+            self.children(parent)?;
         }
-        if next != nodes
-            || (cursor..bitmap.len() * 64).any(|i| bit(&bitmap, i))
-            || (nodes..leaves.len() * 64).any(|i| bit(&leaves, i))
+        if self.next != nodes
+            || (self.cursor..self.bitmap.len() * 64).any(|i| bit(self.bitmap, i))
+            || (nodes..leaves.len() * 64).any(|i| bit(leaves, i))
         {
             return Err(invalid("inconsistent domain bitmap or terminal padding"));
         }
+        Ok(())
+    }
+    fn terminal(&mut self) -> io::Result<bool> {
+        if self.cursor >= self.bitmap.len() * 64 {
+            return Err(invalid("truncated domain bitmap"));
+        }
+        let terminal = bit(self.bitmap, self.cursor);
+        self.cursor += 1;
+        Ok(terminal)
+    }
+    fn children(&mut self, parent: usize) -> io::Result<()> {
+        let mut previous = None;
+        while !self.terminal()? {
+            let Some(label) = self.labels.get(self.next - 1).copied() else {
+                return Err(invalid("too many domain edges"));
+            };
+            if previous.is_some_and(|p| p >= label) {
+                return Err(invalid("unordered or duplicate domain edges"));
+            }
+            previous = Some(label);
+            self.parents[self.next] = parent as u32;
+            self.next += 1;
+        }
+        Ok(())
+    }
+    fn keys(&self, leaves: &[u64], budget: &mut dyn Charge) -> io::Result<Vec<String>> {
         let mut keys = Vec::new();
         let mut total = 0usize;
-        for node in 0..nodes {
-            if !bit(&leaves, node) {
+        for node in 0..self.parents.len() {
+            if !bit(leaves, node) {
                 continue;
             }
             if keys.len() == MAX_ENTRIES {
                 return Err(invalid("domain entry limit exceeded"));
             }
-            self.budget.charge(576, 1).map_err(invalid_error)?;
-            let mut key = Vec::new();
-            let mut n = node;
-            // Walking terminal to root reverses the encoded key, recovering the
-            // original ASCII domain (with any source-specific prefix marker).
-            while n != 0 {
-                if key.len() == 256 {
-                    return Err(invalid("oversized domain trie key"));
-                }
-                key.push(labels[n - 1]);
-                n = parents[n] as usize;
-            }
+            budget.charge(576, 1).map_err(invalid_error)?;
+            let key = self.key(node)?;
             total += key.len();
             if total > MAX_INFLATED {
                 return Err(invalid("domain enumeration budget exceeded"));
@@ -236,6 +262,19 @@ impl<'a> Reader<'a> {
             keys.push(String::from_utf8(key).map_err(|_| invalid("invalid domain key"))?);
         }
         Ok(keys)
+    }
+    fn key(&self, mut n: usize) -> io::Result<Vec<u8>> {
+        let mut key = Vec::new();
+        // Walking terminal to root reverses the encoded key, recovering the
+        // original ASCII domain (with any source-specific prefix marker).
+        while n != 0 {
+            if key.len() == 256 {
+                return Err(invalid("oversized domain trie key"));
+            }
+            key.push(self.labels[n - 1]);
+            n = self.parents[n] as usize;
+        }
+        Ok(key)
     }
 }
 

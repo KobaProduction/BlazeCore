@@ -121,7 +121,12 @@ async fn test_blazecore_naiveproxy_concurrent_requests() -> Result<(), Box<dyn s
         .with_local_http_server()
         .build()
         .await?;
+    concurrent_requests(fixture).await
+}
 
+async fn concurrent_requests(
+    fixture: common::test_fixture::BuiltFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Create 5 concurrent requests
     // Pre-create paths so they live long enough for the futures
     let paths: Vec<String> = (0..5)
@@ -158,7 +163,12 @@ async fn test_blazecore_naiveproxy_wrong_password() -> Result<(), Box<dyn std::e
         .with_local_http_server()
         .build()
         .await?;
+    assert_authentication_failure(fixture).await
+}
 
+async fn assert_authentication_failure(
+    fixture: common::test_fixture::BuiltFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Use raw curl to check for failure without panicking
     let ip = fixture.local_server_ip().ok_or("No local server IP")?;
     let port = fixture.local_server_port().ok_or("No local server port")?;
@@ -193,27 +203,7 @@ async fn test_blazecore_naiveproxy_wrong_username() -> Result<(), Box<dyn std::e
         .with_local_http_server()
         .build()
         .await?;
-
-    // Use raw curl to check for failure without panicking
-    let ip = fixture.local_server_ip().ok_or("No local server IP")?;
-    let port = fixture.local_server_port().ok_or("No local server port")?;
-    let url = format!("http://{}:{}/bytes/1024", ip, port);
-    let options = common::curl::CurlOptions::new()
-        .proxy(format!(
-            "http://{}:{}",
-            fixture.entry_ip(),
-            fixture.entry_port()
-        ))
-        .timeout(10);
-
-    let output = common::curl::run_curl(&url, options).await?;
-
-    // Should fail with non-zero exit code (authentication error causes connection failure)
-    assert!(
-        !output.status.success(),
-        "Expected authentication failure but curl succeeded"
-    );
-    Ok(())
+    assert_authentication_failure(fixture).await
 }
 
 // IPv6 and Hostname Destination Tests
@@ -341,136 +331,17 @@ async fn test_blazecore_naiveproxy_very_large_transfer() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn test_blazecore_naiveproxy_fallback_static_files() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::fs;
-    use tempfile::tempdir;
-
-    // Create a temp directory with test files
-    let temp_dir = tempdir()?;
-    let index_content = b"<html><body>Hello from fallback!</body></html>";
-    let test_content = b"Test file content 12345";
-
-    fs::write(temp_dir.path().join("index.html"), index_content)?;
-    fs::write(temp_dir.path().join("test.txt"), test_content)?;
-
-    // Create subdir with file
-    fs::create_dir(temp_dir.path().join("subdir"))?;
-    fs::write(
-        temp_dir.path().join("subdir").join("nested.txt"),
-        b"Nested file",
-    )?;
-
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    // Build fixture with fallback
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-
-    // Use --resolve to map the SNI hostname to the test server IP
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // Test: Direct HTTPS request (non-CONNECT, no auth) should get index.html
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert!(
-        output.status.success(),
-        "Expected success for index.html, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let body = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        body.contains("Hello from fallback"),
-        "Expected fallback content, got: {}",
-        body
-    );
-
-    // Test: Request specific file
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .resolve(&resolve_entry);
-    let output = common::curl::run_curl(
-        &format!("https://{}:{}/test.txt", sni, server_port),
-        options,
-    )
-    .await?;
-
-    assert!(output.status.success(), "Expected success for test.txt");
-    let body = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        body.contains("Test file content"),
-        "Expected test.txt content, got: {}",
-        body
-    );
-
-    // Test: Nested file
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .resolve(&resolve_entry);
-    let output = common::curl::run_curl(
-        &format!("https://{}:{}/subdir/nested.txt", sni, server_port),
-        options,
-    )
-    .await?;
-
-    assert!(output.status.success(), "Expected success for nested.txt");
-    let body = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        body.contains("Nested file"),
-        "Expected nested file content, got: {}",
-        body
-    );
-
-    // Test: Non-existent file should return 404
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .fail_on_http_error(true)
-        .resolve(&resolve_entry);
-    let output = common::curl::run_curl(
-        &format!("https://{}:{}/nonexistent.txt", sni, server_port),
-        options,
-    )
-    .await?;
-
-    assert!(
-        !output.status.success(),
-        "Expected failure for non-existent file"
-    );
-
-    // Test: Path traversal should be blocked
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .fail_on_http_error(true)
-        .resolve(&resolve_entry);
-    let output = common::curl::run_curl(
-        &format!("https://{}:{}/subdir/../../../etc/passwd", sni, server_port),
-        options,
-    )
-    .await?;
-
-    assert!(
-        !output.status.success(),
-        "Expected failure for path traversal attempt"
-    );
-
+    let temp_dir = static_files()?;
+    let fixture = fallback_server(temp_dir.path().to_str().unwrap()).await?;
+    for (path, expected) in [
+        ("", Some("Hello from fallback")),
+        ("test.txt", Some("Test file content")),
+        ("subdir/nested.txt", Some("Nested file")),
+        ("nonexistent.txt", None),
+        ("subdir/../../../etc/passwd", None),
+    ] {
+        check_file(&fixture, path, expected).await?;
+    }
     Ok(())
 }
 
@@ -478,14 +349,20 @@ async fn test_blazecore_naiveproxy_fallback_static_files() -> Result<(), Box<dyn
 #[tokio::test]
 async fn test_blazecore_naiveproxy_with_fallback_proxy_still_works()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs;
-    use tempfile::tempdir;
-
-    // Create a temp directory for fallback
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
+    let temp_dir = fallback_directory()?;
     let fallback_path = temp_dir.path().to_str().unwrap();
+    let fixture = proxy_with_fallback(fallback_path).await?;
 
+    // Test: Normal proxy request should work (authenticated CONNECT)
+    let body = fixture.test_local_server("/bytes/1024", false).await?;
+    assert_eq!(body.len(), 1024, "Expected 1024 bytes through proxy");
+
+    Ok(())
+}
+
+async fn proxy_with_fallback(
+    fallback_path: &str,
+) -> Result<common::test_fixture::BuiltFixture, Box<dyn std::error::Error>> {
     // Build fixture with both fallback and local server
     let fixture = ProxyTestFixture::new()
         .with_blazecore_naiveproxy_client()
@@ -498,12 +375,7 @@ async fn test_blazecore_naiveproxy_with_fallback_proxy_still_works()
         .with_local_http_server()
         .build()
         .await?;
-
-    // Test: Normal proxy request should work (authenticated CONNECT)
-    let body = fixture.test_local_server("/bytes/1024", false).await?;
-    assert_eq!(body.len(), 1024, "Expected 1024 bytes through proxy");
-
-    Ok(())
+    Ok(fixture)
 }
 
 // Probe Resistance Tests
@@ -514,208 +386,33 @@ async fn test_blazecore_naiveproxy_with_fallback_proxy_still_works()
 #[tokio::test]
 async fn test_naiveproxy_probe_resistance_http11_connect() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::fs;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HTTP/1.1 CONNECT should return 400 Bad Request (not 407 Proxy Auth Required)
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .http_version("1.1")
-        .method("CONNECT")
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(400));
-
-    Ok(())
+    probe("1.1", "CONNECT", 400).await
 }
 
 /// Test HTTP/1.1 probe resistance - POST should return 400
 #[tokio::test]
 async fn test_naiveproxy_probe_resistance_http11_post() -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HTTP/1.1 POST should return 400 Bad Request
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .http_version("1.1")
-        .method("POST")
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(400));
-
-    Ok(())
+    probe("1.1", "POST", 400).await
 }
 
 /// Test HTTP/1.1 probe resistance - OPTIONS should return 200 OK
 #[tokio::test]
 async fn test_naiveproxy_probe_resistance_http11_options() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::fs;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HTTP/1.1 OPTIONS should return 200 OK
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .http_version("1.1")
-        .method("OPTIONS")
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(200));
-
-    Ok(())
+    probe("1.1", "OPTIONS", 200).await
 }
 
 /// Test HTTP/2 probe resistance - POST should return 400
 #[tokio::test]
 async fn test_naiveproxy_probe_resistance_http2_post() -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HTTP/2 POST should return 400 Bad Request
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .http_version("2")
-        .method("POST")
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(400));
-
-    Ok(())
+    probe("2", "POST", 400).await
 }
 
 /// Test HTTP/2 probe resistance - OPTIONS should return 200 OK
 #[tokio::test]
 async fn test_naiveproxy_probe_resistance_http2_options() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::fs;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir()?;
-    fs::write(temp_dir.path().join("index.html"), b"<html>Fallback</html>")?;
-    let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HTTP/2 OPTIONS should return 200 OK
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .http_version("2")
-        .method("OPTIONS")
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(200));
-
-    Ok(())
+    probe("2", "OPTIONS", 200).await
 }
 
 /// Test no fallback path configured - GET should return 401 Unauthorized
@@ -726,24 +423,7 @@ async fn test_naiveproxy_no_fallback_returns_401() -> Result<(), Box<dyn std::er
         .with_blazecore_naiveproxy_server()
         .build()
         .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = NAIVE_TEST_HOST;
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // Direct GET should return 401 Unauthorized (not 407 Proxy Auth Required)
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .headers_to_stderr(true)
-        .resolve(&resolve_entry);
-    let output =
-        common::curl::run_curl(&format!("https://{}:{}/", sni, server_port), options).await?;
-
-    assert_eq!(common::curl::response_status(&output), Some(401));
-
-    Ok(())
+    check_challenge(fixture).await
 }
 
 /// Test HEAD returns headers but no body
@@ -756,56 +436,10 @@ async fn test_naiveproxy_head_request() -> Result<(), Box<dyn std::error::Error>
     let content = b"This is test content for HEAD request";
     fs::write(temp_dir.path().join("test.txt"), content)?;
     let fallback_path = temp_dir.path().to_str().unwrap();
-
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_naiveproxy_server_with_fallback(
-            "naiveuser",
-            "naivepass123",
-            "test.naive.local",
-            fallback_path,
-        )
-        .build()
-        .await?;
-
-    let server_ip = fixture.entry_ip();
-    let server_port = fixture.entry_port();
-    let sni = "test.naive.local";
-    let resolve_entry = format!("{}:{}:{}", sni, server_port, server_ip);
-
-    // HEAD should return headers (including content-length) but empty body
-    let options = common::curl::CurlOptions::new()
-        .insecure(true)
-        .timeout(10)
-        .method("HEAD")
-        .include_headers(true)
-        .resolve(&resolve_entry);
-    let output = common::curl::run_curl(
-        &format!("https://{}:{}/test.txt", sni, server_port),
-        options,
-    )
-    .await?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    // Should have Content-Length header matching file size
-    assert!(
-        stdout.contains(&format!("content-length: {}", content.len()))
-            || stdout.contains(&format!("Content-Length: {}", content.len())),
-        "Expected content-length header with value {}, got: {}",
-        content.len(),
-        stdout
-    );
-
-    // Body should be empty (only headers in output when using -i)
-    // The actual body part after headers should be empty
-    let parts: Vec<&str> = stdout.splitn(2, "\r\n\r\n").collect();
-    if parts.len() > 1 {
-        assert!(
-            parts[1].trim().is_empty(),
-            "Expected empty body for HEAD, got: {}",
-            parts[1]
-        );
-    }
-
-    Ok(())
+    let fixture = fallback_server(fallback_path).await?;
+    check_head(&fixture, content).await
 }
+
+#[path = "naiveproxy_integration/fallback.rs"]
+mod fallback;
+use fallback::*;

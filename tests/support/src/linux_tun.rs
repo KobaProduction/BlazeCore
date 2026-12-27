@@ -11,17 +11,7 @@ use std::{
 
 /// Open a new named TUN device with bare IP packet framing.
 pub fn open_raw_tun(name: &str) -> io::Result<OwnedFd> {
-    if matches!(name, "" | "." | "..")
-        || name.len() >= libc::IFNAMSIZ
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid raw TUN interface name",
-        ));
-    }
+    validate_name(name)?;
 
     let file = OpenOptions::new()
         .read(true)
@@ -39,4 +29,19 @@ pub fn open_raw_tun(name: &str) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     Ok(file.into())
+}
+
+fn validate_name(name: &str) -> io::Result<()> {
+    if matches!(name, "" | "." | "..")
+        || name.len() >= libc::IFNAMSIZ
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid raw TUN interface name",
+        ));
+    }
+    Ok(())
 }

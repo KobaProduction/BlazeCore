@@ -29,18 +29,23 @@ pub(in crate::reality) fn construct_server_hello(
     hello.extend_from_slice(&cipher.to_be_bytes());
     hello.push(0);
 
-    let mut extensions = vec![0, 43, 0, 2, 3, 4];
-    extensions.extend_from_slice(&[0, 51]);
-    extensions.extend_from_slice(&((4 + key_share.len()) as u16).to_be_bytes());
-    extensions.extend_from_slice(&(group as u16).to_be_bytes());
-    extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
-    extensions.extend_from_slice(key_share);
+    let extensions = extensions(group, key_share);
     hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
     hello.extend_from_slice(&extensions);
 
     let length = (hello.len() - 4) as u32;
     hello[1..4].copy_from_slice(&length.to_be_bytes()[1..]);
     Ok(hello)
+}
+
+fn extensions(group: RealityGroup, key_share: &[u8]) -> Vec<u8> {
+    let mut extensions = vec![0, 43, 0, 2, 3, 4];
+    extensions.extend_from_slice(&[0, 51]);
+    extensions.extend_from_slice(&((4 + key_share.len()) as u16).to_be_bytes());
+    extensions.extend_from_slice(&(group as u16).to_be_bytes());
+    extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(key_share);
+    extensions
 }
 
 pub(in crate::reality) fn write_record_header(record_type: u8, length: u16) -> Vec<u8> {
@@ -64,14 +69,7 @@ pub(in crate::reality) fn configs(
 ) -> (RealityClientConfig, RealityServerConfig) {
     let private = [42; 32];
     (
-        RealityClientConfig {
-            fingerprint: None,
-            mldsa65_verify: None,
-            public_key: public_key(&private),
-            short_id: [1; 8],
-            server_name: "cover.test".try_into().unwrap(),
-            cipher_suites: vec![cipher],
-        },
+        client_config(cipher, private),
         RealityServerConfig {
             mldsa65_key: None,
             private_key: private,
@@ -83,6 +81,17 @@ pub(in crate::reality) fn configs(
             cipher_suites: vec![cipher],
         },
     )
+}
+
+fn client_config(cipher: CipherSuite, private: [u8; 32]) -> RealityClientConfig {
+    RealityClientConfig {
+        fingerprint: None,
+        mldsa65_verify: None,
+        public_key: public_key(&private),
+        short_id: [1; 8],
+        server_name: "cover.test".try_into().unwrap(),
+        cipher_suites: vec![cipher],
+    }
 }
 
 pub(in crate::reality) fn target_records(
@@ -154,11 +163,13 @@ pub(in crate::reality) fn target_with_unknown_extension(record: &Bytes) -> Bytes
     hello.into()
 }
 
+type TargetRecords = fn(RealityGroup, CipherSuite, &[u8]) -> Vec<Bytes>;
+
 pub(super) fn handshake(
     client_config: RealityClientConfig,
     server_config: RealityServerConfig,
     group: RealityGroup,
-    make_target_records: fn(RealityGroup, CipherSuite, &[u8]) -> Vec<Bytes>,
+    make_target_records: TargetRecords,
     fragment: usize,
 ) -> (TlsConnection, TlsConnection) {
     let cipher = client_config.cipher_suites[0];
@@ -175,15 +186,28 @@ pub(super) fn handshake(
     let mut server = authenticated.into_connection(&target).unwrap();
     let mut response = Vec::new();
     server.write_tls(&mut response).unwrap();
+    check_response(&response, &target, group);
+    finish(&mut client, &mut server, &response, fragment, group);
+    (client, server)
+}
+fn check_response(response: &[u8], target: &[Bytes], group: RealityGroup) {
     let mut deframer = crate::crypto::tls_deframer::TlsDeframer::new();
-    deframer.feed(&response);
+    deframer.feed(response);
     let records = deframer.next_records().unwrap();
     assert_eq!(records.len(), target.len());
-    for (actual, expected) in records.iter().zip(&target) {
+    for (actual, expected) in records.iter().zip(target) {
         assert_eq!(actual.len(), expected.len());
     }
     let share_start = target[0].len() - group.share_len(false);
     assert_eq!(&records[0][..share_start], &target[0][..share_start]);
+}
+fn finish(
+    client: &mut TlsConnection,
+    server: &mut TlsConnection,
+    response: &[u8],
+    fragment: usize,
+    group: RealityGroup,
+) {
     for chunk in response.chunks(fragment) {
         client.feed(chunk).unwrap();
     }
@@ -202,7 +226,6 @@ pub(super) fn handshake(
         server.negotiated_group(),
         Some(rustls::NamedGroup::from(group as u16))
     );
-    (client, server)
 }
 
 pub(crate) fn established_pair() -> (TlsConnection, TlsConnection) {

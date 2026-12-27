@@ -176,7 +176,7 @@ impl DtlsFlightRepeat {
             && (Instant::now() >= expiry.deadline() || expiry.as_mut().poll(cx).is_ready())
         {
             self.cancel_copies();
-            self.note(NoteEvent::RepeatExpired);
+            self.note(NoteEvent::Repeat(super::RepeatStatus::Expired));
         }
     }
 
@@ -209,6 +209,10 @@ impl DtlsFlightRepeat {
         {
             return;
         }
+        self.handle_verify(verify);
+    }
+
+    fn handle_verify(&mut self, verify: Option<DtlsHelloVerify<'_>>) {
         self.cancel_paced();
         let state = std::mem::replace(&mut self.state, State::Done);
         if let (State::AwaitVerify(cold), Some(verify)) = (state, verify)
@@ -241,210 +245,6 @@ impl DtlsFlightRepeat {
             self.state = State::AfterCookie(watch.challenge);
         } else {
             self.close_watch();
-        }
-    }
-
-    fn accept_original(&mut self, cx: &mut Context<'_>, bytes: &[u8], accepted_at: Instant) {
-        match std::mem::replace(&mut self.state, State::Done) {
-            State::First => self.first_accepted(cx, bytes, accepted_at),
-            State::Collecting(flight) => self.continue_flight(cx, flight, bytes, accepted_at),
-            State::AwaitVerify(mut cold) => {
-                if cold.preserves_late_original(bytes) {
-                    self.state = State::AwaitVerify(cold);
-                } else {
-                    self.close_watch();
-                }
-            }
-            State::AwaitCookie(mut watch) => {
-                if watch.cold.preserves_late_original(bytes) {
-                    self.state = State::AwaitCookie(watch);
-                } else {
-                    self.first_cookie_accepted(cx, watch, bytes, accepted_at);
-                }
-            }
-            other => self.state = other,
-        }
-    }
-
-    fn first_accepted(&mut self, cx: &mut Context<'_>, bytes: &[u8], accepted_at: Instant) {
-        let deadline = self
-            .budget
-            .effective_window_ms()
-            .map(|ms| accepted_at + Duration::from_millis(u64::from(ms)));
-        self.start_hello(cx, bytes, accepted_at, deadline, None);
-    }
-
-    fn first_cookie_accepted(
-        &mut self,
-        cx: &mut Context<'_>,
-        watch: CookieWatch,
-        bytes: &[u8],
-        accepted_at: Instant,
-    ) {
-        let deadline = self
-            .expiry
-            .as_ref()
-            .expect("cookie watch deadline")
-            .deadline();
-        if accepted_at >= deadline {
-            self.close_watch();
-            self.note(NoteEvent::RepeatExpired);
-            return;
-        }
-        self.start_hello(cx, bytes, accepted_at, Some(deadline), Some(watch));
-    }
-
-    fn start_hello(
-        &mut self,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-        accepted_at: Instant,
-        deadline: Option<Instant>,
-        cookie: Option<CookieWatch>,
-    ) {
-        let allow_fragments = self.budget.max_initial_datagrams() > 1;
-        let start = match &cookie {
-            None => DtlsClientHelloFlight::start(bytes, allow_fragments),
-            Some(watch) => {
-                DtlsClientHelloFlight::start_cookie(bytes, watch.check(), allow_fragments)
-            }
-        };
-        match start {
-            Some(DtlsClientHelloStart::Complete(hello)) => {
-                let identity = self.should_watch_cookie(&cookie).then(|| hello.identity());
-                self.complete_single(cx, bytes, accepted_at, deadline, identity, cookie);
-            }
-            Some(DtlsClientHelloStart::Assembled(identity)) => {
-                let identity = identity.filter(|_| self.should_watch_cookie(&cookie));
-                self.complete_single(cx, bytes, accepted_at, deadline, identity, cookie);
-            }
-            Some(DtlsClientHelloStart::Fragmented(hello)) => {
-                let deadline = deadline.expect("fragment collection has a window");
-                let mut flight = Flight {
-                    hello,
-                    originals: Vec::with_capacity(usize::from(self.budget.max_initial_datagrams())),
-                    cookie,
-                };
-                flight.retain(bytes, accepted_at);
-                self.arm_expiry(deadline);
-                self.state = State::Collecting(flight);
-                self.expire(cx);
-            }
-            _ => {
-                self.close_watch();
-                self.note(NoteEvent::Skipped);
-            }
-        }
-    }
-
-    fn should_watch_cookie(&self, cookie: &Option<CookieWatch>) -> bool {
-        self.budget.repeat_after_cookie() && cookie.is_none()
-    }
-
-    fn complete_single(
-        &mut self,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-        accepted_at: Instant,
-        deadline: Option<Instant>,
-        identity: Option<DtlsIdentity>,
-        cookie: Option<CookieWatch>,
-    ) {
-        if let Some(identity) = identity {
-            self.watch_hello_verify(deadline, identity, [bytes]);
-        } else {
-            self.finish_hello(cookie);
-        }
-        self.emit_single(cx, bytes, accepted_at, deadline);
-    }
-
-    fn arm_expiry(&mut self, deadline: Instant) {
-        self.expiry
-            .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
-    }
-
-    fn watch_hello_verify<'a>(
-        &mut self,
-        deadline: Option<Instant>,
-        identity: DtlsIdentity,
-        originals: impl IntoIterator<Item = &'a [u8]>,
-    ) {
-        self.arm_expiry(deadline.expect("cookie selection has a window"));
-        self.state = State::AwaitVerify(Box::new(ColdEvidence::new(identity, originals)));
-    }
-
-    fn continue_flight(
-        &mut self,
-        cx: &mut Context<'_>,
-        mut flight: Flight,
-        bytes: &[u8],
-        accepted_at: Instant,
-    ) {
-        let deadline = self.expiry.as_ref().expect("fragment deadline").deadline();
-        if accepted_at >= deadline {
-            self.close_watch();
-            self.note(NoteEvent::RepeatExpired);
-            return;
-        }
-        if flight
-            .cookie
-            .as_mut()
-            .is_some_and(|watch| watch.cold.preserves_late_original(bytes))
-        {
-            self.state = State::Collecting(flight);
-            return;
-        }
-        let progress = flight
-            .hello
-            .push(bytes, flight.cookie.as_ref().map(CookieWatch::check));
-        if Instant::now() >= deadline {
-            self.close_watch();
-            self.note(NoteEvent::RepeatExpired);
-            return;
-        }
-        match progress {
-            Some(DtlsClientHelloProgress::Complete(hello)) => {
-                let identity = self
-                    .should_watch_cookie(&flight.cookie)
-                    .then(|| hello.identity());
-                flight.retain(bytes, accepted_at);
-                self.emit_complete(cx, flight.originals, deadline, identity, flight.cookie);
-            }
-            Some(DtlsClientHelloProgress::Duplicate) => self.state = State::Collecting(flight),
-            Some(DtlsClientHelloProgress::Incomplete)
-                if flight.originals.len() + 1
-                    < usize::from(self.budget.max_initial_datagrams()) =>
-            {
-                flight.retain(bytes, accepted_at);
-                self.state = State::Collecting(flight);
-                self.expire(cx);
-            }
-            _ => {
-                self.close_watch();
-                self.note(NoteEvent::Skipped);
-            }
-        }
-    }
-
-    fn emit_complete(
-        &mut self,
-        cx: &mut Context<'_>,
-        originals: Vec<Original>,
-        deadline: Instant,
-        identity: Option<DtlsIdentity>,
-        cookie: Option<CookieWatch>,
-    ) {
-        if let Some(identity) = identity {
-            self.watch_hello_verify(
-                Some(deadline),
-                identity,
-                originals.iter().map(|original| original.payload.as_ref()),
-            );
-        } else {
-            self.finish_hello(cookie);
-        }
-        for original in originals {
-            self.emit_retained(cx, original, deadline);
         }
     }
 
@@ -493,7 +293,45 @@ impl DtlsFlightRepeat {
             self.remaining_bytes.as_mut(),
         );
     }
+    fn complete_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        result: Poll<io::Result<()>>,
+        accepted_at: Option<Instant>,
+    ) -> Poll<io::Result<()>> {
+        match result {
+            Poll::Ready(Ok(())) => {
+                self.terminal_first_write_error = false;
+                if let Some(accepted_at) = accepted_at {
+                    self.accept_original(cx, bytes, accepted_at);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.cancel_copies();
+                if self.terminal_first_write_error {
+                    self.state = State::Failed;
+                    return Poll::Ready(Err(terminal_datagram_write(error)));
+                }
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn poll_copies(&mut self, cx: &mut Context<'_>) {
+        self.expire(cx);
+        if let Some(paced) = &mut self.paced {
+            paced.poll_one(
+                &mut *self.inner,
+                DatagramStrategy::DtlsClientHelloRepeat(self.budget),
+                self.remaining_bytes.as_mut(),
+                cx,
+            );
+        }
+    }
 }
+mod flight;
 
 impl AsyncWriteMessage for DtlsFlightRepeat {
     fn poll_write_message(
@@ -515,24 +353,7 @@ impl AsyncWriteMessage for DtlsFlightRepeat {
         if let Some(paced) = &mut self.paced {
             paced.original_polled(&result);
         }
-        match result {
-            Poll::Ready(Ok(())) => {
-                self.terminal_first_write_error = false;
-                if let Some(accepted_at) = accepted_at {
-                    self.accept_original(cx, bytes, accepted_at);
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => {
-                self.cancel_copies();
-                if self.terminal_first_write_error {
-                    self.state = State::Failed;
-                    return Poll::Ready(Err(terminal_datagram_write(error)));
-                }
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        self.complete_write(cx, bytes, result, accepted_at)
     }
 }
 
@@ -558,15 +379,7 @@ impl AsyncReadMessage for DtlsFlightRepeat {
         } else if result.is_ready() {
             this.cancel_copies();
         } else {
-            this.expire(cx);
-            if let Some(paced) = &mut this.paced {
-                paced.poll_one(
-                    &mut *this.inner,
-                    DatagramStrategy::DtlsClientHelloRepeat(this.budget),
-                    this.remaining_bytes.as_mut(),
-                    cx,
-                );
-            }
+            this.poll_copies(cx);
         }
         result
     }

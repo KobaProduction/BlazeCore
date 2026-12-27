@@ -1,0 +1,20 @@
+[
+  {{
+    "dns_group": "h3-cloudflare",
+    "dns_servers": [
+      {{
+        "url": "h3://cloudflare-dns.com/dns-query",
+        "bootstrap_url": "udp://1.1.1.1"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "h3-cloudflare"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

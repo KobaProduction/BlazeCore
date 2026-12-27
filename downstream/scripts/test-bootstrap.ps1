@@ -22,10 +22,28 @@ function Invoke-FixtureClippy {
     param([string]$FixtureRoot, [string]$LogPath)
     Push-Location $FixtureRoot
     try {
-        & cargo "+$script:Toolchain" clippy --offline --message-format=json -- -A warnings --force-warn=clippy::cognitive_complexity 2>&1 |
+        & cargo "+$script:Toolchain" clippy --offline --message-format=json -- -A warnings --force-warn=clippy::cognitive_complexity --force-warn=clippy::type_complexity --force-warn=clippy::too_many_arguments 2>&1 |
             ForEach-Object { $_.ToString() } | Set-Content -LiteralPath $LogPath -Encoding utf8NoBOM
         if ($LASTEXITCODE -ne 0) { throw 'The isolated Clippy fixture did not compile.' }
     } finally { Pop-Location }
+}
+
+function Assert-UnusedVariableFailure {
+    param([string]$FixtureRoot, [string]$LogPath)
+    $source = 'pub fn measured(value: u8) -> u8 { let unused_value = value; value }'
+    Set-Content -LiteralPath (Join-Path $FixtureRoot 'src/lib.rs') -Value $source -Encoding utf8NoBOM
+    $flags = @(Get-WorkspaceWarningFlags)
+    Push-Location $FixtureRoot
+    try {
+        & cargo "+$script:Toolchain" clippy --offline --message-format=json -- @flags 2>&1 |
+            ForEach-Object { $_.ToString() } | Set-Content -LiteralPath $LogPath -Encoding utf8NoBOM
+        if ($LASTEXITCODE -eq 0) { throw 'An unused source variable must fail compilation.' }
+    } finally { Pop-Location }
+    $issues = @(Read-ComplexityDiagnostics -LogPath $LogPath -Root $FixtureRoot -AllowFailedObservation)
+    if ($issues.Count -ne 1 -or $issues[0].code -ne 'unused_variables' -or $issues[0].path -ne 'src/lib.rs') {
+        throw 'Expected an unused_variables error in the isolated fixture.'
+    }
+    Write-Output 'PASS: workspace warning flags reject an unused source variable.'
 }
 
 $consoleInput = [Console]::In
@@ -75,14 +93,56 @@ try {
     $knownBaseline = [pscustomobject]@{ schemaVersion = 2; threshold = 15; toolchain = '1.99.1'; fingerprint = 'sha256-utf8-lf'; files = @($entry) }
     Assert-ComplexityBaseline -Diagnostics $diagnostics -Baseline $knownBaseline -Root $fixture
     Write-Output 'PASS: an unchanged accepted source fingerprint matched.'
+    $report = Join-Path $fixture 'owned.json'
+    $caseChange = [pscustomobject]@{code='clippy::too_many_lines';path='src/Lib.rs';line=3;message='case change'}
+    $mixed = @($diagnostics[0], $caseChange, $caseChange)
+    Assert-Throws { Assert-ComplexityBaseline -Diagnostics $mixed -Baseline $knownBaseline -Root $fixture -Report $report } 'case-sensitive exemption'
+    $owned = @(Get-Content -Raw -LiteralPath $report | ConvertFrom-Json)
+    if ($owned.Count -ne 2 -or $owned[0].path -cne 'src/Lib.rs') { throw 'Report must contain all owned violations only.' }
+    Assert-ComplexityBaseline -Diagnostics $diagnostics -Baseline $knownBaseline -Root $fixture -Report $report
+    if ((Get-Content -Raw -LiteralPath $report).Trim() -ne '[]') { throw 'Stale owned diagnostics survived a clean run.' }
     Add-Content -LiteralPath $sourcePath -Value '// source changed'
     Assert-Throws { Assert-ComplexityBaseline -Diagnostics $diagnostics -Baseline $knownBaseline -Root $fixture } 'edited source reusing complexity exemption'
+    $tuple = 'u8, u8, u8, u8, u8, u8, u8'
+    $source = "#![allow(dead_code, clippy::type_complexity)]`nstruct AtLimit(($tuple));`nstruct OverLimit(($tuple, u8));"
+    Set-Content -LiteralPath $sourcePath -Value $source -Encoding utf8NoBOM
+    Invoke-FixtureClippy -FixtureRoot $fixture -LogPath $log
+    $types = @(Read-ComplexityDiagnostics -LogPath $log -Root $fixture)
+    if ($types.Count -ne 1 -or $types[0].code -ne 'clippy::type_complexity' -or $types[0].line -ne 3) {
+        throw 'Clippy must accept the 150-point tuple and reject the 170-point tuple.'
+    }
+    Assert-Throws { Assert-ComplexityBaseline -Diagnostics $types -Baseline $emptyBaseline -Root $fixture } 'type complexity over 150 despite allow attribute'
+    $source = @'
+fn accepted(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8) {}
+fn rejected(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8) {}
+struct Example;
+impl Example {
+    fn accepted(&self,a:u8,b:u8,c:u8,d:u8,e:u8) {}
+    fn rejected(&self,a:u8,b:u8,c:u8,d:u8,e:u8,f:u8) {}
+}
+'@
+    Set-Content -LiteralPath $sourcePath -Value $source -Encoding utf8NoBOM
+    Invoke-FixtureClippy -FixtureRoot $fixture -LogPath $log
+    $parameters = @(Read-ComplexityDiagnostics -LogPath $log -Root $fixture)
+    if ($parameters.Count -ne 2 -or ($parameters.line -join ',') -ne '2,6' -or
+        @($parameters | Where-Object code -ne 'clippy::too_many_arguments').Count -ne 0) {
+        throw 'Clippy must accept six arguments and reject seven, counting self.'
+    }
+    Assert-Throws { Assert-ComplexityBaseline -Diagnostics $parameters -Baseline $emptyBaseline -Root $fixture } 'seven arguments including self'
+    Assert-UnusedVariableFailure -FixtureRoot $fixture -LogPath $log
     Set-Content -LiteralPath $log -Value '{broken' -Encoding utf8NoBOM
     Assert-Throws { Read-ComplexityDiagnostics -LogPath $log } 'malformed diagnostic JSON'
     Set-Content -LiteralPath $log -Value '{"reason":"compiler-artifact"}' -Encoding utf8NoBOM
     Assert-Throws { Read-ComplexityDiagnostics -LogPath $log } 'missing build-finished'
     Write-FixtureLog -Path $log -Entries @(@{reason='build-finished';success=$false})
     Assert-Throws { Read-ComplexityDiagnostics -LogPath $log } 'failed Clippy compilation'
+    Write-FixtureLog -Path $log -Entries @(
+        @{reason='build-finished';success=$false},
+        @{reason='build-finished';success=$true}
+    )
+    Assert-Throws { Read-ComplexityDiagnostics -LogPath $log } 'a second build-finished masking a failure'
+    Write-FixtureLog -Path $log -Entries @(@{reason='build-finished';success='false'})
+    Assert-Throws { Read-ComplexityDiagnostics -LogPath $log } 'non-boolean build-finished result'
     $warning = [pscustomobject]@{code='dead_code';path='src/lib.rs';line=1;message='known upstream warning'}
     $warningEntry = [pscustomobject]@{code=$warning.code;path=$warning.path;line=$warning.line;message=$warning.message;sha256=(Get-SourceFingerprint -Root $fixture -RelativePath $warning.path)}
     $warningBaseline = [pscustomobject]@{schemaVersion=1;toolchain='1.99.1';exceptions=@($warningEntry)}
@@ -94,6 +154,9 @@ try {
     Assert-Throws { Assert-UpstreamWarnings -Diagnostics @($warning) -Baseline $warningBaseline -Root $fixture } 'edited source reusing ordinary-warning exemption'
     $spans = @(@{is_primary=$true;file_name='src\lib.rs';line_start=1}, @{is_primary=$true;file_name='src\lib.rs';line_start=2})
     Write-FixtureLog -Path $log -Entries @(@{reason='compiler-message';message=@{level='warning';code=@{code='dead_code'};spans=$spans;message='multi-location'}}, @{reason='build-finished';success=$true})
+    $records = @(Get-Content -LiteralPath $log)
+    $records[0] = '  ' + $records[0]
+    Set-Content -LiteralPath $log -Value $records -Encoding utf8NoBOM
     $expanded = @(Read-ComplexityDiagnostics -LogPath $log -Root $fixture)
     if ($expanded.Count -ne 2 -or $expanded[0].path -ne 'src/lib.rs') { throw 'Windows paths/multiple primary spans must be preserved.' }
     Write-Output 'PASS: Windows paths and multiple primary spans normalized.'

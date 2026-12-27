@@ -30,33 +30,27 @@ fn vmess_capacity_rejects_replace_and_upsert_without_applying_either() {
         .unzip();
     let (extra, extra_key) = vmess_grant(MAX_VMESS_KEYS as u16, clock);
     let mut state = access.state.lock();
-    let replace = PreparedChange {
-        change: Change::Replace(grants.clone()),
-        keys: ProtocolKeys {
-            vmess: vmess_keys.clone(),
-            ..Default::default()
-        },
-    };
+    let replace = prepared(Change::Replace(grants.clone()), vmess_keys.clone());
     state.apply(0, [0; 32], replace, clock).unwrap();
-    let mut excess_grants = grants;
-    excess_grants.push(extra.clone());
-    let mut excess_keys = vmess_keys;
-    excess_keys.push(extra_key.clone());
-    let excess = PreparedChange {
-        change: Change::Replace(excess_grants),
+    let upsert = prepared(Change::Upsert(extra.clone()), vec![extra_key.clone()]);
+    let mut grants = grants;
+    let mut keys = vmess_keys;
+    grants.push(extra);
+    keys.push(extra_key);
+    let excess = prepared(Change::Replace(grants), keys);
+    check_capacity(&mut state, clock, [excess, upsert]);
+}
+fn prepared(change: Change, vmess: VmessKeys) -> PreparedChange {
+    PreparedChange {
+        change,
         keys: ProtocolKeys {
-            vmess: excess_keys,
+            vmess,
             ..Default::default()
         },
-    };
-    let upsert = PreparedChange {
-        change: Change::Upsert(extra),
-        keys: ProtocolKeys {
-            vmess: vec![extra_key],
-            ..Default::default()
-        },
-    };
-    for rejected in [excess, upsert] {
+    }
+}
+fn check_capacity(state: &mut State, clock: Clock, changes: [PreparedChange; 2]) {
+    for rejected in changes {
         assert!(matches!(
             state.apply(1, [1; 32], rejected, clock),
             Err(ApplyError::VmessCapacity)
@@ -71,6 +65,24 @@ fn vmess_capacity_rejects_replace_and_upsert_without_applying_either() {
 async fn renewing_an_active_grant_preserves_sessions_until_the_new_deadline() {
     let access = InboundAccess::default();
     let start = Clock::read().unwrap();
+    let (credential, grant) = initial_grant(&access, start);
+    let session = access.login(credential).unwrap();
+    let task = tokio::spawn(session.run(std::future::pending::<io::Result<()>>()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    renew(&access, start, grant);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(!task.is_finished());
+    assert!(access.login(credential).is_some());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(
+        task.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+    assert!(access.login(credential).is_none());
+}
+
+fn initial_grant(access: &InboundAccess, start: Clock) -> (Credential, Grant) {
     let expires_at = start.wall.as_secs() + 10;
     let credential = vless_key(&[2; 16]);
     let grant = Grant {
@@ -83,9 +95,10 @@ async fn renewing_an_active_grant_preserves_sessions_until_the_new_deadline() {
         .lock()
         .apply(0, [0; 32], change(grant.clone()), start)
         .unwrap();
-    let session = access.login(credential).unwrap();
-    let task = tokio::spawn(session.run(std::future::pending::<io::Result<()>>()));
-    tokio::time::advance(Duration::from_secs(2)).await;
+    (credential, grant)
+}
+fn renew(access: &InboundAccess, start: Clock, grant: Grant) {
+    let expires_at = grant.expires_at;
     let renewal = Clock {
         wall: start.wall + Duration::from_secs(2),
         monotonic: Instant::now(),
@@ -99,18 +112,7 @@ async fn renewing_an_active_grant_preserves_sessions_until_the_new_deadline() {
         .lock()
         .apply(1, [1; 32], change(extended), renewal)
         .unwrap();
-
-    tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(!task.is_finished());
-    assert!(access.login(credential).is_some());
-    tokio::time::advance(Duration::from_secs(20)).await;
-    assert_eq!(
-        task.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert!(access.login(credential).is_none());
 }
-
 #[test]
 fn vmess_capacity_is_checked_before_preparing_credentials() {
     let grant = GrantInput {

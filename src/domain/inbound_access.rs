@@ -172,19 +172,21 @@ impl Directory {
     }
 
     fn change(&mut self, change: Change, now: u64) -> Result<Vec<Subject>, Error> {
-        match change {
+        let invalidated = match change {
             Change::Upsert(grant) => {
                 let subject = grant.subject;
-                let changed = self.grants.upsert(grant, now)?;
-                Ok(changed.then_some(subject).into_iter().collect())
+                self.grants.upsert(grant, now)?.then_some(subject)
             }
-            Change::Revoke(subject) => {
-                let existed = self.grant(subject).is_some();
-                self.grants.revoke(subject);
-                Ok(existed.then_some(subject).into_iter().collect())
-            }
-            Change::Replace(grants) => self.replace(grants, now),
-        }
+            Change::Revoke(subject) => self.revoke(subject),
+            Change::Replace(grants) => return self.replace(grants, now),
+        };
+        Ok(invalidated.into_iter().collect())
+    }
+
+    fn revoke(&mut self, subject: Subject) -> Option<Subject> {
+        let existed = self.grant(subject).is_some();
+        self.grants.revoke(subject);
+        existed.then_some(subject)
     }
 
     fn replace(&mut self, grants: Vec<Grant>, now: u64) -> Result<Vec<Subject>, Error> {

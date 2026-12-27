@@ -137,13 +137,11 @@ mod tests {
 
         let address = "[2001:db8::1]:853".parse::<SocketAddr>().unwrap();
         let literal = NetLocation::from_ip_addr(address.ip(), address.port());
-        assert_eq!(
-            runtime
-                .resolve_with_native_lookup(&literal, native_lookup)
-                .await
-                .unwrap(),
-            [address]
-        );
+        let resolved = runtime
+            .resolve_with_native_lookup(&literal, native_lookup)
+            .await
+            .unwrap();
+        assert_eq!(resolved, [address]);
     }
 
     #[tokio::test]

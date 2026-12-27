@@ -1,0 +1,39 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "http",
+      "tag": "http-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "trojan",
+      "tag": "reality-trojan-out",
+      "server": "{}",
+      "server_port": {},
+      "password": "{}",
+      "tls": {{
+        "enabled": true,
+        "server_name": "{}",
+        "insecure": true,
+        "utls": {{
+          "enabled": true,
+          "fingerprint": "chrome"
+        }},
+        "reality": {{
+          "enabled": true,
+          "public_key": "{}",
+          "short_id": "{}"
+        }}
+      }}
+    }}
+  ],
+  "route": {{
+    "final": "reality-trojan-out"
+  }}
+}}

@@ -1,0 +1,35 @@
+{{
+  "admin": {{"disabled": true}},
+  "apps": {{
+    "http": {{
+      "servers": {{
+        "naive": {{
+          "listen": ["{}:{}"],
+          "automatic_https": {{"disable_redirects": true}},
+          "routes": [{{
+            "handle": [{{
+              "handler": "forward_proxy",
+              "auth_credentials": ["{}"],
+              "hide_ip": true,
+              "hide_via": true,
+              "acl": [{{"subjects": ["all"], "allow": true}}]
+            }}]
+          }}],
+          "tls_connection_policies": [{{
+            "certificate_selection": {{"any_tag": ["naive"]}},
+            "alpn": ["h2"]
+          }}]
+        }}
+      }}
+    }},
+    "tls": {{
+      "certificates": {{
+        "load_files": [{{
+          "certificate": "{}",
+          "key": "{}",
+          "tags": ["naive"]
+        }}]
+      }}
+    }}
+  }}
+}}

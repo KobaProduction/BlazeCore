@@ -32,6 +32,11 @@ pub async fn serve(
             (response, origin)
         }
     };
+    finish(&request, &mut response, origin);
+    Ok(response)
+}
+
+fn finish(request: &Request<Incoming>, response: &mut Response<Body>, origin: Option<String>) {
     auth::cors(response.headers_mut(), origin.as_deref());
     if response.status().is_client_error()
         || response.status().is_server_error()
@@ -41,7 +46,6 @@ pub async fn serve(
             .headers_mut()
             .insert("connection", "close".parse().unwrap());
     }
-    Ok(response)
 }
 
 fn preflight<B>(request: &Request<B>, config: &ClashApiConfig) -> Response<Body> {
@@ -49,6 +53,17 @@ fn preflight<B>(request: &Request<B>, config: &ClashApiConfig) -> Response<Body>
         return error(status, "CORS preflight rejected");
     }
     let mut response = no_content();
+    preflight_headers(&mut response);
+    if config.allow_private_network {
+        response.headers_mut().insert(
+            "access-control-allow-private-network",
+            "true".parse().unwrap(),
+        );
+    }
+    response
+}
+
+fn preflight_headers(response: &mut Response<Body>) {
     response.headers_mut().insert(
         "access-control-allow-methods",
         "GET, POST, PUT, PATCH, DELETE".parse().unwrap(),
@@ -60,131 +75,10 @@ fn preflight<B>(request: &Request<B>, config: &ClashApiConfig) -> Response<Body>
     response
         .headers_mut()
         .insert("access-control-max-age", "300".parse().unwrap());
-    if config.allow_private_network {
-        response.headers_mut().insert(
-            "access-control-allow-private-network",
-            "true".parse().unwrap(),
-        );
-    }
-    response
 }
 
-async fn dispatch(
-    request: &mut Request<Incoming>,
-    config: &ClashApiConfig,
-    state: &Arc<ApiState>,
-    connection: CancellationToken,
-    connection_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
-) -> Response<Body> {
-    let segments = segments(request.uri().path());
-    let supported_stream = segments.as_ref().is_ok_and(|parts| {
-        parts.len() == 1
-            && ["connections", "traffic", "memory", "logs"].contains(&parts[0].as_str())
-    });
-    let websocket = request.method() == Method::GET
-        && supported_stream
-        && hyper_tungstenite::is_upgrade_request(request);
-    if !auth::authenticated(request, config, websocket) {
-        let mut response = error(StatusCode::UNAUTHORIZED, "Unauthorized");
-        response
-            .headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return response;
-    }
-    let management = segments
-        .as_ref()
-        .ok()
-        .and_then(|parts| super::management::Endpoint::from_path(parts));
-    let inbound_write = management
-        .as_ref()
-        .is_some_and(|route| route.inbound_write(request.method(), config));
-    let _admission = match management_write_slot(state, inbound_write) {
-        Ok(permit) => permit,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "inbound access write capacity reached",
-            );
-        }
-    };
-    let body = match read_body(request.body_mut(), inbound_write).await {
-        Ok(body) => body,
-        Err((status, message)) => return error(status, message),
-    };
-    let query = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<HashMap<_, _>>();
-    let parts = match segments {
-        Ok(parts) => parts,
-        Err(()) => return error(StatusCode::BAD_REQUEST, "invalid path encoding"),
-    };
-    if let Some(route) = management {
-        return route
-            .handle(
-                request.method(),
-                request.headers().contains_key(hyper::header::ORIGIN),
-                config,
-                state,
-                &body,
-            )
-            .await;
-    }
-    let is_subscription = supported_stream
-        && request.method() == Method::GET
-        && (websocket || parts[0] != "connections");
-    if !is_subscription {
-        return route(request.method(), &parts, &query, &body, state).await;
-    }
-    let subscription = match streams::Subscription::parse(&parts[0], &query) {
-        Ok(subscription) => subscription,
-        Err(error_value) => return error(StatusCode::BAD_REQUEST, &error_value.to_string()),
-    };
-    let permit = match state.runtime.subscribers.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "subscription limit reached",
-            );
-        }
-    };
-    if websocket {
-        let mut websocket_config =
-            hyper_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-        websocket_config.max_message_size = Some(64 * 1024);
-        websocket_config.max_frame_size = Some(64 * 1024);
-        match hyper_tungstenite::upgrade(request, Some(websocket_config)) {
-            Ok((response, websocket)) => {
-                state.tasks.spawn(streams::websocket(
-                    state.clone(),
-                    websocket,
-                    subscription,
-                    permit,
-                    connection_permit,
-                ));
-                response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
-            }
-            Err(_) => error(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade"),
-        }
-    } else {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        state.tasks.spawn(streams::http(
-            state.clone(),
-            sender,
-            subscription,
-            connection,
-            permit,
-        ));
-        let stream = futures::stream::unfold(receiver, |mut receiver| async {
-            receiver.recv().await.map(|frame| (frame, receiver))
-        });
-        Response::builder()
-            .header("content-type", "application/json")
-            .header("cache-control", "no-cache")
-            .body(http_body_util::StreamBody::new(stream).boxed_unsync())
-            .unwrap()
-    }
-}
+mod dispatch;
+use dispatch::dispatch;
 
 fn management_write_slot(
     state: &ApiState,
@@ -200,14 +94,7 @@ async fn read_body(
     body: &mut Incoming,
     inbound_write: bool,
 ) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
-    let (limit, limit_message) = if inbound_write {
-        (
-            4 * 1024 * 1024,
-            "request body exceeds 4 MiB or is incomplete",
-        )
-    } else {
-        (64 * 1024, "request body exceeds 64 KiB or is incomplete")
-    };
+    let (limit, limit_message) = limit(inbound_write);
     let too_large = (StatusCode::PAYLOAD_TOO_LARGE, limit_message);
     if body.size_hint().lower() > limit as u64 {
         return Err(too_large);
@@ -224,6 +111,17 @@ async fn read_body(
             "request body deadline exceeded",
         )),
         Ok(Err(_)) => Err(too_large),
+    }
+}
+
+fn limit(inbound_write: bool) -> (usize, &'static str) {
+    if inbound_write {
+        (
+            4 * 1024 * 1024,
+            "request body exceeds 4 MiB or is incomplete",
+        )
+    } else {
+        (64 * 1024, "request body exceeds 64 KiB or is incomplete")
     }
 }
 
@@ -244,116 +142,8 @@ fn segments(path: &str) -> Result<Vec<String>, ()> {
         .collect()
 }
 
-async fn route(
-    method: &Method,
-    parts: &[String],
-    query: &HashMap<String, String>,
-    body: &[u8],
-    state: &ApiState,
-) -> Response<Body> {
-    let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-    let generation = match state.runtime.generation() {
-        Ok(generation) => generation,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "controller is not ready"),
-    };
-    match (method, parts.as_slice()) {
-        (&Method::GET, []) => super::json(StatusCode::OK, &json!({"hello":"blazecore"})),
-        (&Method::GET, ["version"]) => super::json(
-            StatusCode::OK,
-            &json!({"version":concat!("blazecore ",env!("CARGO_PKG_VERSION")),"meta":false}),
-        ),
-        (&Method::GET, ["outbound-capabilities"]) => {
-            super::json(StatusCode::OK, &crate::outbound_capabilities::snapshot())
-        }
-        (&Method::GET, ["configs"]) => super::json(
-            StatusCode::OK,
-            &json!({"mode":"rule","mode-list":["rule"],"log-level":crate::control::logs::level_name(crate::logging::default_level())}),
-        ),
-        (&Method::GET, ["proxies"]) => super::json(StatusCode::OK, &dto::proxies(&generation)),
-        (&Method::GET, ["group"]) => super::json(StatusCode::OK, &dto::groups(&generation)),
-        (&Method::GET, [kind, name]) if *kind == "proxies" || *kind == "group" => {
-            if *kind == "group"
-                && !matches!(
-                    generation.catalog.nodes.get(*name),
-                    Some(CatalogNode::Group { .. })
-                )
-            {
-                return error(StatusCode::NOT_FOUND, "Not found");
-            }
-            match dto::proxy(&generation, &generation.catalog.selection.snapshot(), name) {
-                Some(value) => super::json(StatusCode::OK, &value),
-                None => error(StatusCode::NOT_FOUND, "Not found"),
-            }
-        }
-        (&Method::PUT, ["proxies", name]) => {
-            match generation.catalog.nodes.get(*name) {
-                None => return error(StatusCode::NOT_FOUND, "Not found"),
-                Some(CatalogNode::Group {
-                    group_type: GroupType::Selector,
-                    ..
-                }) => {}
-                _ => return error(StatusCode::BAD_REQUEST, "Must be a Selector"),
-            }
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Selection {
-                name: String,
-            }
-            let selection: Selection = match serde_json::from_slice(body) {
-                Ok(selection) => selection,
-                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid selection body"),
-            };
-            match state
-                .runtime
-                .select(generation.id, (*name).into(), selection.name)
-                .await
-            {
-                Ok(()) => no_content(),
-                Err(error_value) => io_error(error_value),
-            }
-        }
-        (&Method::DELETE, ["proxies", name]) => {
-            if generation.catalog.nodes.contains_key(*name) {
-                error(StatusCode::BAD_REQUEST, "Selector reset is not supported")
-            } else {
-                error(StatusCode::NOT_FOUND, "Not found")
-            }
-        }
-        (&Method::GET, [kind, name, "delay"]) if *kind == "proxies" || *kind == "group" => {
-            probe_delay(state, &generation, *kind == "group", name, query).await
-        }
-        (&Method::GET, ["rules"]) => super::json(
-            StatusCode::OK,
-            &RulesSnapshot::new(&generation.rules, generation.id),
-        ),
-        (&Method::GET, ["providers", "proxies" | "rules"]) => {
-            super::json(StatusCode::OK, &json!({"providers":{}}))
-        }
-        (&Method::GET, ["connections"]) => match streams::connections(state).await {
-            Ok(bytes) => Response::builder()
-                .header("content-type", "application/json")
-                .body(full(bytes))
-                .unwrap(),
-            Err(_) => error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "connection snapshot exceeds 32 MiB",
-            ),
-        },
-        (&Method::DELETE, ["connections"]) => {
-            state.runtime.flows.cancel_all();
-            no_content()
-        }
-        (&Method::DELETE, ["connections", id]) => {
-            state.runtime.flows.cancel(id);
-            no_content()
-        }
-        _ if excluded(method, &parts) => error(
-            StatusCode::NOT_IMPLEMENTED,
-            "operation is not supported by BlazeCore",
-        ),
-        _ => error(StatusCode::NOT_FOUND, "Not found"),
-    }
-}
+mod routes;
+use routes::route;
 
 async fn probe_delay(
     state: &ApiState,
@@ -370,30 +160,47 @@ async fn probe_delay(
         Err(error_value) => return io_error(error_value),
     };
     if group {
-        let CatalogNode::Group { members, .. } = node else {
-            return error(StatusCode::NOT_FOUND, "Not found");
-        };
-        if members.len() > 1024 {
-            return error(StatusCode::BAD_REQUEST, "group exceeds probe member limit");
-        }
-        match probes::probe_group(&state.runtime, generation, members, &query).await {
-            Ok(successes) => super::json(StatusCode::OK, &successes),
-            Err(error_value) => io_error(error_value),
-        }
+        group_delay(state, generation, node, &query).await
     } else {
-        match probes::probe(&state.runtime, generation, name, &query).await {
-            Ok(delay) => super::json(StatusCode::OK, &json!({"delay":delay})),
-            Err(error_value) if error_value.kind() == std::io::ErrorKind::TimedOut => {
-                error(StatusCode::GATEWAY_TIMEOUT, "Timeout")
-            }
-            Err(_) => error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "delay test failed or unavailable",
-            ),
-        }
+        member_delay(state, generation, name, &query).await
     }
 }
 
+async fn group_delay(
+    state: &ApiState,
+    generation: &Generation,
+    node: &CatalogNode,
+    query: &probes::ProbeQuery,
+) -> Response<Body> {
+    let CatalogNode::Group { members, .. } = node else {
+        return error(StatusCode::NOT_FOUND, "Not found");
+    };
+    if members.len() > 1024 {
+        return error(StatusCode::BAD_REQUEST, "group exceeds probe member limit");
+    }
+    match probes::probe_group(&state.runtime, generation, members, query).await {
+        Ok(successes) => super::json(StatusCode::OK, &successes),
+        Err(error_value) => io_error(error_value),
+    }
+}
+
+async fn member_delay(
+    state: &ApiState,
+    generation: &Generation,
+    name: &str,
+    query: &probes::ProbeQuery,
+) -> Response<Body> {
+    match probes::probe(&state.runtime, generation, name, query).await {
+        Ok(delay) => super::json(StatusCode::OK, &json!({"delay":delay})),
+        Err(error_value) if error_value.kind() == std::io::ErrorKind::TimedOut => {
+            error(StatusCode::GATEWAY_TIMEOUT, "Timeout")
+        }
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "delay test failed or unavailable",
+        ),
+    }
+}
 fn excluded(method: &Method, path: &[&str]) -> bool {
     matches!(
         (method, path),
@@ -434,14 +241,7 @@ mod tests {
         let mut config: ClashApiConfig = serde_json::from_str(
             r#"{"clash_api_address":"127.0.0.1:9090","secret":"test","cors_origins":["https://dashboard.example"]}"#,
         ).unwrap();
-        let request = Request::builder()
-            .method(Method::OPTIONS)
-            .uri("/proxies")
-            .header("origin", "https://dashboard.example")
-            .header("access-control-request-method", "GET")
-            .header("access-control-request-private-network", "true")
-            .body(())
-            .unwrap();
+        let request = private_request();
         assert!(!config.allow_private_network);
         let response = preflight(&request, &config);
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -457,5 +257,16 @@ mod tests {
             response.headers()["access-control-allow-private-network"],
             "true"
         );
+    }
+
+    fn private_request() -> Request<()> {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/proxies")
+            .header("origin", "https://dashboard.example")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-private-network", "true")
+            .body(())
+            .unwrap()
     }
 }

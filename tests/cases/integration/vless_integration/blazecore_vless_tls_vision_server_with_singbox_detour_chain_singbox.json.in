@@ -1,0 +1,39 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "http",
+      "tag": "http-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "vless",
+      "tag": "vless-inner",
+      "server": "{}",
+      "server_port": {},
+      "uuid": "{}",
+      "detour": "vless-outer"
+    }},
+    {{
+      "type": "vless",
+      "tag": "vless-outer",
+      "server": "{}",
+      "server_port": {},
+      "uuid": "{}",
+      "flow": "xtls-rprx-vision",
+      "tls": {{
+        "enabled": true,
+        "server_name": "test.local",
+        "insecure": true
+      }}
+    }}
+  ],
+  "route": {{
+    "final": "vless-inner"
+  }}
+}}

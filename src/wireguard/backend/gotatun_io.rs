@@ -10,6 +10,23 @@ use gotatun::{
 
 use super::super::io::{Factory, IpSink, IpSource, UdpReceiver, UdpSender};
 
+impl IpSink {
+    fn try_deliver(&self, packet: crate::ip_stack::packet::PacketBuffer) -> io::Result<()> {
+        match self.sender.try_send(packet) {
+            Ok(()) => {
+                self.notify();
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+    }
+}
 impl IpSend for IpSink {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
         let packet = packet.into_bytes();
@@ -22,19 +39,7 @@ impl IpSend for IpSink {
             return Ok(());
         };
         if self.budget.is_some() {
-            return match self.sender.try_send(packet) {
-                Ok(()) => {
-                    self.notify();
-                    Ok(())
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    self.drops.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    Err(io::ErrorKind::BrokenPipe.into())
-                }
-            };
+            return self.try_deliver(packet);
         }
         self.sender
             .send(packet)

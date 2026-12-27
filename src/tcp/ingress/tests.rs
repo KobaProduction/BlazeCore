@@ -10,211 +10,10 @@ use tokio::task::JoinSet;
 
 pub(crate) const TARGET: &str = "203.0.113.1:443";
 
-fn notes_fixture(
-    mode: &'static str,
-) -> (
-    ClientProxySelector,
-    Arc<dyn Resolver>,
-    Arc<crate::control::flows::FlowRegistry>,
-) {
-    use crate::control::catalog::RuleDescription;
-    use crate::control::flows::{FlowContext, FlowRegistry};
-    #[derive(Debug)]
-    struct Fixture(&'static str);
-    impl Resolver for Fixture {
-        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
-            let mode = self.0;
-            Box::pin(async move {
-                if mode == "dns_failed" {
-                    Err(io::Error::new(io::ErrorKind::NotFound, "secret DNS error"))
-                } else {
-                    Ok(vec!["192.0.2.1:443".parse().unwrap()])
-                }
-            })
-        }
-    }
-    #[async_trait::async_trait]
-    impl SocketConnector for Fixture {
-        async fn connect(
-            &self,
-            _: &Arc<dyn Resolver>,
-            _: &ResolvedLocation,
-        ) -> io::Result<Box<dyn AsyncStream>> {
-            if self.0 == "aborted" {
-                std::future::pending().await
-            } else if self.0 == "dial_failed" {
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "secret dial error",
-                ))
-            } else {
-                Ok(Box::new(tokio::io::duplex(128).0))
-            }
-        }
-        async fn connect_udp_bidirectional(
-            &self,
-            resolver: &Arc<dyn Resolver>,
-            target: ResolvedLocation,
-        ) -> io::Result<Box<dyn AsyncMessageStream>> {
-            Ok(Box::new(crate::vless::VlessMessageStream::new(
-                self.connect(resolver, &target).await?,
-            )))
-        }
-        fn bind_interface(&self) -> Option<&str> {
-            None
-        }
-    }
-    let registry = Arc::new(FlowRegistry::new(true));
-    let group = ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(Fixture(mode)))],
-        vec![],
-    )])
-    .with_description(Some(Arc::new(RuleDescription {
-        payload: "all".into(),
-        proxy: "DIRECT".into(),
-        context: Some(Arc::new(FlowContext {
-            registry: registry.clone(),
-            generation: 11,
-            inbound: "test".into(),
-            scope: "root".into(),
-            protocol: "fixture".into(),
-        })),
-    })));
-    let mut rules = Vec::new();
-    if mode == "blocked" {
-        rules.push(ConnectRule::new(
-            vec![NetLocationMask::ANY],
-            ConnectAction::Block,
-        ));
-    }
-    rules.push(ConnectRule::new(
-        vec![NetLocationMask::from("192.0.2.1").unwrap()],
-        ConnectAction::new_allow(None, group),
-    ));
-    (
-        ClientProxySelector::new(rules),
-        Arc::new(Fixture(mode)),
-        registry,
-    )
-}
-
-#[tokio::test]
-async fn connection_notes_tcp_udp_setup_and_failures_have_no_history() {
-    use crate::control::connection_notes::MAX_FLOWS;
-    use futures::FutureExt;
-    for udp in [false, true] {
-        for mode in ["success", "blocked", "dns_failed", "dial_failed", "aborted"] {
-            let (selector, resolver, registry) = notes_fixture(mode);
-            let target = NetLocation::from_str("fixture.test:443", None).unwrap();
-            let check_active = || {
-                let snapshot = serde_json::to_value(registry.snapshot(0)).unwrap();
-                let connection = &snapshot["connections"][0];
-                assert_eq!(connection["blazecoreGeneration"], 11);
-                let notes = connection["notes"].as_array().unwrap();
-                let text = serde_json::to_string(notes).unwrap();
-                assert!(text.contains("DNS answer"));
-                assert!(text.contains("selected rule: all"));
-                assert!(text.contains("outbound ready"));
-                assert!(!text.contains("secret"));
-            };
-            let operation = async {
-                if udp {
-                    let stream =
-                        crate::routing::ingress::connect_udp(&selector, target, &resolver, None)
-                            .await?;
-                    check_active();
-                    drop(stream);
-                } else {
-                    let setup = PreparedTcp::new(&selector, target, vec![])?
-                        .connect(&mut tokio::io::empty(), &selector, &resolver)
-                        .await?;
-                    if setup.setup.is_some() {
-                        check_active();
-                    } else {
-                        assert_eq!(mode, "blocked");
-                    }
-                    drop(setup);
-                }
-                Ok::<_, io::Error>(())
-            };
-            let mut operation = Box::pin(operation);
-            if mode == "aborted" {
-                assert!(operation.as_mut().now_or_never().is_none());
-                drop(operation);
-            } else {
-                let result = operation.await;
-                assert_eq!(
-                    result.is_err(),
-                    matches!(mode, "dns_failed" | "dial_failed") || udp && mode == "blocked"
-                );
-            }
-            assert!(registry.snapshot(0).connections.is_empty());
-            let slots: Vec<_> = (0..MAX_FLOWS)
-                .map(|_| registry.start_notes().unwrap())
-                .collect();
-            assert!(registry.start_notes().is_none());
-            drop(slots);
-        }
-    }
-}
-
-#[tokio::test]
-async fn connection_notes_local_dns_releases_admission_before_routing() {
-    use crate::control::connection_notes::MAX_FLOWS;
-    let (selector, resolver, registry) = notes_fixture("success");
-    let context =
-        Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
-    let selector = selector.with_fake_dns_context(Some(context)).unwrap();
-    let prepared = PreparedTcp::new(
-        &selector,
-        NetLocation::from_str("192.0.2.1:53", None).unwrap(),
-        vec![],
-    )
-    .unwrap();
-    assert!(prepared.notes.is_none());
-    let slots: Vec<_> = (0..MAX_FLOWS)
-        .map(|_| registry.start_notes().unwrap())
-        .collect();
-    let route = prepared
-        .route(&mut tokio::io::empty(), &selector, &resolver)
-        .await
-        .unwrap();
-    assert!(route.info.notes.is_none());
-    assert!(matches!(route.target, TcpRouteTarget::LocalDns(_)));
-    drop(slots);
-}
-
-#[tokio::test]
-async fn connection_notes_saturated_ingress_does_not_retry_at_dial() {
-    use crate::control::connection_notes::MAX_FLOWS;
-    for udp in [false, true] {
-        let (selector, resolver, registry) = notes_fixture("success");
-        let mut slots: Vec<_> = (0..MAX_FLOWS)
-            .map(|_| registry.start_notes().unwrap())
-            .collect();
-        let target = NetLocation::from_str("fixture.test:443", None).unwrap();
-        if udp {
-            let route = crate::routing::ingress::route_udp(&selector, target, &resolver)
-                .await
-                .unwrap();
-            drop(slots.pop());
-            let stream = route.connect(&resolver).await.unwrap().stream;
-            assert!(stream.flow().unwrap().notes.is_none());
-        } else {
-            let prepared = PreparedTcp::new(&selector, target, vec![]).unwrap();
-            drop(slots.pop());
-            let setup = prepared
-                .connect(&mut tokio::io::empty(), &selector, &resolver)
-                .await
-                .unwrap()
-                .setup
-                .unwrap();
-            assert!(setup.client_stream.flow().unwrap().notes.is_none());
-        }
-        assert!(registry.start_notes().is_some());
-    }
-}
-
+mod http;
+mod inspection;
+mod notes;
+use notes::notes_fixture;
 #[derive(Debug)]
 struct FailedConnector(io::ErrorKind);
 
@@ -241,26 +40,20 @@ impl SocketConnector for FailedConnector {
     }
 }
 
-pub(crate) fn failure_selector(sniff: bool, blocked: bool) -> Arc<ClientProxySelector> {
-    failure_selector_with_error(sniff, blocked, io::ErrorKind::ConnectionRefused)
+fn failed_action(kind: io::ErrorKind) -> ConnectAction {
+    ConnectAction::new_allow(
+        None,
+        ClientChainGroup::new(vec![ClientProxyChain::new(
+            vec![InitialHopEntry::Direct(Arc::new(FailedConnector(kind)))],
+            vec![],
+        )]),
+    )
 }
-
-pub(crate) fn failure_selector_with_error(
+pub(crate) fn failure_selector(
     sniff: bool,
-    blocked: bool,
-    kind: io::ErrorKind,
+    kind: Option<io::ErrorKind>,
 ) -> Arc<ClientProxySelector> {
-    let action = if blocked {
-        ConnectAction::Block
-    } else {
-        ConnectAction::new_allow(
-            None,
-            ClientChainGroup::new(vec![ClientProxyChain::new(
-                vec![InitialHopEntry::Direct(Arc::new(FailedConnector(kind)))],
-                vec![],
-            )]),
-        )
-    };
+    let action = kind.map_or(ConnectAction::Block, failed_action);
     Arc::new(
         ClientProxySelector::new(vec![ConnectRule::new(
             vec![
@@ -289,18 +82,20 @@ async fn socks_target_at(
     resources: &Arc<crate::resources::ResourceScope>,
 ) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let rule = crate::config::test_support::from_json_str(&format!(
-        r#"{{
-  "masks": "{mask}",
-  "client_proxy": {{
-    "address": "127.0.0.1:{}",
-    "protocol": {{
-      "type": "socks"
-    }}
-  }}
-}}"#,
-        listener.local_addr().unwrap().port(),
-    ))
+    let selector = socks_selector(listener.local_addr().unwrap().port(), mask, resources);
+    let target = NetLocation::from_str(target, None).unwrap();
+    tasks.spawn(serve_socks(listener, target, expected));
+    selector
+}
+
+fn socks_selector(
+    port: u16,
+    mask: &str,
+    resources: &Arc<crate::resources::ResourceScope>,
+) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
+    let rule = crate::config::test_support::from_json(serde_json::json!({
+    "masks":mask,"client_proxy":{"address":format!("127.0.0.1:{port}"),"protocol":{"type":"socks"}}
+    }))
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let selector = Arc::new(
@@ -312,34 +107,35 @@ async fn socks_target_at(
         .unwrap()
         .with_sniff(true),
     );
-    let target = NetLocation::from_str(target, None).unwrap();
-    tasks.spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut greeting = [0; 3];
-        socket.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [5, 1, 0]);
-        socket.write_all(&[5, 0]).await.unwrap();
-        let mut request = [0; 3];
-        socket.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [5, 1, 0]);
-        assert_eq!(
-            crate::socks_handler::read_location_direct(&mut socket)
-                .await
-                .unwrap(),
-            target
-        );
-        socket
-            .write_all(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00greeting")
-            .await
-            .unwrap();
-        let mut payload = Vec::new();
-        socket.read_to_end(&mut payload).await.unwrap();
-        assert_eq!(payload, expected);
-        socket.write_all(b"later").await.unwrap();
-    });
     (selector, resolver)
 }
-
+async fn greeting(socket: &mut tokio::net::TcpStream, target: NetLocation) {
+    let mut greeting = [0; 3];
+    socket.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 1, 0]);
+    socket.write_all(&[5, 0]).await.unwrap();
+    let mut request = [0; 3];
+    socket.read_exact(&mut request).await.unwrap();
+    assert_eq!(request, [5, 1, 0]);
+    assert_eq!(
+        crate::socks_handler::read_location_direct(socket)
+            .await
+            .unwrap(),
+        target
+    );
+}
+async fn serve_socks(listener: tokio::net::TcpListener, target: NetLocation, expected: Vec<u8>) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    greeting(&mut socket, target).await;
+    socket
+        .write_all(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00greeting")
+        .await
+        .unwrap();
+    let mut payload = Vec::new();
+    socket.read_to_end(&mut payload).await.unwrap();
+    assert_eq!(payload, expected);
+    socket.write_all(b"later").await.unwrap();
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FakeTcpCase {
     Dns,
@@ -350,6 +146,56 @@ pub(crate) enum FakeTcpCase {
 }
 
 impl FakeTcpCase {
+    fn dns_query() -> Vec<u8> {
+        use hickory_resolver::proto::{
+            op::{Message, Query},
+            rr::{Name, RecordType},
+        };
+        let mut query = Message::query();
+        query.metadata.id = 71;
+        query.add_query(Query::query(
+            Name::from_ascii("adapter.example.").unwrap(),
+            RecordType::A,
+        ));
+        let bytes = query.to_vec().unwrap();
+        let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+        framed.extend(bytes);
+        framed
+    }
+    fn payload(self) -> Vec<u8> {
+        match self {
+            Self::Tls => crate::sniff::tests::hello(&rustls::version::TLS13, true),
+            Self::Http => crate::sniff::tests::http_request(),
+            Self::Plain => b"not TLS".to_vec(),
+            Self::Dns => Self::dns_query(),
+            Self::Unknown => Vec::new(),
+        }
+    }
+    async fn proxy(
+        self,
+        payload: &[u8],
+        tasks: &mut JoinSet<()>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
+        let mask = match self {
+            Self::Tls | Self::Http => "sniff.example",
+            Self::Plain => "restored.example",
+            _ => {
+                return (
+                    failure_selector(true, None),
+                    Arc::new(crate::resolver::NativeResolver::new()),
+                );
+            }
+        };
+        socks_target_at(
+            payload.to_vec(),
+            "restored.example:443",
+            mask,
+            tasks,
+            resources,
+        )
+        .await
+    }
     pub(crate) async fn fixture(
         self,
         tasks: &mut JoinSet<()>,
@@ -360,47 +206,8 @@ impl FakeTcpCase {
         NetLocation,
         Vec<u8>,
     ) {
-        let payload = match self {
-            Self::Tls => crate::sniff::tests::hello(&rustls::version::TLS13, true),
-            Self::Http => crate::sniff::tests::http_request(),
-            Self::Plain => b"not TLS".to_vec(),
-            Self::Dns => {
-                use hickory_resolver::proto::{
-                    op::{Message, Query},
-                    rr::{Name, RecordType},
-                };
-                let mut query = Message::query();
-                query.metadata.id = 71;
-                query.add_query(Query::query(
-                    Name::from_ascii("adapter.example.").unwrap(),
-                    RecordType::A,
-                ));
-                let bytes = query.to_vec().unwrap();
-                let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
-                framed.extend(bytes);
-                framed
-            }
-            Self::Unknown => Vec::new(),
-        };
-        let (selector, resolver) = if matches!(self, Self::Tls | Self::Http | Self::Plain) {
-            socks_target_at(
-                payload.clone(),
-                "restored.example:443",
-                if matches!(self, Self::Tls | Self::Http) {
-                    "sniff.example"
-                } else {
-                    "restored.example"
-                },
-                tasks,
-                resources,
-            )
-            .await
-        } else {
-            (
-                failure_selector(true, true),
-                Arc::new(crate::resolver::NativeResolver::new()) as Arc<dyn Resolver>,
-            )
-        };
+        let payload = self.payload();
+        let (selector, resolver) = self.proxy(&payload, tasks, resources).await;
         let context =
             Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
         let target = match self {
@@ -438,418 +245,5 @@ impl FakeTcpCase {
         } else {
             assert_eq!(bytes, b"greetinglater");
         }
-    }
-}
-
-#[tokio::test]
-async fn http_host_routes_only_the_original_destination_and_port() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    for fake in [false, true] {
-        let context =
-            Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
-        let target = if fake {
-            NetLocation::from_ip_addr(context.allocate("restored.example", false).unwrap(), 443)
-        } else {
-            NetLocation::from_str(TARGET, None).unwrap()
-        };
-        let rule = crate::config::test_support::from_json_str(
-            r#"{
-  "masks": "sniff.example:443",
-  "action": "allow"
-}"#,
-        )
-        .unwrap();
-        let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
-            vec![rule],
-            resolver.clone(),
-            &resources,
-        )
-        .unwrap()
-        .with_sniff(true)
-        .with_fake_dns_context(fake.then_some(context))
-        .unwrap();
-        let bytes = b"GET / HTTP/1.1\r\nHost: SnIfF.Example.:80\r\n\r\n";
-        for split in [0, 5, bytes.len()] {
-            let prepared =
-                PreparedTcp::new(&selector, target.clone(), bytes[..split].to_vec()).unwrap();
-            assert_eq!(prepared.needs_sniff_read(), split < bytes.len());
-            let route = prepared
-                .route(&mut &bytes[split..], &selector, &resolver)
-                .await
-                .unwrap();
-            assert_eq!(route.wire_destination, target);
-            assert_eq!(route.prefix, bytes);
-            let TcpRouteTarget::Forward(ConnectDecision::Allow {
-                remote_location, ..
-            }) = route.target
-            else {
-                panic!("Host-only rule did not match")
-            };
-            assert_eq!(
-                remote_location.location().to_string(),
-                if fake { "restored.example:443" } else { TARGET }
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn http_sniff_example_blocks_private_targets_before_host_allows() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    use crate::config::ResolvedServerProxyConfig;
-
-    let mut configs = crate::config::create_server_configs(
-        crate::config::load_config_str(include_str!("../../../examples/http_host_sniffing.json"))
-            .unwrap(),
-    )
-    .unwrap();
-    let crate::config::ResolvedConfig::Server(config) = configs.configs.remove(0) else {
-        panic!("expected server config")
-    };
-    assert!(matches!(
-        config.protocol,
-        ResolvedServerProxyConfig::Socks {
-            username: Some(_),
-            password: Some(_),
-            ..
-        }
-    ));
-    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let rules = config.rules.into_vec();
-    let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
-        rules,
-        resolver.clone(),
-        &resources,
-    )
-    .unwrap()
-    .with_sniff(config.sniff);
-    for (target, blocked) in [
-        ("0.0.0.0:80", true),
-        ("[::]:80", true),
-        ("[::ffff:0.0.0.0]:80", true),
-        ("10.0.0.1:80", true),
-        ("172.16.0.1:80", true),
-        ("192.168.0.1:80", true),
-        ("127.0.0.1:80", true),
-        ("169.254.169.254:80", true),
-        ("[::1]:80", true),
-        ("[fc00::1]:80", true),
-        ("[fe80::1]:80", true),
-        ("[::ffff:127.0.0.1]:80", true),
-        ("192.0.2.1:80", false),
-        ("[2001:db8::1]:80", false),
-    ] {
-        let prepared = PreparedTcp::new(
-            &selector,
-            NetLocation::from_str(target, None).unwrap(),
-            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        )
-        .unwrap();
-        let route = prepared
-            .route(&mut tokio::io::empty(), &selector, &resolver)
-            .await
-            .unwrap();
-        assert_eq!(
-            matches!(
-                route.target,
-                TcpRouteTarget::Forward(ConnectDecision::Block)
-            ),
-            blocked,
-            "{target}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn http_sniff_eligibility_and_misses_keep_ordinary_routing() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
-    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    for enabled in [false, true] {
-        let rules = crate::config::test_support::from_json_str(
-            r#"[{"masks":"sniff.example","action":"block"},{"masks":"0.0.0.0/0","action":"allow"}]"#,
-        )
-        .unwrap();
-        let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
-            rules,
-            resolver.clone(),
-            &resources,
-        )
-        .unwrap()
-        .with_sniff(enabled);
-        for (target, bytes, blocked) in [
-            (TARGET, crate::sniff::tests::http_request(), enabled),
-            (
-                "supplied.example:443",
-                crate::sniff::tests::http_request(),
-                false,
-            ),
-            (
-                TARGET,
-                b"GET / HTTP/1.1\r\nHost: sniff.example\r\nHost: other.example\r\n\r\n".to_vec(),
-                false,
-            ),
-            (
-                TARGET,
-                b"GET / HTTP/1.1\r\n\r\nHost: sniff.example".to_vec(),
-                false,
-            ),
-        ] {
-            let prepared = PreparedTcp::new(
-                &selector,
-                NetLocation::from_str(target, None).unwrap(),
-                bytes.clone(),
-            )
-            .unwrap();
-            assert!(!prepared.needs_sniff_read());
-            let route = prepared
-                .route(&mut tokio::io::empty(), &selector, &resolver)
-                .await
-                .unwrap();
-            assert_eq!(
-                matches!(
-                    route.target,
-                    TcpRouteTarget::Forward(ConnectDecision::Block)
-                ),
-                blocked
-            );
-            assert_eq!(route.prefix, bytes);
-        }
-    }
-}
-
-#[tokio::test]
-async fn local_dns_is_ready_without_a_query_and_fake_names_are_probed() {
-    use crate::dns::DnsContext;
-    use crate::dns::fake_ip::FakeIpOptions;
-    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let context = Arc::new(DnsContext::new(FakeIpOptions::default(), resolver.clone()).unwrap());
-    let selector = ClientProxySelector::new(vec![crate::client_proxy_selector::ConnectRule::new(
-        vec![crate::address::NetLocationMask::from("sniff.example").unwrap()],
-        crate::client_proxy_selector::ConnectAction::Block,
-    )])
-    .with_sniff(true)
-    .with_fake_dns_context(Some(context.clone()))
-    .unwrap();
-    let target = NetLocation::from_str("192.0.2.1:53", None).unwrap();
-    let prepared = PreparedTcp::new(&selector, target.clone(), Vec::new()).unwrap();
-    assert!(!prepared.needs_sniff_read());
-    let mut no_read = tokio::io::empty();
-    let routed = tokio::time::timeout(
-        std::time::Duration::from_millis(10),
-        prepared.connect(&mut no_read, &selector, &resolver),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(routed.wire_destination, target);
-    assert!(routed.setup.is_some());
-    let ip = context.allocate("restored.example", false).unwrap();
-    let target = NetLocation::from_str(&format!("{ip}:443"), None).unwrap();
-    assert!(
-        PreparedTcp::new(&selector, target.clone(), Vec::new())
-            .unwrap()
-            .needs_sniff_read()
-    );
-    let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
-    let prepared = PreparedTcp::new(&selector, target, hello.clone()).unwrap();
-    assert!(!prepared.needs_sniff_read());
-    let routed = prepared
-        .connect(&mut no_read, &selector, &resolver)
-        .await
-        .unwrap();
-    assert!(routed.setup.is_none());
-    assert_eq!(routed.prefix, hello);
-}
-
-#[test]
-fn tcp_profile_inspection_uses_first_match_when_address_facts_are_known() {
-    use blazecore_domain::anti_dpi::{HttpHostCase, ProfileStrategies, Strategy};
-
-    let direct = || {
-        ClientChainGroup::new(vec![ClientProxyChain::new(
-            vec![InitialHopEntry::Direct(Arc::new(FailedConnector(
-                io::ErrorKind::ConnectionRefused,
-            )))],
-            vec![],
-        )])
-    };
-    let profile = Strategy::HttpHostCase(HttpHostCase::new(Some("HOST"), false, false).unwrap());
-    for no_resolve in [false, true] {
-        let ip = crate::rules::Compiler::default()
-            .legacy(vec![NetLocationMask::from("192.0.2.0/24").unwrap()])
-            .unwrap();
-        let tls = crate::rules::Compiler::default()
-            .compile(crate::rules::Expression::Protocol(vec![
-                crate::rules::Protocol::Tls,
-            ]))
-            .unwrap();
-        let selector = ClientProxySelector::new(vec![
-            ConnectRule::new(
-                vec![NetLocationMask::from("ordinary.profile.test").unwrap()],
-                ConnectAction::new_allow(None, direct()),
-            ),
-            ConnectRule::new(
-                vec![NetLocationMask::from("blocked.profile.test").unwrap()],
-                ConnectAction::Block,
-            ),
-            ConnectRule::new(
-                vec![NetLocationMask::from("profile.test").unwrap()],
-                ConnectAction::new_allow(
-                    None,
-                    direct().with_anti_dpi(Some(ProfileStrategies::single(profile))),
-                ),
-            ),
-            ConnectRule::compiled(ip, no_resolve, ConnectAction::Block),
-            ConnectRule::new(
-                vec![NetLocationMask::ANY],
-                ConnectAction::new_allow(None, direct()),
-            ),
-            ConnectRule::compiled(tls, false, ConnectAction::Block),
-        ]);
-        for (target, needs_read) in [
-            ("ORDINARY.PROFILE.TEST.:443", false),
-            ("blocked.profile.test:443", false),
-            ("profile.test:443", true),
-            (TARGET, false),
-            ("unresolved.test:443", !no_resolve),
-        ] {
-            let mut prepared = PreparedTcp::new(
-                &selector,
-                NetLocation::from_str(target, None).unwrap(),
-                Vec::new(),
-            )
-            .unwrap();
-            assert_eq!(prepared.needs_sniff_read(), needs_read, "{target}");
-            assert_eq!(
-                prepared.take_selected_profile_probe().is_some(),
-                target == "profile.test:443",
-                "{target}"
-            );
-        }
-    }
-}
-
-#[test]
-fn tcp_protocol_rules_still_require_inspection_with_sniff_disabled() {
-    let predicate = crate::rules::Compiler::default()
-        .compile(crate::rules::Expression::Protocol(vec![
-            crate::rules::Protocol::Tls,
-        ]))
-        .unwrap();
-    let selector = ClientProxySelector::new(vec![ConnectRule::compiled(
-        predicate,
-        false,
-        ConnectAction::Block,
-    )]);
-    let target = NetLocation::from_str(TARGET, None).unwrap();
-    let mut prepared = PreparedTcp::new(&selector, target, Vec::new()).unwrap();
-    assert!(prepared.needs_sniff_read());
-    assert!(prepared.take_selected_profile_probe().is_none());
-}
-
-#[test]
-fn tcp_protocol_inspection_uses_known_destination_facts() {
-    use crate::rules::{Compiler, Expression, Protocol};
-
-    let target = "profile.test:443";
-    let tls = || Expression::Protocol(vec![Protocol::Tls]);
-    let matching_name = || Expression::Domain(vec!["profile.test".into()]);
-    let ip = || Expression::IpCidr(vec!["192.0.2.0/24".into()]);
-    for (target, criteria, needs_read) in [
-        (
-            target,
-            Expression::All(vec![tls(), Expression::Domain(vec!["other.test".into()])]),
-            false,
-        ),
-        (
-            target,
-            Expression::All(vec![tls(), Expression::DestinationPort(vec![8443])]),
-            false,
-        ),
-        (TARGET, Expression::All(vec![tls(), ip()]), false),
-        (target, Expression::Any(vec![tls(), matching_name()]), false),
-        (target, Expression::All(vec![tls(), matching_name()]), true),
-        (target, Expression::All(vec![tls(), ip()]), true),
-        (
-            target,
-            Expression::Protocol(vec![Protocol::Tls, Protocol::Http]),
-            true,
-        ),
-    ] {
-        let predicate = Compiler::default().compile(criteria.clone()).unwrap();
-        let selector = ClientProxySelector::new(vec![ConnectRule::compiled(
-            predicate,
-            false,
-            ConnectAction::Block,
-        )]);
-        let endpoint = NetLocation::from_str(target, None).unwrap();
-        let prepared = PreparedTcp::new(&selector, endpoint, Vec::new()).unwrap();
-        assert_eq!(
-            prepared.needs_sniff_read(),
-            needs_read,
-            "{target} {criteria:?}"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn tcp_inspection_wait_uses_selected_budget_and_keeps_routing_default() {
-    use blazecore_domain::anti_dpi::{
-        HttpHostCase, ProfileStrategies, Strategy, TcpInspectionBudget, TcpInspectionLimit,
-    };
-    use std::time::Duration;
-    use tokio::time::Instant;
-
-    let profile = Strategy::HttpHostCase(HttpHostCase::new(Some("HOST"), false, false).unwrap());
-    let mut profiles = ProfileStrategies::single(profile);
-    let budget = TcpInspectionBudget::from_millis(17).unwrap();
-    assert!(profiles.set_tcp_inspection_budget(budget));
-    assert!(profiles.set_tcp_inspection_limit(TcpInspectionLimit::from_bytes(8).unwrap()));
-    let direct = || {
-        ClientChainGroup::new(vec![ClientProxyChain::new(
-            vec![InitialHopEntry::Direct(Arc::new(FailedConnector(
-                io::ErrorKind::ConnectionRefused,
-            )))],
-            vec![],
-        )])
-        .with_anti_dpi(Some(profiles.clone()))
-    };
-    let target = NetLocation::from_str(TARGET, None).unwrap();
-    for (routing_needs_prefix, timeout) in [(false, budget.as_duration()), (true, SNIFF_TIMEOUT)] {
-        let mut rules = Vec::new();
-        if routing_needs_prefix {
-            let predicate = crate::rules::Compiler::default()
-                .compile(crate::rules::Expression::Protocol(vec![
-                    crate::rules::Protocol::Tls,
-                ]))
-                .unwrap();
-            rules.push(ConnectRule::compiled(
-                predicate,
-                false,
-                ConnectAction::Block,
-            ));
-        }
-        rules.push(ConnectRule::new(
-            vec![NetLocationMask::ANY],
-            ConnectAction::new_allow(None, direct()),
-        ));
-        let selector = ClientProxySelector::new(rules);
-        let (mut client, _peer) = tokio::io::duplex(128);
-        let prepared = PreparedTcp::new(&selector, target.clone(), Vec::new()).unwrap();
-        let started = Instant::now();
-        let inspected = prepared.inspect(&mut client).await.unwrap();
-        let elapsed = started.elapsed();
-        assert!(inspected.prefix.is_empty());
-        assert!(elapsed >= timeout && elapsed < timeout + Duration::from_millis(5));
-
-        let prefix = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_vec();
-        let mut prepared = PreparedTcp::new(&selector, target.clone(), prefix.clone()).unwrap();
-        assert!(prepared.take_selected_profile_probe().is_none());
-        let started = Instant::now();
-        let inspected = prepared.inspect(&mut client).await.unwrap();
-        assert_eq!(inspected.http_head_fields.is_some(), routing_needs_prefix);
-        assert_eq!(inspected.prefix, prefix);
-        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

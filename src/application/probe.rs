@@ -94,6 +94,14 @@ pub trait AttemptRecorder<E>: Sync {
     fn publish(&self, publication: Option<Publication>, tickets: Self::Tickets) -> Result<(), E>;
 }
 
+fn recordable<E>(result: &Result<Observation, Failure<E>>) -> Option<Observation> {
+    match result {
+        Ok(observation) => Some(*observation),
+        Err(failure) if failure.scope == FailureScope::Remote => Some(Observation::FAILED),
+        Err(_) => None,
+    }
+}
+
 pub async fn run_attempt<X, B, R>(
     request: AttemptRequest<'_>,
     executor: &X,
@@ -116,15 +124,8 @@ where
         }),
         ExecutionOutcome::Cancelled(error) => return Err(error),
     };
-    let observation = match &result {
-        Ok(observation) => Some(*observation),
-        Err(failure) if failure.scope == FailureScope::Remote => Some(Observation::FAILED),
-        Err(_) => None,
-    };
-    recorder.publish(
-        observation.map(|value| Publication::new(value, request.statuses)),
-        tickets,
-    )?;
+    let publication = recordable(&result).map(|value| Publication::new(value, request.statuses));
+    recorder.publish(publication, tickets)?;
     result
         .map(|observation| observation.delay)
         .map_err(|failure| failure.error)

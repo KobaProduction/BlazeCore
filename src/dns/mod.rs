@@ -56,7 +56,7 @@ pub(crate) fn canonical_hostname(name: &str) -> Option<String> {
 
 pub(crate) use guard::{SyntheticDnsAnswer, real_only};
 
-pub(crate) use builder::TunProtection;
+pub use builder::TunProtection;
 #[cfg(all(test, target_os = "linux", feature = "flow-stack"))]
 pub(crate) use builder::build_dns_registry_for_workers;
 #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
@@ -202,20 +202,7 @@ mod test_ports {
         let (tcp, udp) = bind_with(
             64,
             |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
-            |port| {
-                if port != 0
-                    && let Some(error) = rejection.take()
-                {
-                    rejected.set(Some(port));
-                    return Err(error);
-                }
-                if port == 0 {
-                    drop(
-                        TcpListener::bind((Ipv4Addr::LOCALHOST, rejected.get().unwrap())).unwrap(),
-                    );
-                }
-                UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
-            },
+            |port| udp_after_rejection(port, &rejected, &mut rejection),
         )
         .unwrap();
         assert!(rejected.get().is_some());
@@ -224,7 +211,22 @@ mod test_ports {
             udp.local_addr().unwrap().port()
         );
     }
-
+    fn udp_after_rejection(
+        port: u16,
+        rejected: &std::cell::Cell<Option<u16>>,
+        rejection: &mut Option<io::Error>,
+    ) -> io::Result<UdpSocket> {
+        if port != 0
+            && let Some(error) = rejection.take()
+        {
+            rejected.set(Some(port));
+            return Err(error);
+        }
+        if port == 0 {
+            drop(TcpListener::bind((Ipv4Addr::LOCALHOST, rejected.get().unwrap())).unwrap());
+        }
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+    }
     #[test]
     fn rejected_candidate_releases_partial_listener_and_returns_one_port() {
         assert_rejection_recovers(io::ErrorKind::AddrInUse.into());

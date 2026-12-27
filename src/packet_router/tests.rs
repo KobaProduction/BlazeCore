@@ -67,34 +67,41 @@ fn host_attachment_does_not_consume_a_hop() {
 fn refragmentation_preserves_original_offsets_identity_more_flag_and_payload() {
     let payload: Vec<_> = (0..160).map(|value| value as u8).collect();
     let bytes = v4(&payload, 0x2003, 253);
-    let fragments = packet::forward(
-        PacketBuffer::copy_from_slice(&bytes),
-        packet::parse(&bytes).unwrap(),
-        68,
-        true,
-    )
-    .unwrap();
+    let fragments = fragments(&bytes, 68);
     let mut restored = Vec::new();
     let mut offset = 3;
     for fragment in fragments {
-        let header = packet::parse(&fragment).unwrap();
-        let packet::Family::V4 {
-            header: length,
-            fragment: flags,
-        } = header.family
-        else {
-            panic!()
-        };
+        let (length, flags) = fragment_header(&fragment);
         assert_eq!(flags & 0x1fff, offset);
         assert_ne!(flags & 0x2000, 0);
         assert_eq!(&fragment[4..6], &1234u16.to_be_bytes());
-        assert_eq!(header.hop, 63);
+        assert_eq!(packet::parse(&fragment).unwrap().hop, 63);
         assert!(fragment.len() <= 68);
         assert_eq!((fragment.len() - length) % 8, 0);
         offset += ((fragment.len() - length) / 8) as u16;
         restored.extend_from_slice(&fragment[length..]);
     }
     assert_eq!(restored, payload);
+}
+fn fragments(bytes: &[u8], mtu: u16) -> Vec<PacketBuffer> {
+    packet::forward(
+        PacketBuffer::copy_from_slice(bytes),
+        packet::parse(bytes).unwrap(),
+        mtu,
+        true,
+    )
+    .unwrap()
+}
+fn fragment_header(fragment: &[u8]) -> (usize, u16) {
+    let header = packet::parse(fragment).unwrap();
+    let packet::Family::V4 {
+        header: length,
+        fragment: flags,
+    } = header.family
+    else {
+        panic!()
+    };
+    (length, flags)
 }
 
 #[test]
@@ -122,13 +129,7 @@ fn refragmentation_copies_only_copy_bit_options_after_the_first_fragment() {
     let total = bytes.len() as u16;
     bytes[2..4].copy_from_slice(&total.to_be_bytes());
     packet::update_v4_checksum(&mut bytes[..28]);
-    let fragments = packet::forward(
-        PacketBuffer::copy_from_slice(&bytes),
-        packet::parse(&bytes).unwrap(),
-        68,
-        true,
-    )
-    .unwrap();
+    let fragments = fragments(&bytes, 68);
     assert_eq!(
         fragments
             .iter()
@@ -136,27 +137,19 @@ fn refragmentation_copies_only_copy_bit_options_after_the_first_fragment() {
             .collect::<Vec<_>>(),
         [68, 64, 40]
     );
+    assert_eq!(restore_with_options(&fragments, &options), payload);
+}
+fn restore_with_options(fragments: &[PacketBuffer], options: &[u8]) -> Vec<u8> {
     let mut restored = Vec::new();
     for (index, fragment) in fragments.iter().enumerate() {
-        let parsed = packet::parse(fragment).unwrap();
-        let packet::Family::V4 {
-            header,
-            fragment: flags,
-        } = parsed.family
-        else {
-            panic!()
-        };
-        let expected = if index == 0 {
-            options.as_slice()
-        } else {
-            &options[4..]
-        };
+        let (header, flags) = fragment_header(fragment);
+        let expected = if index == 0 { options } else { &options[4..] };
         assert_eq!(&fragment[20..header], expected);
         assert_eq!(usize::from(flags & 0x1fff) * 8, restored.len());
         assert_eq!(flags & 0x2000 != 0, index != fragments.len() - 1);
         restored.extend_from_slice(&fragment[header..]);
     }
-    assert_eq!(restored, payload);
+    restored
 }
 
 #[test]
@@ -166,25 +159,21 @@ fn fragmented_or_authenticated_echo_is_never_locally_answered() {
     let sum = packet::checksum(&body);
     body[2..4].copy_from_slice(&sum.to_be_bytes());
     let bytes = v4(&body, 0x2000, 1);
-    assert!(
-        icmp::echo(
-            &bytes,
-            packet::parse(&bytes).unwrap(),
-            "10.2.0.8".parse().unwrap()
-        )
-        .is_none()
-    );
+    assert_no_echo(&bytes, "10.2.0.8");
     let bytes = v6(
         &[
             58, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0,
         ],
         51,
     );
+    assert_no_echo(&bytes, "fd00:2::8");
+}
+fn assert_no_echo(bytes: &[u8], source: &str) {
     assert!(
         icmp::echo(
-            &bytes,
-            packet::parse(&bytes).unwrap(),
-            "fd00:2::8".parse().unwrap()
+            bytes,
+            packet::parse(bytes).unwrap(),
+            source.parse().unwrap()
         )
         .is_none()
     );
@@ -231,32 +220,22 @@ fn maximum_ipv4_with_copied_options_fits_a_bounded_minimum_mtu_batch() {
     bytes[0] = 0x4f;
     bytes[2..4].copy_from_slice(&65535u16.to_be_bytes());
     packet::update_v4_checksum(&mut bytes[..60]);
-    let fragments = packet::forward(
-        PacketBuffer::copy_from_slice(&bytes),
-        packet::parse(&bytes).unwrap(),
-        576,
-        true,
-    )
-    .unwrap();
+    let fragments = fragments(&bytes, 576);
     assert_eq!(fragments.len(), 128);
     assert!(fragments.len() <= super::runtime::QUEUE_PACKETS);
+    assert_eq!(restore_maximum(&fragments, &options), payload);
+}
+fn restore_maximum(fragments: &[PacketBuffer], options: &[u8]) -> Vec<u8> {
     let mut restored = Vec::new();
     for (index, fragment) in fragments.iter().enumerate() {
-        let header = packet::parse(fragment).unwrap();
-        let packet::Family::V4 {
-            header: length,
-            fragment: flags,
-        } = header.family
-        else {
-            panic!()
-        };
+        let (length, flags) = fragment_header(fragment);
         assert!(fragment.len() <= 576);
-        assert_eq!(&fragment[20..length], &options);
+        assert_eq!(&fragment[20..length], options);
         assert_eq!(usize::from(flags & 0x1fff) * 8, restored.len());
         assert_eq!(flags & 0x2000 != 0, index + 1 != fragments.len());
         restored.extend_from_slice(&fragment[length..]);
     }
-    assert_eq!(restored, payload);
+    restored
 }
 
 #[test]

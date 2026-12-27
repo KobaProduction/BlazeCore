@@ -16,7 +16,7 @@ pub(crate) struct Request {
     pub source: Option<SocketAddr>,
     pub prefix: Vec<u8>,
     pub success: Option<Box<[u8]>>,
-    pub failure: Option<fn(io::ErrorKind) -> Vec<u8>>,
+    pub failure: Option<crate::tcp::tcp_handler::FailureResponse>,
     pub need_flush: bool,
     pub timeout: Duration,
 }
@@ -25,38 +25,27 @@ pub(crate) async fn setup(
     stream: Box<dyn AsyncStream>,
     request: Request,
 ) -> io::Result<Option<(Box<dyn AsyncStream>, RoutedTcp)>> {
-    let mut context = Raw {
-        service,
-        stream: Some(stream),
-        request,
-        route_deadline: None,
-        connect_deadline: None,
-        prelude_deadline: None,
-        cleanup_deadline: None,
-        ready: false,
-        flow: None,
-        deferred_profile: None,
-    };
+    let mut context = Raw::new(service, stream, request);
     match blazecore_application::ingress::setup(&mut context).await {
         Ok(Some(routed)) => Ok(Some((context.stream.take().unwrap(), routed))),
         Ok(None) => Ok(None),
-        Err(error) => {
-            if matches!(error.stage, SetupStage::FinalAck | SetupStage::InitialData) {
-                return Err(error.error);
-            }
-            let message = if is_phase_timeout(&error.error) {
-                format!(
-                    "client setup to {} timed out: {}",
-                    context.request.target, error.error
-                )
-            } else {
-                format!(
-                    "failed to setup client stream to {}: {}",
-                    context.request.target, error.error
-                )
-            };
-            Err(io::Error::new(error.error.kind(), message))
+        Err(error) => Err(context.request.setup_error(error.stage, error.error)),
+    }
+}
+impl Request {
+    fn setup_error(&self, stage: SetupStage, error: io::Error) -> io::Error {
+        if matches!(stage, SetupStage::FinalAck | SetupStage::InitialData) {
+            return error;
         }
+        let message = if is_phase_timeout(&error) {
+            format!("client setup to {} timed out: {}", self.target, error)
+        } else {
+            format!(
+                "failed to setup client stream to {}: {}",
+                self.target, error
+            )
+        };
+        io::Error::new(error.kind(), message)
     }
 }
 struct Raw<'a> {
@@ -78,7 +67,82 @@ struct DeferredProfile<'a> {
     outbound: Option<DialedTcp<'a>>,
 }
 
-impl Raw<'_> {
+impl<'a> DeferredProfile<'a> {
+    fn pending((probe, budget): (StreamProbe, TcpInspectionBudget)) -> Box<Self> {
+        Box::new(Self {
+            probe,
+            budget,
+            outbound: None,
+        })
+    }
+    fn connected(&mut self, wire_destination: NetLocation, outbound: DialedTcp<'a>) -> RoutedTcp {
+        let direct_bound_addr = outbound.direct_bound_addr();
+        self.outbound = Some(outbound);
+        // The owned stream is finalized after the successful SOCKS reply.
+        RoutedTcp {
+            wire_destination,
+            is_local_dns: false,
+            setup: None,
+            prefix: Vec::new(),
+            direct_bound_addr,
+        }
+    }
+    async fn finish(
+        self,
+        stream: &mut Box<dyn AsyncStream>,
+        routed: &mut RoutedTcp,
+        deadline: Deadline,
+    ) -> io::Result<()> {
+        let outbound = self.outbound.expect("deferred profile dial completed");
+        let result = deadline
+            .run(self.probe.finish(stream, self.budget.as_duration()))
+            .await?;
+        let tls = result.validated_tls();
+        routed.prefix = result.prefix;
+        routed.setup = Some(outbound.finish_profile(
+            TcpPrefix {
+                bytes: &mut routed.prefix,
+                http_head_fields: result.http_head_fields,
+                tls,
+                protocol: crate::sniff::tcp_protocol(result.protocol),
+            },
+            result.protocol,
+        )?);
+        Ok(())
+    }
+}
+impl<'a> Raw<'a> {
+    fn new(service: &'a IngressService, stream: Box<dyn AsyncStream>, request: Request) -> Self {
+        Self {
+            service,
+            stream: Some(stream),
+            request,
+            route_deadline: None,
+            connect_deadline: None,
+            prelude_deadline: None,
+            cleanup_deadline: None,
+            ready: false,
+            flow: None,
+            deferred_profile: None,
+        }
+    }
+    fn success(&mut self, routed: &RoutedTcp) -> Option<Box<[u8]>> {
+        self.request.success.take().map(|fallback| {
+            self.service
+                .bound_reply()
+                .zip(routed.direct_bound_addr)
+                .map_or_else(|| fallback, |(format, bound)| format(bound))
+        })
+    }
+    fn restore_dns_prefix(&mut self, routed: &mut RoutedTcp) {
+        let prefix = std::mem::take(&mut routed.prefix);
+        if routed.is_local_dns {
+            self.stream = Some(Box::new(crate::prepend_stream::PrependStream::new(
+                self.stream.take().unwrap(),
+                Some(prefix.into_boxed_slice()),
+            )));
+        }
+    }
     fn prelude(&mut self) -> Deadline {
         *self.prelude_deadline.get_or_insert_with(|| {
             Deadline::after(crate::util::STREAM_SETUP_TIMEOUT, "stream setup timed out")
@@ -100,29 +164,31 @@ impl Raw<'_> {
         let Some(profile) = self.deferred_profile.take() else {
             return Ok(());
         };
-        let DeferredProfile {
-            probe,
-            budget,
-            outbound,
-        } = *profile;
-        let outbound = outbound.expect("deferred profile dial completed");
-        let result = deadline
-            .run(probe.finish(self.stream.as_mut().unwrap(), budget.as_duration()))
+        profile
+            .finish(self.stream.as_mut().unwrap(), routed, deadline)
             .await?;
-        let tls = result.validated_tls();
-        routed.prefix = result.prefix;
-        routed.setup = Some(outbound.finish_profile(
-            TcpPrefix {
-                bytes: &mut routed.prefix,
-                http_head_fields: result.http_head_fields,
-                tls,
-                protocol: crate::sniff::tcp_protocol(result.protocol),
-            },
-            result.protocol,
-        )?);
         self.track(routed);
         Ok(())
     }
+}
+async fn send_initial(
+    stream: &mut Box<dyn AsyncStream>,
+    routed: &mut RoutedTcp,
+    need_flush: bool,
+) -> io::Result<()> {
+    let setup = routed.setup.as_mut().unwrap();
+    let flush = need_flush || setup.early_data.is_some();
+    if let Some(data) = setup.early_data.take() {
+        crate::util::write_all(stream, &data).await?;
+    }
+    if flush {
+        stream.flush().await?;
+    }
+    if !routed.is_local_dns && !routed.prefix.is_empty() {
+        crate::util::write_all(&mut setup.client_stream, &routed.prefix).await?;
+        setup.client_stream.flush().await?;
+    }
+    Ok(())
 }
 impl PhaseBoundary for Raw<'_> {
     fn begin_phase(&mut self, phase: SetupPhase) {
@@ -153,16 +219,9 @@ impl<'a> Context for Raw<'a> {
         // SOCKS CONNECT supplies both a success reply and a dialect-specific
         // failure reply. Its selected profile can wait until after that reply.
         if self.request.success.is_some() && self.request.failure.is_some() {
-            self.deferred_profile =
-                prepared
-                    .take_selected_profile_probe()
-                    .map(|(probe, budget)| {
-                        Box::new(DeferredProfile {
-                            probe,
-                            budget,
-                            outbound: None,
-                        })
-                    });
+            self.deferred_profile = prepared
+                .take_selected_profile_probe()
+                .map(DeferredProfile::pending);
         }
         Ok(prepared)
     }
@@ -209,16 +268,7 @@ impl<'a> Context for Raw<'a> {
         let routed = if let Some(profile) = &mut self.deferred_profile {
             let (wire_destination, outbound) =
                 deadline.run(route.dial_for_profile(resolver)).await?;
-            let direct_bound_addr = outbound.direct_bound_addr();
-            profile.outbound = Some(outbound);
-            // The owned stream is finalized after the successful SOCKS reply.
-            RoutedTcp {
-                wire_destination,
-                is_local_dns: false,
-                setup: None,
-                prefix: Vec::new(),
-                direct_bound_addr,
-            }
+            profile.connected(wire_destination, outbound)
         } else {
             deadline.run(route.connect(resolver)).await?
         };
@@ -230,12 +280,7 @@ impl<'a> Context for Raw<'a> {
     async fn final_ack(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
         let deadline = self.prelude();
         let flush = self.deferred_profile.is_some();
-        let response = self.request.success.take().map(|fallback| {
-            self.service
-                .bound_reply()
-                .zip(routed.direct_bound_addr)
-                .map_or_else(|| fallback, |(format, bound)| format(bound))
-        });
+        let response = self.success(routed);
         crate::control::tracked_stream::during_flow(
             self.flow.as_deref(),
             deadline.run(async {
@@ -255,33 +300,13 @@ impl<'a> Context for Raw<'a> {
     async fn initial_data(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
         let deadline = self.prelude();
         self.finish_profile(routed, deadline).await?;
-        let setup = routed.setup.as_mut().unwrap();
+        let stream = self.stream.as_mut().unwrap();
         crate::control::tracked_stream::during_flow(
             self.flow.as_deref(),
-            deadline.run(async {
-                let stream = self.stream.as_mut().unwrap();
-                let flush = self.request.need_flush || setup.early_data.is_some();
-                if let Some(data) = setup.early_data.take() {
-                    crate::util::write_all(stream, &data).await?;
-                }
-                if flush {
-                    stream.flush().await?;
-                }
-                if !routed.is_local_dns && !routed.prefix.is_empty() {
-                    crate::util::write_all(&mut setup.client_stream, &routed.prefix).await?;
-                    setup.client_stream.flush().await?;
-                }
-                Ok(())
-            }),
+            deadline.run(send_initial(stream, routed, self.request.need_flush)),
         )
         .await?;
-        let prefix = std::mem::take(&mut routed.prefix);
-        if routed.is_local_dns {
-            self.stream = Some(Box::new(crate::prepend_stream::PrependStream::new(
-                self.stream.take().unwrap(),
-                Some(prefix.into_boxed_slice()),
-            )));
-        }
+        self.restore_dns_prefix(routed);
         Ok(())
     }
     async fn failure_reply(&mut self, failure: Failure<'_, io::Error>) -> io::Result<()> {

@@ -1,0 +1,18 @@
+[
+  {{
+    "address": "{proxy_ip}:{proxy_port}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "portforward",
+            "target": "{}"
+          }}
+        }}
+      }}
+    }}
+  }}
+]

@@ -75,7 +75,12 @@ impl Document {
                 name,
                 json!({"type": "sources", "rules": list(rules)}),
             );
-        } else if let Some(name) = take_name(&mut record, "dns_group") {
+        } else {
+            self.add_credentials(index, record);
+        }
+    }
+    fn add_credentials(&mut self, index: usize, mut record: Fields) {
+        if let Some(name) = take_name(&mut record, "dns_group") {
             rename(&mut record, &["dns_servers", "dns_server"], "servers");
             set(
                 &mut self.value["dns"]["groups"],
@@ -87,7 +92,12 @@ impl Document {
         } else if let Some(name) = take_name(&mut record, "pem") {
             record.insert("type".to_owned(), json!("pem"));
             self.set("certificates", name, Value::Object(record));
-        } else if let Some(settings) = take(&mut record, &["global_settings", "global_limits"]) {
+        } else {
+            self.add_management(index, record);
+        }
+    }
+    fn add_management(&mut self, index: usize, mut record: Fields) {
+        if let Some(settings) = take(&mut record, &["global_settings", "global_limits"]) {
             self.add_settings(settings);
         } else if let Some(path) = record.remove("cache_file_path") {
             self.value["management"]["cache_file_path"] = path;
@@ -122,17 +132,7 @@ impl Document {
             self.set("groups", name, Value::Object(record));
             return;
         }
-
-        let entry = take(
-            &mut record,
-            &[
-                "client_chain",
-                "client_chains",
-                "client_proxy",
-                "client_proxies",
-            ],
-        );
-        let members = list(entry);
+        let members = Self::take_members(&mut record);
         if !record.is_empty() {
             record.insert("protocol".to_owned(), json!({"type": "direct"}));
             self.set("outbounds", name, Value::Object(record));
@@ -143,6 +143,40 @@ impl Document {
         }
     }
 
+    fn take_members(record: &mut Fields) -> Vec<Value> {
+        let entry = take(
+            record,
+            &[
+                "client_chain",
+                "client_chains",
+                "client_proxy",
+                "client_proxies",
+            ],
+        );
+        list(entry)
+    }
+
+    fn add_tun(
+        &mut self,
+        name: String,
+        mut record: Fields,
+        rules: Option<Value>,
+        packet_rules: Option<Value>,
+    ) {
+        let mut inbound = Fields::new();
+        if let Some(dns) = record.remove("dns") {
+            inbound.insert("dns".to_owned(), dns);
+        }
+        if packet_rules.is_some() {
+            record.insert(
+                "packet_routing".to_owned(),
+                json!(self.add_policy(packet_rules)),
+            );
+        }
+        inbound.insert("tun".to_owned(), Value::Object(record));
+        inbound.insert("routing".to_owned(), json!(self.add_policy(rules)));
+        self.set("inbounds", name, Value::Object(inbound));
+    }
     fn add_inbound(&mut self, index: usize, mut record: Fields) {
         let name = take_name(&mut record, "name").unwrap_or_else(|| format!("inbound-{index:04}"));
         let rules = take(&mut record, &["rules", "rule"]);
@@ -151,19 +185,7 @@ impl Document {
             .iter()
             .any(|key| record.contains_key(*key))
         {
-            let mut inbound = Fields::new();
-            if let Some(dns) = record.remove("dns") {
-                inbound.insert("dns".to_owned(), dns);
-            }
-            if packet_rules.is_some() {
-                record.insert(
-                    "packet_routing".to_owned(),
-                    json!(self.add_policy(packet_rules)),
-                );
-            }
-            inbound.insert("tun".to_owned(), Value::Object(record));
-            inbound.insert("routing".to_owned(), json!(self.add_policy(rules)));
-            self.set("inbounds", name, Value::Object(inbound));
+            self.add_tun(name, record, rules, packet_rules);
             return;
         }
         rename(&mut record, &["address", "addresses"], "listen");
@@ -225,7 +247,14 @@ impl Document {
                 Value::Array(values) => Some(json!({"pool": values})),
                 value => Some(value),
             });
-        let target = match selection {
+        let target = self.route_target(selection);
+        let mut action = json!({"type": "route", "target": target});
+        rename_into(rule, &mut action, "override_address");
+        action
+    }
+
+    fn route_target(&mut self, selection: Option<Value>) -> String {
+        match selection {
             None => "direct".to_owned(),
             Some(Value::String(name)) => name,
             Some(selection) => {
@@ -241,10 +270,7 @@ impl Document {
                 }
                 name
             }
-        };
-        let mut action = json!({"type": "route", "target": target});
-        rename_into(rule, &mut action, "override_address");
-        action
+        }
     }
 
     fn add_chain(&mut self, name: String, chain: Value) {

@@ -118,8 +118,7 @@ fn native_awg_profile_stays_per_interface() {
 }
 
 #[cfg(feature = "amneziawg")]
-#[test]
-fn native_awg_preserves_per_peer_keepalive_and_canonical_order() {
+fn awg_server() -> Value {
     let mut a = settings();
     let i = &mut a["interfaces"][0];
     i["role"] = json!("server");
@@ -131,6 +130,13 @@ fn native_awg_preserves_per_peer_keepalive_and_canonical_order() {
     p["allowed_ips"] = json!(["203.0.113.0/24"]);
     p["persistent_keepalive"] = json!(14);
     i["peers"].as_array_mut().unwrap().push(p);
+    a
+}
+
+#[cfg(feature = "amneziawg")]
+#[test]
+fn native_awg_preserves_per_peer_keepalive_and_canonical_order() {
+    let a = awg_server();
     let mut b = a.clone();
     b["interfaces"][0]["peers"]
         .as_array_mut()
@@ -159,6 +165,7 @@ fn local_sources_are_explicit_and_follow_global_ingress_lpm() {
     let plan = check(v).unwrap();
     let owner = plan.interfaces[0]
         .scope
+        .routing
         .source_routes
         .iter()
         .filter(|s| {
@@ -178,6 +185,7 @@ fn local_egress_default_does_not_claim_source_authority() {
     assert!(
         plan.interfaces[0]
             .scope
+            .routing
             .source_routes
             .iter()
             .all(|s| s.prefix.prefix() != 0)

@@ -21,75 +21,22 @@ async fn singbox_h2_both_directions_without_fallback() -> Result<(), Box<dyn std
         let (cert, key) = generate_test_cert_files()?;
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         for blazecore_is_server in [false, true] {
-            let mut ports = PortHelper::new();
-            let (_, server) = ports.get_localhost_listener_port();
-            let (_, entry) = ports.get_localhost_listener_port();
-            let (blazecore, singbox) = if blazecore_is_server {
-                (
-                    json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
-                        "type": "tls", "default_tls_target": {
-                            "cert": cert.to_str().unwrap(), "key": key.to_str().unwrap(),
-                            "alpn_protocols": ["h2"], "protocol": {"type": "http", "username": "user", "password": "pass"}
-                        }
-                    }}]),
-                    json!({
-                        "log": {"level": "warn"},
-                        "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": entry, "version": [1]}],
-                        "outbounds": [{"type": "http", "server": "127.0.0.1", "server_port": server,
-                            "version": 2, "disable_version_fallback": true, "username": "user", "password": "pass",
-                            "tls": {"enabled": true, "server_name": "test.local", "insecure": true, "alpn": ["h2"]}}]
-                    }),
-                )
-            } else {
-                (
-                    json!([support::relay_config(entry, server, json!({
-                        "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
-                        "protocol": {"type": "http", "http_version": "h2", "username": "user", "password": "pass"}
-                    }))]),
-                    json!({
-                        "log": {"level": "warn"},
-                        "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": server, "version": [2],
-                            "users": [{"username": "user", "password": "pass"}],
-                            "tls": {"enabled": true, "certificate_path": cert.to_str().unwrap(), "key_path": key.to_str().unwrap(), "alpn": ["h2"]}}],
-                        "outbounds": [{"type": "direct"}]
-                    }),
-                )
-            };
-            let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
-            let _singbox = start_singbox_server_with_binary(&singbox.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
-            ports.wait_for_all_ports().await?;
-            let target = format!("127.0.0.1:{}", echo.local_addr().port());
-            let first = support::connect(entry, &target).await?;
-            let (second, third) = tokio::try_join!(support::connect(entry, &target), support::connect(entry, &target))?;
-            tokio::try_join!(support::exchange(first), support::exchange(second), support::exchange(third))?;
+            exercise(blazecore_is_server, &binary, &cert, &key, &echo).await?;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
-    }).await?
+    })
+    .await?
 }
 
 #[tokio::test]
 async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let mut ports = PortHelper::new();
         let (_, server) = ports.get_localhost_listener_port();
         let (_, entry) = ports.get_localhost_listener_port();
-        let blazecore = json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
-            "type": "tls", "default_tls_target": {
-                "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
-                "alpn_protocols": ["h2", "http/1.1"],
-                "protocol": {"type": "http", "username": "user", "password": "pass"}
-            }
-        }}]);
-        let mihomo = json!({
-            "mixed-port": entry, "allow-lan": true, "bind-address": "0.0.0.0",
-            "mode": "rule", "log-level": "warning", "ipv6": false,
-            "proxies": [{"name": "proxy", "type": "http", "server": "127.0.0.1", "port": server,
-                "username": "user", "password": "pass", "tls": true, "sni": "localhost",
-                "skip-cert-verify": true}],
-            "rules": ["MATCH,proxy"]
-        });
+        let blazecore = tls_listener(server);
+        let mihomo = mihomo_proxy(entry, server);
         let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore).unwrap())?;
         let _mihomo = start_mihomo_server(&serde_yaml::to_string(&mihomo).unwrap()).await?;
         ports.wait_for_all_ports().await?;
@@ -99,4 +46,115 @@ async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Resu
         .await
     })
     .await?
+}
+
+fn server_configs(
+    server: u16,
+    entry: u16,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> (serde_json::Value, serde_json::Value) {
+    (
+        json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
+            "type": "tls", "default_tls_target": {
+                "cert": cert.to_str().unwrap(), "key": key.to_str().unwrap(),
+                "alpn_protocols": ["h2"], "protocol": {"type": "http", "username": "user", "password": "pass"}
+            }
+        }}]),
+        json!({
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": entry, "version": [1]}],
+            "outbounds": [{"type": "http", "server": "127.0.0.1", "server_port": server,
+                "version": 2, "disable_version_fallback": true, "username": "user", "password": "pass",
+                "tls": {"enabled": true, "server_name": "test.local", "insecure": true, "alpn": ["h2"]}}]
+        }),
+    )
+}
+
+fn client_configs(
+    server: u16,
+    entry: u16,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> (serde_json::Value, serde_json::Value) {
+    (
+        json!([support::relay_config(
+            entry,
+            server,
+            json!({
+                "type": "tls", "verify": false, "sni_hostname": "test.local", "alpn_protocols": ["h2"],
+                "protocol": {"type": "http", "http_version": "h2", "username": "user", "password": "pass"}
+            })
+        )]),
+        json!({
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "http", "listen": "0.0.0.0", "listen_port": server, "version": [2],
+                "users": [{"username": "user", "password": "pass"}],
+                "tls": {"enabled": true, "certificate_path": cert.to_str().unwrap(), "key_path": key.to_str().unwrap(), "alpn": ["h2"]}}],
+            "outbounds": [{"type": "direct"}]
+        }),
+    )
+}
+
+fn tls_listener(server: u16) -> serde_json::Value {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
+        "type": "tls", "default_tls_target": {
+            "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
+            "alpn_protocols": ["h2", "http/1.1"],
+            "protocol": {"type": "http", "username": "user", "password": "pass"}
+        }
+    }}])
+}
+
+fn mihomo_proxy(entry: u16, server: u16) -> serde_json::Value {
+    json!({
+        "mixed-port": entry, "allow-lan": true, "bind-address": "0.0.0.0",
+        "mode": "rule", "log-level": "warning", "ipv6": false,
+        "proxies": [{"name": "proxy", "type": "http", "server": "127.0.0.1", "port": server,
+            "username": "user", "password": "pass", "tls": true, "sni": "localhost",
+            "skip-cert-verify": true}],
+        "rules": ["MATCH,proxy"]
+    })
+}
+
+async fn exchange_concurrently(
+    entry: u16,
+    echo: &blazecore_test_support::test_servers::TestServer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = format!("127.0.0.1:{}", echo.local_addr().port());
+    let first = support::connect(entry, &target).await?;
+    let (second, third) = tokio::try_join!(
+        support::connect(entry, &target),
+        support::connect(entry, &target)
+    )?;
+    tokio::try_join!(
+        support::exchange(first),
+        support::exchange(second),
+        support::exchange(third)
+    )?;
+    Ok(())
+}
+
+async fn exercise(
+    blazecore_is_server: bool,
+    binary: &std::path::Path,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    echo: &blazecore_test_support::test_servers::TestServer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ports = PortHelper::new();
+    let (_, server) = ports.get_localhost_listener_port();
+    let (_, entry) = ports.get_localhost_listener_port();
+    let (blazecore, singbox) = if blazecore_is_server {
+        server_configs(server, entry, cert, key)
+    } else {
+        client_configs(server, entry, cert, key)
+    };
+    let _blazecore = start_blazecore_server(&serde_json::to_string(&blazecore)?)?;
+    let _singbox =
+        start_singbox_server_with_binary(&singbox.to_string(), binary, &[("GOMAXPROCS", "1")])?;
+    ports.wait_for_all_ports().await?;
+    exchange_concurrently(entry, echo).await?;
+    Ok(())
 }

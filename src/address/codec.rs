@@ -45,14 +45,10 @@ fn parse_bracketed_address(text: &str, bracketed: &str) -> std::io::Result<Addre
 }
 
 fn address_candidates(text: &str) -> (usize, bool, bool, bool) {
-    let (mut dots, mut ipv4, mut ipv6, mut hostname) = (0, true, true, true);
+    let (mut dots, mut ipv4, mut ipv6) = (0, true, true);
     for byte in text.bytes() {
         match byte {
-            b':' => {
-                ipv4 = false;
-                hostname = false;
-                break;
-            }
+            b':' => return (dots, false, ipv6, false),
             b'.' => {
                 ipv6 = false;
                 dots += 1;
@@ -62,14 +58,10 @@ fn address_candidates(text: &str) -> (usize, bool, bool, bool) {
             }
             b'A'..=b'F' | b'a'..=b'f' => ipv4 = false,
             b'0'..=b'9' => {}
-            _ => {
-                ipv4 = false;
-                ipv6 = false;
-                break;
-            }
+            _ => return (dots, false, false, true),
         }
     }
-    (dots, ipv4, ipv6, hostname)
+    (dots, ipv4, ipv6, true)
 }
 
 impl NetLocation {
@@ -170,19 +162,21 @@ fn parse_port(text: &str) -> std::io::Result<u16> {
 }
 
 fn append_port_segment(segment: &str, ports: &mut Vec<u16>) -> std::io::Result<()> {
-    if !segment.contains('-') {
+    let Some((start, end)) = segment.split_once('-') else {
         ports.push(parse_port(segment)?);
         return Ok(());
-    }
-    let mut parts = segment.split('-');
-    let start = parts.next().unwrap();
-    let end = parts.next().unwrap();
-    if parts.next().is_some() {
+    };
+    if end.contains('-') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Invalid port range format: {segment}"),
         ));
     }
+    ports.extend(port_range(start, end)?);
+    Ok(())
+}
+
+fn port_range(start: &str, end: &str) -> std::io::Result<std::ops::RangeInclusive<u16>> {
     let start = parse_port(start)?;
     let end = parse_port(end)?;
     if start > end {
@@ -191,8 +185,7 @@ fn append_port_segment(segment: &str, ports: &mut Vec<u16>) -> std::io::Result<(
             format!("Invalid port range (start > end): {start}-{end}"),
         ));
     }
-    ports.extend(start..=end);
-    Ok(())
+    Ok(start..=end)
 }
 
 pub fn parse_address_mask(text: &str) -> std::io::Result<AddressMask> {
@@ -206,10 +199,10 @@ pub fn parse_address_mask(text: &str) -> std::io::Result<AddressMask> {
         None => (text, None),
     };
     let address = parse_address(address)?;
-    let error = match AddressMask::new(address, bits) {
-        Ok(mask) => return Ok(mask),
-        Err(error) => error,
-    };
+    AddressMask::new(address, bits).map_err(|error| mask_error(text, error))
+}
+
+fn mask_error(text: &str, error: MaskError) -> std::io::Error {
     let message = match error {
         MaskError::Ipv4Prefix(bits) | MaskError::Ipv6Prefix(bits) => {
             format!("Invalid number of bits for ipv4 address: {bits}")
@@ -219,7 +212,7 @@ pub fn parse_address_mask(text: &str) -> std::io::Result<AddressMask> {
             format!("Cannot specify number of number of netmask bits for hostnames: {hostname}")
         }
     };
-    Err(std::io::Error::other(message))
+    std::io::Error::other(message)
 }
 
 impl NetLocationMask {

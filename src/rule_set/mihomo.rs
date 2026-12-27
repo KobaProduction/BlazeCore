@@ -24,22 +24,7 @@ pub(super) fn decode(
     let entries = if yaml {
         super::yaml::decode(bytes, budget)?
     } else {
-        let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 provider"))?;
-        text.strip_prefix('\u{feff}')
-            .unwrap_or(text)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
-            .map(|entry| {
-                if entry.len() > MAX_STRING_BYTES {
-                    return Err(invalid("provider entry exceeds 64 KiB"));
-                }
-                budget
-                    .charge(entry.len() * 4 + 256, 1)
-                    .map_err(invalid_error)?;
-                Ok(entry.to_owned())
-            })
-            .collect::<io::Result<Vec<_>>>()?
+        text_entries(bytes, budget)?
     };
     if entries.len() > MAX_ENTRIES {
         return Err(invalid("provider entry limit exceeded"));
@@ -57,26 +42,31 @@ pub(super) fn decode(
     Ok(Expression::or(rules))
 }
 
+fn text_entries(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<Vec<String>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 provider"))?;
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
+        .map(|entry| {
+            if entry.len() > MAX_STRING_BYTES {
+                return Err(invalid("provider entry exceeds 64 KiB"));
+            }
+            budget
+                .charge(entry.len() * 4 + 256, 1)
+                .map_err(invalid_error)?;
+            Ok(entry.to_owned())
+        })
+        .collect()
+}
 pub(super) fn domain_entry(value: &str) -> io::Result<Expression> {
     let suffix = value
         .strip_prefix("+.")
         .map(|name| (name, true))
         .or_else(|| value.strip_prefix('.').map(|name| (name, false)));
     if let Some((name, include_root)) = suffix {
-        if name.contains('*') {
-            let pattern = domain::wildcard(name)?;
-            let repeat = if include_root { '*' } else { '+' };
-            return Ok(Expression::DomainRegex(vec![format!(
-                r"^(?:[^.]+\.){repeat}{}",
-                &pattern[1..]
-            )]));
-        }
-        let names = vec![domain::normalize(name)?.into_owned()];
-        return Ok(if include_root {
-            Expression::DomainSuffix(names)
-        } else {
-            Expression::Subdomains(names)
-        });
+        return domain_suffix(name, include_root);
     }
     if value.contains('*') {
         return Ok(Expression::DomainRegex(vec![domain::wildcard(value)?]));
@@ -86,6 +76,22 @@ pub(super) fn domain_entry(value: &str) -> io::Result<Expression> {
     ]))
 }
 
+fn domain_suffix(name: &str, include_root: bool) -> io::Result<Expression> {
+    if name.contains('*') {
+        let pattern = domain::wildcard(name)?;
+        let repeat = if include_root { '*' } else { '+' };
+        return Ok(Expression::DomainRegex(vec![format!(
+            r"^(?:[^.]+\.){repeat}{}",
+            &pattern[1..]
+        )]));
+    }
+    let names = vec![domain::normalize(name)?.into_owned()];
+    Ok(if include_root {
+        Expression::DomainSuffix(names)
+    } else {
+        Expression::Subdomains(names)
+    })
+}
 fn ip(value: &str, no_resolve: bool) -> io::Result<Expression> {
     let mut ranges = IpRanges::default();
     ranges.add_cidr(value).map_err(invalid_error)?;
@@ -102,6 +108,42 @@ fn classical(value: &str) -> io::Result<Expression> {
         return Err(invalid("empty classical payload"));
     }
     match kind {
+        "IP-CIDR" | "IP-CIDR6" => classical_network(kind, payload),
+        "DST-PORT" => classical_ports(payload),
+        _ => classical_domain(kind, payload),
+    }
+}
+fn classical_network(kind: &str, payload: &str) -> io::Result<Expression> {
+    let (cidr, no_resolve) = match payload.split_once(',') {
+        Some((cidr, flag)) if flag.trim() == "no-resolve" => (cidr.trim(), true),
+        Some(_) => return Err(invalid("unsupported IP-CIDR option")),
+        None => (payload, false),
+    };
+    let network: ipnetwork::IpNetwork = cidr
+        .parse()
+        .map_err(|_| invalid("invalid classical CIDR"))?;
+    if kind == "IP-CIDR6" && !network.is_ipv6() {
+        return Err(invalid("IP-CIDR6 requires IPv6"));
+    }
+    ip(cidr, no_resolve)
+}
+fn classical_ports(payload: &str) -> io::Result<Expression> {
+    let ranges = payload
+        .split('/')
+        .map(|part| {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            let a = a.parse::<u16>().map_err(|_| invalid("invalid DST-PORT"))?;
+            let b = b.parse::<u16>().map_err(|_| invalid("invalid DST-PORT"))?;
+            if a > b {
+                return Err(invalid("descending DST-PORT range"));
+            }
+            Ok((a, b))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(Expression::PortRanges(ranges))
+}
+fn classical_domain(kind: &str, payload: &str) -> io::Result<Expression> {
+    match kind {
         "DOMAIN" => Ok(Expression::Domain(vec![
             domain::normalize(payload)?.into_owned(),
         ])),
@@ -112,35 +154,6 @@ fn classical(value: &str) -> io::Result<Expression> {
             Ok(Expression::DomainKeyword(vec![payload.to_owned()]))
         }
         "DOMAIN-REGEX" => Ok(Expression::DomainRegex(vec![format!("(?i){payload}")])),
-        "IP-CIDR" | "IP-CIDR6" => {
-            let (cidr, no_resolve) = match payload.split_once(',') {
-                Some((cidr, flag)) if flag.trim() == "no-resolve" => (cidr.trim(), true),
-                Some(_) => return Err(invalid("unsupported IP-CIDR option")),
-                None => (payload, false),
-            };
-            let network: ipnetwork::IpNetwork = cidr
-                .parse()
-                .map_err(|_| invalid("invalid classical CIDR"))?;
-            if kind == "IP-CIDR6" && !network.is_ipv6() {
-                return Err(invalid("IP-CIDR6 requires IPv6"));
-            }
-            ip(cidr, no_resolve)
-        }
-        "DST-PORT" => {
-            let ranges = payload
-                .split('/')
-                .map(|part| {
-                    let (a, b) = part.split_once('-').unwrap_or((part, part));
-                    let a = a.parse::<u16>().map_err(|_| invalid("invalid DST-PORT"))?;
-                    let b = b.parse::<u16>().map_err(|_| invalid("invalid DST-PORT"))?;
-                    if a > b {
-                        return Err(invalid("descending DST-PORT range"));
-                    }
-                    Ok((a, b))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            Ok(Expression::PortRanges(ranges))
-        }
         _ => Err(invalid(format!("unsupported classical operator {kind}"))),
     }
 }
@@ -212,17 +225,26 @@ mod tests {
             ),
             (".a.*.Example.COM", "x.a.b.example.com", "a.b.example.com"),
         ] {
-            let p = Compiler::default()
-                .compile(domain_entry(entry).unwrap())
-                .unwrap();
-            assert_eq!(p.evaluate(Some(yes), None, 80), Outcome::Match);
-            assert_eq!(p.evaluate(Some(no), None, 80), Outcome::Miss);
+            check_domain(entry, yes, no);
         }
         assert!(decode(b"payload: [a]\nunknown: true", true, Behavior::Domain).is_err());
     }
 
+    fn check_domain(entry: &str, yes: &str, no: &str) {
+        let p = Compiler::default()
+            .compile(domain_entry(entry).unwrap())
+            .unwrap();
+        assert_eq!(p.evaluate(Some(yes), None, 80), Outcome::Match);
+        assert_eq!(p.evaluate(Some(no), None, 80), Outcome::Miss);
+    }
     #[test]
     fn classical_casing_ports_and_resolution() {
+        check_regex();
+        check_casing();
+        check_network();
+        check_ports();
+    }
+    fn check_regex() {
         for payload in ["foo)|(.*", "a)b(", "ads)|(?i:tracker"] {
             assert!(
                 Compiler::default()
@@ -236,6 +258,8 @@ mod tests {
             predicate.evaluate(Some("example"), None, 80),
             Outcome::Match
         );
+    }
+    fn check_casing() {
         for entry in ["DOMAIN-KEYWORD,EXAMPLE", "DOMAIN-REGEX,^EXAMPLE$"] {
             let p = Compiler::default()
                 .compile(classical(entry).unwrap())
@@ -246,6 +270,8 @@ mod tests {
             .compile(classical("DOMAIN-REGEX,(?-i:EXAMPLE)").unwrap())
             .unwrap();
         assert_eq!(p.evaluate(Some("example"), None, 80), Outcome::Miss);
+    }
+    fn check_network() {
         let p = Compiler::default()
             .compile(classical("IP-CIDR,10.0.0.0/8,no-resolve").unwrap())
             .unwrap();
@@ -257,6 +283,8 @@ mod tests {
             p.evaluate(None, Some("10.1.2.3".parse().unwrap()), 80),
             Outcome::Match
         );
+    }
+    fn check_ports() {
         let p = Compiler::default()
             .compile(classical("DST-PORT,80/443/8000-9000").unwrap())
             .unwrap();

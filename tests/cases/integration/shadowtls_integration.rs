@@ -58,8 +58,7 @@ async fn test_blazecore_shadowtls_local_https_tls13() -> Result<(), Box<dyn std:
 
 /// Starts a TLS 1.3 server for `test.local` that stands in for the real site whose
 /// handshake ShadowTLS servers relay, and returns it with its certificate.
-async fn handshake_server() -> Result<(TestServer, tempfile::TempPath), Box<dyn std::error::Error>>
-{
+async fn handshake_server() -> common::TestResult<(TestServer, tempfile::TempPath)> {
     let (cert, key) = common::test_servers::generate_test_cert()?;
     let server = common::test_servers::start_tls_stream_echo_server(
         "127.0.0.1",

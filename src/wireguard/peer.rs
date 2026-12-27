@@ -47,44 +47,58 @@ pub(super) struct OuterUdp {
     pub(super) refresh: Option<PeerRefresh>,
 }
 
-pub(super) fn open_outer_udp(
-    config: &WireguardDeviceConfig,
-    peers: &[PreparedPeer],
-    carrier: Option<Arc<ClientProxyChain>>,
-    resolver: Arc<dyn Resolver>,
-    transport: &ClientTransportFactory<'_>,
-    drops: Arc<AtomicU64>,
-) -> io::Result<OuterUdp> {
-    let peer_settings =
-        |local| -> io::Result<Vec<_>> { peers.iter().map(|peer| peer.for_socket(local)).collect() };
-    if let Some(chain) = carrier {
-        let peers = peer_settings(None)?;
-        let targets = peers
+pub(super) struct OuterRoute<'a> {
+    pub(super) config: &'a WireguardDeviceConfig,
+    pub(super) peers: &'a [PreparedPeer],
+}
+impl OuterRoute<'_> {
+    pub(super) fn open(
+        &self,
+        carrier: Option<Arc<ClientProxyChain>>,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+        drops: Arc<AtomicU64>,
+    ) -> io::Result<OuterUdp> {
+        if let Some(chain) = carrier {
+            let settings = detour::Settings {
+                name: self.config.id.clone(),
+                chain,
+                resolver,
+                drops,
+                network: transport.resources().network_revision().clone(),
+            };
+            return self.detoured(settings);
+        }
+        self.direct(resolver, transport, drops)
+    }
+    fn settings(&self, local: Option<SocketAddr>) -> io::Result<Vec<PeerSettings>> {
+        self.peers
             .iter()
-            .map(|peer| {
-                peer.endpoint.ok_or_else(|| {
-                    crate::config::wireguard::invalid(
-                        "WireGuard peer_client_chain requires an endpoint for every peer",
-                    )
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let (sender, receiver, released) = detour::start(
-            config.id.clone(),
-            chain,
-            resolver,
-            targets.into_iter(),
-            drops,
-            transport.resources().network_revision().clone(),
+            .map(|peer| peer.for_socket(local))
+            .collect()
+    }
+    fn detoured(&self, settings: detour::Settings) -> io::Result<OuterUdp> {
+        let peers = self.settings(None)?;
+        let targets = detour_targets(&peers)?;
+        let (sender, receiver, released) = detour::start(settings, targets.into_iter());
+        log::info!(
+            "WireGuard endpoint {} using peer_client_chain",
+            self.config.id
         );
-        log::info!("WireGuard endpoint {} using peer_client_chain", config.id);
         Ok(OuterUdp {
             factory: Factory::detour(sender, receiver),
             released,
             peers,
             refresh: None,
         })
-    } else {
+    }
+    fn direct(
+        &self,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+        drops: Arc<AtomicU64>,
+    ) -> io::Result<OuterUdp> {
+        let config = self.config;
         let (factory, released, local) = Factory::new(
             config.listen,
             config.bind_interface.clone(),
@@ -92,18 +106,8 @@ pub(super) fn open_outer_udp(
             transport.egress(),
         )?;
         log::info!("WireGuard endpoint {} listening on {local}", config.id);
-        let peers = peer_settings(Some(local))?;
-        let refresh = if transport.egress().requires_protection() {
-            PeerRefresh::new(
-                config,
-                &peers,
-                local,
-                resolver,
-                transport.resources().network_revision().clone(),
-            )
-        } else {
-            None
-        };
+        let peers = self.settings(Some(local))?;
+        let refresh = self.refresh(&peers, local, resolver, transport);
         Ok(OuterUdp {
             factory,
             released,
@@ -111,41 +115,88 @@ pub(super) fn open_outer_udp(
             refresh,
         })
     }
+    fn refresh(
+        &self,
+        peers: &[PeerSettings],
+        local: SocketAddr,
+        resolver: Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+    ) -> Option<PeerRefresh> {
+        if transport.egress().requires_protection() {
+            PeerRefresh::new(
+                self.config,
+                peers,
+                local,
+                resolver,
+                transport.resources().network_revision().clone(),
+            )
+        } else {
+            None
+        }
+    }
 }
-
+fn detour_targets(peers: &[PeerSettings]) -> io::Result<Vec<SocketAddr>> {
+    peers
+        .iter()
+        .map(|peer| {
+            peer.endpoint.ok_or_else(|| {
+                crate::config::wireguard::invalid(
+                    "WireGuard peer_client_chain requires an endpoint for every peer",
+                )
+            })
+        })
+        .collect()
+}
+async fn resolve_peer(
+    config: &WireguardDeviceConfig,
+    endpoint: &str,
+    resolver: &Arc<dyn Resolver>,
+) -> io::Result<Vec<SocketAddr>> {
+    let address = NetLocation::from_str(endpoint, None)?;
+    let addresses = tokio::time::timeout(
+        Duration::from_secs(10),
+        resolve_addresses(resolver, &address),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard endpoint DNS timed out"))??;
+    let endpoints: Vec<_> = addresses
+        .into_iter()
+        .map(canonical_socket_addr)
+        .filter(|address| config.can_reach_endpoint(*address))
+        .collect();
+    if endpoints.is_empty() {
+        return Err(no_endpoint());
+    }
+    Ok(endpoints)
+}
+fn no_endpoint() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "WireGuard peer has no compatible endpoint",
+    )
+}
+#[cfg(any(target_os = "linux", windows))]
+fn bridge_route_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "WireGuard peer has no transport endpoint with a route outside the packet bridge",
+    )
+}
+fn peer_prefixes(peer: &WireguardPeer) -> io::Result<Vec<ipnetwork::IpNetwork>> {
+    peer.allowed_ips
+        .iter()
+        .map(|prefix| prefix.parse().map_err(io::Error::other))
+        .collect()
+}
 impl PreparedPeer {
     pub(super) async fn resolve(
         config: &WireguardDeviceConfig,
         peer: &WireguardPeer,
         resolver: &Arc<dyn Resolver>,
     ) -> io::Result<Self> {
-        let allowed_ips = peer
-            .allowed_ips
-            .iter()
-            .map(|prefix| prefix.parse().map_err(io::Error::other))
-            .collect::<io::Result<_>>()?;
+        let allowed_ips = peer_prefixes(peer)?;
         let endpoints = if let Some(endpoint) = &peer.endpoint {
-            let address = NetLocation::from_str(endpoint, None)?;
-            let addresses = tokio::time::timeout(
-                Duration::from_secs(10),
-                resolve_addresses(resolver, &address),
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "WireGuard endpoint DNS timed out")
-            })??;
-            let endpoints: Vec<_> = addresses
-                .into_iter()
-                .map(canonical_socket_addr)
-                .filter(|address| config.can_reach_endpoint(*address))
-                .collect();
-            if endpoints.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "WireGuard peer has no compatible endpoint",
-                ));
-            }
-            endpoints
+            resolve_peer(config, endpoint, resolver).await?
         } else {
             Vec::new()
         };
@@ -179,12 +230,7 @@ impl PreparedPeer {
                 }
             });
         if self.endpoints.is_empty() {
-            return Err(lookup_failure.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "WireGuard peer has no transport endpoint with a route outside the packet bridge",
-                )
-            }));
+            return Err(lookup_failure.unwrap_or_else(bridge_route_error));
         }
         Ok(())
     }

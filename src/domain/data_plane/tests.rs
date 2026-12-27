@@ -64,32 +64,40 @@ fn proxy_carrier_rejects_a_native_path_for_that_route() {
         carrier: Carrier::Proxy,
         ..ROUTE
     };
-    let rejection = Rejection {
+    assert_native_fallback(
+        proxy_route,
+        candidates(Ok(NATIVE)),
+        Unavailable::ProxyCarrier,
+    );
+}
+
+fn native_rejection(reason: Unavailable) -> Rejection {
+    Rejection {
         plane: Plane::Native,
-        reason: Unavailable::ProxyCarrier,
-    };
+        reason,
+    }
+}
+
+fn assert_native_required(route: Requirements, available: Candidates, reason: Unavailable) {
+    let first = native_rejection(reason);
     assert_eq!(
-        resolve(
-            proxy_route,
-            Policy::Prefer(Plane::Native),
-            candidates(Ok(NATIVE)),
-        ),
+        resolve(route, Policy::Require(Plane::Native), available),
+        Err(NoCompatiblePlane {
+            first,
+            second: None
+        })
+    );
+}
+
+fn assert_native_fallback(route: Requirements, available: Candidates, reason: Unavailable) {
+    assert_eq!(
+        resolve(route, Policy::Prefer(Plane::Native), available),
         Ok(Decision {
             plane: Plane::Userspace,
-            fallback_from: Some(rejection),
+            fallback_from: Some(native_rejection(reason)),
         })
     );
-    assert_eq!(
-        resolve(
-            proxy_route,
-            Policy::Require(Plane::Native),
-            candidates(Ok(NATIVE)),
-        ),
-        Err(NoCompatiblePlane {
-            first: rejection,
-            second: None,
-        })
-    );
+    assert_native_required(route, available, reason);
 }
 
 #[test]
@@ -102,20 +110,7 @@ fn server_requires_a_provider_supporting_the_inbound_role() {
         server: false,
         ..NATIVE
     };
-    assert_eq!(
-        resolve(
-            server,
-            Policy::Require(Plane::Native),
-            candidates(Ok(client_only)),
-        ),
-        Err(NoCompatiblePlane {
-            first: Rejection {
-                plane: Plane::Native,
-                reason: Unavailable::Role,
-            },
-            second: None,
-        })
-    );
+    assert_native_required(server, candidates(Ok(client_only)), Unavailable::Role);
 }
 
 #[test]
@@ -126,32 +121,7 @@ fn availability_reasons_survive_preference_and_requirement() {
         Unavailable::PermissionDenied,
         Unavailable::Unsupported,
     ] {
-        let rejection = Rejection {
-            plane: Plane::Native,
-            reason,
-        };
-        assert_eq!(
-            resolve(
-                ROUTE,
-                Policy::Prefer(Plane::Native),
-                candidates(Err(reason)),
-            ),
-            Ok(Decision {
-                plane: Plane::Userspace,
-                fallback_from: Some(rejection),
-            })
-        );
-        assert_eq!(
-            resolve(
-                ROUTE,
-                Policy::Require(Plane::Native),
-                candidates(Err(reason)),
-            ),
-            Err(NoCompatiblePlane {
-                first: rejection,
-                second: None,
-            })
-        );
+        assert_native_fallback(ROUTE, candidates(Err(reason)), reason);
     }
 }
 
@@ -178,45 +148,40 @@ fn fallback_requires_the_requested_tunnel_protocol() {
     );
 }
 
+fn userspace_traffic_rejection() -> Rejection {
+    Rejection {
+        plane: Plane::Userspace,
+        reason: Unavailable::Traffic,
+    }
+}
+
+fn without_packet_io() -> Candidates {
+    candidates(Ok(Capabilities {
+        packet_io: false,
+        ..NATIVE
+    }))
+}
+
 #[test]
 fn raw_ip_and_packet_io_are_independent_capabilities() {
     let route = Requirements {
         traffic: Traffic::RawIp,
         ..ROUTE
     };
-    let native = Capabilities {
-        packet_io: false,
-        ..NATIVE
-    };
-    let available = candidates(Ok(native));
+    let available = without_packet_io();
+    let first = userspace_traffic_rejection();
+    let second = Some(native_rejection(Unavailable::PacketIo));
     assert_eq!(
         resolve(route, Policy::Auto, available),
-        Err(NoCompatiblePlane {
-            first: Rejection {
-                plane: Plane::Userspace,
-                reason: Unavailable::Traffic,
-            },
-            second: Some(Rejection {
-                plane: Plane::Native,
-                reason: Unavailable::PacketIo,
-            }),
-        })
+        Err(NoCompatiblePlane { first, second })
     );
-    assert_eq!(
-        resolve(
-            Requirements {
-                packet_io: false,
-                ..route
-            },
-            Policy::Auto,
-            available,
-        ),
-        Ok(Decision {
-            plane: Plane::Native,
-            fallback_from: Some(Rejection {
-                plane: Plane::Userspace,
-                reason: Unavailable::Traffic,
-            }),
-        })
-    );
+    let raw = Requirements {
+        packet_io: false,
+        ..route
+    };
+    let expected = Decision {
+        plane: Plane::Native,
+        fallback_from: Some(first),
+    };
+    assert_eq!(resolve(raw, Policy::Auto, available), Ok(expected));
 }

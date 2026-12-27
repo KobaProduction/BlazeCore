@@ -14,6 +14,15 @@ fn probe_and_capture_future_do_not_embed_large_buffers() {
 }
 
 #[cfg(debug_assertions)]
+fn prime(cx: &mut Context<'_>) {
+    use std::{future::Future, pin::pin}; // Prime the runtime's timer before measuring the read wait.
+    assert!(
+        pin!(tokio::time::sleep(SNIFF_TIMEOUT))
+            .poll(cx)
+            .is_pending()
+    );
+}
+#[cfg(debug_assertions)]
 #[tokio::test(start_paused = true)]
 async fn empty_probe_does_not_reserve_large_heap_scratch_while_pending() {
     use crate::control::connection_notes_allocation_tests::measure;
@@ -21,12 +30,7 @@ async fn empty_probe_does_not_reserve_large_heap_scratch_while_pending() {
 
     let (_writer, mut reader) = tokio::io::duplex(16);
     let mut cx = Context::from_waker(Waker::noop());
-    // Prime the runtime's timer before measuring the read wait.
-    assert!(
-        pin!(tokio::time::sleep(SNIFF_TIMEOUT))
-            .poll(&mut cx)
-            .is_pending()
-    );
+    prime(&mut cx);
 
     let (_, counted) = measure(|| {
         let probe = StreamProbe::from_prefix(Vec::new());
@@ -36,20 +40,24 @@ async fn empty_probe_does_not_reserve_large_heap_scratch_while_pending() {
                 .is_pending()
         );
     });
+    assert_scratch(counted.live_bytes, counted.peak_bytes);
+}
+
+#[cfg(debug_assertions)]
+fn assert_scratch(live_bytes: isize, peak_bytes: isize) {
     // The macOS runtime can retain a small pending-read bookkeeping allocation.
     let live_limit = if cfg!(target_os = "macos") { 64 } else { 0 };
     assert!(
-        counted.live_bytes <= live_limit,
+        live_bytes <= live_limit,
         "pending probe retained {} heap bytes",
-        counted.live_bytes
+        live_bytes
     );
     assert!(
-        counted.peak_bytes < 4096,
+        peak_bytes < 4096,
         "pending probe used {} heap bytes",
-        counted.peak_bytes
+        peak_bytes
     );
 }
-
 pub(crate) fn hello(version: &'static rustls::SupportedProtocolVersion, sni: bool) -> Vec<u8> {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -153,148 +161,26 @@ async fn http_capture_timeout_eof_and_zero_budget_preserve_partial_headers() {
     }
 }
 
+mod limits;
 #[tokio::test]
 async fn configured_byte_limit_bounds_http_and_tls_inspection_without_losing_prefix() {
-    use blazecore_domain::anti_dpi::TcpInspectionLimit;
-
-    for (head, protocol) in [
-        (
-            b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n".to_vec(),
-            Protocol::Http,
-        ),
-        (hello(&rustls::version::TLS13, true), Protocol::Tls),
-    ] {
-        let mut bytes = head.clone();
-        bytes.extend_from_slice(b"following bytes");
-        for (limit, expected) in [(head.len() - 1, None), (head.len(), Some(protocol))] {
-            let bound = TcpInspectionLimit::from_bytes(u32::try_from(limit).unwrap()).unwrap();
-            let mut reader = bytes.as_slice();
-            let inspected = StreamProbe::from_prefix_with_limit(Vec::new(), bound)
-                .finish(&mut reader, SNIFF_TIMEOUT)
-                .await
-                .unwrap();
-            assert_eq!(inspected.protocol, expected);
-            assert_eq!(inspected.prefix, bytes[..limit]);
-            assert_eq!(reader, &bytes[limit..]);
-
-            let inspected = StreamProbe::from_prefix_with_limit(bytes.clone(), bound)
-                .finish(&mut NoRead, SNIFF_TIMEOUT)
-                .await
-                .unwrap();
-            assert_eq!(inspected.protocol, expected);
-            assert_eq!(inspected.prefix, bytes);
-        }
-    }
+    limits::configured().await;
 }
 
 #[tokio::test]
 async fn fragmented_http_reads_stop_at_non_aligned_cap_and_preserve_every_byte() {
-    const FIRST_CHUNK: usize = 4096;
-    const HEAD_BYTES: usize = FIRST_CHUNK + 904;
-    const TRAILING: &[u8] = b"next application bytes";
-    let mut bytes = b"GET / HTTP/1.1\r\nHost: sniff.example\r\nX-Padding: ".to_vec();
-    bytes.resize(FIRST_CHUNK, b'a');
-    bytes.resize(HEAD_BYTES - 4, b'b');
-    bytes.extend_from_slice(b"\r\n\r\n");
-    bytes.extend_from_slice(TRAILING);
-
-    for (cap, protocol) in [(HEAD_BYTES - 1, None), (HEAD_BYTES, Some(Protocol::Http))] {
-        let limit = TcpInspectionLimit::from_bytes(u32::try_from(cap).unwrap()).unwrap();
-        let (first, rest) = bytes.split_at(FIRST_CHUNK);
-        let mut tail = rest;
-        let result = StreamProbe::from_prefix_with_limit(Vec::new(), limit)
-            .finish(&mut first.chain(&mut tail), SNIFF_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(result.protocol, protocol);
-        assert_eq!(result.prefix, bytes[..cap]);
-        assert_eq!(tail, &bytes[cap..]);
-
-        #[cfg(debug_assertions)]
-        {
-            let (probe, counted) =
-                crate::control::connection_notes_allocation_tests::measure(|| {
-                    let mut probe = StreamProbe::from_prefix_with_limit(Vec::new(), limit);
-                    probe.append_prefix(first);
-                    probe.append_prefix(&rest[..cap - FIRST_CHUNK]);
-                    probe
-                });
-            assert!(counted.peak_bytes <= isize::try_from(cap).unwrap());
-            assert_eq!(probe.prefix, bytes[..cap]);
-        }
-    }
+    limits::fragmented().await;
 }
 
 #[tokio::test]
 async fn tls_inspection_defers_acceptor_until_version_and_skips_exhausted_short_caps() {
-    let bytes = hello(&rustls::version::TLS13, true);
-    for len in 1..3 {
-        let probe = StreamProbe::from_prefix(bytes[..len].to_vec());
-        assert!(probe.needs_more());
-        assert!(probe.acceptor.is_none());
-    }
-
-    for len in 1..TLS_RECORD_HEADER {
-        let prefix = &bytes[..len];
-        let limit = TcpInspectionLimit::from_bytes(u32::try_from(len).unwrap()).unwrap();
-        let owned = prefix.to_vec();
-        let build_probe = || StreamProbe::from_prefix_with_limit(owned, limit);
-        #[cfg(debug_assertions)]
-        let probe = {
-            let (probe, counted) =
-                crate::control::connection_notes_allocation_tests::measure(build_probe);
-            assert_eq!(counted.allocations, 0, "exhausted TLS cap {len}");
-            probe
-        };
-        #[cfg(not(debug_assertions))]
-        let probe = build_probe();
-        assert!(!probe.needs_more());
-        assert!(probe.acceptor.is_none());
-        let result = probe.finish(&mut NoRead, SNIFF_TIMEOUT).await.unwrap();
-        assert_eq!(result.protocol, None);
-        assert_eq!(result.prefix, prefix);
-    }
+    limits::defers().await;
 }
 
 #[tokio::test]
 async fn http_capture_byte_limit_and_large_prefixes() {
-    for length in [
-        MAX_INSPECTED_BYTES - 1,
-        MAX_INSPECTED_BYTES,
-        MAX_INSPECTED_BYTES + 1,
-    ] {
-        let mut bytes = b"GET / HTTP/1.1\r\nHost: sniff.example\r\nX: ".to_vec();
-        bytes.resize(length - 4, b'a');
-        bytes.extend_from_slice(b"\r\n\r\n");
-        let mut reader = bytes.as_slice();
-        let result = StreamProbe::from_prefix(Vec::new())
-            .finish(&mut reader, SNIFF_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(
-            result.hostname.as_deref(),
-            (length <= MAX_INSPECTED_BYTES).then_some("sniff.example")
-        );
-        assert_eq!(result.prefix.len(), length.min(MAX_INSPECTED_BYTES));
-        let mut replay = result.prefix;
-        replay.extend_from_slice(reader);
-        assert_eq!(replay, bytes);
-        let result = StreamProbe::from_prefix(bytes.clone())
-            .finish(&mut NoRead, SNIFF_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(result.prefix, bytes);
-    }
-    let mut bytes = http_request();
-    bytes.resize(MAX_INSPECTED_BYTES + 100, 0xff);
-    let result = StreamProbe::from_prefix(bytes.clone())
-        .finish(&mut NoRead, SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
-    assert_eq!(result.prefix, bytes);
+    limits::large().await;
 }
-
 impl AsyncRead for NoRead {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -345,244 +231,53 @@ async fn all_tcp_splits_and_record_boundaries() {
     }
 }
 
+mod capture;
 #[tokio::test]
 async fn zero_budget_eof_and_oversized_prefix_preserve_bytes() {
-    let bytes = hello(&rustls::version::TLS13, true);
-    let prefix = bytes[..bytes.len() / 2].to_vec();
-    let result = StreamProbe::from_prefix(prefix.clone())
-        .finish(&mut NoRead, Duration::ZERO)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname, None);
-    assert_eq!(result.prefix, prefix);
-    let result = StreamProbe::from_prefix(prefix.clone())
-        .finish(&mut tokio::io::empty(), SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.prefix, prefix);
-
-    let mut oversized = bytes;
-    oversized.resize(MAX_INSPECTED_BYTES + 100, 0);
-    let result = StreamProbe::from_prefix(oversized.clone())
-        .finish(&mut NoRead, SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
-    assert_eq!(result.prefix, oversized);
+    capture::zero().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn deadline_is_absolute_and_replays_a_stalled_fragment() {
-    let bytes = hello(&rustls::version::TLS13, true);
-    let (mut writer, mut reader) = tokio::io::duplex(4096);
-    let started = Instant::now();
-    let sender = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        writer.write_all(&bytes[1..8]).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
-    let probe = StreamProbe::from_prefix(bytes[..1].to_vec());
-    let capture = async {
-        let result = probe.finish(&mut reader, SNIFF_TIMEOUT).await.unwrap();
-        assert_eq!(Instant::now() - started, SNIFF_TIMEOUT);
-        assert_eq!(result.hostname, None);
-        assert_eq!(result.prefix, bytes[..8]);
-    };
-    tokio::join!(sender, capture);
+    capture::deadline().await;
 }
 
 #[tokio::test]
 async fn fatal_transport_errors_are_not_sniff_misses() {
-    struct Failed;
-    impl AsyncRead for Failed {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
-        }
-    }
-    let result = StreamProbe::from_prefix(Vec::new())
-        .finish(&mut Failed, SNIFF_TIMEOUT)
-        .await;
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionReset));
-    for bytes in [hello(&rustls::version::TLS13, true), http_request()] {
-        let mut reader = (&bytes[..8]).chain(Failed);
-        let result = StreamProbe::from_prefix(Vec::new())
-            .finish(&mut reader, SNIFF_TIMEOUT)
-            .await;
-        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionReset));
-    }
+    capture::fatal().await;
 }
 
 #[tokio::test]
 async fn rustls_and_capture_caps_preserve_complete_prefixes() {
-    let base = hello(&rustls::version::TLS13, true);
-    for wire_len in [
-        MAX_INSPECTED_BYTES - 1,
-        MAX_INSPECTED_BYTES,
-        MAX_INSPECTED_BYTES + 1,
-    ] {
-        let padding_size = wire_len - base.len() - 15 - 4;
-        let mut extension = vec![0xff, 0xa5];
-        extension.extend_from_slice(&(padding_size as u16).to_be_bytes());
-        extension.resize(padding_size + 4, 0);
-        let bytes = extend_hello(base.clone(), &extension);
-        assert_eq!(bytes.len(), wire_len);
-        let probe = StreamProbe::from_prefix(bytes.clone());
-        assert!(!probe.needs_more());
-        let result = probe.finish(&mut NoRead, SNIFF_TIMEOUT).await.unwrap();
-        assert_eq!(
-            result.hostname.as_deref(),
-            // rustls's incomplete-handshake buffer itself is limited to 0xffff.
-            (wire_len < MAX_INSPECTED_BYTES).then_some("sniff.example")
-        );
-        assert_eq!(result.prefix, bytes);
-    }
+    capture::caps().await;
 }
 
 #[tokio::test]
 async fn coalesced_capture_replays_hello_and_trailing_traffic_exactly_once() {
-    let mut bytes = hello(&rustls::version::TLS13, true);
-    bytes.extend_from_slice(&vec![42; 8192]);
-    let mut reader = bytes.as_slice();
-    let mut result = StreamProbe::from_prefix(Vec::new())
-        .finish(&mut reader, SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
-    assert!(!reader.is_empty());
-    result.prefix.extend_from_slice(reader);
-    assert_eq!(result.prefix, bytes);
+    capture::coalesced().await;
 }
 
 #[tokio::test]
 async fn rejected_legacy_duplicate_and_invalid_sni_are_terminal_misses() {
-    let bytes = hello(&rustls::version::TLS12, true);
-    let mut offset = 5 + 4 + 2 + 32;
-    offset += 1 + bytes[offset] as usize;
-    offset += 2 + u16::from_be_bytes([bytes[offset], bytes[offset + 1]]) as usize;
-    offset += 1 + bytes[offset] as usize;
-    offset += 2;
-    let mut legacy = bytes.clone();
-    let mut duplicate = None;
-    while offset < bytes.len() {
-        let kind = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
-        let end = offset + 4 + u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
-        if kind == 13 {
-            legacy[offset..offset + 2].copy_from_slice(&[0xff, 0xa5]);
-        }
-        if kind == 0 {
-            duplicate = Some(extend_hello(bytes.clone(), &bytes[offset..end]));
-        }
-        offset = end;
-    }
-    let mut invalid = bytes.clone();
-    let name = invalid
-        .windows(b"sniff.example".len())
-        .position(|s| s == b"sniff.example")
-        .unwrap();
-    invalid[name] = b'/';
-    for bytes in [legacy, duplicate.unwrap(), invalid] {
-        let probe = StreamProbe::from_prefix(bytes.clone());
-        assert!(!probe.needs_more());
-        let result = probe.finish(&mut NoRead, SNIFF_TIMEOUT).await.unwrap();
-        assert_eq!(result.hostname, None);
-        assert_eq!(result.prefix, bytes);
-    }
+    capture::rejected().await;
 }
 
 #[tokio::test]
 async fn capture_stops_at_wire_cap_without_consuming_the_tail() {
-    let mut handshake = vec![0u8; 65534];
-    handshake[..4].copy_from_slice(&[1, 0, 0xff, 0xfa]);
-    let mut bytes = Vec::new();
-    for fragment in handshake.chunks(16384) {
-        bytes.extend_from_slice(&[0x16, 3, 1]);
-        bytes.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(fragment);
-    }
-    let mut reader = bytes.as_slice();
-    let result = StreamProbe::from_prefix(Vec::new())
-        .finish(&mut reader, SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname, None);
-    assert_eq!(result.prefix.len(), MAX_INSPECTED_BYTES);
-    assert_eq!(result.prefix, bytes[..MAX_INSPECTED_BYTES]);
-    assert_eq!(reader, &bytes[MAX_INSPECTED_BYTES..]);
+    capture::cap().await;
 }
 
 #[tokio::test]
 async fn malformed_and_mutated_prefixes_never_emit_or_lose_bytes() {
-    let bytes = hello(&rustls::version::TLS13, true);
-    for index in 0..bytes.len() {
-        let mut changed = bytes.clone();
-        changed[index] ^= 0xff;
-        let result = StreamProbe::from_prefix(changed.clone())
-            .finish(&mut NoRead, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(result.prefix, changed);
-    }
-    let mut not_hello = bytes;
-    not_hello[5] = 2;
-    let probe = StreamProbe::from_prefix(not_hello.clone());
-    assert!(!probe.needs_more());
-    let result = probe.finish(&mut NoRead, SNIFF_TIMEOUT).await.unwrap();
-    assert_eq!(result.hostname, None);
-    assert_eq!(result.prefix, not_hello);
+    capture::mutated().await;
 }
 
 #[tokio::test]
 async fn one_byte_reads_preserve_trailing_traffic() {
-    struct OneByte<'a>(&'a [u8]);
-    impl AsyncRead for OneByte<'_> {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            if !self.0.is_empty() && buf.remaining() > 0 {
-                buf.put_slice(&self.0[..1]);
-                self.0 = &self.0[1..];
-            }
-            Poll::Ready(Ok(()))
-        }
-    }
-    let mut http = http_request();
-    http.truncate(http.len() - 4);
-    for head in [hello(&rustls::version::TLS13, true), http] {
-        let mut bytes = head.clone();
-        bytes.extend_from_slice(b"later application data");
-        let mut reader = OneByte(&bytes);
-        let result = StreamProbe::from_prefix(Vec::new())
-            .finish(&mut reader, SNIFF_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
-        assert_eq!(result.prefix, head);
-        assert_eq!(reader.0, b"later application data");
-    }
+    capture::one_byte().await;
 }
 
 #[tokio::test]
 async fn large_padded_hello_and_ech_extension_use_the_visible_name() {
-    let mut extensions = vec![0xff, 0xa5, 0x80, 0];
-    extensions.resize(32768 + 4, 0);
-    // A framed GREASE ECH outer payload is inspected without decrypting it.
-    extensions.extend_from_slice(&[0x2a, 0x2a, 0, 0, 0xfe, 0x0d, 0, 74]);
-    extensions.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 32]);
-    extensions.extend_from_slice(&[1; 32]);
-    extensions.extend_from_slice(&[0, 32]);
-    extensions.extend_from_slice(&[2; 32]);
-    let bytes = extend_hello(hello(&rustls::version::TLS13, true), &extensions);
-    assert!(bytes.len() > 32768);
-    let result = StreamProbe::from_prefix(Vec::new())
-        .finish(&mut bytes.as_slice(), SNIFF_TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(result.hostname.as_deref(), Some("sniff.example"));
-    assert_eq!(result.prefix, bytes);
+    capture::padded().await;
 }

@@ -22,12 +22,15 @@ pub(crate) struct BrutalConfig {
     pub debug: bool,
 }
 
-pub(crate) fn log_bbr_diagnostic(sample: BbrDiagnostic) {
-    let level = if sample.event == "feedback" {
+fn bbr_level(sample: &BbrDiagnostic) -> log::Level {
+    if sample.event == "feedback" {
         log::Level::Trace
     } else {
         log::Level::Info
-    };
+    }
+}
+pub(crate) fn log_bbr_diagnostic(sample: BbrDiagnostic) {
+    let level = bbr_level(&sample);
     log::log!(
         level,
         "BBR {} profile={:?} phase={} round={} mtu_bytes={} min_rtt_us={} cwnd_bytes={} pacing_bps={} bandwidth_bps={} acked_bytes={} lost_bytes={} in_flight_bytes={}",
@@ -237,12 +240,7 @@ mod tests {
     fn brutal_paces_beyond_burst_and_expires_loss_samples() {
         let now = Instant::now();
         for disabled in [false, true] {
-            let config = Arc::new(BrutalConfig {
-                rate: NonZeroU64::new(120_000).unwrap(),
-                disable_loss_compensation: disabled,
-                debug: false,
-            });
-            let mut controller = Brutal::new(config, now, 1200);
+            let mut controller = controller(now, disabled);
             controller.on_rtt_update(Duration::from_millis(40));
             assert_eq!(controller.window(), 9600);
             controller.on_paced_send(now, 12_000);
@@ -259,5 +257,13 @@ mod tests {
             controller.on_end_acks(now + Duration::from_secs(5), 0, false, None);
             assert_eq!(controller.sending_rate(), 120_000);
         }
+    }
+    fn controller(now: Instant, disabled: bool) -> Brutal {
+        let config = Arc::new(BrutalConfig {
+            rate: NonZeroU64::new(120_000).unwrap(),
+            disable_loss_compensation: disabled,
+            debug: false,
+        });
+        Brutal::new(config, now, 1200)
     }
 }

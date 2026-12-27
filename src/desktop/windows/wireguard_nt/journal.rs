@@ -143,11 +143,17 @@ impl Journal {
 }
 
 fn create_marker() -> io::Result<[u8; 16]> {
-    let mut marker = [0; 16];
-    SystemRandom::new()
-        .fill(&mut marker)
-        .map_err(|_| invalid())?;
+    let marker = random_marker()?;
     let path = marker_path(&marker);
+    let disposition = create_volatile_key(&path)?;
+    // REG_OPTION_VOLATILE does not apply when opening an existing key.
+    if disposition != REG_CREATED_NEW_KEY {
+        return Err(invalid());
+    }
+    Ok(marker)
+}
+
+fn create_volatile_key(path: &[u16]) -> io::Result<u32> {
     let mut key = ptr::null_mut();
     let mut disposition = 0;
     check(unsafe {
@@ -164,10 +170,14 @@ fn create_marker() -> io::Result<[u8; 16]> {
         )
     })?;
     unsafe { RegCloseKey(key) };
-    // REG_OPTION_VOLATILE does not apply when opening an existing key.
-    if disposition != REG_CREATED_NEW_KEY {
-        return Err(invalid());
-    }
+    Ok(disposition)
+}
+
+fn random_marker() -> io::Result<[u8; 16]> {
+    let mut marker = [0; 16];
+    SystemRandom::new()
+        .fill(&mut marker)
+        .map_err(|_| invalid())?;
     Ok(marker)
 }
 

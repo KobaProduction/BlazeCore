@@ -19,7 +19,7 @@ use rtnetlink::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::linux_wireguard::{LinuxWireguardInterfacePlan, Protocol};
+use crate::config::linux_wireguard::{LinuxWireguardInterfacePlan, LinuxWireguardPlan, Protocol};
 
 use super::super::{routes, spec::invalid};
 
@@ -54,21 +54,8 @@ pub(super) async fn interface(
             "operator WireGuard interface is missing",
         )
     })?;
-    let index = NonZeroU32::new(link.header.index)
-        .ok_or_else(|| invalid("invalid operator WireGuard interface index"))?;
-    if !routes::owned_link(&link, index.get(), name, alias) || !is_tunnel(&link, protocol) {
-        return Err(invalid(
-            "operator WireGuard interface identity does not match",
-        ));
-    }
-    let mtu = link
-        .attributes
-        .iter()
-        .find_map(|attribute| match attribute {
-            LinkAttribute::Mtu(mtu) => Some(*mtu),
-            _ => None,
-        })
-        .ok_or_else(|| invalid("operator WireGuard interface has no observable MTU"))?;
+    let index = owned_index(&link, name, alias, protocol)?;
+    let mtu = link_mtu(&link)?;
     Ok(Interface {
         identity: Identity {
             index,
@@ -81,6 +68,30 @@ pub(super) async fn interface(
     })
 }
 
+fn owned_index(
+    link: &LinkMessage,
+    name: &str,
+    alias: &str,
+    protocol: Protocol,
+) -> io::Result<NonZeroU32> {
+    let index = NonZeroU32::new(link.header.index)
+        .ok_or_else(|| invalid("invalid operator WireGuard interface index"))?;
+    if !routes::owned_link(link, index.get(), name, alias) || !is_tunnel(link, protocol) {
+        return Err(invalid(
+            "operator WireGuard interface identity does not match",
+        ));
+    }
+    Ok(index)
+}
+fn link_mtu(link: &LinkMessage) -> io::Result<u32> {
+    link.attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::Mtu(mtu) => Some(*mtu),
+            _ => None,
+        })
+        .ok_or_else(|| invalid("operator WireGuard interface has no observable MTU"))
+}
 fn is_tunnel(link: &LinkMessage, protocol: Protocol) -> bool {
     let kind = match protocol {
         Protocol::Wireguard => InfoKind::Wireguard,
@@ -106,7 +117,16 @@ pub(super) async fn validate(
             "operator WireGuard interface addresses do not match",
         ));
     }
-    let underlay = routes::link(handle, &scope.underlay_device)
+    let underlay = underlay_index(handle, &scope.underlay_device, index).await?;
+    super::guard::validate(handle, plan, underlay).await?;
+    for endpoint in plan.peers.iter().filter_map(|peer| peer.endpoint) {
+        check_underlay(handle, endpoint.ip(), underlay, scope.underlay_mark).await?;
+    }
+    verify_forwarding(plan)
+}
+
+async fn underlay_index(handle: &Handle, name: &str, index: u32) -> io::Result<u32> {
+    let underlay = routes::link(handle, name)
         .await?
         .ok_or_else(|| invalid("operator WireGuard underlay interface is missing"))?;
     if underlay.header.index == index || !underlay.header.flags.contains(LinkFlags::Up) {
@@ -114,19 +134,7 @@ pub(super) async fn validate(
             "operator WireGuard requires a separate active underlay",
         ));
     }
-    super::guard::validate(handle, plan, underlay.header.index).await?;
-    for peer in &plan.peers {
-        if let Some(endpoint) = peer.endpoint {
-            check_underlay(
-                handle,
-                endpoint.ip(),
-                underlay.header.index,
-                scope.underlay_mark,
-            )
-            .await?;
-        }
-    }
-    verify_forwarding(plan)
+    Ok(underlay.header.index)
 }
 
 async fn addresses(handle: &Handle, index: u32) -> io::Result<Vec<IpNetwork>> {
@@ -185,20 +193,22 @@ pub(super) fn destination(reply: &RouteMessage) -> io::Result<IpNetwork> {
             RouteAttribute::Destination(RouteAddress::Inet6(value)) => Some(IpAddr::V6(*value)),
             _ => None,
         })
-        .or({
-            if reply.header.destination_prefix_length == 0 {
-                match reply.header.address_family {
-                    AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                    AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        })
+        .or_else(|| default_destination(reply))
         .ok_or_else(|| invalid("operator WireGuard route requires a canonical destination"))?;
     IpNetwork::new(destination, reply.header.destination_prefix_length)
         .map_err(|_| invalid("invalid operator WireGuard route prefix"))
+}
+
+fn default_destination(reply: &RouteMessage) -> Option<IpAddr> {
+    if reply.header.destination_prefix_length == 0 {
+        match reply.header.address_family {
+            AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
 async fn check_underlay(
@@ -207,15 +217,7 @@ async fn check_underlay(
     index: u32,
     mark: u32,
 ) -> io::Result<()> {
-    let mut query = match endpoint {
-        IpAddr::V4(endpoint) => RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(endpoint, 32)
-            .build(),
-        IpAddr::V6(endpoint) => RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(endpoint, 128)
-            .build(),
-    };
-    query.attributes.push(RouteAttribute::Mark(mark));
+    let query = underlay_query(endpoint, mark);
     let mut replies = handle.route().get(query).execute();
     let route = routes::request(replies.try_next())
         .await?
@@ -232,6 +234,19 @@ async fn check_underlay(
         ));
     }
     Ok(())
+}
+
+fn underlay_query(endpoint: IpAddr, mark: u32) -> RouteMessage {
+    let mut query = match endpoint {
+        IpAddr::V4(endpoint) => RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(endpoint, 32)
+            .build(),
+        IpAddr::V6(endpoint) => RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(endpoint, 128)
+            .build(),
+    };
+    query.attributes.push(RouteAttribute::Mark(mark));
+    query
 }
 
 pub(super) async fn timeout_routes<T>(work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -259,56 +274,52 @@ fn verify_forwarding(plan: &LinuxWireguardInterfacePlan) -> io::Result<()> {
         (true, "ipv4", "/proc/sys/net/ipv4/ip_forward"),
         (false, "ipv6", "/proc/sys/net/ipv6/conf/all/forwarding"),
     ] {
-        if !plan
-            .scope
-            .protected_routes
-            .iter()
-            .any(|p| p.prefix.is_ipv4() == ipv4)
-        {
-            continue;
-        }
-        if std::fs::read_to_string(global)?.trim() != "1" {
-            return Err(invalid(
-                "native WireGuard server requires enabled OS forwarding",
-            ));
-        }
-        for route in &plan.scope.protected_routes {
-            if route.prefix.is_ipv4() != ipv4 {
-                continue;
-            }
-            let path = format!(
-                "/proc/sys/net/{family}/conf/{}/forwarding",
-                route.device_name
-            );
-            if std::fs::read_to_string(path)?.trim() != "1" {
-                return Err(invalid(
-                    "native WireGuard routing requires forwarding on every involved interface",
-                ));
-            }
-        }
+        check_forwarding_family(plan, ipv4, family, global)?;
     }
     Ok(())
 }
-
+fn check_forwarding_family(
+    plan: &LinuxWireguardInterfacePlan,
+    ipv4: bool,
+    family: &str,
+    global: &str,
+) -> io::Result<()> {
+    let mut routes = plan
+        .scope
+        .routing
+        .protected_routes
+        .iter()
+        .filter(|r| r.prefix.is_ipv4() == ipv4)
+        .peekable();
+    if routes.peek().is_none() {
+        return Ok(());
+    }
+    if std::fs::read_to_string(global)?.trim() != "1" {
+        return Err(invalid(
+            "native WireGuard server requires enabled OS forwarding",
+        ));
+    }
+    for route in routes {
+        check_forwarding_device(family, &route.device_name)?;
+    }
+    Ok(())
+}
+fn check_forwarding_device(family: &str, name: &str) -> io::Result<()> {
+    let path = format!("/proc/sys/net/{family}/conf/{name}/forwarding");
+    if std::fs::read_to_string(path)?.trim() != "1" {
+        return Err(invalid(
+            "native WireGuard routing requires forwarding on every involved interface",
+        ));
+    }
+    Ok(())
+}
 pub(super) async fn route_devices(
     handle: &Handle,
     plan: &crate::config::linux_wireguard::LinuxWireguardPlan,
     active: bool,
 ) -> io::Result<std::collections::BTreeMap<String, u32>> {
     let mut identities = std::collections::BTreeMap::new();
-    let names: std::collections::BTreeSet<_> = plan
-        .interfaces
-        .iter()
-        .map(|i| &i.scope.underlay_device)
-        .chain(
-            plan.interfaces[0]
-                .scope
-                .protected_routes
-                .iter()
-                .map(|r| &r.device_name),
-        )
-        .collect();
-    for name in names {
+    for name in device_names(plan) {
         let link = routes::link(handle, name)
             .await?
             .ok_or_else(|| invalid("native route device is missing"))?;
@@ -317,7 +328,7 @@ pub(super) async fn route_devices(
         {
             return Err(invalid("native route device must be active"));
         }
-        if let Some(bridge) = &plan.interfaces[0].scope.packet_bridge
+        if let Some(bridge) = &plan.interfaces[0].scope.routing.packet_bridge
             && bridge.device_name == *name
         {
             validate_bridge_link(&link, bridge.mtu)?;
@@ -326,7 +337,20 @@ pub(super) async fn route_devices(
     }
     Ok(identities)
 }
-
+fn device_names(plan: &LinuxWireguardPlan) -> std::collections::BTreeSet<&String> {
+    plan.interfaces
+        .iter()
+        .map(|i| &i.scope.underlay_device)
+        .chain(
+            plan.interfaces[0]
+                .scope
+                .routing
+                .protected_routes
+                .iter()
+                .map(|r| &r.device_name),
+        )
+        .collect()
+}
 fn validate_bridge_link(link: &LinkMessage, mtu: u16) -> io::Result<()> {
     let tun = link.attributes.iter().any(|attr| {
         matches!(attr, LinkAttribute::LinkInfo(info)
@@ -344,131 +368,9 @@ fn validate_bridge_link(link: &LinkMessage, mtu: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// Observable socket identity; Linux procfs does not expose a WG socket's creating_net.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SocketEvidence {
-    pub(super) ipv6: bool,
-    pub(super) local: String,
-    pub(super) remote: String,
-    pub(super) state: String,
-    pub(super) uid: u32,
-    pub(super) inode: u64,
-}
-pub(super) type SocketPair = [SocketEvidence; 2];
-pub(super) fn socket_namespace(port: u16, up: bool) -> io::Result<()> {
-    if up {
-        socket_pair(port).map(|_| ())
-    } else if socket_evidence(port)?.is_empty() {
-        Ok(())
-    } else {
-        Err(invalid("native listen port has a foreign UDP binding"))
-    }
-}
-pub(super) fn socket_pair(port: u16) -> io::Result<SocketPair> {
-    let evidence = socket_evidence(port)?;
-    if let [v4, v6] = evidence.as_slice()
-        && !v4.ipv6
-        && v6.ipv6
-        && expected_socket(v4)
-        && expected_socket(v6)
-    {
-        return Ok([v4.clone(), v6.clone()]);
-    }
-    Err(invalid(
-        "native WireGuard UDP sockets are not uniquely bound in this network namespace",
-    ))
-}
-pub(super) fn socket_evidence(port: u16) -> io::Result<Vec<SocketEvidence>> {
-    let mut matched = Vec::new();
-    for (path, ipv6) in [("/proc/net/udp", false), ("/proc/net/udp6", true)] {
-        let inventory = socket_inventory(path)?;
-        collect_sockets(&inventory, port, ipv6, &mut matched)?;
-    }
-    Ok(matched)
-}
-fn collect_sockets(
-    inventory: &str,
-    port: u16,
-    ipv6: bool,
-    matched: &mut Vec<SocketEvidence>,
-) -> io::Result<()> {
-    for (count, row) in inventory.lines().skip(1).enumerate() {
-        if count >= 4096 {
-            return Err(invalid("native UDP socket inventory exceeds its bound"));
-        }
-        if socket_port(row) != Some(port) {
-            continue;
-        }
-        let fields: Vec<_> = row.split_whitespace().collect();
-        if fields.len() < 10 {
-            return Err(invalid("invalid native UDP socket inventory"));
-        }
-        matched.push(SocketEvidence {
-            ipv6,
-            local: fields[1].into(),
-            remote: fields[2].into(),
-            state: fields[3].into(),
-            uid: fields[7]
-                .parse()
-                .map_err(|_| invalid("invalid native UDP socket UID"))?,
-            inode: fields[9]
-                .parse()
-                .map_err(|_| invalid("invalid native UDP socket inode"))?,
-        });
-    }
-    Ok(())
-}
-pub(super) fn expected_socket(socket: &SocketEvidence) -> bool {
-    let zero = "0".repeat(if socket.ipv6 { 32 } else { 8 });
-    socket
-        .local
-        .split_once(':')
-        .is_some_and(|(address, _)| address == zero)
-        && socket.remote == format!("{zero}:0000")
-        && socket.state == "07"
-        && socket.inode != 0
-}
-
-fn socket_inventory(path: &str) -> io::Result<String> {
-    use std::io::Read;
-    const LIMIT: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(invalid("native UDP socket inventory exceeds its bound"));
-    }
-    String::from_utf8(bytes).map_err(|_| invalid("invalid native UDP socket inventory"))
-}
-
-fn socket_port(row: &str) -> Option<u16> {
-    row.split_whitespace()
-        .nth(1)?
-        .split_once(':')
-        .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
-}
+mod sockets;
 #[cfg(test)]
-mod socket_tests {
-    use super::*;
-    #[test]
-    fn current_namespace_socket_inventory_rejects_connected_or_bound_address() {
-        let row = "0: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 12345 2 pointer 0";
-        assert_eq!(socket_port(row), Some(51820));
-        let mut sockets = Vec::new();
-        collect_sockets(&format!("header\n{row}"), 51820, false, &mut sockets).unwrap();
-        assert!(expected_socket(&sockets[0]));
-        let mut sockets = Vec::new();
-        collect_sockets(
-            &format!("header\n{}", row.replace("00000000:CA6C", "0100007F:CA6C")),
-            51820,
-            false,
-            &mut sockets,
-        )
-        .unwrap();
-        assert!(!expected_socket(&sockets[0]));
-        assert_eq!(sockets[0].uid, 0);
-        assert_eq!(sockets[0].inode, 12345);
-    }
-}
+pub(super) use sockets::SocketEvidence;
+pub(super) use sockets::{
+    SocketPair, expected_socket, socket_evidence, socket_namespace, socket_pair,
+};

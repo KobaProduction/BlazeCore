@@ -29,13 +29,11 @@ pub async fn setup_naive_server_stream<IO: AsyncStream + 'static>(
     resolver: Arc<dyn Resolver>,
     resources: &Arc<ResourceScope>,
 ) -> io::Result<TcpServerSetupResult> {
-    let use_h2 = tls_stream.is_reality() || tls_stream.alpn_protocol() == Some(b"h2");
     run_naive_service(
         tls_stream,
         naive_cfg,
         effective_selector,
         resolver,
-        use_h2,
         resources,
     )
     .await

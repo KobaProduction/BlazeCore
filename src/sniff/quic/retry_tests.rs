@@ -34,32 +34,36 @@ fn retry_integrity_matches_published_v1_and_v2_vectors() {
         assert_eq!(hint.destination_id.as_ref(), RETRY_SOURCE.as_slice());
         assert_eq!(hint.token.as_ref(), b"token");
 
-        let mut corrupted = packet.clone();
-        *corrupted.last_mut().unwrap() ^= 1;
-        let mut observed = None;
-        assert!(original.observe_retry(&corrupted, &mut observed));
-        assert!(observed.is_none());
-
-        for unsupported in [0_u32, 0xdead_beef] {
-            let mut unknown_version = packet.clone();
-            unknown_version[1..5].copy_from_slice(&unsupported.to_be_bytes());
-            assert!(!original.observe_retry(&unknown_version, &mut observed));
-            assert!(observed.is_none());
-        }
-
-        assert!(original.observe_retry(&packet, &mut observed));
-        assert!(observed.is_some());
-
-        let mut wrong_destination = ORIGINAL_DESTINATION;
-        wrong_destination[0] ^= 1;
-        let wrong_original = RetryOriginal {
-            destination_id: wrong_destination.into(),
-            ..original
-        };
-        assert!(wrong_original.follow_hint(&packet).is_none());
+        observe(&packet, &original);
+        wrong_destination(&packet, original);
     }
 }
+fn observe(packet: &[u8], original: &RetryOriginal) {
+    let mut corrupted = packet.to_vec();
+    *corrupted.last_mut().unwrap() ^= 1;
+    let mut observed = None;
+    assert!(original.observe_retry(&corrupted, &mut observed));
+    assert!(observed.is_none());
 
+    for unsupported in [0_u32, 0xdead_beef] {
+        let mut unknown_version = packet.to_vec();
+        unknown_version[1..5].copy_from_slice(&unsupported.to_be_bytes());
+        assert!(!original.observe_retry(&unknown_version, &mut observed));
+        assert!(observed.is_none());
+    }
+
+    assert!(original.observe_retry(packet, &mut observed));
+    assert!(observed.is_some());
+}
+fn wrong_destination(packet: &[u8], original: RetryOriginal) {
+    let mut wrong_destination = ORIGINAL_DESTINATION;
+    wrong_destination[0] ^= 1;
+    let wrong_original = RetryOriginal {
+        destination_id: wrong_destination.into(),
+        ..original
+    };
+    assert!(wrong_original.follow_hint(packet).is_none());
+}
 #[test]
 fn published_v2_client_initial_contains_sni_and_is_eligible_for_repeat() {
     let packet = blazecore_test_support::quic::rfc9369_v2_client_initial();
@@ -80,9 +84,33 @@ fn published_v2_client_initial_contains_sni_and_is_eligible_for_repeat() {
     assert!(cold.follow_hint(&retry).is_some());
 }
 
-pub(super) fn stale_token_retry_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    const HOST: &str = "quic.test";
-    const STALE_TOKEN: &[u8] = b"stale cached address token";
+const HOST: &str = "quic.test";
+const STALE_TOKEN: &[u8] = b"stale cached address token";
+pub(super) type RetryExchange = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+pub(super) fn stale_token_retry_exchange() -> RetryExchange {
+    let (server, roots) = server_config();
+    let config = client_config(roots);
+    let (mut client, mut server) = endpoints(server);
+
+    let origin = "127.0.0.1:4433".parse().unwrap();
+    let sender = "127.0.0.1:4434".parse().unwrap();
+    let now = Instant::now();
+    let (_, mut connection) = client.connect(now, config, origin, HOST).unwrap();
+    let cold = fixture_transmit(&mut connection, now);
+    assert_eq!(Initial::parse(&cold).unwrap().token, STALE_TOKEN);
+
+    let retry = retry(&mut server, sender, now, &cold);
+    let next = now + Duration::from_millis(5);
+    let after = resume(&mut client, origin, next, &retry, &mut connection);
+    assert_eq!(
+        Initial::parse(&after).unwrap().token,
+        super::RetryPacket::parse(&retry).unwrap().token
+    );
+    (cold, retry, after)
+}
+use std::net::SocketAddr;
+fn server_config() -> (quinn::ServerConfig, rustls::RootCertStore) {
     let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
     let certificate = cert.cert.der().clone();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
@@ -91,6 +119,9 @@ pub(super) fn stale_token_retry_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate).unwrap();
+    (server, roots)
+}
+fn client_config(roots: rustls::RootCertStore) -> quinn::ClientConfig {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider
         .kx_groups
@@ -101,7 +132,10 @@ pub(super) fn stale_token_retry_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let config = quinn::ClientConfig::new(Arc::new(crypto));
+    transport(config)
+}
+fn transport(mut config: quinn::ClientConfig) -> quinn::ClientConfig {
     let mut transport = quinn::TransportConfig::default();
     transport
         .initial_mtu(1200)
@@ -113,23 +147,25 @@ pub(super) fn stale_token_retry_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         .version(1)
         .transport_config(Arc::new(transport))
         .token_store(tokens);
-
+    config
+}
+fn endpoints(server: quinn::ServerConfig) -> (quinn_proto::Endpoint, quinn_proto::Endpoint) {
     let mut endpoint_config = quinn::EndpointConfig::default();
     endpoint_config.grease_quic_bit(false);
     let endpoint_config = Arc::new(endpoint_config);
-    let mut client = quinn_proto::Endpoint::new(Arc::clone(&endpoint_config), None, false, None);
-    let mut server =
-        quinn_proto::Endpoint::new(endpoint_config, Some(Arc::new(server)), false, None);
-    let origin = "127.0.0.1:4433".parse().unwrap();
-    let sender = "127.0.0.1:4434".parse().unwrap();
-    let now = Instant::now();
-    let (_, mut connection) = client.connect(now, config, origin, HOST).unwrap();
-    let cold = fixture_transmit(&mut connection, now);
-    assert_eq!(Initial::parse(&cold).unwrap().token, STALE_TOKEN);
-
+    let client = quinn_proto::Endpoint::new(Arc::clone(&endpoint_config), None, false, None);
+    let server = quinn_proto::Endpoint::new(endpoint_config, Some(Arc::new(server)), false, None);
+    (client, server)
+}
+fn retry(
+    server: &mut quinn_proto::Endpoint,
+    sender: SocketAddr,
+    now: Instant,
+    cold: &[u8],
+) -> Vec<u8> {
     let mut retry = Vec::new();
     let Some(quinn_proto::DatagramEvent::NewConnection(incoming)) =
-        server.handle(now, sender, None, None, cold.as_slice().into(), &mut retry)
+        server.handle(now, sender, None, None, cold.into(), &mut retry)
     else {
         panic!("the protected Initial must reach the server");
     };
@@ -138,26 +174,23 @@ pub(super) fn stale_token_retry_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         server.retry(incoming, &mut retry).unwrap().size,
         retry.len()
     );
-    let next = now + Duration::from_millis(5);
-    let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, event)) = client.handle(
-        next,
-        origin,
-        None,
-        None,
-        retry.as_slice().into(),
-        &mut Vec::new(),
-    ) else {
+    retry
+}
+fn resume(
+    client: &mut quinn_proto::Endpoint,
+    origin: SocketAddr,
+    next: Instant,
+    retry: &[u8],
+    connection: &mut quinn_proto::Connection,
+) -> Vec<u8> {
+    let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, event)) =
+        client.handle(next, origin, None, None, retry.into(), &mut Vec::new())
+    else {
         panic!("the Retry must reach the client connection");
     };
     connection.handle_event(event);
-    let after = fixture_transmit(&mut connection, next);
-    assert_eq!(
-        Initial::parse(&after).unwrap().token,
-        super::RetryPacket::parse(&retry).unwrap().token
-    );
-    (cold, retry, after)
+    fixture_transmit(connection, next)
 }
-
 fn fixture_transmit(connection: &mut quinn_proto::Connection, now: Instant) -> Vec<u8> {
     let mut bytes = Vec::new();
     let sent = connection.poll_transmit(now, 1, &mut bytes).unwrap();

@@ -72,7 +72,10 @@ impl DenseOracle {
     ) -> Option<bool> {
         let result = self.insert(offset, bytes);
         assert_eq!(actual.insert(offset, bytes), result);
-
+        self.compare(actual);
+        result
+    }
+    fn compare(&self, actual: &CryptoBytes) {
         let extent = self
             .0
             .iter()
@@ -91,7 +94,6 @@ impl DenseOracle {
         assert_eq!(actual.contiguous, prefix);
         assert_eq!(actual.handshake(), &data[..prefix]);
         assert_eq!(actual.occupied.is_none(), prefix == extent);
-        result
     }
 }
 
@@ -113,6 +115,10 @@ fn crypto_bytes_matches_dense_oracle_across_gaps_and_overlap() {
         Some(true)
     );
 
+    fill(&mut oracle, &mut assembly, &bytes);
+    invalid(&mut oracle, &mut assembly, &bytes);
+}
+fn fill(oracle: &mut DenseOracle, assembly: &mut CryptoBytes, bytes: &[u8]) {
     for range in [
         129..201,
         63..132,
@@ -124,17 +130,18 @@ fn crypto_bytes_matches_dense_oracle_across_gaps_and_overlap() {
         MAX_CLIENT_HELLO_BYTES..MAX_CLIENT_HELLO_BYTES,
         386..MAX_CLIENT_HELLO_BYTES - 2,
     ] {
-        let result = oracle.compare_insert(&mut assembly, range.start, &bytes[range]);
+        let result = oracle.compare_insert(assembly, range.start, &bytes[range]);
         assert!(result.is_some());
     }
-
+}
+fn invalid(oracle: &mut DenseOracle, assembly: &mut CryptoBytes, bytes: &[u8]) {
     assert_eq!(
-        oracle.compare_insert(&mut assembly, 255, &[bytes[255] ^ 1]),
+        oracle.compare_insert(assembly, 255, &[bytes[255] ^ 1]),
         None
     );
     assert_eq!(
-        oracle.compare_insert(&mut assembly, MAX_CLIENT_HELLO_BYTES, &[0]),
+        oracle.compare_insert(assembly, MAX_CLIENT_HELLO_BYTES, &[0]),
         None
     );
-    assert_eq!(oracle.compare_insert(&mut assembly, usize::MAX, &[0]), None);
+    assert_eq!(oracle.compare_insert(assembly, usize::MAX, &[0]), None);
 }

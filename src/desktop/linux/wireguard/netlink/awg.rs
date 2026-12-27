@@ -66,6 +66,23 @@ mod profile {
             let kind = attribute.kind;
             let expected = self.expected;
             Ok(match kind {
+                9..=17 | 19..=20 => self.matches_lengths(attribute)?,
+                // GET reports a description that can survive a failed recompilation.
+                21..=25 => false,
+                26 => self.matches_protection(attribute)?,
+                27..=32 => {
+                    u32::from_ne_bytes(attribute.scalar()?)
+                        == expected.ranges[usize::from(kind - 27)]
+                }
+                33 => attribute.scalar::<1>()?[0] == u8::from(expected.random_trailers),
+                34 => attribute.scalar::<1>()?[0] == u8::from(expected.disable_cookies),
+                _ => return Err(invalid("unexpected native AmneziaWG profile attribute")),
+            })
+        }
+        fn matches_lengths(&self, attribute: Attribute<'_>) -> io::Result<bool> {
+            let kind = attribute.kind;
+            let expected = self.expected;
+            Ok(match kind {
                 9..=11 => {
                     u16::from_ne_bytes(attribute.scalar()?) == expected.junk[usize::from(kind - 9)]
                 }
@@ -81,16 +98,7 @@ mod profile {
                     u16::from_ne_bytes(attribute.scalar()?)
                         == expected.padding[usize::from(kind - 17)]
                 }
-                // GET reports a description that can survive a failed recompilation.
-                21..=25 => false,
-                26 => self.matches_protection(attribute)?,
-                27..=32 => {
-                    u32::from_ne_bytes(attribute.scalar()?)
-                        == expected.ranges[usize::from(kind - 27)]
-                }
-                33 => attribute.scalar::<1>()?[0] == u8::from(expected.random_trailers),
-                34 => attribute.scalar::<1>()?[0] == u8::from(expected.disable_cookies),
-                _ => return Err(invalid("unexpected native AmneziaWG profile attribute")),
+                _ => unreachable!(),
             })
         }
 
@@ -125,7 +133,13 @@ mod profile {
     mod tests {
         use super::*;
         use crate::config::amnezia::AmneziaConfig;
-
+        fn field() -> Attribute<'static> {
+            Attribute {
+                kind: 33,
+                flags: 0,
+                data: &[0],
+            }
+        }
         #[test]
         fn rejects_missing_duplicate_or_changed_operator_profile_fields() {
             let profile: AmneziaConfig = serde_json::from_str(r#"{"version":"3.1"}"#).unwrap();
@@ -133,11 +147,7 @@ mod profile {
             let check = ProfileReadback::new(&expected, None);
             assert!(check.finish(true).is_err());
             let mut check = ProfileReadback::new(&expected, None);
-            let field = || Attribute {
-                kind: 33,
-                flags: 0,
-                data: &[0],
-            };
+
             check.read(field()).unwrap();
             assert!(check.read(field()).is_err());
             let mut check = ProfileReadback::new(&expected, None);

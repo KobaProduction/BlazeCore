@@ -12,6 +12,11 @@ use crate::ip_stack::{packet::PacketBuffer, packet_io::PacketIo};
 #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
 use crate::tun::offload;
 
+#[derive(Default)]
+pub(in crate::tun) struct Framing {
+    pub(in crate::tun) packet_information: bool,
+    pub(in crate::tun) offload: bool,
+}
 pub(in crate::tun) struct UnixPacketIo {
     fd: OwnedFd,
     mtu: usize,
@@ -35,12 +40,7 @@ impl AsRawFd for UnixPacketIo {
 pub(in crate::tun) fn open_linux_tun(name: &str, flags: i32) -> io::Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid TUN device name",
-        ));
-    }
+    validate_name(name)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -57,17 +57,26 @@ pub(in crate::tun) fn open_linux_tun(name: &str, flags: i32) -> io::Result<Owned
     Ok(file.into())
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "flow-stack", feature = "wireguard", feature = "amneziawg")
+))]
+fn validate_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TUN device name",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 impl UnixPacketIo {
     pub(in crate::tun) fn verify_packet_bridge(
         &self,
         config: &crate::config::ResolvedTunConfig,
     ) -> io::Result<()> {
-        use std::{
-            fs::File,
-            os::{fd::FromRawFd, unix::fs::MetadataExt},
-        };
-
         if !config.linux_packet_bridge {
             return Ok(());
         }
@@ -79,21 +88,14 @@ impl UnixPacketIo {
         if unsafe { libc::ioctl(self.as_raw_fd(), libc::TUNGETIFF, &mut request) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let name: Vec<_> = request
-            .ifr_name
-            .iter()
-            .copied()
-            .take_while(|byte| *byte != 0)
-            .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
-            .collect();
-        let flags = i32::from(unsafe { request.ifr_ifru.ifru_flags });
-        let required = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_PERSIST;
-        let checked = required | libc::IFF_TAP | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE;
-        if name != expected.as_bytes() || flags & checked != required {
-            return Err(io::Error::other(
-                "packet bridge descriptor does not match the declared persistent unframed single-queue TUN",
-            ));
-        }
+        verify_interface(&request, expected)?;
+        self.check_namespace()
+    }
+    fn check_namespace(&self) -> io::Result<()> {
+        use std::{
+            fs::File,
+            os::{fd::FromRawFd, unix::fs::MetadataExt},
+        };
         let netns = unsafe { libc::ioctl(self.as_raw_fd(), libc::TUNGETDEVNETNS) };
         if netns < 0 {
             return Err(io::Error::last_os_error());
@@ -109,46 +111,58 @@ impl UnixPacketIo {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_interface(request: &libc::ifreq, expected: &str) -> io::Result<()> {
+    let name: Vec<_> = request
+        .ifr_name
+        .iter()
+        .copied()
+        .take_while(|byte| *byte != 0)
+        .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
+        .collect();
+    let flags = i32::from(unsafe { request.ifr_ifru.ifru_flags });
+    let required = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_PERSIST;
+    let checked = required | libc::IFF_TAP | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE;
+    if name != expected.as_bytes() || flags & checked != required {
+        return Err(io::Error::other(
+            "packet bridge descriptor does not match the declared persistent unframed single-queue TUN",
+        ));
+    }
+    Ok(())
+}
+
 impl UnixPacketIo {
-    pub(in crate::tun) fn attach(
-        fd: OwnedFd,
-        mtu: u16,
-        packet_information: bool,
-        offload: bool,
-    ) -> io::Result<Self> {
+    pub(in crate::tun) fn attach(fd: OwnedFd, mtu: u16, framing: Framing) -> io::Result<Self> {
         #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
-        if offload {
+        if framing.offload {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "TUN offload requires the flow stack",
             ));
         }
         set_nonblocking(fd.as_raw_fd())?;
-        Ok(Self::new(
-            fd,
-            usize::from(mtu),
-            packet_information,
-            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
-            offload,
-        ))
+        Ok(Self::new(fd, usize::from(mtu), framing))
     }
 
-    pub(in crate::tun) fn new(
-        fd: OwnedFd,
-        mtu: usize,
-        packet_information: bool,
-        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))] offload: bool,
-    ) -> Self {
+    pub(in crate::tun) fn new(fd: OwnedFd, mtu: usize, framing: Framing) -> Self {
         Self {
             fd,
             mtu,
             receive_buffer: None,
-            packet_information,
+            packet_information: framing.packet_information,
             #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
-            offload,
+            offload: framing.offload,
         }
     }
 
+    fn receive_storage(&mut self) -> PacketBuffer {
+        self.receive_buffer.take().unwrap_or_else(|| {
+            let length = self.mtu + self.framing_bytes();
+            let mut packet = PacketBuffer::with_capacity(length);
+            packet.resize(length);
+            packet
+        })
+    }
     fn framing_bytes(&self) -> usize {
         #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
         if self.offload {
@@ -179,12 +193,7 @@ impl UnixPacketIo {
 
 impl PacketIo for UnixPacketIo {
     fn receive(&mut self) -> io::Result<Option<PacketBuffer>> {
-        let mut packet = self.receive_buffer.take().unwrap_or_else(|| {
-            let length = self.mtu + self.framing_bytes();
-            let mut packet = PacketBuffer::with_capacity(length);
-            packet.resize(length);
-            packet
-        });
+        let mut packet = self.receive_storage();
         match read_nonblocking(self.fd.as_raw_fd(), &mut packet) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -283,16 +292,7 @@ fn write_framed_packet(fd: RawFd, data: &[u8], header: &[u8]) -> io::Result<bool
         let n = if header.is_empty() {
             unsafe { libc::write(fd, payload.as_ptr().cast(), payload.len()) }
         } else {
-            let buffers = [
-                libc::iovec {
-                    iov_base: header.as_ptr().cast_mut().cast(),
-                    iov_len: header.len(),
-                },
-                libc::iovec {
-                    iov_base: payload.as_ptr().cast_mut().cast(),
-                    iov_len: payload.len(),
-                },
-            ];
+            let buffers = [io_vector(header), io_vector(payload)];
             unsafe { libc::writev(fd, buffers.as_ptr(), buffers.len() as libc::c_int) }
         };
         if n < 0 {
@@ -301,6 +301,13 @@ fn write_framed_packet(fd: RawFd, data: &[u8], header: &[u8]) -> io::Result<bool
             Ok(n as usize)
         }
     })
+}
+
+fn io_vector(bytes: &[u8]) -> libc::iovec {
+    libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    }
 }
 
 /// Non-blocking read from a file descriptor (fd must already be non-blocking).
@@ -357,27 +364,29 @@ pub(in crate::tun) fn write_framed_packet_with(
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            // Linux rejects writes to an administratively down TUN with EIO.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => {
-                trace!("TUN interface down, packet dropped");
-                return Ok(false);
-            }
-            // Apple netif-mode utun reports a full input queue as ENOSPC.
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
-                trace!("TUN input queue full, packet dropped");
-                return Ok(false);
-            }
-            Err(error)
-                if error.raw_os_error() == Some(libc::ENOBUFS)
-                    || error.kind() == io::ErrorKind::WouldBlock =>
-            {
-                trace!("TUN write {}, packet dropped", error);
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
+            Err(error) => return classify_write_failure(error),
         }
+    }
+}
+fn classify_write_failure(error: io::Error) -> io::Result<bool> {
+    match error.raw_os_error() {
+        // Linux rejects writes to an administratively down TUN with EIO.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(libc::EIO) => {
+            trace!("TUN interface down, packet dropped");
+            Ok(false)
+        }
+        // Apple netif-mode utun reports a full input queue as ENOSPC.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        Some(libc::ENOSPC) => {
+            trace!("TUN input queue full, packet dropped");
+            Ok(false)
+        }
+        code if code == Some(libc::ENOBUFS) || error.kind() == io::ErrorKind::WouldBlock => {
+            trace!("TUN write {}, packet dropped", error);
+            Ok(false)
+        }
+        _ => Err(error),
     }
 }
 
@@ -392,7 +401,11 @@ mod tests {
         let data = [0x45; 20];
         for framed in [false, true] {
             let (peer, fd) = UnixDatagram::pair()?;
-            let mut device = UnixPacketIo::attach(fd.into(), 1500, framed, false)?;
+            let framing = Framing {
+                packet_information: framed,
+                offload: false,
+            };
+            let mut device = UnixPacketIo::attach(fd.into(), 1500, framing)?;
             assert!(device.receive()?.is_none());
             let storage = device.receive_buffer.as_ref().unwrap().as_ptr();
             for _ in 0..3 {
@@ -400,20 +413,31 @@ mod tests {
                 assert_eq!(device.receive_buffer.as_ref().unwrap().as_ptr(), storage);
             }
 
-            let mut frame = Vec::new();
-            if framed {
-                frame.extend(packet_header(data[0])?);
-            }
-            frame.extend(data);
-            assert_eq!(peer.send(&frame)?, frame.len());
-            let packet = device.receive()?.unwrap();
-            assert_eq!(&*packet, &data);
-            assert_eq!(
-                packet.as_ptr(),
-                storage.wrapping_add(frame.len() - data.len())
-            );
-            assert!(device.receive_buffer.is_none());
+            verify_frame(&mut device, &peer, framed, data, storage)?;
         }
+        Ok(())
+    }
+
+    fn verify_frame(
+        device: &mut UnixPacketIo,
+        peer: &UnixDatagram,
+        framed: bool,
+        data: [u8; 20],
+        storage: *const u8,
+    ) -> io::Result<()> {
+        let mut frame = Vec::new();
+        if framed {
+            frame.extend(packet_header(data[0])?);
+        }
+        frame.extend(data);
+        assert_eq!(peer.send(&frame)?, frame.len());
+        let packet = device.receive()?.unwrap();
+        assert_eq!(&*packet, &data);
+        assert_eq!(
+            packet.as_ptr(),
+            storage.wrapping_add(frame.len() - data.len())
+        );
+        assert!(device.receive_buffer.is_none());
         Ok(())
     }
 }

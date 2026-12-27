@@ -5,6 +5,7 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/blazecore-pre-push
 mkdir -p -- "$cache"
 cd -- "$(dirname -- "$0")/../.."
+source downstream/scripts/cargo-cache.sh
 
 failed=()
 run_check() {
@@ -28,7 +29,9 @@ prepare_snapshot() {
   pwsh -NoLogo -NoProfile -File downstream/scripts/prepare-push-checkout.ps1 \
     -Cache "$cache" -Source "$source" -Revision "$revision" -Ref "$3"
   cd "$cache/checkout"
-  export CARGO_TARGET_DIR="${BLAZECORE_LINUX_TARGET_DIR:-${CARGO_TARGET_DIR:-$cache/target}}"
+  # Legacy override remains supported for this Linux-only hook.
+  if [[ -n ${BLAZECORE_LINUX_TARGET_DIR:-} ]]; then export CARGO_TARGET_DIR=$BLAZECORE_LINUX_TARGET_DIR; fi
+  blazecore_use_cargo_cache pre-push "$PWD"
 }
 
 run_wsl_privileged_test() {
@@ -112,9 +115,15 @@ elif [[ $# != 0 && ${1-} != kernel ]]; then
   exit 2
 fi
 
+if [[ $# != 3 ]]; then blazecore_use_cargo_cache; fi
+
+if [[ -z ${CARGO_BUILD_TARGET:-} ]]; then
+  # Match verify.ps1 and build.ps1, including kernel-only checks.
+  toolchain=$(blazecore_cache_toolchain "$PWD")
+  export CARGO_BUILD_TARGET=${toolchain#*-}
+fi
+
 if [[ ${1-} != kernel ]]; then
-  # Match verify.ps1 and build.ps1 so Cargo can reuse their target dependencies.
-  export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
   run_check 'Release packaging and promotion' python3 scripts/test-release.py
   run_check 'Linux rootless protocol contracts' bash downstream/scripts/test-linux.sh rootless
   # Finish default-feature library tests before switching to optional-peer-tests.

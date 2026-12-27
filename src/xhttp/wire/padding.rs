@@ -65,6 +65,14 @@ pub(super) fn write(
             &format!("{base_uri}?x_padding={padding}"),
         );
     }
+    write_custom(settings, request, base_uri, padding)
+}
+fn write_custom(
+    settings: &XhttpPadding,
+    request: &mut Request<()>,
+    base_uri: &str,
+    padding: String,
+) -> io::Result<()> {
     match settings.x_padding_placement {
         PaddingPlacement::QueryInHeader => put(
             request.headers_mut(),
@@ -75,18 +83,19 @@ pub(super) fn write(
         PaddingPlacement::Cookie => {
             metadata::append_cookie(request.headers_mut(), settings.key(), &padding)
         }
-        PaddingPlacement::Query => {
-            let mut parts = request.uri().clone().into_parts();
-            let query = query(request.uri().query(), settings.key(), &padding);
-            parts.path_and_query = Some(
-                format!("{}?{query}", request.uri().path())
-                    .parse()
-                    .map_err(io::Error::other)?,
-            );
-            *request.uri_mut() = http::Uri::from_parts(parts).map_err(io::Error::other)?;
-            Ok(())
-        }
+        PaddingPlacement::Query => write_query(request, settings.key(), &padding),
     }
+}
+fn write_query(request: &mut Request<()>, key: &str, padding: &str) -> io::Result<()> {
+    let mut parts = request.uri().clone().into_parts();
+    let query = query(request.uri().query(), key, padding);
+    parts.path_and_query = Some(
+        format!("{}?{query}", request.uri().path())
+            .parse()
+            .map_err(io::Error::other)?,
+    );
+    *request.uri_mut() = http::Uri::from_parts(parts).map_err(io::Error::other)?;
+    Ok(())
 }
 
 fn query(original: Option<&str>, key: &str, value: &str) -> String {
@@ -110,13 +119,20 @@ fn header_query(value: &HeaderValue, key: &str) -> Option<String> {
     query_value(url.query(), key)
 }
 
+fn standard_padding(request: &Request<()>) -> Option<String> {
+    match request
+        .headers()
+        .get("referer")
+        .filter(|value| !value.is_empty())
+    {
+        Some(referer) => header_query(referer, "x_padding"),
+        None => query_value(request.uri().query(), "x_padding"),
+    }
+}
 fn read<'a>(settings: &XhttpPadding, request: &'a Request<()>) -> Option<Cow<'a, str>> {
     let headers = request.headers();
     if !settings.x_padding_obfs_mode {
-        return match headers.get("referer").filter(|value| !value.is_empty()) {
-            Some(referer) => header_query(referer, "x_padding").map(Cow::Owned),
-            None => query_value(request.uri().query(), "x_padding").map(Cow::Owned),
-        };
+        return standard_padding(request).map(Cow::Owned);
     }
     let key = settings.key();
     if let Some(value) = metadata::cookie(headers, key).filter(|value| !value.is_empty()) {
@@ -160,6 +176,13 @@ pub(super) fn validate(
     accepted.then_some(()).ok_or(StatusCode::BAD_REQUEST)
 }
 
+fn set_cookie(headers: &mut HeaderMap, key: &str, padding: &str) -> io::Result<()> {
+    headers.append(
+        http::header::SET_COOKIE,
+        HeaderValue::from_str(&format!("{}={padding}; Path=/", key)).map_err(io::Error::other)?,
+    );
+    Ok(())
+}
 pub(crate) fn response(
     settings: &XhttpPadding,
     range: &XhttpRange,
@@ -176,14 +199,7 @@ pub(crate) fn response(
             settings.header(),
             &format!("?{}", query(None, settings.key(), &padding)),
         ),
-        PaddingPlacement::Cookie => {
-            headers.append(
-                http::header::SET_COOKIE,
-                HeaderValue::from_str(&format!("{}={padding}; Path=/", settings.key()))
-                    .map_err(io::Error::other)?,
-            );
-            Ok(())
-        }
+        PaddingPlacement::Cookie => set_cookie(headers, settings.key(), &padding),
         PaddingPlacement::Query => Ok(()),
     }
 }

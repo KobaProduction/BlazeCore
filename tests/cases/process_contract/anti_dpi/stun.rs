@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use blazecore_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{net::UdpSocket, time::timeout};
 
 use super::diagnostics::{SECRET, configured_anti_dpi_plans, rules_snapshot};
@@ -78,24 +78,33 @@ async fn anti_dpi_stun_binding_repeat_copies_only_the_first_binding_request() {
     let controller_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = reservation.local_addr().unwrap();
     let controller = controller_reservation.local_addr().unwrap();
-    let config = json!([
-        {"global_settings": {"anti_dpi_profiles": {
-            "binding": {"strategy": "stun_binding_repeat", "repeat_copies": 2}
-        }}},
-        {"client_group": "stun-direct", "client_chain": "direct",
-         "anti_dpi": {"udp": {"stun": "binding", "unmatched": "reject"}}},
-        {"clash_api_address": controller, "secret": SECRET},
-        {"address": proxy, "protocol": {"type": "socks"}, "sniff": false, "rules": [
-            {"conditions": {"protocol": "stun"}, "client_chain": "stun-direct"},
-            {"conditions": {"any_destination": true}, "action": "block"}
-        ]}
-    ]);
+    let config = binding_config(proxy, controller);
+    let (_directory, _process) = start_binding(config, reservation, controller_reservation).await;
+    check_plan(controller).await;
+
+    timeout(
+        Duration::from_secs(10),
+        exchange_binding(&origin, origin_addr, proxy),
+    )
+    .await
+    .expect("the STUN SOCKS exchange timed out");
+}
+
+async fn start_binding(
+    config: serde_json::Value,
+    reservation: std::net::TcpListener,
+    controller_reservation: std::net::TcpListener,
+) -> (tempfile::TempDir, Process) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     replace_config(&path, &config);
     drop((reservation, controller_reservation));
     let mut process = Process::start(&path, &["--no-reload"]);
     process.wait_for("Servers ready").await;
+    (directory, process)
+}
+
+async fn check_plan(controller: std::net::SocketAddr) {
     assert_eq!(
         configured_anti_dpi_plans(&rules_snapshot(controller).await),
         [
@@ -109,41 +118,67 @@ async fn anti_dpi_stun_binding_repeat_copies_only_the_first_binding_request() {
             None,
         ]
     );
+}
 
-    timeout(Duration::from_secs(10), async {
-        let binding = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
-            .await
-            .unwrap();
-        let first = binding_packet(0x0001, b"binding-one!");
-        let next = binding_packet(0x0001, b"binding-two!");
-        let peer = binding_exchange(&origin, &binding, &first, 3).await;
-        assert_eq!(binding_exchange(&origin, &binding, &next, 1).await, peer);
+fn binding_config(proxy: std::net::SocketAddr, controller: std::net::SocketAddr) -> Value {
+    json!([
+        {"global_settings": {"anti_dpi_profiles": {
+            "binding": {"strategy": "stun_binding_repeat", "repeat_copies": 2}
+        }}},
+        {"client_group": "stun-direct", "client_chain": "direct",
+         "anti_dpi": {"udp": {"stun": "binding", "unmatched": "reject"}}},
+        {"clash_api_address": controller, "secret": SECRET},
+        {"address": proxy, "protocol": {"type": "socks"}, "sniff": false, "rules": [
+            {"conditions": {"protocol": "stun"}, "client_chain": "stun-direct"},
+            {"conditions": {"any_destination": true}, "action": "block"}
+        ]}
+    ])
+}
 
-        let indication = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
-            .await
-            .unwrap();
-        let incoming = binding_packet(0x0011, b"first-indic!");
-        let frame = encode_udp_datagram(&SocksDestination::Ip(origin_addr), &incoming).unwrap();
-        indication
-            .socket()
-            .send_to(&frame, indication.relay_addr())
-            .await
-            .unwrap();
-        let indication_peer = receive_packet(&origin, &incoming).await;
-        assert_ne!(indication_peer, peer);
-        let late = binding_packet(0x0001, b"after-indic!");
-        assert_eq!(
-            binding_exchange(&origin, &indication, &late, 1).await,
-            indication_peer
-        );
+async fn exchange_binding(
+    origin: &tokio::net::UdpSocket,
+    origin_addr: std::net::SocketAddr,
+    proxy: std::net::SocketAddr,
+) {
+    let binding = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
+        .await
+        .unwrap();
+    let first = binding_packet(0x0001, b"binding-one!");
+    let next = binding_packet(0x0001, b"binding-two!");
+    let peer = binding_exchange(origin, &binding, &first, 3).await;
+    assert_eq!(binding_exchange(origin, &binding, &next, 1).await, peer);
+    let _indication = send_indication(proxy, origin, origin_addr, peer).await;
 
-        let mut extra = [0; 1200];
-        assert!(
-            timeout(Duration::from_millis(200), origin.recv_from(&mut extra))
-                .await
-                .is_err()
-        );
-    })
-    .await
-    .expect("the STUN SOCKS exchange timed out");
+    let mut extra = [0; 1200];
+    assert!(
+        timeout(Duration::from_millis(200), origin.recv_from(&mut extra))
+            .await
+            .is_err()
+    );
+}
+
+async fn send_indication(
+    proxy: std::net::SocketAddr,
+    origin: &UdpSocket,
+    origin_addr: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
+) -> Socks5UdpAssociation {
+    let indication = Socks5UdpAssociation::connect("127.0.0.1", proxy.port())
+        .await
+        .unwrap();
+    let incoming = binding_packet(0x0011, b"first-indic!");
+    let frame = encode_udp_datagram(&SocksDestination::Ip(origin_addr), &incoming).unwrap();
+    indication
+        .socket()
+        .send_to(&frame, indication.relay_addr())
+        .await
+        .unwrap();
+    let indication_peer = receive_packet(origin, &incoming).await;
+    assert_ne!(indication_peer, peer);
+    let late = binding_packet(0x0001, b"after-indic!");
+    assert_eq!(
+        binding_exchange(origin, &indication, &late, 1).await,
+        indication_peer
+    );
+    indication
 }

@@ -12,6 +12,7 @@ mod udp;
 use std::{io, sync::Arc};
 
 use async_trait::async_trait;
+use blazecore_domain::graph::DatagramPlacement;
 
 use crate::{
     address::{NetLocation, ResolvedLocation},
@@ -38,9 +39,11 @@ pub(crate) fn validate(config: &ClientConfig, first: bool) -> io::Result<()> {
     };
     validate_native(
         settings,
-        first,
-        &config.transport,
-        config.tcp_settings.is_some(),
+        DatagramPlacement {
+            initial_hop: first,
+            native_datagram_transport: config.transport == Transport::Quic,
+            has_stream_settings: config.tcp_settings.is_some(),
+        },
     )
 }
 
@@ -52,23 +55,16 @@ pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> i
     };
     validate_native(
         settings,
-        first,
-        &config.transport,
-        config.tcp_settings.is_some(),
+        DatagramPlacement {
+            initial_hop: first,
+            native_datagram_transport: config.transport == Transport::Quic,
+            has_stream_settings: config.tcp_settings.is_some(),
+        },
     )
 }
 
-fn validate_native(
-    settings: NativeSettings<'_>,
-    first: bool,
-    transport: &Transport,
-    has_stream_settings: bool,
-) -> io::Result<()> {
-    if !blazecore_domain::graph::native_datagram_placement_allowed(
-        first,
-        *transport == Transport::Quic,
-        has_stream_settings,
-    ) {
+fn validate_native(settings: NativeSettings<'_>, placement: DatagramPlacement) -> io::Result<()> {
+    if !placement.allowed() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "native QUIC clients require transport: quic at hop 0 without TCP settings",
@@ -130,6 +126,22 @@ impl Client {
     }
 }
 
+fn validate_udp_peer(generation: &session::Generation) -> io::Result<()> {
+    if !generation.udp_enabled {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer disabled UDP",
+        ));
+    }
+    if generation.connection().max_datagram_size().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer did not negotiate QUIC datagrams",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ProxyConnector for Client {
     fn proxy_location(&self) -> &NetLocation {
@@ -168,18 +180,7 @@ impl ProxyConnector for Client {
                 .sessions
                 .get(dialer.clone(), &self.protocol, true)
                 .await?;
-            if !generation.udp_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "peer disabled UDP",
-                ));
-            }
-            if generation.connection().max_datagram_size().is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "peer did not negotiate QUIC datagrams",
-                ));
-            }
+            validate_udp_peer(&generation)?;
             if let Some(stream) = udp::Association::new(generation, target.location().clone())? {
                 return Ok(Box::new(stream));
             }

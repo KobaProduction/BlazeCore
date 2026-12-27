@@ -1,0 +1,57 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "dns.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    }}
+  }},
+  {{
+    "client_group": "vless-dns-tunnel",
+    "client_chains": [
+      {{
+        "address": "{}:{}",
+        "protocol": {{
+          "type": "tls",
+          "sni_hostname": "dns.local",
+          "verify": false,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}"
+          }}
+        }}
+      }}
+    ]
+  }},
+  {{
+    "dns_group": "multi-dns",
+    "dns_servers": [
+      {{
+        "url": "tcp://8.8.8.8",
+        "client_chain": "vless-dns-tunnel"
+      }},
+      {{
+        "url": "tcp://1.1.1.1",
+        "client_chain": "vless-dns-tunnel"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "multi-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

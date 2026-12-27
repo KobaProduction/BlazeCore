@@ -15,6 +15,14 @@ impl Outcome {
         Self::combine(values, true)
     }
 
+    fn merge_unknown(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Unknown { may_resolve: true }, _) => self,
+            (_, Self::Unknown { .. }) => next,
+            _ => self,
+        }
+    }
+
     pub fn negate(self) -> Self {
         match self {
             Self::Match => Self::Miss,
@@ -24,20 +32,15 @@ impl Outcome {
     }
 
     pub fn combine(values: impl Iterator<Item = Self>, and: bool) -> Self {
-        let mut unknown = None;
+        let decisive = if and { Self::Miss } else { Self::Match };
+        let mut fallback = decisive.negate();
         for value in values {
-            match value {
-                Self::Miss if and => return Self::Miss,
-                Self::Match if !and => return Self::Match,
-                Self::Unknown { may_resolve } => {
-                    unknown = Some(unknown.unwrap_or(false) || may_resolve);
-                }
-                _ => {}
+            if value == decisive {
+                return decisive;
             }
+            fallback = fallback.merge_unknown(value);
         }
-        unknown.map_or(if and { Self::Match } else { Self::Miss }, |may_resolve| {
-            Self::Unknown { may_resolve }
-        })
+        fallback
     }
 }
 

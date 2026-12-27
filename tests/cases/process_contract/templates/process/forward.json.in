@@ -1,0 +1,25 @@
+{{
+  "version": 1,
+  "settings": {{
+    "reload_grace_secs": 2
+  }},
+  "routing": {{
+    "fixture-policy-1": {{
+      "rules": [],
+      "default": {{
+        "type": "route",
+        "target": "direct"
+      }}
+    }}
+  }},
+  "inbounds": {{
+    "inbound-0001": {{
+      "protocol": {{
+        "type": "forward",
+        "target": "{target}"
+      }},
+      "listen": "{address}",
+      "routing": "fixture-policy-1"
+    }}
+  }}
+}}

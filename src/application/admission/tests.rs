@@ -1,20 +1,11 @@
 use super::*;
 
+#[derive(Default)]
 struct Effects {
     global: bool,
     peer: bool,
     trace: Vec<&'static str>,
     seen_peer: Option<IpAddr>,
-}
-impl Effects {
-    fn new(global: bool, peer: bool) -> Self {
-        Self {
-            global,
-            peer,
-            trace: Vec::new(),
-            seen_peer: None,
-        }
-    }
 }
 impl ConnectionEffects for Effects {
     type GlobalReservation = u8;
@@ -40,25 +31,35 @@ impl ConnectionEffects for Effects {
 
 #[test]
 fn global_failure_never_attempts_peer_admission() {
-    let mut effects = Effects::new(false, false);
+    let mut effects = Effects::default();
     assert!(connection(&mut effects, Some("127.0.0.1".parse().unwrap())).is_none());
     assert_eq!(effects.trace, ["global"]);
 }
 #[test]
 fn peer_failure_rolls_back_before_return() {
-    let mut effects = Effects::new(true, false);
+    let mut effects = Effects {
+        global: true,
+        ..Default::default()
+    };
     assert!(connection(&mut effects, Some("127.0.0.1".parse().unwrap())).is_none());
     assert_eq!(effects.trace, ["global", "peer", "rollback"]);
 }
 #[test]
 fn peerless_connection_skips_peer_effect_entirely() {
-    let mut effects = Effects::new(true, false);
+    let mut effects = Effects {
+        global: true,
+        ..Default::default()
+    };
     assert_eq!(connection(&mut effects, None), Some((7, None)));
     assert_eq!(effects.trace, ["global", "commit"]);
 }
 #[test]
 fn mapped_peer_is_canonical_for_check_and_committed_permit() {
-    let mut effects = Effects::new(true, true);
+    let mut effects = Effects {
+        global: true,
+        peer: true,
+        ..Default::default()
+    };
     let peer = "127.0.0.1".parse().unwrap();
     assert_eq!(
         connection(&mut effects, Some("::ffff:127.0.0.1".parse().unwrap())),

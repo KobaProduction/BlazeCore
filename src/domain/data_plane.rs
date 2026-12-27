@@ -119,28 +119,55 @@ impl Candidate {
         if self.protocol != requirements.protocol {
             return Err(Unavailable::Protocol);
         }
-        let capabilities = self.availability?;
-        let role_supported = match requirements.role {
-            Role::Client => capabilities.client,
-            Role::Server => capabilities.server,
+        self.availability?.check(requirements)
+    }
+}
+
+impl Capabilities {
+    fn check(self, requirements: Requirements) -> Result<(), Unavailable> {
+        self.check_role(requirements.role)?;
+        self.check_traffic(requirements.traffic)?;
+        if requirements.packet_io && !self.packet_io {
+            return Err(Unavailable::PacketIo);
+        }
+        if requirements.carrier == Carrier::Proxy && !self.proxy_carrier {
+            return Err(Unavailable::ProxyCarrier);
+        }
+        Ok(())
+    }
+
+    fn check_role(self, role: Role) -> Result<(), Unavailable> {
+        let role_supported = match role {
+            Role::Client => self.client,
+            Role::Server => self.server,
         };
         if !role_supported {
             return Err(Unavailable::Role);
         }
-        let traffic_supported = match requirements.traffic {
-            Traffic::TcpUdp => capabilities.tcp_udp,
-            Traffic::RawIp => capabilities.raw_ip,
+        Ok(())
+    }
+
+    fn check_traffic(self, traffic: Traffic) -> Result<(), Unavailable> {
+        let traffic_supported = match traffic {
+            Traffic::TcpUdp => self.tcp_udp,
+            Traffic::RawIp => self.raw_ip,
         };
         if !traffic_supported {
             return Err(Unavailable::Traffic);
         }
-        if requirements.packet_io && !capabilities.packet_io {
-            return Err(Unavailable::PacketIo);
-        }
-        if requirements.carrier == Carrier::Proxy && !capabilities.proxy_carrier {
-            return Err(Unavailable::ProxyCarrier);
-        }
         Ok(())
+    }
+}
+
+impl Policy {
+    fn order(self) -> (Plane, Option<Plane>) {
+        match self {
+            Policy::Auto | Policy::Prefer(Plane::Userspace) => {
+                (Plane::Userspace, Some(Plane::Native))
+            }
+            Policy::Prefer(Plane::Native) => (Plane::Native, Some(Plane::Userspace)),
+            Policy::Require(plane) => (plane, None),
+        }
     }
 }
 
@@ -149,11 +176,7 @@ pub fn resolve(
     policy: Policy,
     candidates: Candidates,
 ) -> Result<Decision, NoCompatiblePlane> {
-    let (first, second) = match policy {
-        Policy::Auto | Policy::Prefer(Plane::Userspace) => (Plane::Userspace, Some(Plane::Native)),
-        Policy::Prefer(Plane::Native) => (Plane::Native, Some(Plane::Userspace)),
-        Policy::Require(plane) => (plane, None),
-    };
+    let (first, second) = policy.order();
     let first = match candidates.check(first, requirements) {
         Ok(()) => {
             return Ok(Decision {
@@ -163,20 +186,30 @@ pub fn resolve(
         }
         Err(rejection) => rejection,
     };
-    let second = second.ok_or(NoCompatiblePlane {
-        first,
-        second: None,
-    })?;
-    candidates
-        .check(second, requirements)
-        .map_err(|rejection| NoCompatiblePlane {
+    candidates.fallback(requirements, first, second)
+}
+
+impl Candidates {
+    fn fallback(
+        self,
+        requirements: Requirements,
+        first: Rejection,
+        second: Option<Plane>,
+    ) -> Result<Decision, NoCompatiblePlane> {
+        let second = second.ok_or(NoCompatiblePlane {
             first,
-            second: Some(rejection),
+            second: None,
         })?;
-    Ok(Decision {
-        plane: second,
-        fallback_from: Some(first),
-    })
+        self.check(second, requirements)
+            .map_err(|rejection| NoCompatiblePlane {
+                first,
+                second: Some(rejection),
+            })?;
+        Ok(Decision {
+            plane: second,
+            fallback_from: Some(first),
+        })
+    }
 }
 
 #[cfg(test)]

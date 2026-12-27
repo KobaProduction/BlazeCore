@@ -61,6 +61,14 @@ impl UdpControl {
             waker.wake();
         }
     }
+    fn enqueue(&mut self, data: &[u8], permit: BudgetPermit) -> io::Result<()> {
+        let packet = crate::ip_stack::udp_packet::build_udp_packet(data, self.local, self.remote)?;
+        self.outgoing.push_back(Datagram {
+            packet: packet.into_payload(true),
+            _permit: permit,
+        });
+        Ok(())
+    }
 }
 
 pub(crate) struct UdpConnection {
@@ -116,25 +124,24 @@ impl AsyncWriteMessage for UdpConnection {
         }
         let overhead = if control.local.is_ipv4() { 28 } else { 48 };
         if data.len() > self.mtu - overhead {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-            return Poll::Ready(Ok(()));
+            return self.record_drop();
         }
         if control.outgoing.len() == FLOW_QUEUE_CAPACITY {
             control.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let Some(permit) = control.budget.acquire(data.len() + overhead) else {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-            return Poll::Ready(Ok(()));
+            return self.record_drop();
         };
-        let packet =
-            crate::ip_stack::udp_packet::build_udp_packet(data, control.local, control.remote)?;
-        control.outgoing.push_back(Datagram {
-            packet: packet.into_payload(true),
-            _permit: permit,
-        });
+        control.enqueue(data, permit)?;
         drop(control);
         self.wake.notify();
+        Poll::Ready(Ok(()))
+    }
+}
+impl UdpConnection {
+    fn record_drop(&self) -> Poll<io::Result<()>> {
+        self.drops.fetch_add(1, Ordering::Relaxed);
         Poll::Ready(Ok(()))
     }
 }

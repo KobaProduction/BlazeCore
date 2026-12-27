@@ -1,0 +1,20 @@
+{{
+  "log": {{"level": "debug"}},
+  "inbounds": [{{
+    "type": "anytls",
+    "tag": "anytls-in",
+    "listen": "{}",
+    "listen_port": {},
+    "users": [{{"name": "test", "password": "{}"}}],
+    "tls": {{
+      "enabled": true,
+      "server_name": "{}",
+      "certificate_path": "{}",
+      "key_path": "{}"
+    }}
+  }}],
+  "outbounds": [{{
+    "type": "direct",
+    "tag": "direct"
+  }}]
+}}

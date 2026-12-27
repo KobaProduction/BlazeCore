@@ -36,14 +36,8 @@ async fn sequence<E: Effects>(
     Ok(())
 }
 
-/// One attempt only. Rebind retry budgets and waiting belong to the socket adapter.
-pub async fn start_workers<E: Effects>(
-    mode: Mode,
-    effects: &mut E,
-    prepared: &mut E::Prepared,
-    running: &mut E::Running,
-) -> Result<(), Failure<E::Error>> {
-    let steps: &[Step] = match mode {
+fn worker_steps(mode: Mode) -> &'static [Step] {
+    match mode {
         Mode::Initial | Mode::Reload => &[
             Step::ConfigureLimits,
             Step::StartClock,
@@ -53,7 +47,16 @@ pub async fn start_workers<E: Effects>(
             Step::StartListeners,
         ],
         Mode::Mobile => &[Step::StartClock, Step::StartWireguard, Step::StartListeners],
-    };
+    }
+}
+/// One attempt only. Rebind retry budgets and waiting belong to the socket adapter.
+pub async fn start_workers<E: Effects>(
+    mode: Mode,
+    effects: &mut E,
+    prepared: &mut E::Prepared,
+    running: &mut E::Running,
+) -> Result<(), Failure<E::Error>> {
+    let steps = worker_steps(mode);
     let mut result = sequence(effects, prepared, running, steps).await;
     if let Err(failure) = &mut result
         && mode != Mode::Mobile
@@ -93,18 +96,13 @@ pub async fn finish_initial<E: Effects>(
     running: &mut E::Running,
     monitor: &mut impl StartupMonitor,
 ) -> Result<bool, Failure<E::Error>> {
-    sequence(
-        effects,
-        prepared,
-        running,
-        &[
-            Step::ResumeControl,
-            Step::StartCertificates,
-            Step::AdmitConnections,
-            Step::ActivateNetwork,
-        ],
-    )
-    .await?;
+    let activation = &[
+        Step::ResumeControl,
+        Step::StartCertificates,
+        Step::AdmitConnections,
+        Step::ActivateNetwork,
+    ];
+    sequence(effects, prepared, running, activation).await?;
     if monitor.shutdown_requested().await {
         return Ok(false);
     }
@@ -112,13 +110,8 @@ pub async fn finish_initial<E: Effects>(
     if monitor.shutdown_requested().await {
         return Ok(false);
     }
-    sequence(
-        effects,
-        prepared,
-        running,
-        &[Step::CheckTunWorkers, Step::CommitReadiness],
-    )
-    .await?;
+    let readiness = &[Step::CheckTunWorkers, Step::CommitReadiness];
+    sequence(effects, prepared, running, readiness).await?;
     Ok(true)
 }
 
@@ -147,13 +140,7 @@ pub async fn shutdown_mobile<E: Effects>(
     ];
     let mut failures = Vec::with_capacity(steps.len());
     for step in steps {
-        if let Err(error) = effects.perform(step, prepared, running).await {
-            failures.push(Failure {
-                step,
-                error,
-                cleanup: Vec::new(),
-            });
-        }
+        collect_failure(effects, prepared, running, step, &mut failures).await;
     }
     failures
 }
@@ -183,17 +170,10 @@ pub async fn shutdown_process<E: RegistryCleanup>(
     deactivate_network: bool,
 ) -> ProcessCleanupReport<E::Error> {
     let mut workers = Vec::new();
-    if let Err(failure) = sequence(effects, prepared, running, &[Step::WithdrawReadiness]).await {
-        workers.push(failure);
-    }
+    let withdrawal = sequence(effects, prepared, running, &[Step::WithdrawReadiness]).await;
+    workers.extend(withdrawal.err());
     let network = if deactivate_network {
-        if let Err(error) = effects.perform(Step::StopClock, prepared, running).await {
-            workers.push(Failure {
-                step: Step::StopClock,
-                error,
-                cleanup: Vec::new(),
-            });
-        }
+        collect_failure(effects, prepared, running, Step::StopClock, &mut workers).await;
         effects
             .perform(Step::DeactivateNetwork, prepared, running)
             .await
@@ -202,13 +182,28 @@ pub async fn shutdown_process<E: RegistryCleanup>(
         None
     };
     workers.extend(stop_workers(effects, prepared, running).await);
-    if let Err(error) = effects.perform(Step::DropClock, prepared, running).await {
-        workers.push(Failure {
-            step: Step::DropClock,
-            error,
-            cleanup: Vec::new(),
-        });
+    collect_failure(effects, prepared, running, Step::DropClock, &mut workers).await;
+    close_registries(effects, prepared, &mut workers).await;
+    ProcessCleanupReport { network, workers }
+}
+
+async fn collect_failure<E: Effects>(
+    effects: &mut E,
+    prepared: &mut E::Prepared,
+    running: &mut E::Running,
+    step: Step,
+    workers: &mut Vec<Failure<E::Error>>,
+) {
+    if let Err(failure) = sequence(effects, prepared, running, &[step]).await {
+        workers.push(failure);
     }
+}
+
+async fn close_registries<E: RegistryCleanup>(
+    effects: &mut E,
+    prepared: &mut E::Prepared,
+    workers: &mut Vec<Failure<E::Error>>,
+) {
     for index in 0..effects.registry_count(prepared) {
         for step in [Step::StopCertificates, Step::Checkpoint] {
             if let Err(error) = effects.close_registry(index, step, prepared).await {
@@ -220,7 +215,6 @@ pub async fn shutdown_process<E: RegistryCleanup>(
             }
         }
     }
-    ProcessCleanupReport { network, workers }
 }
 
 /// Startup rejection precedes certificate workers; snapshots remain owned until return.
@@ -236,13 +230,7 @@ pub async fn cleanup_failed_start<E: Effects>(
         Step::StopWireguard,
         Step::Checkpoint,
     ] {
-        if let Err(error) = effects.perform(step, prepared, running).await {
-            failures.push(Failure {
-                step,
-                error,
-                cleanup: Vec::new(),
-            });
-        }
+        collect_failure(effects, prepared, running, step, &mut failures).await;
     }
     failures
 }
@@ -298,13 +286,7 @@ pub async fn stop_workers<E: Effects>(
         Step::StopWireguard,
         Step::DropReporting,
     ] {
-        if let Err(error) = effects.perform(step, prepared, running).await {
-            failures.push(Failure {
-                step,
-                error,
-                cleanup: Vec::new(),
-            });
-        }
+        collect_failure(effects, prepared, running, step, &mut failures).await;
     }
     failures
 }
@@ -328,6 +310,21 @@ pub async fn reserve<E: ReplacementEffects>(
         .await
 }
 
+async fn retire_workers<E: ReplacementEffects>(
+    effects: &mut E,
+    prepared: &mut E::Prepared,
+    running: &mut E::Running,
+) -> Result<(), E::Error> {
+    if let Some(failure) = stop_workers(effects, prepared, running)
+        .await
+        .into_iter()
+        .next()
+    {
+        return Err(failure.error);
+    }
+    Ok(())
+}
+
 pub async fn retire<E: ReplacementEffects>(
     effects: &mut E,
     previous: &mut E::Prepared,
@@ -335,13 +332,7 @@ pub async fn retire<E: ReplacementEffects>(
     running: &mut E::Running,
 ) -> Result<(), E::Error> {
     use blazecore_domain::runtime::PairStep;
-    if let Some(failure) = stop_workers(effects, previous, running)
-        .await
-        .into_iter()
-        .next()
-    {
-        return Err(failure.error);
-    }
+    retire_workers(effects, previous, running).await?;
     effects
         .pair(PairStep::RetainSharedListeners, previous, candidate)
         .await?;
@@ -386,19 +377,27 @@ pub async fn restore<E: ReplacementEffects>(
     running: &mut E::Running,
 ) -> Result<(), E::Error> {
     use blazecore_domain::runtime::PairStep;
-    if let Some(failure) = stop_workers(effects, candidate, running)
-        .await
-        .into_iter()
-        .next()
-    {
-        return Err(failure.error);
-    }
+    retire_workers(effects, candidate, running).await?;
     effects
         .pair(PairStep::RetireUnusedCertificates, candidate, previous)
         .await?;
     effects
         .perform(Step::ShutdownCertificates, candidate, running)
         .await?;
+    release_candidate(effects, previous, candidate, running).await?;
+    effects
+        .perform(Step::DeferAdmission, previous, running)
+        .await?;
+    activate_replacement(effects, previous, running).await
+}
+
+async fn release_candidate<E: ReplacementEffects>(
+    effects: &mut E,
+    previous: &mut E::Prepared,
+    candidate: &mut E::Prepared,
+    running: &mut E::Running,
+) -> Result<(), E::Error> {
+    use blazecore_domain::runtime::PairStep;
     effects
         .pair(PairStep::ReleaseCandidateListeners, previous, candidate)
         .await?;
@@ -408,11 +407,7 @@ pub async fn restore<E: ReplacementEffects>(
     effects.perform(Step::WaitQuic, candidate, running).await?;
     effects
         .perform(Step::CheckpointWarning, candidate, running)
-        .await?;
-    effects
-        .perform(Step::DeferAdmission, previous, running)
-        .await?;
-    activate_replacement(effects, previous, running).await
+        .await
 }
 
 /// One phase recipe. Runtime adapters may wrap this call in their cancellation primitive.
@@ -455,6 +450,16 @@ pub async fn replace<E: ReplacementEffects>(
         PhaseResult::Completed(Ok(())) => return Replacement::Applied,
         PhaseResult::Completed(Err(error)) => error,
     };
+    restore_after_failure(effects, previous, candidate, running, activation).await
+}
+async fn restore_after_failure<E: ReplacementEffects>(
+    effects: &mut E,
+    previous: &mut E::Prepared,
+    candidate: &mut E::Prepared,
+    running: &mut E::Running,
+    activation: E::Error,
+) -> blazecore_domain::runtime::Replacement<E::Error> {
+    use blazecore_domain::runtime::{Phase, Replacement};
     match effects
         .phase(Phase::Restoring, previous, candidate, running)
         .await

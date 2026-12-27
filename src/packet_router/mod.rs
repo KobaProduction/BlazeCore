@@ -18,7 +18,12 @@ use std::{io, net::IpAddr, sync::Arc};
 use crate::rules::Predicate;
 
 pub(crate) use config::compile;
-#[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+#[cfg(any(
+    feature = "wireguard",
+    feature = "amneziawg",
+    feature = "flow-stack",
+    not(target_os = "linux")
+))]
 pub(crate) use runtime::Attachment;
 pub(crate) use runtime::{PortHandle, Prepared, Running};
 

@@ -60,6 +60,12 @@ pub(crate) fn pump_tcp(
         return;
     }
 
+    schedule_fin(handle, socket, control);
+
+    pump_tcp_receive(handle, socket, control);
+    pump_tcp_send(handle, socket, control);
+}
+fn schedule_fin(handle: SocketHandle, socket: &mut TcpSocket<'_>, control: &TcpConnectionControl) {
     // Waits for both send queues to drain before scheduling FIN.
     if control.send_state() == TcpSocketState::Close
         && socket.send_queue() == 0
@@ -74,9 +80,6 @@ pub(crate) fn pump_tcp(
         control.set_send_state(TcpSocketState::Closing);
         control.wake_sender();
     }
-
-    pump_tcp_receive(handle, socket, control);
-    pump_tcp_send(handle, socket, control);
 }
 
 fn pump_tcp_receive(
@@ -84,6 +87,17 @@ fn pump_tcp_receive(
     socket: &mut TcpSocket<'_>,
     control: &TcpConnectionControl,
 ) {
+    let received = receive(handle, socket, control);
+    let closed = close_receiver(handle, socket, control);
+    if received || closed {
+        control.wake_receiver();
+    }
+}
+fn receive(
+    handle: SocketHandle,
+    socket: &mut TcpSocket<'_>,
+    control: &TcpConnectionControl,
+) -> bool {
     let mut wake_receiver = false;
     while socket.can_recv() && !control.recv_buffer_full() {
         match socket.recv(|data| {
@@ -95,46 +109,59 @@ fn pump_tcp_receive(
             }
             Ok(_) => break,
             Err(e) => {
-                error!(
-                    "socket {:?} recv error: {:?}, state={:?}",
-                    handle,
-                    e,
-                    socket.state()
-                );
-                socket.abort();
-                if control.recv_state() == TcpSocketState::Normal {
-                    control.set_recv_state(TcpSocketState::Closed);
-                }
-                wake_receiver = true;
-                break;
+                receive_failed(handle, socket, control, e);
+                return true;
             }
         }
     }
-
-    if control.recv_state() == TcpSocketState::Normal
-        && !socket.may_recv()
-        && !matches!(
-            socket.state(),
-            TcpState::Listen
-                | TcpState::SynSent
-                | TcpState::SynReceived
-                | TcpState::Established
-                | TcpState::FinWait1
-                | TcpState::FinWait2
-        )
-    {
-        trace!(
-            "socket {:?}: recv half closed, state={:?}",
-            handle,
-            socket.state()
-        );
+    wake_receiver
+}
+fn receive_failed(
+    handle: SocketHandle,
+    socket: &mut TcpSocket<'_>,
+    control: &TcpConnectionControl,
+    e: impl std::fmt::Debug,
+) {
+    error!(
+        "socket {:?} recv error: {:?}, state={:?}",
+        handle,
+        e,
+        socket.state()
+    );
+    socket.abort();
+    if control.recv_state() == TcpSocketState::Normal {
         control.set_recv_state(TcpSocketState::Closed);
-        wake_receiver = true;
     }
-
-    if wake_receiver {
-        control.wake_receiver();
+}
+fn close_receiver(
+    handle: SocketHandle,
+    socket: &TcpSocket<'_>,
+    control: &TcpConnectionControl,
+) -> bool {
+    if control.recv_state() != TcpSocketState::Normal
+        || socket.may_recv()
+        || receiving(socket.state())
+    {
+        return false;
     }
+    trace!(
+        "socket {:?}: recv half closed, state={:?}",
+        handle,
+        socket.state()
+    );
+    control.set_recv_state(TcpSocketState::Closed);
+    true
+}
+fn receiving(state: TcpState) -> bool {
+    matches!(
+        state,
+        TcpState::Listen
+            | TcpState::SynSent
+            | TcpState::SynReceived
+            | TcpState::Established
+            | TcpState::FinWait1
+            | TcpState::FinWait2
+    )
 }
 
 fn pump_tcp_send(handle: SocketHandle, socket: &mut TcpSocket<'_>, control: &TcpConnectionControl) {
@@ -144,21 +171,10 @@ fn pump_tcp_send(handle: SocketHandle, socket: &mut TcpSocket<'_>, control: &Tcp
             let n = control.dequeue_send_data(buf);
             (n, n)
         }) {
-            Ok(n) if n > 0 => {
-                wake_sender = true;
-            }
+            Ok(n) if n > 0 => wake_sender = true,
             Ok(_) => break,
             Err(e) => {
-                error!(
-                    "socket {:?} send error: {:?}, state={:?}",
-                    handle,
-                    e,
-                    socket.state()
-                );
-                socket.abort();
-                if control.send_state() == TcpSocketState::Normal {
-                    control.set_send_state(TcpSocketState::Closed);
-                }
+                send_failed(handle, socket, control, e);
                 wake_sender = true;
                 break;
             }
@@ -167,5 +183,22 @@ fn pump_tcp_send(handle: SocketHandle, socket: &mut TcpSocket<'_>, control: &Tcp
 
     if wake_sender {
         control.wake_sender();
+    }
+}
+fn send_failed(
+    handle: SocketHandle,
+    socket: &mut TcpSocket<'_>,
+    control: &TcpConnectionControl,
+    e: impl std::fmt::Debug,
+) {
+    error!(
+        "socket {:?} send error: {:?}, state={:?}",
+        handle,
+        e,
+        socket.state()
+    );
+    socket.abort();
+    if control.send_state() == TcpSocketState::Normal {
+        control.set_send_state(TcpSocketState::Closed);
     }
 }

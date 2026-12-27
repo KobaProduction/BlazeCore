@@ -21,17 +21,7 @@ pub(super) async fn setup(
     target: NetLocation,
     service: &IngressService,
 ) -> io::Result<Option<(H2MultiStream, TcpClientSetupResult)>> {
-    let source = request.extensions().get::<SocketAddr>().copied();
-    let mut context = Tunnel {
-        service,
-        target: Some(target),
-        source,
-        body: Some(request.into_body()),
-        respond,
-        stream: None,
-        deadline: None,
-        failure_sent: false,
-    };
+    let mut context = Tunnel::new(request, respond, target, service);
     match blazecore_application::ingress::setup(&mut context).await {
         Ok(Some(routed)) => Ok(Some((
             context.stream.take().unwrap(),
@@ -68,6 +58,27 @@ struct Tunnel<'a> {
     deadline: Option<Deadline>,
     failure_sent: bool,
 }
+impl<'a> Tunnel<'a> {
+    fn new(
+        request: Request<h2::RecvStream>,
+        respond: h2::server::SendResponse<Bytes>,
+        target: NetLocation,
+        service: &'a IngressService,
+    ) -> Self {
+        let source = request.extensions().get::<SocketAddr>().copied();
+        Self {
+            service,
+            target: Some(target),
+            source,
+            body: Some(request.into_body()),
+            respond,
+            stream: None,
+            deadline: None,
+            failure_sent: false,
+        }
+    }
+}
+
 impl Tunnel<'_> {
     fn acknowledge(&mut self) -> io::Result<()> {
         let send = self
@@ -139,13 +150,10 @@ impl<'a> Context for Tunnel<'a> {
         route.disposition()
     }
     async fn acquire(&mut self, route: TcpRoute<'a>) -> io::Result<RoutedTcp> {
+        // Keep the outbound dial future out of the nested timeout and H2 reset race.
         let service = self.service;
-        self.watch(
-            self.deadline
-                .unwrap()
-                .run(route.connect(service.resolver())),
-        )
-        .await
+        let connect = Box::pin(route.connect(service.resolver()));
+        self.watch(self.deadline.unwrap().run(connect)).await
     }
     async fn final_ack(&mut self, _: &mut RoutedTcp) -> io::Result<()> {
         self.acknowledge()

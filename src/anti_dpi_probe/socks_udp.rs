@@ -19,6 +19,20 @@ pub(super) async fn associate(
 ) -> io::Result<(MeasuredTcp, UdpSocket, IpAddr)> {
     let mut control = MeasuredTcp::connect(proxy, traffic).await?;
     on_connected();
+    greet(&mut control).await?;
+    request_relay(&mut control, proxy).await?;
+    let relay = read_relay(&mut control, proxy).await?;
+    let bind_ip = match (proxy.ip(), relay.ip()) {
+        (IpAddr::V4(_), IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        (IpAddr::V6(_), IpAddr::V4(_)) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (ip, _) => ip,
+    };
+    let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    udp.connect(relay).await?;
+
+    Ok((control, udp, bind_ip))
+}
+async fn greet(control: &mut MeasuredTcp) -> io::Result<()> {
     control.write_all(&[VER_SOCKS5, 1, METHOD_NONE]).await?;
     let mut greeting = [0; 2];
     control.read_exact(&mut greeting).await?;
@@ -30,7 +44,9 @@ pub(super) async fn associate(
             io::Error::other(message)
         });
     }
-
+    Ok(())
+}
+async fn request_relay(control: &mut MeasuredTcp, proxy: SocketAddr) -> io::Result<()> {
     // The local UDP endpoint is unknown until the relay supplies its address (RFC 1928 §6).
     let unspecified = match proxy.ip() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -44,6 +60,9 @@ pub(super) async fn associate(
     control.write_all(&request).await?;
     let mut reply = [0; 3];
     control.read_exact(&mut reply).await?;
+    check_reply(reply)
+}
+fn check_reply(reply: [u8; 3]) -> io::Result<()> {
     if reply != [VER_SOCKS5, RESULT_SUCCESS, 0] {
         let message = format!("SOCKS UDP ASSOCIATE failed ({reply:02x?})");
         return Err(if reply[0] == VER_SOCKS5 && reply[2] == 0 {
@@ -52,7 +71,10 @@ pub(super) async fn associate(
             io::Error::other(message)
         });
     }
-    let mut relay = read_location_direct(&mut control)
+    Ok(())
+}
+async fn read_relay(control: &mut MeasuredTcp, proxy: SocketAddr) -> io::Result<SocketAddr> {
+    let mut relay = read_location_direct(control)
         .await?
         .to_socket_addr_nonblocking()
         .ok_or_else(|| io::Error::other("SOCKS UDP relay must return a literal address"))?;
@@ -64,15 +86,7 @@ pub(super) async fn associate(
             "SOCKS UDP relay must be local and have a nonzero port",
         ));
     }
-    let bind_ip = match (proxy.ip(), relay.ip()) {
-        (IpAddr::V4(_), IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        (IpAddr::V6(_), IpAddr::V4(_)) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        (ip, _) => ip,
-    };
-    let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
-    udp.connect(relay).await?;
-
-    Ok((control, udp, bind_ip))
+    Ok(relay)
 }
 
 pub(super) fn packet_header(target: &NetLocation) -> io::Result<Vec<u8>> {

@@ -123,35 +123,41 @@ mod tests {
     async fn fragmented_prefix_reads_preserve_bytes_across_pending_and_eof() {
         timeout(Duration::from_secs(5), async {
             for chunk_size in [1, 2, 7] {
-                let (inner, mut peer) = tokio::io::duplex(8);
-                let mut stream = PrependStream::new(inner, Some(Box::from(&b"prefix"[..])));
-                let mut output = Vec::new();
-                let mut chunk = vec![0; chunk_size];
-                assert_eq!(stream.read(&mut []).await.unwrap(), 0);
-                while output.len() < 6 {
-                    let count = stream.read(&mut chunk).await.unwrap();
-                    assert!(count > 0);
-                    output.extend_from_slice(&chunk[..count]);
-                }
-                assert_eq!(output, b"prefix");
-                std::future::poll_fn(|cx| {
-                    let mut buffer = ReadBuf::new(&mut chunk);
-                    assert!(
-                        Pin::new(&mut stream)
-                            .poll_read(cx, &mut buffer)
-                            .is_pending()
-                    );
-                    Poll::Ready(())
-                })
-                .await;
-                peer.write_all(b"tail").await.unwrap();
-                peer.shutdown().await.unwrap();
-                stream.read_to_end(&mut output).await.unwrap();
-                assert_eq!(output, b"prefixtail");
+                check_chunk(chunk_size).await;
             }
         })
         .await
         .unwrap();
+    }
+    async fn check_chunk(chunk_size: usize) {
+        let (inner, mut peer) = tokio::io::duplex(8);
+        let mut stream = PrependStream::new(inner, Some(Box::from(&b"prefix"[..])));
+        let mut output = Vec::new();
+        let mut chunk = vec![0; chunk_size];
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        while output.len() < 6 {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            output.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(output, b"prefix");
+        assert_pending(&mut stream, &mut chunk).await;
+        peer.write_all(b"tail").await.unwrap();
+        peer.shutdown().await.unwrap();
+        stream.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"prefixtail");
+    }
+    async fn assert_pending(stream: &mut (impl AsyncRead + Unpin), chunk: &mut [u8]) {
+        std::future::poll_fn(|cx| {
+            let mut buffer = ReadBuf::new(chunk);
+            assert!(
+                Pin::new(&mut *stream)
+                    .poll_read(cx, &mut buffer)
+                    .is_pending()
+            );
+            Poll::Ready(())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -161,16 +167,7 @@ mod tests {
                 let (inner, mut peer) = tokio::io::duplex(8);
                 let mut stream = PrependStream::new(inner, prefix);
                 let mut byte = [0; 1];
-                std::future::poll_fn(|cx| {
-                    let mut buffer = ReadBuf::new(&mut byte);
-                    assert!(
-                        Pin::new(&mut stream)
-                            .poll_read(cx, &mut buffer)
-                            .is_pending()
-                    );
-                    Poll::Ready(())
-                })
-                .await;
+                assert_pending(&mut stream, &mut byte).await;
                 peer.write_all(b"data").await.unwrap();
                 peer.shutdown().await.unwrap();
                 let mut output = Vec::new();

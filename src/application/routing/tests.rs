@@ -15,12 +15,16 @@ impl Rule {
             no_resolve: false,
         }
     }
-    fn unknown(no_resolve: bool, may_resolve: bool, after: Outcome) -> Self {
+    fn unknown(may_resolve: bool, after: Outcome) -> Self {
         Self {
             before: Outcome::Unknown { may_resolve },
             after,
-            no_resolve,
+            no_resolve: false,
         }
+    }
+    fn without_resolution(mut self) -> Self {
+        self.no_resolve = true;
+        self
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -96,10 +100,10 @@ fn first_match_stops_without_evaluating_later_rules() {
 #[test]
 fn unresolved_rules_fall_through_until_a_later_rule_permits_resolution() {
     let mut context = FakeContext::new(vec![
-        Rule::unknown(true, true, Outcome::Match),
-        Rule::unknown(false, false, Outcome::Match),
-        Rule::unknown(false, true, Outcome::Miss),
-        Rule::unknown(false, true, Outcome::Match),
+        Rule::unknown(true, Outcome::Match).without_resolution(),
+        Rule::unknown(false, Outcome::Match),
+        Rule::unknown(true, Outcome::Miss),
+        Rule::unknown(true, Outcome::Match),
     ]);
     assert_eq!(run(&mut context), Ok(Some(3)));
     assert_eq!(
@@ -117,7 +121,7 @@ fn unresolved_rules_fall_through_until_a_later_rule_permits_resolution() {
 #[test]
 fn resolved_match_rechecks_the_same_rule_once() {
     let mut context = FakeContext::new(vec![
-        Rule::unknown(false, true, Outcome::Match),
+        Rule::unknown(true, Outcome::Match),
         Rule::known(Outcome::Match),
     ]);
     assert_eq!(run(&mut context), Ok(Some(0)));
@@ -134,7 +138,7 @@ fn resolved_match_rechecks_the_same_rule_once() {
 fn no_matching_rule_returns_none_without_resolution() {
     let mut context = FakeContext::new(vec![
         Rule::known(Outcome::Miss),
-        Rule::unknown(false, false, Outcome::Miss),
+        Rule::unknown(false, Outcome::Miss),
     ]);
     assert_eq!(run(&mut context), Ok(None));
     assert_eq!(
@@ -146,7 +150,7 @@ fn no_matching_rule_returns_none_without_resolution() {
 #[test]
 fn resolution_error_stops_before_reevaluation_and_preserves_error() {
     let mut context = FakeContext::new(vec![
-        Rule::unknown(false, true, Outcome::Match),
+        Rule::unknown(true, Outcome::Match),
         Rule::known(Outcome::Match),
     ]);
     context.fail = true;

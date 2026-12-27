@@ -1,0 +1,19 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "protocol": {{
+            "type": "vless",
+            "user_id": "{}",
+            "udp_enabled": false
+          }}
+        }}
+      }}
+    }}
+  }}
+]

@@ -41,16 +41,24 @@ impl ApiService {
         reload: tokio::sync::mpsc::Sender<crate::process::reload_requests::Request>,
     ) -> io::Result<Self> {
         let binds = listener::bind(&runtime.config.listeners, egress).await?;
-        let management = runtime
-            .config
-            .listeners
-            .iter()
-            .any(|listener| listener.management_api)
-            .then(|| management::Management {
-                access: resources.inbound_access().clone(),
-                reload,
-                inbound_writes: tokio::sync::Semaphore::new(2),
-            });
+        let management = Self::management(&runtime, resources, reload);
+        let state = Self::state(runtime, management);
+        let listeners = binds
+            .into_iter()
+            .map(|bind| {
+                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(listener::serve(
+                    bind,
+                    state.clone(),
+                )))
+            })
+            .collect();
+        Ok(Self { state, listeners })
+    }
+
+    fn state(
+        runtime: Arc<ControlRuntime>,
+        management: Option<management::Management>,
+    ) -> Arc<ApiState> {
         let (sender, samples) = watch::channel(streams::Sample::initial());
         let state = Arc::new(ApiState {
             cancel: runtime.shutdown.child_token(),
@@ -62,16 +70,23 @@ impl ApiService {
         });
         state.runtime.logs.install();
         state.tasks.spawn(streams::sample(state.clone(), sender));
-        let listeners = binds
-            .into_iter()
-            .map(|bind| {
-                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(listener::serve(
-                    bind,
-                    state.clone(),
-                )))
+        state
+    }
+    fn management(
+        runtime: &ControlRuntime,
+        resources: &crate::resources::ResourceScope,
+        reload: tokio::sync::mpsc::Sender<crate::process::reload_requests::Request>,
+    ) -> Option<management::Management> {
+        runtime
+            .config
+            .listeners
+            .iter()
+            .any(|listener| listener.management_api)
+            .then(|| management::Management {
+                access: resources.inbound_access().clone(),
+                reload,
+                inbound_writes: tokio::sync::Semaphore::new(2),
             })
-            .collect();
-        Ok(Self { state, listeners })
     }
 
     pub async fn shutdown(&mut self) {
@@ -93,23 +108,23 @@ impl Drop for ApiService {
     }
 }
 
-pub(crate) fn json_bytes(value: &impl serde::Serialize) -> io::Result<Bytes> {
-    struct Bounded(Vec<u8>);
-    impl io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > 32 * 1024 * 1024 {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "response exceeds 32 MiB",
-                ));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
+struct Bounded(Vec<u8>);
+impl io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) > 32 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "response exceeds 32 MiB",
+            ));
         }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+pub(crate) fn json_bytes(value: &impl serde::Serialize) -> io::Result<Bytes> {
     let mut bytes = Bounded(Vec::new());
     serde_json::to_writer(&mut bytes, value).map_err(|error| {
         io::Error::new(error.io_error_kind().unwrap_or(io::ErrorKind::Other), error)

@@ -9,18 +9,10 @@ pub fn parse_uuid(uuid_str: &str) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(16);
     let mut first_nibble: Option<u8> = None;
     for &c in uuid_str.as_bytes() {
-        let hex = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            b'-' => continue,
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Invalid uuid: {uuid_str}"),
-                ));
-            }
-        };
+        if c == b'-' {
+            continue;
+        }
+        let hex = (c as char).to_digit(16).ok_or_else(|| invalid(uuid_str))? as u8;
         if let Some(first) = first_nibble.take() {
             bytes.push((first << 4) | hex);
         } else {
@@ -28,13 +20,17 @@ pub fn parse_uuid(uuid_str: &str) -> std::io::Result<Vec<u8>> {
         }
     }
     if first_nibble.is_some() || bytes.len() != 16 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Invalid uuid: {uuid_str}"),
-        ));
+        return Err(invalid(uuid_str));
     }
 
     Ok(bytes)
+}
+
+fn invalid(uuid_str: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Invalid uuid: {uuid_str}"),
+    )
 }
 
 /// Generate a random UUID v4 and return it as a formatted string.
@@ -126,24 +122,7 @@ mod tests {
             for variant_byte in 0..=255 {
                 let uuid =
                     format!("550e8400-e29b-{version:x}1d4-{variant_byte:02x}16-446655440000");
-                let expected = [
-                    0x55,
-                    0x0e,
-                    0x84,
-                    0x00,
-                    0xe2,
-                    0x9b,
-                    (version << 4) | 1,
-                    0xd4,
-                    variant_byte,
-                    0x16,
-                    0x44,
-                    0x66,
-                    0x55,
-                    0x44,
-                    0x00,
-                    0x00,
-                ];
+                let expected = expected_id(version, variant_byte);
                 assert_eq!(parse_uuid(&uuid).unwrap(), expected);
                 assert_eq!(parse_uuid(&uuid.replace('-', "")).unwrap(), expected);
                 assert_eq!(parse_uuid(&uuid.to_uppercase()).unwrap(), expected);
@@ -151,6 +130,26 @@ mod tests {
         }
     }
 
+    fn expected_id(version: u8, variant_byte: u8) -> [u8; 16] {
+        [
+            0x55,
+            0x0e,
+            0x84,
+            0x00,
+            0xe2,
+            0x9b,
+            (version << 4) | 1,
+            0xd4,
+            variant_byte,
+            0x16,
+            0x44,
+            0x66,
+            0x55,
+            0x44,
+            0x00,
+            0x00,
+        ]
+    }
     #[test]
     fn test_parse_uuid_rejects_malformed_identifiers() {
         for uuid in [
@@ -179,19 +178,22 @@ mod tests {
                 "00000000-0000-0000-0000-000000000000",
                 "ffffffff-ffff-ffff-ffff-ffffffffffff",
             ] {
-                let mut protocol = serde_json::json!({"type":kind,"user_id":uuid});
-                if kind == "vmess" {
-                    protocol["cipher"] = serde_json::json!("aes-128-gcm");
-                }
-                let configs = serde_json::from_value(serde_json::json!([{
-                    "address":"127.0.0.1:0", "protocol":protocol,
-                    "rules":[{"mask":"0.0.0.0/0", "action":"allow", "client_chain":{
-                        "address":"127.0.0.1:443", "protocol":protocol
-                    }}]
-                }]))
-                .unwrap();
-                crate::config::create_server_configs(configs).unwrap();
+                check_config(kind, uuid);
             }
         }
+    }
+    fn check_config(kind: &str, uuid: &str) {
+        let mut protocol = serde_json::json!({"type":kind,"user_id":uuid});
+        if kind == "vmess" {
+            protocol["cipher"] = serde_json::json!("aes-128-gcm");
+        }
+        let configs = serde_json::from_value(serde_json::json!([{
+            "address":"127.0.0.1:0", "protocol":protocol,
+            "rules":[{"mask":"0.0.0.0/0", "action":"allow", "client_chain":{
+                "address":"127.0.0.1:443", "protocol":protocol
+            }}]
+        }]))
+        .unwrap();
+        crate::config::create_server_configs(configs).unwrap();
     }
 }

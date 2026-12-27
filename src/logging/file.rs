@@ -52,6 +52,77 @@ pub struct FileLogWriter {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+impl Shared {
+    fn new() -> Arc<Self> {
+        static NEXT_SINK: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                stats: FileLogStats {
+                    sink_id: NEXT_SINK.fetch_add(1, Ordering::Relaxed),
+                    ..FileLogStats::default()
+                },
+                closing: false,
+                finished: false,
+                flush_target: None,
+                flushed_through: None,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+}
+impl State {
+    fn flush_requested(&mut self, shutdown: bool) -> u64 {
+        let target = self.stats.accepted_records;
+        if shutdown {
+            self.closing = true;
+        }
+        if self.flushed_through.is_none_or(|count| count < target) {
+            self.flush_target = Some(self.flush_target.unwrap_or(0).max(target));
+        }
+        target
+    }
+    fn complete(&self, target: u64, shutdown: bool) -> io::Result<bool> {
+        if self.stats.io_errors != 0 && (!shutdown || self.finished) {
+            return Err(io::Error::other("file log worker failed"));
+        }
+        let completed = if shutdown {
+            self.finished
+        } else {
+            self.flushed_through.is_some_and(|count| count >= target)
+        };
+        if !completed && self.finished {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "file log worker closed before flush target",
+            ));
+        }
+        Ok(completed)
+    }
+    fn check_time(&mut self, deadline: Instant, shutdown: bool) -> io::Result<()> {
+        if Instant::now() >= deadline {
+            if shutdown {
+                discard_queue(self);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "file log deadline expired",
+            ));
+        }
+        Ok(())
+    }
+    fn full(&mut self, bytes: usize) -> bool {
+        if self.closing
+            || self.finished
+            || self.stats.pending_records == MAX_RECORDS
+            || self.stats.pending_bytes + bytes > MAX_BYTES
+        {
+            self.stats.dropped_records += 1;
+            return true;
+        }
+        false
+    }
+}
 impl FileLogWriter {
     /// Append to a regular file. Symlinks are followed and the opened target is
     /// checked. New files on Unix are accessible only to their owner by default.
@@ -65,21 +136,7 @@ impl FileLogWriter {
     }
 
     fn with_writer(writer: impl Write + Send + 'static) -> io::Result<Self> {
-        static NEXT_SINK: AtomicU64 = AtomicU64::new(1);
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                queue: VecDeque::new(),
-                stats: FileLogStats {
-                    sink_id: NEXT_SINK.fetch_add(1, Ordering::Relaxed),
-                    ..FileLogStats::default()
-                },
-                closing: false,
-                finished: false,
-                flush_target: None,
-                flushed_through: None,
-            }),
-            changed: Condvar::new(),
-        });
+        let shared = Shared::new();
         let worker_shared = shared.clone();
         let worker = std::thread::Builder::new()
             .name("blazecore-file-log".into())
@@ -113,69 +170,33 @@ impl FileLogWriter {
 
     fn wait_until(&self, deadline: Instant, shutdown: bool) -> io::Result<()> {
         let mut state = self.shared.state.lock();
-        let target = state.stats.accepted_records;
-        if shutdown {
-            state.closing = true;
-        }
-        if state.flushed_through.is_none_or(|count| count < target) {
-            state.flush_target = Some(state.flush_target.unwrap_or(0).max(target));
-        }
+        let target = state.flush_requested(shutdown);
         self.shared.changed.notify_all();
-        loop {
-            if state.stats.io_errors != 0 && (!shutdown || state.finished) {
-                return Err(io::Error::other("file log worker failed"));
-            }
-            let completed = if shutdown {
-                state.finished
-            } else {
-                state.flushed_through.is_some_and(|count| count >= target)
-            };
-            if completed {
-                drop(state);
-                let mut worker = self.worker.lock();
-                if worker.as_ref().is_some_and(JoinHandle::is_finished) {
-                    let _ = worker.take().unwrap().join();
-                }
-                return Ok(());
-            }
-            if state.finished {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "file log worker closed before flush target",
-                ));
-            }
-            if Instant::now() >= deadline {
-                if shutdown {
-                    discard_queue(&mut state);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "file log deadline expired",
-                ));
-            }
+        while !state.complete(target, shutdown)? {
+            state.check_time(deadline, shutdown)?;
             self.shared.changed.wait_until(&mut state, deadline);
+        }
+        drop(state);
+        self.join_finished();
+        Ok(())
+    }
+    fn join_finished(&self) {
+        let mut worker = self.worker.lock();
+        if worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            let _ = worker.take().unwrap().join();
         }
     }
 }
 
 impl LogWriter for FileLogWriter {
     fn write_log(&self, _: &log::Record, formatted: &str) {
-        {
-            let mut state = self.shared.state.lock();
-            if state.closing || state.finished || state.stats.pending_records == MAX_RECORDS {
-                state.stats.dropped_records += 1;
-                return;
-            }
+        if self.shared.state.lock().full(0) {
+            return;
         }
         // Escape only a bounded prefix, including expansion and the line delimiter.
         let (line, truncated) = escaped_record(formatted);
         let mut state = self.shared.state.lock();
-        if state.closing
-            || state.finished
-            || state.stats.pending_records == MAX_RECORDS
-            || state.stats.pending_bytes + line.len() > MAX_BYTES
-        {
-            state.stats.dropped_records += 1;
+        if state.full(line.len()) {
             return;
         }
         state.stats.truncated_records += u64::from(truncated);
@@ -203,6 +224,18 @@ impl Drop for FileLogWriter {
 }
 
 fn open_log_file(path: &Path) -> io::Result<File> {
+    let file = log_options().open(path)?;
+    #[cfg(windows)]
+    check_disk(&file)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log target must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+fn log_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -214,27 +247,21 @@ fn open_log_file(path: &Path) -> io::Result<File> {
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .mode(0o600);
     }
-    let file = options.open(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+    options
+}
+#[cfg(windows)]
+fn check_disk(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
 
-        // SAFETY: The File keeps its handle alive throughout this call.
-        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "log target must be a regular file",
-            ));
-        }
-    }
-    if !file.metadata()?.is_file() {
+    // SAFETY: The File keeps its handle alive throughout this call.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "log target must be a regular file",
         ));
     }
-    Ok(file)
+    Ok(())
 }
 
 fn escaped_record(formatted: &str) -> (String, bool) {
@@ -242,13 +269,7 @@ fn escaped_record(formatted: &str) -> (String, bool) {
     let mut line = String::with_capacity((formatted.len().saturating_add(1)).min(MAX_RECORD_BYTES));
     let mut truncated = false;
     for c in formatted.chars() {
-        let escape = c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        let encoded_len = if escape {
-            c.escape_default().count()
-        } else {
-            c.len_utf8()
-        };
+        let (escape, encoded_len) = char_width(c);
         if line.len() + encoded_len > MAX_RECORD_BYTES - TRUNCATED_SUFFIX.len() {
             truncated = true;
             break;
@@ -261,6 +282,17 @@ fn escaped_record(formatted: &str) -> (String, bool) {
     }
     line.push_str(if truncated { TRUNCATED_SUFFIX } else { "\n" });
     (line, truncated)
+}
+
+fn char_width(c: char) -> (bool, usize) {
+    let escape = c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let encoded_len = if escape {
+        c.escape_default().count()
+    } else {
+        c.len_utf8()
+    };
+    (escape, encoded_len)
 }
 
 fn discard_queue(state: &mut State) {
@@ -283,82 +315,8 @@ fn report_health(stats: FileLogStats) {
     );
 }
 
-fn run_worker(shared: Arc<Shared>, mut writer: impl Write) {
-    let mut reported_health = (0, 0, 0);
-    let mut last_report = Instant::now();
-    loop {
-        let mut state = shared.state.lock();
-        // Acknowledge progress before the next write can stall. Keeping only
-        // the highest target must not postpone earlier callers' barriers.
-        let flush_progress = state.flush_target.is_some()
-            && state
-                .flushed_through
-                .is_none_or(|count| count < state.stats.written_records);
-        let shutting_down = state.closing && state.queue.is_empty();
-        let line = if flush_progress || shutting_down {
-            None
-        } else if let Some(line) = state.queue.pop_front() {
-            Some(line)
-        } else {
-            shared.changed.wait(&mut state);
-            continue;
-        };
-        drop(state);
-
-        let result = match &line {
-            Some(line) => writer.write_all(line.as_bytes()),
-            None => writer.flush(),
-        };
-        let mut state = shared.state.lock();
-        let flush_completed = line.is_none()
-            && state
-                .flush_target
-                .is_some_and(|target| target <= state.stats.written_records);
-        if let Some(line) = line {
-            state.stats.pending_records -= 1;
-            state.stats.pending_bytes -= line.len();
-            if result.is_ok() {
-                state.stats.written_records += 1;
-            } else {
-                state.stats.dropped_records += 1;
-            }
-        } else if result.is_ok() {
-            state.flushed_through = Some(state.stats.written_records);
-            if flush_completed {
-                state.flush_target = None;
-            }
-        }
-        if result.is_err() {
-            state.stats.io_errors += 1;
-            state.closing = true;
-            discard_queue(&mut state);
-        }
-        let should_finish = shutting_down || result.is_err();
-        let stats = state.stats;
-        let health = (
-            stats.dropped_records,
-            stats.truncated_records,
-            stats.io_errors,
-        );
-        let report = health != reported_health
-            && (should_finish
-                || flush_completed
-                || last_report.elapsed() >= Duration::from_secs(1));
-        shared.changed.notify_all();
-        drop(state);
-        if report {
-            report_health(stats);
-            reported_health = health;
-            last_report = Instant::now();
-        }
-        if should_finish {
-            drop(writer);
-            shared.state.lock().finished = true;
-            shared.changed.notify_all();
-            return;
-        }
-    }
-}
+mod worker;
+use worker::run_worker;
 
 #[cfg(test)]
 mod tests;

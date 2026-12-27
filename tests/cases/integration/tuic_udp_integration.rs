@@ -28,39 +28,12 @@ const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 
 /// Start sing-box with SOCKS5 inbound (UDP enabled) and TUIC outbound
 fn start_singbox_tuic_socks_client(
-    socks_ip: &str,
-    socks_port: u16,
-    tuic_ip: &str,
-    tuic_port: u16,
+    (socks_ip, socks_port): &RelayAddress,
+    (tuic_ip, tuic_port): &RelayAddress,
     password: &str,
 ) -> std::io::Result<(ProcessGuard, NamedTempFile)> {
     let config = format!(
-        r#"{{
-  "log": {{"level": "debug"}},
-  "inbounds": [{{
-    "type": "socks",
-    "tag": "socks-in",
-    "listen": "{}",
-    "listen_port": {},
-    "udp_timeout": "30s"
-  }}],
-  "outbounds": [{{
-    "type": "tuic",
-    "tag": "tuic-out",
-    "server": "{}",
-    "server_port": {},
-    "uuid": "{}",
-    "password": "{}",
-    "tls": {{
-      "enabled": true,
-      "insecure": true,
-      "alpn": ["h3"]
-    }}
-  }}],
-  "route": {{
-    "final": "tuic-out"
-  }}
-}}"#,
+        include_str!("tuic_udp_integration/start_singbox_tuic_socks_client.json.in"),
         socks_ip, socks_port, tuic_ip, tuic_port, TEST_UUID, password
     );
 
@@ -73,73 +46,18 @@ fn start_singbox_tuic_socks_client(
 /// Chain: UDP client -> sing-box SOCKS5 -> TUIC -> blazecore TUIC server -> UDP echo
 #[tokio::test]
 async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
-    let (socks_ip, socks_port) = port_helper.get_listener_port();
-    let (echo_ip, echo_port) = port_helper.get_port();
-
-    let password = "test_tuic_udp_password";
-
-    eprintln!(
-        "[TEST] TUIC UDP relay: blazecore={}:{}, socks={}:{}, echo={}:{}",
-        blazecore_ip, blazecore_port, socks_ip, socks_port, echo_ip, echo_port
-    );
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
-
-    // Generate certificates
-    let (cert, key) = generate_test_cert_files()?;
-
-    // Start blazecore TUIC server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "transport": "quic",
-    "quic_settings": {{
-      "cert": {},
-      "key": {},
-      "num_endpoints": 1,
-      "alpn_protocols": [
-        "h3"
-      ]
-    }},
-    "protocol": {{
-      "type": "tuic",
-      "uuid": "{}",
-      "password": "{}"
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(*cert),
-        serde_json::json!(*key),
-        TEST_UUID,
-        password
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
-        &socks_ip,
-        socks_port,
-        &blazecore_ip,
-        blazecore_port,
-        password,
-    )?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (socks_ip, socks_port), (echo_ip, echo_port)) =
+        start_relay("test_tuic_udp_password").await?;
     // Do SOCKS5 UDP ASSOCIATE
     let association = Socks5UdpAssociation::connect(&socks_ip, socks_port).await?;
     let target: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
 
     // Send a test packet
     let response = association.send_to(target, b"Hello TUIC UDP!").await?;
+    check_echo(response)
+}
 
+fn check_echo(response: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let response_str = std::str::from_utf8(&response)?;
     eprintln!("[TEST] Response: {}", response_str);
 
@@ -160,63 +78,8 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
 #[tokio::test]
 async fn test_tuic_udp_relay_multiple_packets()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
-    let (socks_ip, socks_port) = port_helper.get_listener_port();
-    let (echo_ip, echo_port) = port_helper.get_port();
-
-    let password = "test_tuic_udp_multi";
-
-    eprintln!("[TEST] TUIC UDP relay multiple packets");
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
-
-    // Generate certificates
-    let (cert, key) = generate_test_cert_files()?;
-
-    // Start blazecore TUIC server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "transport": "quic",
-    "quic_settings": {{
-      "cert": {},
-      "key": {},
-      "num_endpoints": 1,
-      "alpn_protocols": [
-        "h3"
-      ]
-    }},
-    "protocol": {{
-      "type": "tuic",
-      "uuid": "{}",
-      "password": "{}"
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(*cert),
-        serde_json::json!(*key),
-        TEST_UUID,
-        password
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
-        &socks_ip,
-        socks_port,
-        &blazecore_ip,
-        blazecore_port,
-        password,
-    )?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (socks_ip, socks_port), (echo_ip, echo_port)) =
+        start_relay("test_tuic_udp_multi").await?;
     // Do SOCKS5 UDP ASSOCIATE
     let association = Socks5UdpAssociation::connect(&socks_ip, socks_port).await?;
     let target: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
@@ -241,70 +104,25 @@ async fn test_tuic_udp_relay_multiple_packets()
 #[tokio::test]
 async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
-    let (socks_ip, socks_port) = port_helper.get_listener_port();
-    let (echo_ip, echo_port) = port_helper.get_port();
-
-    let password = "test_tuic_udp_sizes";
-
-    eprintln!("[TEST] TUIC UDP relay various sizes");
-
-    // Start UDP echo server
-    let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
-
-    // Generate certificates
-    let (cert, key) = generate_test_cert_files()?;
-
-    // Start blazecore TUIC server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "transport": "quic",
-    "quic_settings": {{
-      "cert": {},
-      "key": {},
-      "num_endpoints": 1,
-      "alpn_protocols": [
-        "h3"
-      ]
-    }},
-    "protocol": {{
-      "type": "tuic",
-      "uuid": "{}",
-      "password": "{}"
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(*cert),
-        serde_json::json!(*key),
-        TEST_UUID,
-        password
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
-        &socks_ip,
-        socks_port,
-        &blazecore_ip,
-        blazecore_port,
-        password,
-    )?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (socks_ip, socks_port), (echo_ip, echo_port)) =
+        start_relay("test_tuic_udp_sizes").await?;
     // Do SOCKS5 UDP ASSOCIATE
     let association = Socks5UdpAssociation::connect(&socks_ip, socks_port).await?;
     let target: SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
 
     // Test various sizes (small to medium - QUIC max datagram size limits large packets)
     let sizes = [1, 10, 100, 500, 1000];
+    check_packet_sizes(association, target, sizes).await?;
 
+    eprintln!("[TEST] TUIC UDP relay various sizes test PASSED");
+    Ok(())
+}
+
+async fn check_packet_sizes(
+    association: blazecore_test_support::socks5::Socks5UdpAssociation,
+    target: std::net::SocketAddr,
+    sizes: [usize; 5],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for &size in &sizes {
         let payload: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
         let response = association.send_to(target, &payload).await?;
@@ -323,8 +141,6 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
         );
         eprintln!("[TEST] {} bytes OK", size);
     }
-
-    eprintln!("[TEST] TUIC UDP relay various sizes test PASSED");
     Ok(())
 }
 
@@ -332,65 +148,8 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
 #[tokio::test]
 async fn test_tuic_udp_relay_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_quic_listener_port();
-    let (socks_ip, socks_port) = port_helper.get_listener_port();
-    let (echo_ip1, echo_port1) = port_helper.get_port();
-    let (echo_ip2, echo_port2) = port_helper.get_port();
-
-    let password = "test_tuic_udp_multidest";
-
-    eprintln!("[TEST] TUIC UDP relay multi-destination");
-
-    // Start two UDP echo servers
-    let _echo_server1 = start_udp_echo_server(&echo_ip1, echo_port1).await?;
-    let _echo_server2 = start_udp_echo_server(&echo_ip2, echo_port2).await?;
-
-    // Generate certificates
-    let (cert, key) = generate_test_cert_files()?;
-
-    // Start blazecore TUIC server
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "transport": "quic",
-    "quic_settings": {{
-      "cert": {},
-      "key": {},
-      "num_endpoints": 1,
-      "alpn_protocols": [
-        "h3"
-      ]
-    }},
-    "protocol": {{
-      "type": "tuic",
-      "uuid": "{}",
-      "password": "{}"
-    }}
-  }}
-]"#,
-        blazecore_ip,
-        blazecore_port,
-        serde_json::json!(*cert),
-        serde_json::json!(*key),
-        TEST_UUID,
-        password
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    // Start sing-box SOCKS5 -> TUIC client
-    let (_singbox_guard, _temp_dir) = start_singbox_tuic_socks_client(
-        &socks_ip,
-        socks_port,
-        &blazecore_ip,
-        blazecore_port,
-        password,
-    )?;
-
-    // Wait for servers to start
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (socks_ip, socks_port), (echo_ip1, echo_port1), (echo_ip2, echo_port2)) =
+        start_tuic_udp_relay_multi_destination().await?;
     // Do SOCKS5 UDP ASSOCIATE
     let association = Socks5UdpAssociation::connect(&socks_ip, socks_port).await?;
 
@@ -404,9 +163,19 @@ async fn test_tuic_udp_relay_multi_destination()
             "Server2",
         ),
     ];
+    check_destinations(&association, &targets).await?;
+    check_interleaved(&association, &targets).await?;
 
+    eprintln!("[TEST] TUIC UDP relay multi-destination test PASSED");
+    Ok(())
+}
+
+async fn check_destinations(
+    association: &blazecore_test_support::socks5::Socks5UdpAssociation,
+    targets: &[(SocketAddr, &str)],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Send to each destination
-    for (target, name) in &targets {
+    for (target, name) in targets {
         let msg = format!("Hello {}", name);
         let response = association.send_to(*target, msg.as_bytes()).await?;
         let response_str = std::str::from_utf8(&response)?;
@@ -417,16 +186,90 @@ async fn test_tuic_udp_relay_multi_destination()
         );
         eprintln!("[TEST] {} responded correctly", name);
     }
+    Ok(())
+}
 
+async fn check_interleaved(
+    association: &blazecore_test_support::socks5::Socks5UdpAssociation,
+    targets: &[(SocketAddr, &str)],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Interleave packets to different destinations
     for i in 0..5 {
-        for (target, name) in &targets {
+        for (target, name) in targets {
             let msg = format!("{}-round-{}", name, i);
             let response = association.send_to(*target, msg.as_bytes()).await?;
             assert!(std::str::from_utf8(&response)?.contains(&msg));
         }
     }
-
-    eprintln!("[TEST] TUIC UDP relay multi-destination test PASSED");
     Ok(())
+}
+
+type RelayAddress = (String, u16);
+struct Servers {
+    _proxies: Vec<(
+        blazecore_test_support::process::ProcessGuard,
+        tempfile::NamedTempFile,
+    )>,
+    _certs: Vec<tempfile::TempPath>,
+    _echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+}
+
+async fn start_tuic_udp_relay_multi_destination()
+-> common::SendTestResult<(Servers, RelayAddress, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_quic_listener_port();
+    let socks_addr = port_helper.get_listener_port();
+    let (echo1, echo2) = (port_helper.get_port(), port_helper.get_port());
+    let password = "test_tuic_udp_multidest";
+    let echo_server1 = start_udp_echo_server(&echo1.0, echo1.1).await?;
+    let echo_server2 = start_udp_echo_server(&echo2.0, echo2.1).await?;
+    let (cert, key) = generate_test_cert_files()?;
+    let blazecore_config = tuic_settings(&core_addr, (&cert, &key), password);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox = start_singbox_tuic_socks_client(&socks_addr, &core_addr, password)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![key, cert],
+        _echoes: vec![echo_server2, echo_server1],
+    };
+    Ok((servers, socks_addr, echo1, echo2))
+}
+
+fn tuic_settings(
+    (blazecore_ip, blazecore_port): &RelayAddress,
+    (cert, key): (&tempfile::TempPath, &tempfile::TempPath),
+    password: &str,
+) -> String {
+    format!(
+        include_str!("tuic_udp_integration/tuic_udp_relay_server.json.in"),
+        blazecore_ip,
+        blazecore_port,
+        serde_json::json!(**cert),
+        serde_json::json!(**key),
+        TEST_UUID,
+        password
+    )
+}
+
+async fn start_relay(
+    password: &str,
+) -> common::SendTestResult<(Servers, RelayAddress, RelayAddress)> {
+    let mut port_helper = PortHelper::new();
+    let core_addr = port_helper.get_quic_listener_port();
+    let socks_addr = port_helper.get_listener_port();
+    let echo_addr = port_helper.get_port();
+
+    let echo_server = start_udp_echo_server(&echo_addr.0, echo_addr.1).await?;
+    let (cert, key) = generate_test_cert_files()?;
+    let blazecore_config = tuic_settings(&core_addr, (&cert, &key), password);
+    let blazecore = start_blazecore_server(&blazecore_config)?;
+    let singbox = start_singbox_tuic_socks_client(&socks_addr, &core_addr, password)?;
+    port_helper.wait_for_all_ports().await?;
+    let servers = Servers {
+        _proxies: vec![singbox, blazecore],
+        _certs: vec![key, cert],
+        _echoes: vec![echo_server],
+    };
+    Ok((servers, socks_addr, echo_addr))
 }

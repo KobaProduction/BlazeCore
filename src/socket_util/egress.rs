@@ -6,8 +6,8 @@ use blazecore_domain::endpoint::DirectIpFamily;
 use std::{os::fd::AsRawFd, sync::Arc};
 
 use super::{
-    get_unspecified_socket_addr, into_tokio_udp_socket, new_tcp_socket_inner, new_udp_socket_inner,
-    prefer_ipv6_socket,
+    UdpOptions, domain, get_unspecified_socket_addr, into_tokio_udp_socket, new_tcp_socket_inner,
+    new_udp_socket_inner, prefer_ipv6_socket,
 };
 use crate::address::NetLocation;
 use crate::resolver::{Resolver, resolve_addresses};
@@ -105,13 +105,9 @@ impl EgressSockets {
         match (self, other) {
             (Self::Standalone, Self::Standalone) => true,
             #[cfg(all(target_os = "linux", any(feature = "flow-stack", test)))]
-            (Self::ManagedLinux(ours), Self::ManagedLinux(theirs)) => {
-                std::sync::Arc::ptr_eq(ours, theirs)
-            }
+            (Self::ManagedLinux(a), Self::ManagedLinux(b)) => std::sync::Arc::ptr_eq(a, b),
             #[cfg(windows)]
-            (Self::ManagedWindows(ours), Self::ManagedWindows(theirs)) => {
-                std::sync::Arc::ptr_eq(ours, theirs)
-            }
+            (Self::ManagedWindows(a), Self::ManagedWindows(b)) => std::sync::Arc::ptr_eq(a, b),
             #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
             (Self::Required(ours), Self::Required(theirs)) => Arc::ptr_eq(ours, theirs),
             #[cfg(any(
@@ -136,13 +132,16 @@ impl EgressSockets {
 
     pub(crate) fn udp_listener(
         &self,
-        ipv6: bool,
-        interface: Option<String>,
-        bind: Option<SocketAddr>,
+        bind: SocketAddr,
         reuse_port: bool,
         buffer_size: Option<usize>,
     ) -> io::Result<socket2::Socket> {
-        super::new_udp_listener(ipv6, interface, bind, reuse_port, buffer_size, self)
+        let options = UdpOptions {
+            reuse_port,
+            buffer_size,
+            egress: None,
+        };
+        new_udp_socket_inner(domain(bind.is_ipv6()), None, Some(bind), options, self)
     }
 
     pub(crate) fn apply_mark(
@@ -227,6 +226,10 @@ impl EgressSockets {
         if matches!(self, Self::Standalone) {
             return Ok(addresses[0]);
         }
+        self.first_permitted(addresses)
+    }
+
+    fn first_permitted(&self, addresses: Vec<SocketAddr>) -> io::Result<SocketAddr> {
         let mut first_denial = None;
         for address in addresses {
             match self.check_outbound_address(address.ip()) {
@@ -265,22 +268,7 @@ impl EgressSockets {
         }
         let mut denied = None;
         let mut fatal = None;
-        addresses.retain(|address| {
-            if fatal.is_some() {
-                return false;
-            }
-            match self.check_outbound_address(address.ip()) {
-                Ok(()) => true,
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                    denied.get_or_insert(error);
-                    false
-                }
-                Err(error) => {
-                    fatal = Some(error);
-                    false
-                }
-            }
-        });
+        addresses.retain(|address| self.permitted(*address, &mut denied, &mut fatal));
         if let Some(error) = fatal {
             return Err(error);
         }
@@ -291,6 +279,27 @@ impl EgressSockets {
         }
         Ok(())
     }
+    fn permitted(
+        &self,
+        address: SocketAddr,
+        denied: &mut Option<io::Error>,
+        fatal: &mut Option<io::Error>,
+    ) -> bool {
+        if fatal.is_some() {
+            return false;
+        }
+        match self.check_outbound_address(address.ip()) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                denied.get_or_insert(error);
+                false
+            }
+            Err(error) => {
+                *fatal = Some(error);
+                false
+            }
+        }
+    }
 
     pub(crate) fn tcp_for(
         &self,
@@ -300,7 +309,7 @@ impl EgressSockets {
         self.check_outbound_address(peer.ip())?;
         new_tcp_socket_inner(
             interface,
-            peer.is_ipv6(),
+            domain(peer.is_ipv6()),
             peer.ip().to_canonical().is_loopback(),
             self,
         )
@@ -348,7 +357,11 @@ impl EgressSockets {
             .into_iter()
             .chain(peer)
             .any(|address| address.ip().to_canonical().is_loopback());
-        let socket = new_udp_socket_inner(ipv6, interface, bind, false, None, Some(local), self)?;
+        let options = UdpOptions {
+            egress: Some(local),
+            ..Default::default()
+        };
+        let socket = new_udp_socket_inner(domain(ipv6), interface, bind, options, self)?;
         #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
         self.protect(socket.as_raw_fd())?;
         Ok(socket)
@@ -360,12 +373,13 @@ impl EgressSockets {
     ) -> io::Result<tokio::net::UdpSocket> {
         let socket = prefer_ipv6_socket(|ipv6| {
             new_udp_socket_inner(
-                ipv6,
+                domain(ipv6),
                 interface.clone(),
                 Some(get_unspecified_socket_addr(ipv6)),
-                false,
-                None,
-                Some(false),
+                UdpOptions {
+                    egress: Some(false),
+                    ..Default::default()
+                },
                 self,
             )
         })?;
@@ -441,64 +455,4 @@ fn unavailable() -> io::Error {
     test,
     any(target_os = "android", target_os = "ios", all(unix, feature = "ffi"))
 ))]
-mod tests {
-    use std::{sync::mpsc, time::Duration};
-
-    use super::*;
-
-    #[test]
-    fn revocation_rejects_in_flight_callback_without_affecting_replacement() {
-        let (entered, waiting) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let released = parking_lot::Mutex::new(released);
-        let previous =
-            EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(move |_| {
-                entered.send(()).unwrap();
-                released
-                    .lock()
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
-                Ok(())
-            })));
-        let replacement =
-            EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|fd| {
-                assert_eq!(fd, 7);
-                Ok(())
-            })));
-
-        std::thread::scope(|scope| {
-            let in_flight = scope.spawn(|| previous.protect(5));
-            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-            previous.revoke();
-            replacement.protect(7).unwrap();
-            release.send(()).unwrap();
-            assert_eq!(
-                in_flight.join().unwrap().unwrap_err().kind(),
-                io::ErrorKind::NotConnected
-            );
-        });
-        assert_eq!(
-            previous.protect(6).unwrap_err().kind(),
-            io::ErrorKind::NotConnected
-        );
-        replacement.protect(7).unwrap();
-    }
-
-    #[tokio::test]
-    async fn protected_tcp_and_udp_constructors_surface_callback_error() {
-        let denied = EgressSockets::required(Arc::new(crate::tun::FnSocketProtector::new(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "test protector denied socket",
-            ))
-        })));
-        let peer = "127.0.0.1:9".parse().unwrap();
-        let tcp = denied.tcp_for(None, peer).unwrap_err();
-        let udp = denied.udp_for(peer, None).unwrap_err();
-        let hostname = denied.hostname_udp(None).unwrap_err();
-        for error in [tcp, udp, hostname] {
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(error.to_string(), "test protector denied socket");
-        }
-    }
-}
+mod tests;

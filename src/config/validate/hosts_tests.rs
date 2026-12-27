@@ -6,10 +6,9 @@ fn validate(yaml: &str) -> std::io::Result<ValidatedConfigs> {
     create_server_configs(serde_json::from_str(yaml).map_err(std::io::Error::other)?)
 }
 
-#[test]
-fn hosts_compose_with_local_then_reference_order_precedence() {
-    let validated = validate(
-        r#"[
+use serde_json::Value;
+
+const COMPOSITION: &str = r#"[
   {
     "dns_group": "first",
     "hosts": {
@@ -58,36 +57,8 @@ fn hosts_compose_with_local_then_reference_order_precedence() {
       "servers": "override"
     }
   }
-]"#,
-    )
-    .unwrap();
-    let cases: &[(&str, &[&str])] = &[
-        ("first", &["192.0.2.1", "2001:db8::1"]),
-        ("second", &["2001:db8::2", "192.0.2.2"]),
-        ("composed", &["192.0.2.1", "2001:db8::1"]),
-        ("override", &["192.0.2.3"]),
-        ("__inline_dns_0", &["192.0.2.4"]),
-    ];
-    for &(name, expected) in cases {
-        let group = validated
-            .dns_groups
-            .iter()
-            .find(|group| group.name == name)
-            .unwrap();
-        let expected: Vec<IpAddr> = expected.iter().map(|ip| ip.parse().unwrap()).collect();
-        assert_eq!(group.hosts.lookup("same.test").unwrap(), expected);
-        if name == "composed" || name == "override" || name == "__inline_dns_0" {
-            assert_eq!(group.specs.len(), 2);
-            assert!(group.hosts.lookup("first.test").is_some());
-            assert!(group.hosts.lookup("second.test").is_some());
-        }
-    }
-}
-
-#[test]
-fn hosts_only_inline_defaults_and_explicit_dns_replacement() {
-    let validated = validate(
-        r#"[
+]"#;
+const INLINE_DEFAULTS: &str = r#"[
   {
     "global_settings": {
       "default_dns": {
@@ -126,9 +97,39 @@ fn hosts_only_inline_defaults_and_explicit_dns_replacement() {
     "address": "10.0.0.1",
     "netmask": "255.255.255.0"
   }
-]"#,
-    )
-    .unwrap();
+]"#;
+
+#[test]
+fn hosts_compose_with_local_then_reference_order_precedence() {
+    let validated = validate(COMPOSITION).unwrap();
+    let cases: &[(&str, &[&str])] = &[
+        ("first", &["192.0.2.1", "2001:db8::1"]),
+        ("second", &["2001:db8::2", "192.0.2.2"]),
+        ("composed", &["192.0.2.1", "2001:db8::1"]),
+        ("override", &["192.0.2.3"]),
+        ("__inline_dns_0", &["192.0.2.4"]),
+    ];
+    for &(name, expected) in cases {
+        check_group(&validated, name, expected);
+    }
+}
+fn check_group(validated: &ValidatedConfigs, name: &str, expected: &[&str]) {
+    let group = validated
+        .dns_groups
+        .iter()
+        .find(|group| group.name == name)
+        .unwrap();
+    let expected: Vec<IpAddr> = expected.iter().map(|ip| ip.parse().unwrap()).collect();
+    assert_eq!(group.hosts.lookup("same.test").unwrap(), expected);
+    if name == "composed" || name == "override" || name == "__inline_dns_0" {
+        assert_eq!(group.specs.len(), 2);
+        assert!(group.hosts.lookup("first.test").is_some());
+        assert!(group.hosts.lookup("second.test").is_some());
+    }
+}
+#[test]
+fn hosts_only_inline_defaults_and_explicit_dns_replacement() {
+    let validated = validate(INLINE_DEFAULTS).unwrap();
     assert_eq!(validated.dns_groups.len(), 2);
     for group in &validated.dns_groups {
         assert!(group.use_default_resolver);
@@ -138,6 +139,9 @@ fn hosts_only_inline_defaults_and_explicit_dns_replacement() {
             group.hosts.lookup("local.test").is_some()
         );
     }
+    check_bindings(&validated);
+}
+fn check_bindings(validated: &ValidatedConfigs) {
     let bindings: Vec<_> = validated
         .configs
         .iter()
@@ -174,6 +178,9 @@ fn hosts_overlay_on_fake_group_requires_an_explicit_context_policy() {
         config[1]["dns"]["fake_ip"] = json!(policy);
         assert!(validate(&config.to_string()).is_ok());
     }
+    check_shared_reference(config);
+}
+fn check_shared_reference(mut config: Value) {
     let dns = config[1]["dns"].as_object_mut().unwrap();
     dns.remove("hosts");
     dns.remove("fake_ip");
@@ -196,36 +203,46 @@ fn hosts_reject_hijacked_tun_endpoints_without_fake_dns() {
         &["10.233.0.1", "::ffff:10.233.0.1", "10.233.0.2"]
     };
     for &ip in endpoints {
-        let mut config = json!([
-            {"device_name": "hostscheck0", "address": "10.233.0.1",
-             "netmask": "255.255.255.0", "destination": "10.233.0.2",
-             "dns_hijack": false,
-             "dns": {"servers": "udp://192.0.2.53", "hosts": {"proxy.test": ip}}}
-        ]);
-        if cfg!(windows) {
-            config[0].as_object_mut().unwrap().remove("destination");
-        }
-        let validated = validate(&config.to_string()).unwrap();
-        assert!(
-            validated
-                .dns_groups
-                .iter()
-                .all(|group| group.fake_ip.is_none())
-        );
-
-        config[0]["dns_hijack"] = json!(true);
-        let error = validate(&config.to_string()).err().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            format!("static hosts address overlaps an active fake IP range or TUN endpoint: {ip}")
-        );
-
-        config[0]["dns"]["hosts"]["proxy.test"] = json!("10.233.0.3");
-        validate(&config.to_string()).unwrap();
+        check_hijacked(ip);
     }
 }
-
+fn hijacked(ip: &str) -> Value {
+    let mut config = json!([
+        {"device_name": "hostscheck0", "address": "10.233.0.1",
+         "netmask": "255.255.255.0", "destination": "10.233.0.2",
+         "dns_hijack": false,
+         "dns": {"servers": "udp://192.0.2.53", "hosts": {"proxy.test": ip}}}
+    ]);
+    if cfg!(windows) {
+        config[0].as_object_mut().unwrap().remove("destination");
+    }
+    config
+}
+fn check_hijacked(ip: &str) {
+    let mut config = hijacked(ip);
+    check_plain_dns(&config);
+    config[0]["dns_hijack"] = json!(true);
+    check_overlap(&config, ip);
+    config[0]["dns"]["hosts"]["proxy.test"] = json!("10.233.0.3");
+    validate(&config.to_string()).unwrap();
+}
+fn check_plain_dns(config: &Value) {
+    let validated = validate(&config.to_string()).unwrap();
+    assert!(
+        validated
+            .dns_groups
+            .iter()
+            .all(|group| group.fake_ip.is_none())
+    );
+}
+fn check_overlap(config: &Value, ip: &str) {
+    let error = validate(&config.to_string()).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        format!("static hosts address overlaps an active fake IP range or TUN endpoint: {ip}")
+    );
+}
 #[cfg(target_os = "linux")]
 #[test]
 fn hosts_reject_managed_tun_endpoints_without_fake_dns() {
@@ -237,20 +254,9 @@ fn hosts_reject_managed_tun_endpoints_without_fake_dns() {
              "dns_hijack": false, "addresses": ["10.233.0.1/30", "fd73::1/126"],
              "bootstrap_dns": ["192.0.2.53:53"], "dns": {"servers": "static"}}
         ]);
-        let error = validate(&config.to_string()).err().unwrap();
-        assert_eq!(
-            error.to_string(),
-            format!("static hosts address overlaps an active fake IP range or TUN endpoint: {ip}")
-        );
-
+        check_overlap(&config, ip);
         config[0]["hosts"]["proxy.test"] = json!("fd73::3");
-        let validated = validate(&config.to_string()).unwrap();
-        assert!(
-            validated
-                .dns_groups
-                .iter()
-                .all(|group| group.fake_ip.is_none())
-        );
+        check_plain_dns(&config);
     }
 }
 
@@ -269,28 +275,20 @@ fn hosts_reject_protected_addresses_and_preserve_empty_serialization() {
     }
     let config: DnsConfig = serde_json::from_str(r#"{"servers":"system"}"#).unwrap();
     assert!(serde_json::to_value(config).unwrap().get("hosts").is_none());
+    check_malformed_hosts();
+}
+fn check_malformed_hosts() {
     for hosts in [
         "null",
         "[]",
         r#"{"example":[]}"#,
         r#"{"example":"not-an-ip"}"#,
     ] {
-        assert!(
-            validate(&format!(
-                r#"[
-  {{
-    "address": "127.0.0.1:1080",
-    "protocol": {{
-      "type": "socks"
-    }},
-    "dns": {{
-      "hosts": {hosts}
-    }}
-  }}
-]"#
-            ))
-            .is_err(),
-            "accepted hosts: {hosts}"
+        let source = format!(
+            r#"[{{
+        "address":"127.0.0.1:1080","protocol":{{"type":"socks"}},"dns":{{"hosts":{hosts}}}
+    }}]"#
         );
+        assert!(validate(&source).is_err(), "accepted hosts: {hosts}");
     }
 }

@@ -18,6 +18,18 @@ fn dns(config: &ResolvedConfig) -> Option<&ResolvedDnsConfig> {
 
 #[test]
 fn default_dns_is_order_independent_and_explicit_objects_override_it() {
+    check_order();
+    for (explicit, has_group) in [
+        (json!({}), false),
+        (json!({"servers": null}), false),
+        (json!({"servers": []}), false),
+        (json!({"servers": "system"}), true),
+        (json!({"fake_ip": false}), true),
+    ] {
+        check_explicit(explicit, has_group);
+    }
+}
+fn check_order() {
     let mut null_dns = listener(1081);
     null_dns["dns"] = Value::Null;
     let mut entries = vec![
@@ -36,67 +48,77 @@ fn default_dns_is_order_independent_and_explicit_objects_override_it() {
             assert_eq!(dns(config).unwrap().resolved_group(), Some("selected"));
         }
     }
-    for (explicit, has_group) in [
-        (json!({}), false),
-        (json!({"servers": null}), false),
-        (json!({"servers": []}), false),
-        (json!({"servers": "system"}), true),
-        (json!({"fake_ip": false}), true),
-    ] {
-        let mut server = listener(1080);
-        server["dns"] = explicit.clone();
-        let result = validate(json!([
-            {"global_settings": {"default_dns": {"servers": "tcp://192.0.2.53", "fake_ip": true}}},
-            server
-        ]))
-        .unwrap();
-        let group = dns(&result.configs[0]).unwrap().resolved_group();
-        assert_eq!(group.is_some(), has_group, "{explicit}");
-        if let Some(name) = group {
-            let group = result
-                .dns_groups
-                .iter()
-                .find(|group| group.name == name)
-                .unwrap();
-            assert_eq!(group.specs[0].url, "system", "{explicit}");
-            assert!(group.fake_ip.is_none());
-        }
+}
+fn check_explicit(explicit: Value, has_group: bool) {
+    let mut server = listener(1080);
+    server["dns"] = explicit.clone();
+    let result = validate(json!([
+        {"global_settings": {"default_dns": {"servers": "tcp://192.0.2.53", "fake_ip": true}}},
+        server
+    ]))
+    .unwrap();
+    let group = dns(&result.configs[0]).unwrap().resolved_group();
+    assert_eq!(group.is_some(), has_group, "{explicit}");
+    if let Some(name) = group {
+        check_system(&result, name, &explicit);
     }
+}
+fn check_system(result: &ValidatedConfigs, name: &str, explicit: &Value) {
+    let group = result
+        .dns_groups
+        .iter()
+        .find(|group| group.name == name)
+        .unwrap();
+    assert_eq!(group.specs[0].url, "system", "{explicit}");
+    assert!(group.fake_ip.is_none());
 }
 
 #[tokio::test]
 async fn default_dns_inline_fake_pool_is_shared_and_system_never_inherits_itself() {
     let resources = crate::resources::test_support::new_scope(Default::default());
     for servers in [None, Some("udp://127.0.0.1:9")] {
-        let mut default = json!({"fake_ip": {"max_entries": 16}});
-        if let Some(servers) = servers {
-            default["servers"] = json!(servers);
-        }
-        let result = validate(json!([
-            {"global_settings": {"default_dns": default}}, listener(1080), listener(1081)
-        ]))
-        .unwrap();
-        assert_eq!(result.dns_groups.len(), 1);
-        assert_eq!(result.dns_groups[0].use_default_resolver, servers.is_none());
-        let name = result.dns_groups[0].name.clone();
-        assert_eq!(name, "__inline_fake_dns:global_settings");
-        for config in &result.configs {
-            assert_eq!(dns(config).unwrap().resolved_group(), Some(name.as_str()));
-        }
-        let mut registry = crate::dns::build_dns_registry(result.dns_groups, &resources)
-            .await
-            .unwrap();
-        let first = registry.get_for_server(dns(&result.configs[0]));
-        let second = registry.get_for_server(dns(&result.configs[1]));
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-        assert!(first.fake_dns_context().is_some());
-        assert!(
-            registry
-                .get_or_create_default()
-                .fake_dns_context()
-                .is_none()
-        );
+        let result = shared_pool(servers);
+        check_registry(result, &resources).await;
     }
+    check_absent();
+}
+fn shared_pool(servers: Option<&str>) -> ValidatedConfigs {
+    let mut default = json!({"fake_ip": {"max_entries": 16}});
+    if let Some(servers) = servers {
+        default["servers"] = json!(servers);
+    }
+    let result = validate(json!([
+        {"global_settings": {"default_dns": default}}, listener(1080), listener(1081)
+    ]))
+    .unwrap();
+    assert_eq!(result.dns_groups.len(), 1);
+    assert_eq!(result.dns_groups[0].use_default_resolver, servers.is_none());
+    let name = result.dns_groups[0].name.clone();
+    assert_eq!(name, "__inline_fake_dns:global_settings");
+    for config in &result.configs {
+        assert_eq!(dns(config).unwrap().resolved_group(), Some(name.as_str()));
+    }
+    result
+}
+async fn check_registry(
+    result: ValidatedConfigs,
+    resources: &std::sync::Arc<crate::resources::ResourceScope>,
+) {
+    let mut registry = crate::dns::build_dns_registry(result.dns_groups, resources)
+        .await
+        .unwrap();
+    let first = registry.get_for_server(dns(&result.configs[0]));
+    let second = registry.get_for_server(dns(&result.configs[1]));
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert!(first.fake_dns_context().is_some());
+    assert!(
+        registry
+            .get_or_create_default()
+            .fake_dns_context()
+            .is_none()
+    );
+}
+fn check_absent() {
     for default in [Value::Null, json!({}), json!({"servers": null})] {
         let result = validate(json!([
             {"global_settings": {"default_dns": default}}, listener(1080)
@@ -126,6 +148,9 @@ fn default_dns_validates_even_when_no_listener_uses_it() {
     ] {
         assert!(validate(json!([{"global_settings": {"default_dns": default}}])).is_err());
     }
+    check_malformed_defaults();
+}
+fn check_malformed_defaults() {
     for default in [
         json!("system"),
         json!({"unknown": true}),
@@ -143,11 +168,17 @@ fn default_dns_validates_even_when_no_listener_uses_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn default_dns_reserves_raw_bootstrap_ranges_and_state_paths() {
-    let resources = crate::resources::test_support::new_scope(Default::default());
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state.json");
     let default =
         json!({"fake_ip": {"ipv4_range": "198.18.0.0/24", "max_entries": 16, "state_file": state}});
+    check_ranges(&default).await;
+    assert!(!state.exists());
+    check_state_paths(&default, dir.path(), &state);
+}
+#[cfg(unix)]
+async fn check_ranges(default: &Value) {
+    let resources = crate::resources::test_support::new_scope(Default::default());
     let configs: Vec<Config> = serde_json::from_value(json!([
         {"global_settings": {"default_dns": default}}
     ]))
@@ -161,9 +192,11 @@ async fn default_dns_reserves_raw_bootstrap_ranges_and_state_paths() {
     .unwrap();
     assert!(registry.rule_bootstrap("udp://198.18.0.5").await.is_err());
     assert!(registry.rule_bootstrap("udp://192.0.2.53").await.is_ok());
-    assert!(!state.exists());
+}
+#[cfg(unix)]
+fn check_state_paths(default: &Value, dir: &std::path::Path, state: &std::path::Path) {
     let error = validate(json!([
-        {"global_settings": {"default_dns": default, "rule_cache_dir": dir.path()}}
+        {"global_settings": {"default_dns": default, "rule_cache_dir": dir}}
     ]))
     .err()
     .unwrap();
@@ -182,27 +215,9 @@ async fn default_dns_clients_participate_in_pem_loading_and_client_visits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.pem");
     let key_path = dir.path().join("client.key");
-    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let certificate = generated.cert.pem();
-    std::fs::write(&path, &certificate).unwrap();
-    std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
-    let mut configs: Vec<Config> = serde_json::from_value(json!([
-        {"global_settings": {"default_dns": {"servers": {
-            "url": "tcp://192.0.2.53", "client_chain": {
-                "address": "127.0.0.1:443", "protocol": {
-                    "type": "tls", "cert": path, "key": key_path, "protocol": {"type": "socks"}
-                }
-            }
-        }}}}
-    ]))
-    .unwrap();
-    let mut visits = 0;
-    crate::config::client_visit::visit_source_configs(&mut configs, &mut |_| {
-        visits += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(visits, 1);
+    write_client_pems(&path, &key_path);
+    let mut configs = client_config(&path, &key_path);
+    check_visits(&mut configs);
     assert!(
         crate::config::pem_reload_dependencies(&mut configs)
             .unwrap()
@@ -215,4 +230,31 @@ async fn default_dns_clients_participate_in_pem_loading_and_client_visits() {
         serde_json::to_string(&validated.dns_groups[0].specs[0].client_chains).unwrap();
     assert!(serialized.contains("BEGIN CERTIFICATE"));
     assert!(!serialized.contains(path.to_str().unwrap()));
+}
+fn write_client_pems(path: &std::path::Path, key_path: &std::path::Path) {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let certificate = generated.cert.pem();
+    std::fs::write(path, &certificate).unwrap();
+    std::fs::write(key_path, generated.signing_key.serialize_pem()).unwrap();
+}
+fn client_config(path: &std::path::Path, key_path: &std::path::Path) -> Vec<Config> {
+    serde_json::from_value(json!([
+        {"global_settings": {"default_dns": {"servers": {
+            "url": "tcp://192.0.2.53", "client_chain": {
+                "address": "127.0.0.1:443", "protocol": {
+                    "type": "tls", "cert": path, "key": key_path, "protocol": {"type": "socks"}
+                }
+            }
+        }}}}
+    ]))
+    .unwrap()
+}
+fn check_visits(configs: &mut [Config]) {
+    let mut visits = 0;
+    crate::config::client_visit::visit_source_configs(configs, &mut |_| {
+        visits += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visits, 1);
 }

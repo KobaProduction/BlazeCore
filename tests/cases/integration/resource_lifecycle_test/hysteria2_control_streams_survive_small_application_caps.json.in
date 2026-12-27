@@ -1,0 +1,24 @@
+[
+  {{
+    "address": "0.0.0.0:{quic_port}",
+    "transport": "quic",
+    "quic_settings": {{
+      "cert": {},
+      "key": {},
+      "num_endpoints": 1,
+      "alpn_protocols": [
+        "h3"
+      ]
+    }},
+    "protocol": {{
+      "type": "hysteria2",
+      "password": "test-password"
+    }}
+  }},
+  {{
+    "address": "0.0.0.0:{readiness_port}",
+    "protocol": {{
+      "type": "socks"
+    }}
+  }}
+]

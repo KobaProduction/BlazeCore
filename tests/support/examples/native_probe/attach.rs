@@ -17,6 +17,19 @@ const PEER_CIDR: &str = "10.77.0.1/32";
 
 pub(super) fn run(outer: &str, binary: &Path, config: &Path) -> io::Result<()> {
     verify_fixture_namespace(outer)?;
+    verify_attach(binary, config)?;
+
+    let tun = open_raw_tun(TUN)?;
+    configure_routes()?;
+    let error = Command::new(binary)
+        .args(["-t", "1", "--no-reload", "--inherit-tun-fd", "0"])
+        .arg(config)
+        .stdin(Stdio::from(tun))
+        .exec();
+    Err(error)
+}
+
+fn verify_attach(binary: &Path, config: &Path) -> io::Result<()> {
     if !binary.is_absolute() || !config.is_absolute() || !binary.is_file() || !config.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -28,15 +41,7 @@ pub(super) fn run(outer: &str, binary: &Path, config: &Path) -> io::Result<()> {
             "protected address already has a usable route",
         ));
     }
-
-    let tun = open_raw_tun(TUN)?;
-    configure_routes()?;
-    let error = Command::new(binary)
-        .args(["-t", "1", "--no-reload", "--inherit-tun-fd", "0"])
-        .arg(config)
-        .stdin(Stdio::from(tun))
-        .exec();
-    Err(error)
+    Ok(())
 }
 
 fn verify_fixture_namespace(outer: &str) -> io::Result<()> {
@@ -50,6 +55,10 @@ fn verify_fixture_namespace(outer: &str) -> io::Result<()> {
             "attach requires a distinct fixture network namespace",
         ));
     }
+    verify_devices()
+}
+
+fn verify_devices() -> io::Result<()> {
     let devices = fs::read_to_string("/proc/self/net/dev")?;
     let mut links = devices
         .lines()
@@ -90,6 +99,10 @@ fn configure_routes() -> io::Result<()> {
     checked_ip(&[
         "-4", "route", "add", PEER_CIDR, "dev", TUN, "src", CLIENT, "metric", "100",
     ])?;
+    verify_route()
+}
+
+fn verify_route() -> io::Result<()> {
     let output = checked_ip(&["-4", "-j", "route", "get", PEER])?;
     let routes: Vec<Value> = serde_json::from_slice(&output).map_err(io::Error::other)?;
     let [route] = routes.as_slice() else {

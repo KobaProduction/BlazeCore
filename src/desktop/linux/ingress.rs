@@ -29,6 +29,60 @@ pub(crate) struct Ingress {
     listeners: Vec<Arc<TcpListener>>,
 }
 
+#[cfg(test)]
+pub(super) struct TestClients<'a> {
+    resolver: Arc<dyn Resolver>,
+    resources: &'a Arc<crate::resources::ResourceScope>,
+}
+#[cfg(test)]
+impl<'a> TestClients<'a> {
+    pub(super) fn new(
+        resolver: Arc<dyn Resolver>,
+        resources: &'a Arc<crate::resources::ResourceScope>,
+    ) -> Self {
+        Self {
+            resolver,
+            resources,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Redirect {
+    route: crate::routing::PacketRoute,
+    resources: Arc<crate::resources::ResourceScope>,
+    egress: crate::socket_util::EgressSockets,
+}
+
+impl Redirect {
+    fn connect(
+        &self,
+        stream: TcpStream,
+        source: SocketAddr,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        let target = match original_destination(&stream, &self.egress) {
+            Ok(target) => target,
+            Err(error) => {
+                log::debug!("Rejected redirect connection: {error}");
+                return None;
+            }
+        };
+        let route = self.route.clone();
+        let resources = self.resources.clone();
+        Some(async move {
+            let target = crate::address::NetLocation::from_ip_addr(target.ip(), target.port());
+            let _ = crate::routing::packet_tcp::handle_tcp_connection(
+                stream,
+                target,
+                route,
+                Some(source),
+                &resources,
+            )
+            .await;
+        })
+    }
+}
+
 impl Ingress {
     pub(super) async fn new(
         spec: &Spec,
@@ -36,50 +90,73 @@ impl Ingress {
         handle: &Handle,
         egress: &crate::socket_util::EgressSockets,
     ) -> io::Result<Self> {
-        let mut listeners = Vec::new();
-        if spec.redirect {
-            let available = loopback_available(handle).await?;
-            for ipv6 in super::routes::families(spec) {
-                let address = SocketAddr::new(
-                    if ipv6 {
-                        IpAddr::V6(Ipv6Addr::LOCALHOST)
-                    } else {
-                        IpAddr::V4(Ipv4Addr::LOCALHOST)
-                    },
-                    0,
-                );
-                let listener = if !available[usize::from(ipv6)] {
-                    Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "loopback address is not usable on an active loopback interface",
-                    ))
-                } else {
-                    egress.tcp_listener(address, 1024, None)
-                };
-                match listener {
-                    Ok(listener) => listeners.push(Arc::new(listener)),
-                    Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
-                        log::warn!(
-                            "Managed TCP REDIRECT on {address} unavailable: {error}; IPv{} TCP remains captured through the TUN engine",
-                            if ipv6 { 6 } else { 4 },
-                        );
-                    }
-                    Err(error) => {
-                        return Err(io::Error::new(
-                            error.kind(),
-                            format!(
-                                "failed to bind managed TCP REDIRECT listener on {address}: {error}"
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        let listeners = Self::redirect_listeners(spec, handle, egress).await?;
         Ok(Self {
             egress: egress.clone(),
             device: Arc::new(device),
             listeners,
         })
+    }
+    async fn redirect_listeners(
+        spec: &Spec,
+        handle: &Handle,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<Vec<Arc<TcpListener>>> {
+        let mut listeners = Vec::new();
+        if spec.redirect {
+            let available = loopback_available(handle).await?;
+            for ipv6 in super::routes::families(spec) {
+                let address = SocketAddr::new(Self::loopback(ipv6), 0);
+                if let Some(listener) =
+                    Self::bind_redirect(address, available[usize::from(ipv6)], egress)?
+                {
+                    listeners.push(Arc::new(listener));
+                }
+            }
+        }
+        Ok(listeners)
+    }
+    fn loopback(ipv6: bool) -> IpAddr {
+        if ipv6 {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        }
+    }
+    fn bind_redirect(
+        address: SocketAddr,
+        available: bool,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<Option<TcpListener>> {
+        let listener = Self::listen(address, available, egress);
+        match listener {
+            Ok(listener) => Ok(Some(listener)),
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {
+                log::warn!(
+                    "Managed TCP REDIRECT on {address} unavailable: {error}; IPv{} TCP remains captured through the TUN engine",
+                    if address.is_ipv6() { 6 } else { 4 },
+                );
+                Ok(None)
+            }
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("failed to bind managed TCP REDIRECT listener on {address}: {error}"),
+            )),
+        }
+    }
+    fn listen(
+        address: SocketAddr,
+        available: bool,
+        egress: &crate::socket_util::EgressSockets,
+    ) -> io::Result<TcpListener> {
+        if !available {
+            Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "loopback address is not usable on an active loopback interface",
+            ))
+        } else {
+            egress.tcp_listener(address, 1024, None)
+        }
     }
 
     pub(super) fn ports(&self) -> io::Result<[Option<u16>; 2]> {
@@ -115,22 +192,21 @@ impl Ingress {
     }
 
     #[cfg(test)]
-    pub(crate) async fn start(
+    pub(super) async fn start(
         &self,
         config: &ResolvedTunConfig,
-        resolver: Arc<dyn Resolver>,
+        clients: TestClients<'_>,
         admission: Option<Arc<Semaphore>>,
         tasks: &mut Vec<TunTask>,
-        resources: &Arc<crate::resources::ResourceScope>,
     ) -> io::Result<()> {
         self.start_for_workers(
             config,
             admission,
             tasks,
             TunClientFactory::new(
-                resolver,
+                clients.resolver,
                 &ClientTransportFactory::new(
-                    resources,
+                    clients.resources,
                     WorkerCount::STANDALONE,
                     &Arc::new(RuntimeClock::default()),
                     &self.egress,
@@ -192,47 +268,31 @@ impl Ingress {
         if self.listeners.is_empty() {
             return Ok(Vec::new());
         }
-        let selector = clients.build(config)?;
-        Ok(self
-            .listeners
+        let route =
+            crate::routing::PacketRoute::new(clients.build(config)?, clients.resolver.clone());
+        let redirect = Redirect {
+            route,
+            egress: self.egress.clone(),
+            resources: clients.resources().clone(),
+        };
+        Ok(self.spawn_redirects(redirect, admission))
+    }
+    fn spawn_redirects(
+        &self,
+        redirect: Redirect,
+        admission: Option<Arc<Semaphore>>,
+    ) -> Vec<TunTask> {
+        self.listeners
             .iter()
             .map(|listener| {
-                let selector = selector.clone();
-                let resolver = clients.resolver.clone();
-                let resources = clients.resources().clone();
-                let egress = self.egress.clone();
+                let redirect = redirect.clone();
                 start_redirect(
                     listener.clone(),
                     admission.clone(),
-                    move |stream, source| {
-                        let target = match original_destination(&stream, &egress) {
-                            Ok(target) => target,
-                            Err(error) => {
-                                log::debug!("Rejected redirect connection: {error}");
-                                return None;
-                            }
-                        };
-                        let selector = selector.clone();
-                        let resolver = resolver.clone();
-                        let resources = resources.clone();
-                        Some(async move {
-                            let _ = crate::routing::packet_tcp::handle_tcp_connection(
-                                stream,
-                                crate::address::NetLocation::from_ip_addr(
-                                    target.ip(),
-                                    target.port(),
-                                ),
-                                selector,
-                                resolver,
-                                Some(source),
-                                &resources,
-                            )
-                            .await;
-                        })
-                    },
+                    move |stream, source| redirect.connect(stream, source),
                 )
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -241,11 +301,8 @@ async fn loopback_available(handle: &Handle) -> io::Result<[bool; 2]> {
     let Some(link) = super::routes::link(handle, "lo").await? else {
         return Ok([false; 2]);
     };
-    if !link
-        .header
-        .flags
-        .contains(LinkFlags::Up | LinkFlags::Loopback)
-    {
+    let flags = link.header.flags;
+    if !flags.contains(LinkFlags::Up | LinkFlags::Loopback) {
         return Ok([false; 2]);
     }
     let addresses = super::routes::request(
@@ -257,34 +314,40 @@ async fn loopback_available(handle: &Handle) -> io::Result<[bool; 2]> {
             .try_collect::<Vec<_>>(),
     )
     .await?;
+    Ok(available_families(addresses))
+}
+type AddressMessage = rtnetlink::packet_route::address::AddressMessage;
+fn usable(address: &AddressMessage) -> bool {
+    if address
+        .header
+        .flags
+        .intersects(AddressHeaderFlags::Tentative | AddressHeaderFlags::Dadfailed)
+    {
+        return false;
+    }
+    !address.attributes.iter().any(|attribute| match attribute {
+        AddressAttribute::Flags(flags) => {
+            flags.intersects(AddressFlags::Tentative | AddressFlags::Dadfailed)
+        }
+        _ => false,
+    })
+}
+fn available_families(addresses: Vec<AddressMessage>) -> [bool; 2] {
     let mut available = [false; 2];
-    for address in addresses {
-        if address
-            .header
-            .flags
-            .intersects(AddressHeaderFlags::Tentative | AddressHeaderFlags::Dadfailed)
-        {
-            continue;
-        }
-        if address.attributes.iter().any(|attribute| match attribute {
-            AddressAttribute::Flags(flags) => {
-                flags.intersects(AddressFlags::Tentative | AddressFlags::Dadfailed)
-            }
-            _ => false,
-        }) {
-            continue;
-        }
-        for attribute in address.attributes {
-            if let AddressAttribute::Address(ip) | AddressAttribute::Local(ip) = attribute {
-                match ip {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST) => available[0] = true,
-                    IpAddr::V6(Ipv6Addr::LOCALHOST) => available[1] = true,
-                    _ => {}
-                }
+    for attribute in addresses
+        .iter()
+        .filter(|a| usable(a))
+        .flat_map(|address| &address.attributes)
+    {
+        if let AddressAttribute::Address(ip) | AddressAttribute::Local(ip) = attribute {
+            match *ip {
+                IpAddr::V4(Ipv4Addr::LOCALHOST) => available[0] = true,
+                IpAddr::V6(Ipv6Addr::LOCALHOST) => available[1] = true,
+                _ => {}
             }
         }
     }
-    Ok(available)
+    available
 }
 
 fn start_redirect<F>(
@@ -305,23 +368,32 @@ where
                 _ = connections.join_next(), if !connections.is_empty() => continue,
                 _result = accept(&listener) => _result,
             };
-            let permit = admission
-                .as_ref()
-                .map(|limit| limit.clone().try_acquire_owned())
-                .transpose();
-            let Ok(permit) = permit else { continue };
-            let Some(connection) = handle(stream, source) else {
-                continue;
-            };
-            connections.spawn(async move {
-                let _permit = permit;
-                connection.await;
-            });
+            admit(&mut connections, &admission, &mut handle, stream, source);
         }
         connections.shutdown().await;
         Ok(())
     });
     TunTask::cooperative(shutdown_tx, task)
+}
+fn admit<F: Future<Output = ()> + Send + 'static>(
+    connections: &mut JoinSet<()>,
+    admission: &Option<Arc<Semaphore>>,
+    handle: &mut impl FnMut(TcpStream, SocketAddr) -> Option<F>,
+    stream: TcpStream,
+    source: SocketAddr,
+) {
+    let permit = admission
+        .as_ref()
+        .map(|limit| limit.clone().try_acquire_owned())
+        .transpose();
+    let Ok(permit) = permit else { return };
+    let Some(connection) = handle(stream, source) else {
+        return;
+    };
+    connections.spawn(async move {
+        let _permit = permit;
+        connection.await;
+    });
 }
 
 async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
@@ -350,6 +422,11 @@ fn original_destination(
     let target = original
         .as_socket()
         .ok_or_else(|| io::Error::other("invalid redirect address family"))?;
+    validate_target(local, target)?;
+    egress.apply_mark(socket, None)?;
+    Ok(target)
+}
+fn validate_target(local: SocketAddr, target: SocketAddr) -> io::Result<()> {
     if target == local
         || target.ip().is_loopback()
         || target.ip().is_unspecified()
@@ -361,104 +438,8 @@ fn original_destination(
             "connection was not redirected from an eligible destination",
         ));
     }
-    egress.apply_mark(socket, None)?;
-    Ok(target)
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::io::AsyncReadExt;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn redirect_stop_waits_for_active_connection_resources() -> io::Result<()> {
-        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
-        let address = listener.local_addr()?;
-        let admission = Arc::new(Semaphore::new(1));
-        let generation = Arc::new(());
-        let retired_generation = Arc::downgrade(&generation);
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let mut connection_signals = Some((entered_tx, release_rx));
-        let deadline = Duration::from_secs(5);
-        let mut task = start_redirect(listener, Some(admission.clone()), move |stream, _| {
-            let (entered, release) = connection_signals.take().unwrap();
-            let generation = generation.clone();
-            Some(async move {
-                let _connection_resources = (stream, generation);
-                entered.send(()).unwrap();
-                // Keep this poll in progress without occupying a Tokio worker.
-                tokio::task::block_in_place(|| {
-                    let _ = release.recv();
-                });
-                std::future::pending::<()>().await;
-            })
-        });
-        let mut client = TcpStream::connect(address).await?;
-        tokio::time::timeout(deadline, entered_rx).await?.unwrap();
-        assert_eq!(admission.available_permits(), 0);
-
-        task.request_stop();
-        let stopped = task.wait();
-        tokio::pin!(stopped);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut stopped)
-                .await
-                .is_err(),
-            "redirect listener stopped while its connection was still running"
-        );
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(deadline, stopped).await???;
-
-        assert_eq!(admission.available_permits(), 1);
-        assert!(retired_generation.upgrade().is_none());
-        assert_eq!(
-            tokio::time::timeout(deadline, client.read(&mut [0])).await??,
-            0
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn redirect_accept_recovers_after_descriptor_exhaustion() -> io::Result<()> {
-        const CHILD: &str = "BLAZECORE_REDIRECT_EXHAUSTION";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "desktop::linux::ingress::tests::redirect_accept_recovers_after_descriptor_exhaustion", "--nocapture"])
-                .env(CHILD, "1").output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                "redirect exhaustion test failed: {}\n{stdout}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return Ok(());
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-        let limit = libc::rlimit {
-            rlim_cur: 128,
-            rlim_max: 128,
-        };
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-        let mut files = Vec::new();
-        loop {
-            match std::fs::File::open("/dev/null") {
-                Ok(file) => files.push(file),
-                Err(error) => {
-                    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-                    break;
-                }
-            }
-        }
-        let accept = accept(&listener);
-        tokio::pin!(accept);
-        assert!(futures::poll!(&mut accept).is_pending());
-        drop(files);
-        let (_, peer) = tokio::time::timeout(std::time::Duration::from_secs(2), accept).await?;
-        assert_eq!(peer, client.local_addr()?);
-        Ok(())
-    }
-}
+mod tests;

@@ -1,0 +1,29 @@
+[
+  {{
+    "dns_group": "mixed-dns",
+    "dns_servers": [
+      {{
+        "url": "udp://8.8.8.8",
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "tcp://1.1.1.1",
+        "ip_strategy": "ipv4_only"
+      }},
+      {{
+        "url": "tls://8.8.4.4",
+        "server_name": "dns.google",
+        "ip_strategy": "ipv4_only"
+      }}
+    ]
+  }},
+  {{
+    "address": "{}:{}",
+    "dns": {{
+      "servers": "mixed-dns"
+    }},
+    "protocol": {{
+      "type": "http"
+    }}
+  }}
+]

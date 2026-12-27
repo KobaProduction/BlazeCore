@@ -34,15 +34,7 @@ impl SocksDestination {
                 output.extend_from_slice(&addr.ip().octets());
                 output.extend_from_slice(&addr.port().to_be_bytes());
             }
-            Self::Hostname(hostname, port) => {
-                let hostname = hostname.as_bytes();
-                let length = u8::try_from(hostname.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "SOCKS hostname is too long")
-                })?;
-                output.extend_from_slice(&[ATYP_DOMAIN, length]);
-                output.extend_from_slice(hostname);
-                output.extend_from_slice(&port.to_be_bytes());
-            }
+            Self::Hostname(hostname, port) => encode_domain(hostname, *port, output)?,
         }
         Ok(())
     }
@@ -77,6 +69,29 @@ impl Socks5UdpAssociation {
     ) -> io::Result<Self> {
         let mut control = TcpStream::connect((socks_host, socks_port)).await?;
         let peer_ip = control.peer_addr()?.ip();
+        Self::negotiate(&mut control, credentials).await?;
+
+        let bind_addr = match peer_ip {
+            IpAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+            IpAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
+
+        let mut request = vec![SOCKS_VERSION, COMMAND_UDP_ASSOCIATE, 0];
+        SocksDestination::Ip(bind_addr).encode(&mut request)?;
+        control.write_all(&request).await?;
+        let relay = Self::relay_address(&mut control, peer_ip).await?;
+        Ok(Self {
+            _control: control,
+            socket,
+            relay,
+        })
+    }
+
+    async fn negotiate(
+        control: &mut tokio::net::TcpStream,
+        credentials: Option<(&str, &str)>,
+    ) -> io::Result<()> {
         let auth_method = if credentials.is_some() {
             AUTH_PASSWORD
         } else {
@@ -94,19 +109,15 @@ impl Socks5UdpAssociation {
         }
 
         if let Some((username, password)) = credentials {
-            authenticate(&mut control, username, password).await?;
+            authenticate(control, username, password).await?;
         }
+        Ok(())
+    }
 
-        let bind_addr = match peer_ip {
-            IpAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-            IpAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-        };
-        let socket = UdpSocket::bind(bind_addr).await?;
-
-        let mut request = vec![SOCKS_VERSION, COMMAND_UDP_ASSOCIATE, 0];
-        SocksDestination::Ip(bind_addr).encode(&mut request)?;
-        control.write_all(&request).await?;
-
+    async fn relay_address(
+        control: &mut tokio::net::TcpStream,
+        peer_ip: IpAddr,
+    ) -> io::Result<SocketAddr> {
         let mut header = [0; 4];
         control.read_exact(&mut header).await?;
         if header[0] != SOCKS_VERSION || header[2] != 0 {
@@ -122,12 +133,8 @@ impl Socks5UdpAssociation {
             ));
         }
 
-        let relay = read_reply_address(&mut control, header[3], peer_ip).await?;
-        Ok(Self {
-            _control: control,
-            socket,
-            relay,
-        })
+        let relay = read_reply_address(control, header[3], peer_ip).await?;
+        Ok(relay)
     }
 
     pub fn relay_addr(&self) -> SocketAddr {
@@ -210,18 +217,7 @@ pub async fn send_udp_datagram(
 }
 
 async fn authenticate(control: &mut TcpStream, username: &str, password: &str) -> io::Result<()> {
-    let username = username.as_bytes();
-    let password = password.as_bytes();
-    let username_len = u8::try_from(username.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS username is too long"))?;
-    let password_len = u8::try_from(password.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS password is too long"))?;
-
-    let mut request = Vec::with_capacity(username.len() + password.len() + 3);
-    request.extend_from_slice(&[1, username_len]);
-    request.extend_from_slice(username);
-    request.push(password_len);
-    request.extend_from_slice(password);
+    let request = authentication_request(username, password)?;
     control.write_all(&request).await?;
 
     let mut response = [0; 2];
@@ -235,36 +231,37 @@ async fn authenticate(control: &mut TcpStream, username: &str, password: &str) -
     Ok(())
 }
 
+fn authentication_request(username: &str, password: &str) -> io::Result<Vec<u8>> {
+    let username = username.as_bytes();
+    let password = password.as_bytes();
+    let username_len = u8::try_from(username.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS username is too long"))?;
+    let password_len = u8::try_from(password.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS password is too long"))?;
+
+    let mut request = Vec::with_capacity(username.len() + password.len() + 3);
+    request.extend_from_slice(&[1, username_len]);
+    request.extend_from_slice(username);
+    request.push(password_len);
+    request.extend_from_slice(password);
+    Ok(request)
+}
+
+async fn read_octets<const N: usize>(input: &mut (impl AsyncRead + Unpin)) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
 async fn read_reply_address(
     input: &mut (impl AsyncRead + Unpin),
     atyp: u8,
     fallback_ip: IpAddr,
 ) -> io::Result<SocketAddr> {
     let address = match atyp {
-        ATYP_IPV4 => {
-            let mut bytes = [0; 4];
-            input.read_exact(&mut bytes).await?;
-            IpAddr::V4(Ipv4Addr::from(bytes))
-        }
-        ATYP_IPV6 => {
-            let mut bytes = [0; 16];
-            input.read_exact(&mut bytes).await?;
-            IpAddr::V6(Ipv6Addr::from(bytes))
-        }
-        ATYP_DOMAIN => {
-            let length = input.read_u8().await? as usize;
-            let mut bytes = vec![0; length];
-            input.read_exact(&mut bytes).await?;
-            let hostname = String::from_utf8(bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let port = input.read_u16().await?;
-            return tokio::net::lookup_host((hostname.as_str(), port))
-                .await?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "SOCKS relay did not resolve")
-                });
-        }
+        ATYP_IPV4 => IpAddr::V4(Ipv4Addr::from(read_octets::<4>(input).await?)),
+        ATYP_IPV6 => IpAddr::V6(Ipv6Addr::from(read_octets::<16>(input).await?)),
+        ATYP_DOMAIN => return read_domain(input).await,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -272,6 +269,14 @@ async fn read_reply_address(
             ));
         }
     };
+    relay_socket(input, address, fallback_ip).await
+}
+
+async fn relay_socket(
+    input: &mut (impl AsyncRead + Unpin),
+    address: IpAddr,
+    fallback_ip: IpAddr,
+) -> io::Result<SocketAddr> {
     let port = input.read_u16().await?;
     let address = if address.is_unspecified() {
         fallback_ip
@@ -289,6 +294,18 @@ pub fn encode_udp_datagram(target: &SocksDestination, payload: &[u8]) -> io::Res
 }
 
 pub fn decode_udp_datagram(input: &[u8]) -> io::Result<&[u8]> {
+    check_reserved_fields(input)?;
+    let address_length = destination_length(input)?;
+    let payload_offset = 4 + address_length + 2;
+    input.get(payload_offset..).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated SOCKS5 UDP destination",
+        )
+    })
+}
+
+fn check_reserved_fields(input: &[u8]) -> io::Result<()> {
     if input.len() < 4 || input[..2] != [0, 0] {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -301,7 +318,10 @@ pub fn decode_udp_datagram(input: &[u8]) -> io::Result<&[u8]> {
             "fragmented SOCKS5 UDP datagrams are unsupported",
         ));
     }
+    Ok(())
+}
 
+fn destination_length(input: &[u8]) -> io::Result<usize> {
     let address_length = match input[3] {
         ATYP_IPV4 => 4,
         ATYP_IPV6 => 16,
@@ -321,13 +341,30 @@ pub fn decode_udp_datagram(input: &[u8]) -> io::Result<&[u8]> {
             ));
         }
     };
-    let payload_offset = 4 + address_length + 2;
-    input.get(payload_offset..).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated SOCKS5 UDP destination",
-        )
-    })
+    Ok(address_length)
+}
+
+fn encode_domain(hostname: &str, port: u16, output: &mut Vec<u8>) -> io::Result<()> {
+    let hostname = hostname.as_bytes();
+    let length = u8::try_from(hostname.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS hostname is too long"))?;
+    output.extend_from_slice(&[ATYP_DOMAIN, length]);
+    output.extend_from_slice(hostname);
+    output.extend_from_slice(&port.to_be_bytes());
+    Ok(())
+}
+
+async fn read_domain(input: &mut (impl AsyncRead + Unpin)) -> io::Result<SocketAddr> {
+    let length = input.read_u8().await? as usize;
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes).await?;
+    let hostname = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let port = input.read_u16().await?;
+    tokio::net::lookup_host((hostname.as_str(), port))
+        .await?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SOCKS relay did not resolve"))
 }
 
 #[cfg(test)]

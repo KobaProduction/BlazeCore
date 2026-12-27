@@ -25,46 +25,51 @@ pub struct StaticHosts(BTreeMap<String, Vec<IpAddr>>);
 
 impl<'de> Deserialize<'de> for StaticHosts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct HostsVisitor;
-
-        impl<'de> Visitor<'de> for HostsVisitor {
-            type Value = StaticHosts;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a map of hostnames to IP addresses or nonempty IP lists")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                use serde::de::Error;
-
-                let mut hosts = BTreeMap::new();
-                while let Some((name, addresses)) = map.next_entry::<String, OneOrSome<IpAddr>>()? {
-                    let key = canonical_hostname(&name).ok_or_else(|| {
-                        M::Error::custom(format!("invalid hosts hostname: {name}"))
-                    })?;
-                    let mut ips = Vec::new();
-                    for ip in addresses.into_vec() {
-                        if ip.to_canonical().is_unspecified() {
-                            return Err(M::Error::custom(format!(
-                                "unspecified hosts address for {name}: {ip}"
-                            )));
-                        }
-                        if !ips.contains(&ip) {
-                            ips.push(ip);
-                        }
-                    }
-                    if hosts.insert(key, ips).is_some() {
-                        return Err(M::Error::custom(format!(
-                            "duplicate hosts hostname: {name}"
-                        )));
-                    }
-                }
-                Ok(StaticHosts(hosts))
-            }
-        }
-
         deserializer.deserialize_any(HostsVisitor)
     }
+}
+struct HostsVisitor;
+
+impl<'de> Visitor<'de> for HostsVisitor {
+    type Value = StaticHosts;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a map of hostnames to IP addresses or nonempty IP lists")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        use serde::de::Error;
+
+        let mut hosts = BTreeMap::new();
+        while let Some((name, addresses)) = map.next_entry::<String, OneOrSome<IpAddr>>()? {
+            let key = canonical_hostname(&name)
+                .ok_or_else(|| M::Error::custom(format!("invalid hosts hostname: {name}")))?;
+            let ips = validate_ips::<M::Error>(&name, addresses)?;
+            if hosts.insert(key, ips).is_some() {
+                return Err(M::Error::custom(format!(
+                    "duplicate hosts hostname: {name}"
+                )));
+            }
+        }
+        Ok(StaticHosts(hosts))
+    }
+}
+fn validate_ips<E: serde::de::Error>(
+    name: &str,
+    addresses: OneOrSome<IpAddr>,
+) -> Result<Vec<IpAddr>, E> {
+    let mut ips = Vec::new();
+    for ip in addresses.into_vec() {
+        if ip.to_canonical().is_unspecified() {
+            return Err(E::custom(format!(
+                "unspecified hosts address for {name}: {ip}"
+            )));
+        }
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    Ok(ips)
 }
 
 impl StaticHosts {
@@ -103,7 +108,26 @@ impl StaticHosts {
         }
         // Finds mapped questions before validation to keep malformed hits local
         // without changing unmapped raw request handling.
-        let (query, addresses) = request.queries.iter().find_map(|query| {
+        let (query, addresses) = self.mapped(request)?;
+        if let Some(decision) = Self::invalid(request) {
+            return Some(decision);
+        }
+        let mut answer = response(request, ResponseCode::NoError);
+        for ip in addresses {
+            let data = match (ip, query.query_type) {
+                (IpAddr::V4(ip), RecordType::A) => RData::A(rdata::A(*ip)),
+                (IpAddr::V6(ip), RecordType::AAAA) => RData::AAAA(rdata::AAAA(*ip)),
+                _ => continue,
+            };
+            answer.add_answer(Record::from_rdata(query.name.clone(), HOSTS_TTL, data));
+        }
+        Some(DnsDecision::Answer(answer))
+    }
+    fn mapped<'a>(
+        &self,
+        request: &'a Message,
+    ) -> Option<(&'a hickory_resolver::proto::op::Query, &[IpAddr])> {
+        request.queries.iter().find_map(|query| {
             if query.query_class != DNSClass::IN
                 || !matches!(query.query_type, RecordType::A | RecordType::AAAA)
             {
@@ -111,7 +135,9 @@ impl StaticHosts {
             }
             self.lookup(&query.name.to_ascii())
                 .map(|addresses| (query, addresses))
-        })?;
+        })
+    }
+    fn invalid(request: &Message) -> Option<DnsDecision> {
         if let Some(decision) = precheck(request) {
             return Some(decision);
         }
@@ -126,16 +152,7 @@ impl StaticHosts {
                 ResponseCode::FormErr,
             )));
         }
-        let mut answer = response(request, ResponseCode::NoError);
-        for ip in addresses {
-            let data = match (ip, query.query_type) {
-                (IpAddr::V4(ip), RecordType::A) => RData::A(rdata::A(*ip)),
-                (IpAddr::V6(ip), RecordType::AAAA) => RData::AAAA(rdata::AAAA(*ip)),
-                _ => continue,
-            };
-            answer.add_answer(Record::from_rdata(query.name.clone(), HOSTS_TTL, data));
-        }
-        Some(DnsDecision::Answer(answer))
+        None
     }
 }
 

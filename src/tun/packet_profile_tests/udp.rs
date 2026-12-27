@@ -154,6 +154,10 @@ async fn exchange_quic_stream(
     let (client, server) = tokio::join!(connecting, accepting);
     let client = client.unwrap();
     let server = server.unwrap();
+    verify_stream(client, server).await;
+}
+
+async fn verify_stream(client: quinn::Connection, server: quinn::Connection) {
     let request = b"packet-flow request";
     let response = b"trusted QUIC response";
     tokio::join!(
@@ -177,10 +181,10 @@ async fn bridge_quic_client(
     relay: &mut PacketRelay,
     ingress: &UdpSocket,
     client: SocketAddr,
-    source: SocketAddr,
-    destination: SocketAddr,
     done: &CancellationToken,
 ) {
+    let source = "192.0.2.2:41001".parse().unwrap();
+    let destination = "192.0.2.99:443".parse().unwrap();
     let mut buffer = [0; 2048];
     loop {
         tokio::select! {
@@ -192,12 +196,22 @@ async fn bridge_quic_client(
                 relay.send(&build_udp_packet(&buffer[..length], source, destination).unwrap());
             }
             _wire = relay.recv() => {
-                let (payload, sender, target) = parse_udp_packet(PacketBuffer::copy_from_slice(&_wire)).unwrap();
-                assert_eq!((sender, target), (destination, source));
-                ingress.send_to(&payload, client).await.unwrap();
+                relay_response(ingress, client, &_wire, source, destination).await;
             }
         }
     }
+}
+
+async fn relay_response(
+    ingress: &UdpSocket,
+    client: SocketAddr,
+    wire: &[u8],
+    source: SocketAddr,
+    destination: SocketAddr,
+) {
+    let (payload, sender, target) = parse_udp_packet(PacketBuffer::copy_from_slice(wire)).unwrap();
+    assert_eq!((sender, target), (destination, source));
+    ingress.send_to(&payload, client).await.unwrap();
 }
 
 async fn forward_after_initial_loss(
@@ -205,6 +219,37 @@ async fn forward_after_initial_loss(
     origin: SocketAddr,
     done: &CancellationToken,
 ) -> bool {
+    let mut buffer = [0; 2048];
+    let (peer, mut seen) = drop_original(socket, origin).await;
+    let mut saw_short_header = false;
+    loop {
+        let (length, sender) = tokio::select! {
+        biased;
+        _ = done.cancelled() => return saw_short_header,
+        _datagram = socket.recv_from(&mut buffer) => _datagram.unwrap(),
+        };
+        let packet = &buffer[..length];
+        let destination = if sender == origin {
+            peer
+        } else {
+            saw_short_header |= check_forwarded_packet(sender, peer, &mut seen, packet);
+            origin
+        };
+        socket.send_to(packet, destination).await.unwrap();
+    }
+}
+
+fn check_forwarded_packet(
+    sender: SocketAddr,
+    peer: SocketAddr,
+    seen: &mut HashSet<Vec<u8>>,
+    packet: &[u8],
+) -> bool {
+    assert_eq!(sender, peer);
+    record_unique_quic_datagram(seen, packet);
+    packet[0] & 0x80 == 0
+}
+async fn drop_original(socket: &UdpSocket, origin: SocketAddr) -> (SocketAddr, HashSet<Vec<u8>>) {
     let mut buffer = [0; 2048];
     let (length, peer) = socket.recv_from(&mut buffer).await.unwrap();
     let first = &buffer[..length];
@@ -215,26 +260,8 @@ async fn forward_after_initial_loss(
     assert_eq!(expect_datagram(socket, first).await, peer);
     // Drop the original and let only the identical copy reach the QUIC origin.
     socket.send_to(first, origin).await.unwrap();
-    let mut seen = HashSet::from([first.to_vec()]);
-    let mut saw_short_header = false;
-    loop {
-        let datagram = tokio::select! {
-            biased;
-            _ = done.cancelled() => return saw_short_header,
-            _datagram = socket.recv_from(&mut buffer) => _datagram,
-        };
-        let (length, sender) = datagram.unwrap();
-        let packet = &buffer[..length];
-        let destination = if sender == origin {
-            peer
-        } else {
-            assert_eq!(sender, peer);
-            record_unique_quic_datagram(&mut seen, packet);
-            saw_short_header |= packet[0] & 0x80 == 0;
-            origin
-        };
-        socket.send_to(packet, destination).await.unwrap();
-    }
+    let seen = HashSet::from([first.to_vec()]);
+    (peer, seen)
 }
 
 fn record_unique_quic_datagram(seen: &mut HashSet<Vec<u8>>, packet: &[u8]) {
@@ -256,28 +283,8 @@ async fn packet_flow_completes_trusted_quic_exchange_after_initial_loss() {
     let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (profiles, rules) = repeat_config(&loss, &fallback);
     let mut relay = PacketRelay::start(profiles, rules, false).await;
-    let source = "192.0.2.2:41001".parse().unwrap();
-    let destination = "192.0.2.99:443".parse().unwrap();
-    let done = CancellationToken::new();
-    let result = timeout(STEP_TIMEOUT, async {
-        tokio::join!(
-            async {
-                exchange_quic_stream(&client, ingress.local_addr().unwrap(), &origin).await;
-                tokio::time::sleep(QUIET_WINDOW).await;
-                done.cancel();
-            },
-            bridge_quic_client(
-                &mut relay,
-                &ingress,
-                client.local_addr().unwrap(),
-                source,
-                destination,
-                &done
-            ),
-            forward_after_initial_loss(&loss, origin.local_addr().unwrap(), &done),
-        )
-    })
-    .await;
+    let run = loss_exchange(&mut relay, &client, &origin, &ingress, &loss);
+    let result = timeout(STEP_TIMEOUT, run).await;
     relay.stop().await;
     let ((), (), saw_short_header) =
         result.expect("QUIC exchange after Initial loss did not finish");
@@ -285,6 +292,26 @@ async fn packet_flow_completes_trusted_quic_exchange_after_initial_loss() {
         saw_short_header,
         "expected protected traffic after the handshake"
     );
+}
+async fn loss_exchange(
+    relay: &mut PacketRelay,
+    client: &quinn::Endpoint,
+    origin: &quinn::Endpoint,
+    ingress: &UdpSocket,
+    loss: &UdpSocket,
+) -> ((), (), bool) {
+    let done = CancellationToken::new();
+    let bridge = bridge_quic_client(relay, ingress, client.local_addr().unwrap(), &done);
+    let forward = forward_after_initial_loss(loss, origin.local_addr().unwrap(), &done);
+    tokio::join!(
+        async {
+            exchange_quic_stream(client, ingress.local_addr().unwrap(), origin).await;
+            tokio::time::sleep(QUIET_WINDOW).await;
+            done.cancel();
+        },
+        bridge,
+        forward
+    )
 }
 
 #[cfg(windows)]
@@ -318,18 +345,34 @@ async fn managed_windows_packet_flow_rejects_new_quic_egress_bound_to_tunnel() {
     let peer = repeat_exchange(&mut relay, &named, &initial, source, destination).await;
 
     policy.set_tunnel(index);
+    assert_blocked(&egress, &named);
+    let fresh = "192.0.2.2:41002".parse().unwrap();
+    relay.send(&build_udp_packet(&initial, fresh, destination).unwrap());
+
+    check_existing(&mut relay, &named, peer, source, destination).await;
+    expect_no_delivery(&named, &fallback).await;
+    relay.stop().await;
+}
+
+#[cfg(windows)]
+fn assert_blocked(egress: &crate::socket_util::EgressSockets, named: &UdpSocket) {
     let error = egress
         .udp_for(named.local_addr().unwrap(), None)
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    let fresh = "192.0.2.2:41002".parse().unwrap();
-    relay.send(&build_udp_packet(&initial, fresh, destination).unwrap());
+}
 
+#[cfg(windows)]
+async fn check_existing(
+    relay: &mut PacketRelay,
+    named: &UdpSocket,
+    peer: SocketAddr,
+    source: SocketAddr,
+    destination: SocketAddr,
+) {
     // The existing flow should still move packets while the new flow is refused.
     let control = b"existing UDP flow";
     relay.send(&build_udp_packet(control, source, destination).unwrap());
-    assert_eq!(expect_datagram(&named, control).await, peer);
-    reply(&named, &mut relay, peer, source, destination).await;
-    expect_no_delivery(&named, &fallback).await;
-    relay.stop().await;
+    assert_eq!(expect_datagram(named, control).await, peer);
+    reply(named, relay, peer, source, destination).await;
 }

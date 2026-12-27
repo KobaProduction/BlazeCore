@@ -25,6 +25,21 @@ fn publication_busy_and_close_never_queue_a_late_selection() {
     let view = catalog.selection.clone();
     session.publish(Some(catalog)).unwrap();
     assert_eq!(view.snapshot()["route"], "east");
+    check_unknown(&session);
+    {
+        let _held = session.state.lock();
+        assert_eq!(session.select("route", "west"), SelectorStatus::Busy);
+    }
+    assert_eq!(view.snapshot()["route"], "east");
+    assert_eq!(session.select("route", "west"), SelectorStatus::Applied);
+    assert_eq!(view.snapshot()["route"], "west");
+    session.close();
+    assert_eq!(session.select("route", "east"), SelectorStatus::NotRunning);
+    assert!(session.publish(None).is_err());
+    assert_eq!(view.snapshot()["route"], "west");
+}
+
+fn check_unknown(session: &SessionSelection) {
     assert_eq!(
         session.select("missing", "west"),
         SelectorStatus::UnknownGroup
@@ -35,17 +50,6 @@ fn publication_busy_and_close_never_queue_a_late_selection() {
         session.select("route", "missing"),
         SelectorStatus::UnknownMember
     );
-    {
-        let _held = session.0.lock();
-        assert_eq!(session.select("route", "west"), SelectorStatus::Busy);
-    }
-    assert_eq!(view.snapshot()["route"], "east");
-    assert_eq!(session.select("route", "west"), SelectorStatus::Applied);
-    assert_eq!(view.snapshot()["route"], "west");
-    session.close();
-    assert_eq!(session.select("route", "east"), SelectorStatus::NotRunning);
-    assert!(session.publish(None).is_err());
-    assert_eq!(view.snapshot()["route"], "west");
 }
 
 #[test]
@@ -58,13 +62,7 @@ fn close_serializes_with_concurrent_selectors() {
         for _ in 0..4 {
             let session = &session;
             scope.spawn(move || {
-                for _ in 0..100 {
-                    let status = session.select("route", "west");
-                    assert!(matches!(
-                        status,
-                        SelectorStatus::Applied | SelectorStatus::Busy | SelectorStatus::NotRunning
-                    ));
-                }
+                exercise(session);
             });
         }
         session.close();
@@ -74,8 +72,46 @@ fn close_serializes_with_concurrent_selectors() {
     assert!(Arc::ptr_eq(&snapshot, &view.snapshot()));
 }
 
+fn exercise(session: &SessionSelection) {
+    for _ in 0..100 {
+        let status = session.select("route", "west");
+        assert!(matches!(
+            status,
+            SelectorStatus::Applied | SelectorStatus::Busy | SelectorStatus::NotRunning
+        ));
+    }
+}
+
 #[test]
 fn c_names_are_bounded_utf8_and_do_not_echo_values() {
+    reject_c_names();
+    assert_eq!(
+        select_outbound(0, &"я".repeat(64), "west"),
+        SelectorStatus::InvalidArgument
+    );
+    check_capabilities();
+    assert_eq!(
+        select_outbound(0, "route", "west"),
+        SelectorStatus::NotRunning
+    );
+    assert_eq!(
+        super::super::common::with_callback(|| select_outbound(0, "route", "west")),
+        SelectorStatus::Busy
+    );
+}
+
+fn check_capabilities() {
+    let icmp = cfg!(all(
+        any(feature = "flow-stack", not(target_os = "linux")),
+        any(feature = "wireguard", feature = "amneziawg")
+    ));
+    // The C ABI assigns bits 0, 1 and 4 to selector, underlay and runtime control.
+    // Only embedded WireGuard packet stacks advertise ICMP probes (bit 2).
+    let expected = if icmp { 0b10111 } else { 0b10011 };
+    assert_eq!(blazecore_get_capabilities(), expected);
+}
+
+fn reject_c_names() {
     for name in ["", "\nsecret", "secret\0suffix"] {
         let value = std::ffi::CString::new(name);
         if let Ok(value) = value {
@@ -94,22 +130,6 @@ fn c_names_are_bounded_utf8_and_do_not_echo_values() {
     assert_eq!(
         unsafe { blazecore_select_outbound(0, std::ptr::null(), c"west".as_ptr()) },
         -1
-    );
-    assert_eq!(
-        select_outbound(0, &"я".repeat(64), "west"),
-        SelectorStatus::InvalidArgument
-    );
-    assert_eq!(
-        blazecore_get_capabilities(),
-        BLAZECORE_CAP_SELECTOR_CONTROL | BLAZECORE_CAP_NETWORK_CHANGE
-    );
-    assert_eq!(
-        select_outbound(0, "route", "west"),
-        SelectorStatus::NotRunning
-    );
-    assert_eq!(
-        super::super::common::with_callback(|| select_outbound(0, "route", "west")),
-        SelectorStatus::Busy
     );
 }
 

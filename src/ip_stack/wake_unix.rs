@@ -53,6 +53,10 @@ impl Wake {
         if self.0.pending.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.signal();
+    }
+
+    fn signal(&self) {
         loop {
             match (&self.0.writer).write(&[1]) {
                 Ok(_) => return,
@@ -97,18 +101,7 @@ impl WakeReceiver {
     }
 
     pub fn wait(&self, tun_fd: RawFd, delay: Option<Duration>) -> io::Result<bool> {
-        let mut fds = [
-            libc::pollfd {
-                fd: tun_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.reader.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        let mut fds = [readable(tun_fd), readable(self.reader.as_raw_fd())];
         let timeout = delay.map_or(-1, |delay| {
             delay
                 .as_nanos()
@@ -120,18 +113,29 @@ impl WakeReceiver {
             return Err(io::Error::last_os_error());
         }
         for fd in fds {
-            if fd.revents & libc::POLLNVAL != 0 {
-                return Err(io::Error::from_raw_os_error(libc::EBADF));
-            }
-            if fd.revents & libc::POLLERR != 0 {
-                return Err(io::Error::from_raw_os_error(libc::EIO));
-            }
-            if fd.revents & libc::POLLHUP != 0 && fd.revents & libc::POLLIN == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
+            check_poll(fd)?;
         }
         Ok(result > 0)
     }
+}
+fn readable(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+fn check_poll(fd: libc::pollfd) -> io::Result<()> {
+    if fd.revents & libc::POLLNVAL != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    if fd.revents & libc::POLLERR != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    if fd.revents & libc::POLLHUP != 0 && fd.revents & libc::POLLIN == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -146,25 +150,18 @@ mod tests {
         for _ in 0..10_000 {
             wake.notify();
         }
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(ready(&receiver, &tun));
         let mut bytes = [0; 128];
         assert_eq!(receiver.reader.read(&mut bytes).unwrap(), 1);
         receiver.drain().unwrap();
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(!ready(&receiver, &tun));
         wake.notify();
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(ready(&receiver, &tun));
+    }
+    fn ready(receiver: &WakeReceiver, tun: &UnixStream) -> bool {
+        receiver
+            .wait(tun.as_raw_fd(), Some(Duration::ZERO))
+            .unwrap()
     }
 
     #[test]
@@ -203,23 +200,11 @@ mod tests {
             }
         }
         wake.notify();
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(ready(&receiver, &tun));
         receiver.drain().unwrap();
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(!ready(&receiver, &tun));
         wake.notify();
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(ready(&receiver, &tun));
     }
 
     #[test]
@@ -247,12 +232,16 @@ mod tests {
         wake.notify();
         drop(control);
         let mut receiver = consumer.join().unwrap();
+        assert_no_byte(&mut receiver);
+        wake.notify();
+        assert_eq!(receiver.reader.read(&mut [0]).unwrap(), 1);
+    }
+
+    fn assert_no_byte(receiver: &mut WakeReceiver) {
         assert_eq!(
             receiver.reader.read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        wake.notify();
-        assert_eq!(receiver.reader.read(&mut [0]).unwrap(), 1);
     }
 
     #[test]

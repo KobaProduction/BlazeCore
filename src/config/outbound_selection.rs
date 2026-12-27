@@ -65,8 +65,8 @@ impl AutoProfileConfig {
         profiles: &BTreeMap<String, AntiDpiProfileConfig>,
     ) -> io::Result<ResolvedAutoProfileConfig> {
         let options = self.0;
-        let (candidates, fallback) = options.resolve_profiles(profiles)?;
-        let plan = options.build_plan(chains, named_pems, predicate, candidates, fallback)?;
+        let resolved = options.resolve_profiles(profiles)?;
+        let plan = options.build_plan(chains, named_pems, predicate, resolved)?;
         Ok(ResolvedAutoProfileConfig {
             options,
             plan: Arc::new(plan),
@@ -74,54 +74,70 @@ impl AutoProfileConfig {
     }
 }
 
+struct ResolvedProfiles {
+    candidates: Vec<NamedProfile>,
+    fallback: Option<NamedProfile>,
+}
+
 impl AutoProfileOptions {
-    fn resolve_profiles(
+    fn named_profile(
         &self,
         profiles: &BTreeMap<String, AntiDpiProfileConfig>,
-    ) -> io::Result<(Vec<NamedProfile>, Option<NamedProfile>)> {
+        name: &str,
+    ) -> io::Result<NamedProfile> {
+        let strategy = resolve_profile(profiles, name)?;
+        validate_candidate(self.transport, strategy)?;
+        Ok(NamedProfile {
+            name: Arc::from(name),
+            strategy,
+        })
+    }
+
+    fn resolve_candidates(
+        &self,
+        profiles: &BTreeMap<String, AntiDpiProfileConfig>,
+    ) -> io::Result<Vec<NamedProfile>> {
         if !(1..=4).contains(&self.profiles.len()) {
             return Err(invalid("anti_dpi_auto requires 1 to 4 profiles"));
         }
         let mut names = HashSet::new();
         let mut candidates: Vec<NamedProfile> = Vec::new();
         for name in &self.profiles {
-            let strategy = resolve_profile(profiles, name)?;
-            validate_candidate(self.transport, strategy)?;
+            let candidate = self.named_profile(profiles, name)?;
             if !names.insert(name)
                 || candidates
                     .iter()
-                    .any(|profile| profile.strategy == strategy)
+                    .any(|entry| entry.strategy == candidate.strategy)
             {
                 return Err(invalid("anti_dpi_auto requires distinct profiles"));
             }
-            candidates.push(NamedProfile {
-                name: Arc::from(name.as_str()),
-                strategy,
-            });
+            candidates.push(candidate);
         }
-        let fallback = self
-            .fallback_profile
-            .as_ref()
-            .map(|name| {
-                let strategy = resolve_profile(profiles, name)?;
-                validate_candidate(self.transport, strategy)?;
-                Ok::<_, io::Error>(NamedProfile {
-                    name: Arc::from(name.as_str()),
-                    strategy,
-                })
-            })
-            .transpose()?;
-        Ok((candidates, fallback))
+        Ok(candidates)
     }
 
-    fn build_plan(
+    fn resolve_profiles(
+        &self,
+        profiles: &BTreeMap<String, AntiDpiProfileConfig>,
+    ) -> io::Result<ResolvedProfiles> {
+        let candidates = self.resolve_candidates(profiles)?;
+        let fallback = self
+            .fallback_profile
+            .as_deref()
+            .map(|name| self.named_profile(profiles, name))
+            .transpose()?;
+        Ok(ResolvedProfiles {
+            candidates,
+            fallback,
+        })
+    }
+
+    fn validate_route(
         &self,
         chains: &NoneOrSome<ResolvedClientChain>,
-        named_pems: &NamedPems,
         predicate: &Predicate,
-        candidates: Vec<NamedProfile>,
-        fallback: Option<NamedProfile>,
-    ) -> io::Result<ProbePlan> {
+        profiles: &ResolvedProfiles,
+    ) -> io::Result<()> {
         if self.transport != ProbeTransport::Http3 && self.quic_version.is_some() {
             return Err(invalid(
                 "anti_dpi_auto quic_version requires transport: http3",
@@ -130,15 +146,13 @@ impl AutoProfileOptions {
         validate_predicate(self.transport, predicate)?;
         validate_tcp_delay(
             fixed_direct(chains)?,
-            candidates.iter().chain(fallback.as_ref()),
+            profiles.candidates.iter().chain(profiles.fallback.as_ref()),
         )?;
-        if self.target.len() > 2048 {
-            return Err(invalid("anti_dpi_auto target exceeds 2048 bytes"));
-        }
-        let url = crate::anti_dpi_probe::parse_url(&self.target)?;
-        let destination = target_destination(&url)?;
-        let pem = self
-            .ca_pem
+        Ok(())
+    }
+
+    fn certificate<'a>(&self, named_pems: &'a NamedPems) -> io::Result<Option<&'a [u8]>> {
+        self.ca_pem
             .as_ref()
             .map(|name| {
                 let pem = named_pems
@@ -147,17 +161,33 @@ impl AutoProfileOptions {
                 named_pems.charge_expansion(pem.len())?;
                 Ok::<_, io::Error>(pem.as_bytes())
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    fn build_plan(
+        &self,
+        chains: &NoneOrSome<ResolvedClientChain>,
+        named_pems: &NamedPems,
+        predicate: &Predicate,
+        profiles: ResolvedProfiles,
+    ) -> io::Result<ProbePlan> {
+        self.validate_route(chains, predicate, &profiles)?;
+        if self.target.len() > 2048 {
+            return Err(invalid("anti_dpi_auto target exceeds 2048 bytes"));
+        }
+        let url = crate::anti_dpi_probe::parse_url(&self.target)?;
+        let destination = target_destination(&url)?;
+        let pem = self.certificate(named_pems)?;
         let tls = crate::anti_dpi_probe::probe_tls_config(pem)?;
-        Ok(ProbePlan::new(
+        Ok(ProbePlan {
             url,
-            destination,
-            tls,
-            candidates,
-            fallback,
-            self.transport,
-            self.quic_version.unwrap_or_default(),
-        ))
+            target: destination,
+            tls: Arc::new(tls),
+            candidates: profiles.candidates,
+            fallback: profiles.fallback,
+            transport: self.transport,
+            quic_version: self.quic_version.unwrap_or_default(),
+        })
     }
 }
 

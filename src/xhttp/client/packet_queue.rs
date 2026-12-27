@@ -70,25 +70,7 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         let mut size = 0;
         let mut event = Some(Event::Allocated(initial));
         while let Some(item) = event {
-            match item {
-                Event::Allocated(mut data) => {
-                    let len = data.len().min(capacity - size);
-                    data.split_to(len).retain(&mut chunks);
-                    size += len;
-                    if data.len() != 0 {
-                        self.pending.push_front(Event::Allocated(data));
-                        break;
-                    }
-                }
-                Event::Flush(ack) => {
-                    let _ = ack.send(());
-                }
-                barrier => {
-                    self.pending.push_front(barrier);
-                    break;
-                }
-            }
-            if size == capacity {
+            if !self.stage_item(item, &mut chunks, &mut size, capacity) {
                 break;
             }
             event = self.stage_next(reader).await?;
@@ -96,6 +78,33 @@ impl<F: Future<Output = io::Result<(Lease, u64)>>> PacketQueue<F> {
         Ok((chunks, size))
     }
 
+    fn stage_item(
+        &mut self,
+        item: Event,
+        chunks: &mut Vec<Allocation>,
+        size: &mut usize,
+        capacity: usize,
+    ) -> bool {
+        match item {
+            Event::Allocated(mut data) => {
+                let len = data.len().min(capacity - *size);
+                data.split_to(len).retain(chunks);
+                *size += len;
+                if data.len() != 0 {
+                    self.pending.push_front(Event::Allocated(data));
+                    return false;
+                }
+            }
+            Event::Flush(ack) => {
+                let _ = ack.send(());
+            }
+            barrier => {
+                self.pending.push_front(barrier);
+                return false;
+            }
+        }
+        *size != capacity
+    }
     async fn stage_next(&mut self, reader: &mut Reader) -> io::Result<Option<Event>> {
         if let Ok(event) = reader.receiver.try_recv() {
             return Ok(Some(event));

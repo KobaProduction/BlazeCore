@@ -209,7 +209,19 @@ impl TrojanTcpHandler {
         resolver: Option<Arc<dyn Resolver>>,
         resources: Option<Arc<crate::resources::ResourceScope>>,
     ) -> Self {
-        let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
+        let shadowsocks_data = shadowsocks_config.as_ref().map(Self::shadowsocks);
+
+        Self {
+            resources,
+            authentication,
+            shadowsocks_data,
+            proxy_selector,
+            resolver,
+        }
+    }
+
+    fn shadowsocks(config: &ShadowsocksConfig) -> ShadowsocksData {
+        match config {
             ShadowsocksConfig::Legacy {
                 cipher,
                 password: shadowsocks_password,
@@ -224,16 +236,10 @@ impl TrojanTcpHandler {
                 }
             }
             ShadowsocksConfig::Aead2022 { .. } => {
-                panic!("Trojan does not support shadowsocks 2022 ciphers (checked during config validation)")
+                panic!(
+                    "Trojan does not support shadowsocks 2022 ciphers (checked during config validation)"
+                )
             }
-        });
-
-        Self {
-            resources,
-            authentication,
-            shadowsocks_data,
-            proxy_selector,
-            resolver,
         }
     }
 }
@@ -242,22 +248,9 @@ impl TrojanTcpHandler {
 impl TcpServerHandler for TrojanTcpHandler {
     async fn setup_server_stream(
         &self,
-        mut server_stream: Box<dyn AsyncStream>,
+        server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.shadowsocks_data
-        {
-            server_stream = Box::new(ShadowsocksStream::new(
-                server_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut server_stream = self.wrap(server_stream);
 
         let mut stream_reader = StreamReader::new_with_buffer_size(400);
 
@@ -271,13 +264,20 @@ impl TcpServerHandler for TrojanTcpHandler {
 }
 
 impl TrojanTcpHandler {
-    async fn server_request(
-        &self,
-        mut server_stream: Box<dyn AsyncStream>,
-        mut stream_reader: StreamReader,
-    ) -> std::io::Result<TcpServerSetupResult> {
-        let command_type = stream_reader.read_u8(&mut server_stream).await?;
-
+    fn wrap(&self, stream: Box<dyn AsyncStream>) -> Box<dyn AsyncStream> {
+        let Some(ShadowsocksData { cipher, key }) = &self.shadowsocks_data else {
+            return stream;
+        };
+        Box::new(ShadowsocksStream::new(
+            stream,
+            ShadowsocksStreamType::Aead,
+            cipher.algorithm(),
+            cipher.salt_len(),
+            key.clone(),
+            None,
+        ))
+    }
+    fn check_command(command_type: u8) -> std::io::Result<()> {
         if command_type == CMD_UDP_ASSOCIATE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -291,47 +291,70 @@ impl TrojanTcpHandler {
                 format!("Invalid command code: {command_type}"),
             ));
         }
+        Ok(())
+    }
+    async fn destination(
+        server_stream: &mut Box<dyn AsyncStream>,
+        stream_reader: &mut StreamReader,
+    ) -> std::io::Result<crate::address::NetLocation> {
+        let command_type = stream_reader.read_u8(server_stream).await?;
+        Self::check_command(command_type)?;
+        let remote_location = read_location(server_stream, stream_reader).await?;
 
-        let remote_location = read_location(&mut server_stream, &mut stream_reader).await?;
-
-        let request_suffix = stream_reader.read_u16_be(&mut server_stream).await?;
+        let request_suffix = stream_reader.read_u16_be(server_stream).await?;
         if request_suffix != 0x0d0a {
             return Err(std::io::Error::other(format!(
                 "Invalid request suffix bytes {request_suffix}"
             )));
         }
+        Ok(remote_location)
+    }
+    fn mux(
+        &self,
+        server_stream: Box<dyn AsyncStream>,
+        stream_reader: StreamReader,
+    ) -> TcpServerSetupResult {
+        let proxy_selector = self.selector();
+        let resolver = self.resolver.clone().expect("resolver required for h2mux");
+        let resources = self.server_resources();
+        let initial_data = stream_reader.unparsed_data_owned();
 
+        TcpServerSetupResult::Session(Box::pin(async move {
+            if let Err(e) = handle_h2mux_session(
+                crate::prepend_stream::PrependStream::new(server_stream, initial_data),
+                false,
+                proxy_selector,
+                resolver,
+                &resources,
+            )
+            .await
+            {
+                debug!("Trojan h2mux session ended: {}", e);
+            }
+        }))
+    }
+    fn server_resources(&self) -> Arc<crate::resources::ResourceScope> {
+        self.resources
+            .clone()
+            .expect("resources required for server handler")
+    }
+    fn selector(&self) -> Arc<ClientProxySelector> {
+        self.proxy_selector
+            .clone()
+            .expect("proxy_selector required for server handler")
+    }
+    async fn server_request(
+        &self,
+        mut server_stream: Box<dyn AsyncStream>,
+        mut stream_reader: StreamReader,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        let remote_location = Self::destination(&mut server_stream, &mut stream_reader).await?;
         // Checks for h2mux magic destination
         if let Address::Hostname(host) = remote_location.address()
             && host == MUX_DESTINATION_HOST
             && remote_location.port() == MUX_DESTINATION_PORT
         {
-            let proxy_selector = self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler");
-            let resolver = self.resolver.clone().expect("resolver required for h2mux");
-            let resources = self
-                .resources
-                .clone()
-                .expect("resources required for server handler");
-
-            let initial_data = stream_reader.unparsed_data_owned();
-
-            return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                if let Err(e) = handle_h2mux_session(
-                    server_stream,
-                    initial_data,
-                    false,
-                    proxy_selector,
-                    resolver,
-                    &resources,
-                )
-                .await
-                {
-                    debug!("Trojan h2mux session ended: {}", e);
-                }
-            })));
+            return Ok(self.mux(server_stream, stream_reader));
         }
 
         Ok(TcpServerSetupResult::TcpForward {
@@ -341,11 +364,7 @@ impl TrojanTcpHandler {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: stream_reader.unparsed_data_owned(),
-            ingress: (self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler"))
-            .into(),
+            ingress: self.selector().into(),
         })
     }
 }
@@ -356,23 +375,10 @@ const CRLF_BYTES: [u8; 2] = [0x0d, 0x0a];
 impl TcpClientHandler for TrojanTcpHandler {
     async fn setup_client_tcp_stream(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.shadowsocks_data
-        {
-            client_stream = Box::new(ShadowsocksStream::new(
-                client_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut client_stream = self.wrap(client_stream);
 
         let location_bytes = write_location_to_vec(remote_location.location())?;
         // Xray's Trojan inbound requires the credentials in its first read.
@@ -422,133 +428,4 @@ pub(crate) fn create_password_hash(password: &str) -> Box<[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::address::NetLocation;
-    use crate::resolver::NativeResolver;
-    use std::io::ErrorKind;
-    use tokio::io::AsyncReadExt;
-
-    fn handler() -> TrojanTcpHandler {
-        TrojanTcpHandler::new_server(
-            "password",
-            &None,
-            Arc::new(ClientProxySelector::new(vec![])),
-            Arc::new(NativeResolver::new()),
-            &crate::resources::test_support::new_scope(Default::default()),
-        )
-    }
-
-    fn request(location: &NetLocation) -> Vec<u8> {
-        // SHA-224("password"), independently fixed to verify client wire encoding too.
-        let mut request =
-            b"d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01\r\n\x01".to_vec();
-        request.extend_from_slice(&write_location_to_vec(location).unwrap());
-        request.extend_from_slice(b"\r\n");
-        request
-    }
-
-    #[tokio::test]
-    async fn ordinary_connect_preserves_coalesced_payload() {
-        let location = NetLocation::from_str("example.com:443", None).unwrap();
-        let mut request = request(&location);
-        request.extend_from_slice(b"payload");
-        let (mut client, server) = tokio::io::duplex(1024);
-        client.write_all(&request).await.unwrap();
-        client.shutdown().await.unwrap();
-        let result = handler()
-            .setup_server_stream(Box::new(server))
-            .await
-            .unwrap();
-        let TcpServerSetupResult::TcpForward {
-            remote_location,
-            initial_remote_data,
-            connection_success_response,
-            need_initial_flush,
-            ..
-        } = result
-        else {
-            panic!("expected TCP forwarding");
-        };
-        assert_eq!(remote_location, location);
-        assert_eq!(initial_remote_data.as_deref(), Some(&b"payload"[..]));
-        assert!(connection_success_response.is_none());
-        assert!(!need_initial_flush);
-    }
-
-    #[tokio::test]
-    async fn client_emits_hash_connect_address_and_suffix() {
-        let location = NetLocation::from_str("example.com:443", None).unwrap();
-        let (client, mut server) = tokio::io::duplex(1024);
-        let result = TrojanTcpHandler::new_client("password", &None)
-            .setup_client_tcp_stream(Box::new(client), location.clone().into())
-            .await
-            .unwrap();
-        assert!(result.early_data.is_none());
-        drop(result);
-        let expected = request(&location);
-        let mut bytes = Vec::new();
-        server.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, expected);
-    }
-
-    #[tokio::test]
-    async fn malformed_requests_never_produce_forwarding_work() {
-        let valid = request(&NetLocation::from_str("example.com:443", None).unwrap());
-        let mut cases = vec![(b"short\r\n".to_vec(), ErrorKind::Other)];
-        let mut wrong_hash = valid.clone();
-        wrong_hash[0] = b'0';
-        cases.push((wrong_hash, ErrorKind::Other));
-        for command in [CMD_UDP_ASSOCIATE, 0xff] {
-            let mut request = valid.clone();
-            request[58] = command;
-            cases.push((request, ErrorKind::InvalidInput));
-        }
-        let mut bad_address = valid.clone();
-        bad_address[59] = 0xff;
-        cases.push((bad_address, ErrorKind::InvalidInput));
-        cases.push((valid[..62].to_vec(), ErrorKind::ConnectionAborted));
-        let mut bad_suffix = valid;
-        *bad_suffix.last_mut().unwrap() = b'x';
-        cases.push((bad_suffix, ErrorKind::Other));
-        for (request, kind) in cases {
-            let (mut client, server) = tokio::io::duplex(1024);
-            client.write_all(&request).await.unwrap();
-            client.shutdown().await.unwrap();
-            assert_eq!(
-                handler()
-                    .setup_server_stream(Box::new(server))
-                    .await
-                    .err()
-                    .unwrap()
-                    .kind(),
-                kind
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn dropping_unpolled_mux_session_releases_transport() {
-        let location = NetLocation::new(
-            Address::Hostname(MUX_DESTINATION_HOST.into()),
-            MUX_DESTINATION_PORT,
-        );
-        let (mut client, server) = tokio::io::duplex(1024);
-        client.write_all(&request(&location)).await.unwrap();
-        client.shutdown().await.unwrap();
-        let TcpServerSetupResult::Session(session) = handler()
-            .setup_server_stream(Box::new(server))
-            .await
-            .unwrap()
-        else {
-            panic!("expected multiplexed session");
-        };
-        drop(session);
-        let mut byte = [0];
-        let read = std::pin::pin!(client.read(&mut byte));
-        assert!(matches!(
-            futures::poll!(read),
-            std::task::Poll::Ready(Ok(0))
-        ));
-    }
-}
+mod tests;

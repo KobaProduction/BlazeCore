@@ -17,19 +17,17 @@ struct AlignedControl {
     bytes: [u8; CONTROL_LEN],
 }
 
-pub(super) fn send(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    bytes: &[u8],
-    hop_limit: NonZeroU8,
-) -> io::Result<UdpCopyOutcome> {
+fn hop_option(peer: SocketAddr) -> (libc::c_int, libc::c_int) {
     // Keep the selected sockaddr, including its scope. Linux sends mapped
     // peers through its IPv4 UDP path even when the socket is dual-stack.
-    let (level, kind) = if peer.ip().to_canonical().is_ipv6() {
+    if peer.ip().to_canonical().is_ipv6() {
         (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT)
     } else {
         (libc::IPPROTO_IP, libc::IP_TTL)
-    };
+    }
+}
+fn control(peer: SocketAddr, hop_limit: NonZeroU8) -> AlignedControl {
+    let (level, kind) = hop_option(peer);
     let mut control = AlignedControl {
         alignment: [],
         bytes: [0; CONTROL_LEN],
@@ -44,6 +42,15 @@ pub(super) fn send(
         (&raw mut (*header).cmsg_type).write(kind);
         libc::CMSG_DATA(header).copy_from_nonoverlapping(value.as_ptr(), value.len());
     }
+    control
+}
+pub(super) fn send(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    bytes: &[u8],
+    hop_limit: NonZeroU8,
+) -> io::Result<UdpCopyOutcome> {
+    let control = control(peer, hop_limit);
     let destination = SockAddr::from(peer);
     let payload = [IoSlice::new(bytes)];
     let message = MsgHdr::new()

@@ -1,100 +1,18 @@
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use base64::engine::{Engine as _, general_purpose::STANDARD};
+mod generators;
+mod usage;
+use generators::run_generator;
 use log::debug;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Builder;
+use usage::print_usage_and_exit;
 
-use crate::reality::generate_keypair;
-use crate::shadowsocks::ShadowsocksCipher;
 use crate::thread_util::WorkerCount;
 use crate::{logging, process, uuid_util};
 
 mod anti_dpi_probe;
 mod outbound_capabilities;
 mod tendns_generator;
-
-fn print_usage_and_exit(arg0: &str) -> ! {
-    eprintln!("{arg0} run [OPTIONS] --config <config.json> [--config <config.json> ...]");
-    eprintln!("{arg0} [OPTIONS] <config.json> [config.json...]");
-    eprintln!();
-    eprintln!("OPTIONS:");
-    eprintln!("    -c, --config PATH    Load a JSON v1 configuration file (repeatable)");
-    eprintln!("    -t, --threads NUM    Set the number of worker threads (default: CPU count)");
-    eprintln!(
-        "    -l, --log-file PATH  Log to file (repeatable; \"-\" means stderr; default: stderr)"
-    );
-    eprintln!(
-        "    -d, --dry-run        Validate config and certificates without starting listeners"
-    );
-    eprintln!("    --no-reload          Disable automatic config reloading on file changes");
-    #[cfg(unix)]
-    eprintln!("    --inherit-tun-fd FD  Take an inherited TUN descriptor (standalone, repeatable)");
-    eprintln!("    settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)");
-    eprintln!("    QUIC connections disconnect immediately on reload.");
-    eprintln!("    -V                   Print the short version and exit");
-    eprintln!("    --licenses           Print license and attribution texts and exit");
-    eprintln!("    --version            Print version, target, and compiler and exit");
-    eprintln!();
-    eprintln!("RESOURCE LIMITS:");
-    eprintln!(r#"    Optional JSON section: "settings": {{ "max_connections": 1024 }}"#);
-    eprintln!("    Admission is unlimited unless configured.");
-    eprintln!();
-    eprintln!("COMMANDS:");
-    eprintln!("    run --config <config.json>                     Start BlazeCore");
-    eprintln!("    check --config <config.json>                   Validate configuration and exit");
-    eprintln!("    version                                        Print version information");
-    eprintln!("    outbound-capabilities                          Print outbound support as JSON");
-    eprintln!(
-        "    probe-anti-dpi [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <baseline-socks> <strategy-socks> [ca-pem]"
-    );
-    eprintln!(
-        "    probe-anti-dpi [--timeout-ms <ms>] --discord-discovery <ip:port> <ssrc> <baseline-socks> <strategy-socks>"
-    );
-    eprintln!(
-        "    probe-anti-dpi --single [--http2 | --http3] [--get [--expect-body-prefix <text>] [--range <start>-<end>]] [--timeout-ms <ms>] <https-url> <socks> [ca-pem]"
-    );
-    eprintln!(
-        "    probe-anti-dpi --single [--timeout-ms <ms>] --discord-discovery <ip:port> <ssrc> <socks>"
-    );
-    eprintln!(
-        "    probe-anti-dpi --discord-gateway [--timeout-ms <ms>] <wss-url> <baseline-socks> <strategy-socks> [ca-pem]"
-    );
-    eprintln!(
-        "    probe-anti-dpi --discord-gateway --single [--timeout-ms <ms>] <wss-url> <socks> [ca-pem]"
-    );
-    #[cfg(windows)]
-    eprintln!(
-        "    windows-tun-service <operator SID>              Run the Windows TUN service under SCM"
-    );
-    #[cfg(target_os = "linux")]
-    eprintln!(
-        "    cleanup-tun                                    Recover owned managed-TUN state in this network namespace"
-    );
-    eprintln!("    SIGHUP reloads configuration even with --no-reload.");
-    eprintln!("    SIGINT/SIGTERM stop listeners and exit without waiting for TCP reload drains.");
-    eprintln!(
-        "    generate-reality-keypair                       Generate a new Reality X25519 keypair"
-    );
-    eprintln!("    generate-shadowsocks-2022-password <cipher>    Generate a Shadowsocks password");
-    eprintln!(
-        "    generate-reality-mldsa65-keypair                Generate optional REALITY ML-DSA-65 keys"
-    );
-    eprintln!(
-        "    generate-vless-user-id                         Generate a random VLESS/VMESS user ID (UUID v4)"
-    );
-    eprintln!(
-        "    generate-vless-encryption [options]             Generate matched VLESS encryption credentials"
-    );
-    eprintln!("      --auth x25519|mlkem768 (repeatable), --mode native|xorpub|random");
-    eprintln!("      --rtt 0rtt|1rtt, --lifetime 600s|N-Ms|0s");
-    eprintln!(
-        "    generate-tendns-txt [options]                  Generate an encrypted tendns TXT value"
-    );
-    eprintln!("      --name OWNER, --entry LABEL:TYPE:VALUE (repeatable), --valid-for-secs N");
-    eprintln!("      Reads the discovery key from TENDNS_KEY; default validity: 86400 seconds");
-    std::process::exit(1);
-}
 
 pub fn main() {
     #[cfg(windows)]
@@ -155,6 +73,7 @@ impl Drop for FileLogShutdownGuard {
     }
 }
 
+#[derive(Default)]
 struct Options {
     arg0: String,
     args: Vec<String>,
@@ -172,7 +91,29 @@ fn parse_options(
     mut args: Vec<String>,
     #[cfg(unix)] standalone: bool,
 ) -> Option<Options> {
-    let explicit_run = match args.first().map(String::as_str) {
+    let explicit_config = normalize_command(&mut args);
+    let mut options = Options {
+        arg0,
+        explicit_config,
+        ..Options::default()
+    };
+    while !args.is_empty() && args[0].starts_with('-') {
+        let flag = args.remove(0);
+        if print_information(&flag) {
+            return None;
+        }
+        options.parse_flag(
+            &flag,
+            &mut args,
+            #[cfg(unix)]
+            standalone,
+        );
+    }
+    options.args.append(&mut args);
+    Some(options)
+}
+fn normalize_command(args: &mut Vec<String>) -> bool {
+    match args.first().map(String::as_str) {
         Some("run") => {
             args.remove(0);
             true
@@ -186,85 +127,73 @@ fn parse_options(
             false
         }
         _ => false,
-    };
-    let mut num_threads = 0usize;
-    let mut dry_run = false;
-    let mut no_reload = false;
-    let mut log_files: Vec<String> = Vec::new();
-    let mut config_files = Vec::new();
-    #[cfg(unix)]
-    let mut inherited_tun_fds = Vec::new();
-
-    while !args.is_empty() && args[0].starts_with("-") {
-        match args.remove(0).as_str() {
-            "--config" | "-c" => {
-                if args
-                    .first()
-                    .is_none_or(|path| path.is_empty() || path.starts_with('-'))
-                {
-                    eprintln!("Missing configuration path.");
-                    print_usage_and_exit(&arg0);
-                }
-                config_files.push(args.remove(0));
-            }
-            "--threads" | "-t" => {
-                num_threads = take_option_value(&mut args, &arg0, "threads")
-                    .parse()
-                    .unwrap_or_else(|error| {
-                        eprintln!("Invalid thread count: {error}");
-                        print_usage_and_exit(&arg0);
-                    });
-            }
-            "--log-file" | "-l" => {
-                log_files.push(take_option_value(&mut args, &arg0, "log-file"));
-            }
+    }
+}
+fn print_information(flag: &str) -> bool {
+    match flag {
+        "-V" => {
+            println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
+        }
+        "--licenses" => {
+            use std::io::Write;
+            std::io::stdout()
+                .write_all(&crate::BLAZECORE_NOTICES)
+                .unwrap();
+        }
+        "--version" => {
+            println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
+            println!("target: {}", env!("BLAZECORE_TARGET"));
+            println!("compiler: {}", env!("BLAZECORE_COMPILER"));
+        }
+        _ => return false,
+    }
+    true
+}
+impl Options {
+    fn parse_flag(&mut self, flag: &str, args: &mut Vec<String>, #[cfg(unix)] standalone: bool) {
+        let arg0 = &self.arg0;
+        match flag {
+            "--config" | "-c" => self.take_config(args),
+            "--threads" | "-t" => self.num_threads = threads(args, arg0),
+            "--log-file" | "-l" => self
+                .log_files
+                .push(take_option_value(args, arg0, "log-file")),
             #[cfg(unix)]
-            "--inherit-tun-fd" => {
-                if let Err(error) =
-                    take_inherit_tun_option(&mut args, &mut inherited_tun_fds, standalone)
-                {
-                    eprintln!("{error}");
-                    print_usage_and_exit(&arg0);
-                }
-            }
-            "--dry-run" | "-d" => dry_run = true,
-            "--no-reload" => no_reload = true,
-            "-V" => {
-                println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
-                return None;
-            }
-            "--licenses" => {
-                use std::io::Write;
-                std::io::stdout()
-                    .write_all(&crate::BLAZECORE_NOTICES)
-                    .unwrap();
-                return None;
-            }
-            "--version" => {
-                println!("BlazeCore {}", env!("BLAZECORE_VERSION"));
-                println!("target: {}", env!("BLAZECORE_TARGET"));
-                println!("compiler: {}", env!("BLAZECORE_COMPILER"));
-                return None;
-            }
+            "--inherit-tun-fd" => self.take_tun(args, standalone),
+            "--dry-run" | "-d" => self.dry_run = true,
+            "--no-reload" => self.no_reload = true,
             other => {
                 eprintln!("Invalid argument: {other}");
-                print_usage_and_exit(&arg0);
+                print_usage_and_exit(arg0);
             }
         }
     }
-    let explicit_config = explicit_run || !config_files.is_empty();
-    config_files.append(&mut args);
-    Some(Options {
-        arg0,
-        args: config_files,
-        num_threads,
-        dry_run,
-        no_reload,
-        explicit_config,
-        log_files,
-        #[cfg(unix)]
-        inherited_tun_fds,
-    })
+    fn take_config(&mut self, args: &mut Vec<String>) {
+        if args
+            .first()
+            .is_none_or(|path| path.is_empty() || path.starts_with('-'))
+        {
+            eprintln!("Missing configuration path.");
+            print_usage_and_exit(&self.arg0);
+        }
+        self.explicit_config = true;
+        self.args.push(args.remove(0));
+    }
+    #[cfg(unix)]
+    fn take_tun(&mut self, args: &mut Vec<String>, standalone: bool) {
+        if let Err(error) = take_inherit_tun_option(args, &mut self.inherited_tun_fds, standalone) {
+            eprintln!("{error}");
+            print_usage_and_exit(&self.arg0);
+        }
+    }
+}
+fn threads(args: &mut Vec<String>, arg0: &str) -> usize {
+    take_option_value(args, arg0, "threads")
+        .parse()
+        .unwrap_or_else(|error| {
+            eprintln!("Invalid thread count: {error}");
+            print_usage_and_exit(arg0);
+        })
 }
 
 fn take_option_value(args: &mut Vec<String>, arg0: &str, option: &str) -> String {
@@ -302,7 +231,7 @@ fn take_inherit_tun_option(
 #[cfg(unix)]
 fn claim_inherited_tun_fds(options: &Options) -> std::io::Result<process::InheritedTunFds> {
     use std::io;
-    use std::os::fd::{FromRawFd, OwnedFd};
+
     let mut inherited = process::InheritedTunFds::default();
     if options.dry_run && !options.inherited_tun_fds.is_empty() {
         return Err(io::Error::new(
@@ -311,23 +240,30 @@ fn claim_inherited_tun_fds(options: &Options) -> std::io::Result<process::Inheri
         ));
     }
     for &fd in &options.inherited_tun_fds {
-        // F_GETFD checks availability. The standalone launch contract supplies ownership.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if flags & libc::FD_CLOEXEC != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("TUN descriptor {fd} was not inherited"),
-            ));
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        inherited.insert(fd, unsafe { OwnedFd::from_raw_fd(fd) });
+        inherited.insert(fd, claim_fd(fd)?);
     }
     Ok(inherited)
+}
+
+#[cfg(unix)]
+fn claim_fd(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // F_GETFD checks availability. The standalone launch contract supplies ownership.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TUN descriptor {fd} was not inherited"),
+        ));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn initialize_logging(log_files: &[String]) -> Result<FileLogShutdownGuard, ()> {
@@ -341,6 +277,20 @@ fn initialize_logging(log_files: &[String]) -> Result<FileLogShutdownGuard, ()> 
     if log_files.is_empty() || log_files.iter().any(|p| p == "-") {
         writers.push(Box::new(logging::StderrWriter));
     }
+    add_log_files(log_files, &mut writers, &mut file_log_guard)?;
+
+    if let Err(error) = logging::init_multi_logger(writers, directives) {
+        eprintln!("Failed to initialize logger: {error}");
+        return Err(());
+    }
+    Ok(file_log_guard)
+}
+
+fn add_log_files(
+    log_files: &[String],
+    writers: &mut Vec<Box<dyn logging::LogWriter>>,
+    file_log_guard: &mut FileLogShutdownGuard,
+) -> Result<(), ()> {
     for path in log_files {
         if path == "-" {
             continue;
@@ -357,125 +307,7 @@ fn initialize_logging(log_files: &[String]) -> Result<FileLogShutdownGuard, ()> 
             }
         }
     }
-
-    if let Err(error) = logging::init_multi_logger(writers, directives) {
-        eprintln!("Failed to initialize logger: {error}");
-        return Err(());
-    }
-    Ok(file_log_guard)
-}
-
-fn run_generator(args: &[String], arg0: &str) -> Option<i32> {
-    if args.first().is_some_and(|s| s == "generate-tendns-txt") {
-        match tendns_generator::generate(&args[1..]) {
-            Ok(txt) => println!("{txt}"),
-            Err(error) => {
-                eprintln!("Tendns TXT generation failed: {error:#}");
-                return Some(1);
-            }
-        }
-        return Some(0);
-    }
-
-    if args
-        .first()
-        .is_some_and(|s| s == "generate-vless-encryption")
-    {
-        match crate::vless::encryption::generator::generate(&args[1..]) {
-            Ok((encryption, decryption)) => {
-                println!("encryption: {encryption}");
-                println!("decryption: {}", *decryption);
-            }
-            Err(error) => {
-                eprintln!("VLESS encryption generation failed: {error}");
-                return Some(1);
-            }
-        }
-        return Some(0);
-    }
-
-    if args.iter().any(|s| s == "generate-reality-mldsa65-keypair") {
-        match crate::reality::generate_mldsa65_keypair() {
-            Ok((seed, verify)) => {
-                println!("mldsa65_seed: {seed}");
-                println!("mldsa65_verify: {verify}");
-            }
-            Err(error) => {
-                eprintln!("ML-DSA-65 key generation failed: {error}");
-                return Some(1);
-            }
-        }
-        return Some(0);
-    }
-
-    if args.iter().any(|s| s == "generate-reality-keypair") {
-        let (private_key, public_key) = generate_keypair().unwrap();
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        println!("REALITY private key: {}", private_key);
-        println!("REALITY public key: {}", public_key);
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        return Some(0);
-    }
-
-    if let Some(pos) = args
-        .iter()
-        .position(|s| s == "generate-shadowsocks-2022-password")
-    {
-        return Some(generate_shadowsocks_password(
-            args.get(pos + 1).map(String::as_str),
-            arg0,
-        ));
-    }
-
-    if args.iter().any(|s| s == "generate-vless-user-id") {
-        let uuid = uuid_util::generate_uuid();
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        println!("VLESS/VMESS User ID: {}", uuid);
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        return Some(0);
-    }
-    None
-}
-
-fn generate_shadowsocks_password(cipher: Option<&str>, arg0: &str) -> i32 {
-    let Some(cipher) = cipher else {
-        eprintln!("Usage: {arg0} generate-shadowsocks-2022-password <cipher>");
-        print_shadowsocks_ciphers();
-        return 1;
-    };
-    let Some(base_cipher) = cipher.strip_prefix("2022-blake3-") else {
-        eprintln!("Password generation is only necessary for shadowsocks 2022 ciphers.");
-        return 1;
-    };
-    let Ok(settings) = ShadowsocksCipher::try_from(base_cipher) else {
-        eprintln!("Unknown cipher: {cipher}");
-        print_shadowsocks_ciphers();
-        return 1;
-    };
-    let rng = SystemRandom::new();
-    let mut key_bytes = vec![0u8; settings.key_len()];
-    rng.fill(&mut key_bytes).expect("RNG failed");
-    let password = STANDARD.encode(&key_bytes);
-    println!("--------------------------------------------------------------------------------");
-    println!("Cipher: {cipher}");
-    println!("Password: {password}");
-    println!("--------------------------------------------------------------------------------");
-    0
-}
-
-fn print_shadowsocks_ciphers() {
-    eprintln!("Supported shadowsocks 2022 ciphers:");
-    eprintln!("  2022-blake3-aes-128-gcm");
-    eprintln!("  2022-blake3-aes-256-gcm");
-    eprintln!("  2022-blake3-chacha20-poly1305");
+    Ok(())
 }
 
 fn run(#[cfg(unix)] standalone: bool) -> i32 {
@@ -493,6 +325,10 @@ fn run(#[cfg(unix)] standalone: bool) -> i32 {
     ) else {
         return 0;
     };
+    dispatch(options)
+}
+
+fn dispatch(options: Options) -> i32 {
     #[cfg(unix)]
     let inherited_tun_fds = match claim_inherited_tun_fds(&options) {
         Ok(fds) => fds,
@@ -506,36 +342,41 @@ fn run(#[cfg(unix)] standalone: bool) -> i32 {
     let Ok(_file_logs) = initialize_logging(&options.log_files) else {
         return 1;
     };
-    if !options.explicit_config {
-        if let Some(status) = anti_dpi_probe::command(&options.args, options.dry_run) {
-            return status;
-        }
-        if let Some(status) = run_generator(&options.args, &options.arg0) {
-            return status;
-        }
+    if !options.explicit_config
+        && let Some(status) = special_command(&options)
+    {
+        return status;
     }
     run_process(options, inherited_tun_fds)
 }
+fn special_command(options: &Options) -> Option<i32> {
+    anti_dpi_probe::command(&options.args, options.dry_run)
+        .or_else(|| run_generator(&options.args, &options.arg0))
+}
 
 fn run_process(options: Options, inherited_tun_fds: process::InheritedTunFds) -> i32 {
-    let Options {
-        mut args,
-        mut num_threads,
-        dry_run,
-        no_reload,
-        #[cfg(target_os = "linux")]
-        explicit_config,
-        ..
-    } = options;
-    if args.is_empty() {
+    let mut options = options;
+    if options.args.is_empty() {
         println!("No config specified, assuming loading from file config.blazecore.json");
-        args.push("config.blazecore.json".to_string())
+        options.args.push("config.blazecore.json".to_string())
     }
-
-    if dry_run {
-        println!("Starting dry run.");
+    if options.dry_run {
+        println!("Starting dry run.")
     }
-
+    let workers = worker_count(options.num_threads);
+    let runtime = runtime(workers);
+    let result = runtime.block_on(start(options, workers, inherited_tun_fds));
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("blazecore: {error}");
+            1
+        }
+    };
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    code
+}
+fn worker_count(mut num_threads: usize) -> WorkerCount {
     if num_threads == 0 {
         num_threads = std::cmp::max(
             2,
@@ -547,8 +388,9 @@ fn run_process(options: Options, inherited_tun_fds: process::InheritedTunFds) ->
     } else {
         println!("Using custom thread count ({num_threads})");
     }
-
-    let workers = WorkerCount::new(num_threads);
+    WorkerCount::new(num_threads)
+}
+fn runtime(workers: WorkerCount) -> tokio::runtime::Runtime {
     let mut builder = if workers.get() == 1 {
         Builder::new_current_thread()
     } else {
@@ -557,35 +399,30 @@ fn run_process(options: Options, inherited_tun_fds: process::InheritedTunFds) ->
         mt
     };
 
-    let runtime = builder
+    builder
         .enable_io()
         .enable_time()
         .build()
-        .expect("Could not build tokio runtime");
-
-    let result = runtime.block_on(async {
+        .expect("Could not build tokio runtime")
+}
+async fn start(
+    options: Options,
+    workers: WorkerCount,
+    inherited_tun_fds: process::InheritedTunFds,
+) -> std::io::Result<()> {
+    let Options {
+        args,
+        dry_run,
+        no_reload,
         #[cfg(target_os = "linux")]
-        if !explicit_config && !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
-            return crate::desktop::cleanup().await;
-        }
-        let browser = crate::xhttp::browser::Dialer::from_environment(dry_run).await?;
-        process::run_with_inherited_tun(
-            args,
-            dry_run,
-            no_reload,
-            workers,
-            browser,
-            inherited_tun_fds,
-        )
-        .await
-    });
-    let code = match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("blazecore: {error}");
-            1
-        }
-    };
-    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    code
+        explicit_config,
+        ..
+    } = options;
+    #[cfg(target_os = "linux")]
+    if !explicit_config && !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
+        return crate::desktop::cleanup().await;
+    }
+    let browser = crate::xhttp::browser::Dialer::from_environment(dry_run).await?;
+    let policy = process::RunPolicy { dry_run, no_reload };
+    process::run_with_inherited_tun(args, policy, workers, browser, inherited_tun_fds).await
 }

@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{QuicSocketBinder, RuntimeProvider, Spawn, TokioTime};
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::resolver::Resolver;
@@ -98,6 +98,51 @@ impl Spawn for TokioSpawnHandle {
 /// Type alias for our wrapped TCP stream.
 type ProxiedTcp = AsyncIoTokioAsStd<Box<dyn AsyncStream>>;
 
+async fn connect(
+    chain_group: Arc<ClientChainGroup>,
+    resolver: Arc<dyn Resolver>,
+    server_addr: SocketAddr,
+    timeout: Duration,
+) -> io::Result<ProxiedTcp> {
+    let target = NetLocation::from_ip_addr(server_addr.ip(), server_addr.port());
+
+    let started = std::time::Instant::now();
+    let connect_future = chain_group.connect_tcp(target.into(), &resolver);
+    let result = tokio::time::timeout(timeout, connect_future)
+        .await
+        .map_err(|_| connection_timeout(server_addr, timeout, started))?
+        .inspect_err(|e| connect_failed(server_addr, started, e))?;
+    log::debug!(
+        "DNS upstream connect to {server_addr} succeeded in {:?}",
+        started.elapsed()
+    );
+    let stream: Box<dyn AsyncStream> = Box::new(crate::prepend_stream::PrependStream::new(
+        result.client_stream,
+        result.early_data.map(Vec::into_boxed_slice),
+    ));
+    Ok(AsyncIoTokioAsStd(stream))
+}
+fn connect_failed(server_addr: SocketAddr, started: std::time::Instant, e: &io::Error) {
+    log::warn!(
+        "DNS upstream connect to {server_addr} failed in {:?}: {e}",
+        started.elapsed()
+    )
+}
+fn connection_timeout(
+    server_addr: SocketAddr,
+    timeout: Duration,
+    started: std::time::Instant,
+) -> io::Error {
+    log::warn!(
+        "DNS upstream connect to {} timed out in {:?}",
+        server_addr,
+        started.elapsed()
+    );
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("DNS server connection to {server_addr} timed out after {timeout:?}"),
+    )
+}
 impl RuntimeProvider for ProxyRuntimeProvider {
     type Handle = TokioSpawnHandle;
     type Timer = TokioTime;
@@ -120,53 +165,7 @@ impl RuntimeProvider for ProxyRuntimeProvider {
             .map(|timeout| timeout.min(self.connect_timeout))
             .unwrap_or(self.connect_timeout);
 
-        Box::pin(async move {
-            let address = match server_addr.ip() {
-                IpAddr::V4(addr) => Address::Ipv4(addr),
-                IpAddr::V6(addr) => Address::Ipv6(addr),
-            };
-            let target = NetLocation::new(address, server_addr.port());
-
-            let started = std::time::Instant::now();
-            let connect_future = chain_group.connect_tcp(target.into(), &resolver);
-            match tokio::time::timeout(timeout, connect_future).await {
-                Ok(Ok(result)) => {
-                    log::debug!(
-                        "DNS upstream connect to {} succeeded in {:?}",
-                        server_addr,
-                        started.elapsed()
-                    );
-                    let stream: Box<dyn AsyncStream> =
-                        Box::new(crate::prepend_stream::PrependStream::new(
-                            result.client_stream,
-                            result.early_data.map(Vec::into_boxed_slice),
-                        ));
-                    Ok(AsyncIoTokioAsStd(stream))
-                }
-                Ok(Err(e)) => {
-                    log::warn!(
-                        "DNS upstream connect to {} failed in {:?}: {}",
-                        server_addr,
-                        started.elapsed(),
-                        e
-                    );
-                    Err(e)
-                }
-                Err(_) => {
-                    log::warn!(
-                        "DNS upstream connect to {} timed out in {:?}",
-                        server_addr,
-                        started.elapsed()
-                    );
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "DNS server connection to {server_addr} timed out after {timeout:?}"
-                        ),
-                    ))
-                }
-            }
-        })
+        Box::pin(connect(chain_group, resolver, server_addr, timeout))
     }
 
     fn bind_udp(

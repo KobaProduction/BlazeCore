@@ -179,129 +179,6 @@ async fn test_blazecore_reality_server_trojan_local_http_large()
     Ok(())
 }
 
-// // REALITY Server Tests - POST operations
-// // ============================================================================
-//
-// /// Test blazecore REALITY+VLESS server with small HTTP POST upload (1KB) to local server
-// /// Tests write path with minimal data transfer
-// #[tokio::test]
-// async fn test_blazecore_reality_server_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_singbox_reality_vless_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTP POST upload (1KB)
-//     let upload_data = vec![b'R'; 1024]; // 'R' for REALITY
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY+VLESS server with large HTTP POST upload (200KB) to local server
-// /// Tests write path with substantial data transfer
-// #[tokio::test]
-// async fn test_blazecore_reality_server_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_singbox_reality_vless_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTP POST upload (200KB)
-//     let upload_data = vec![b'R'; 200_000]; // 'R' for REALITY
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY+VLESS server with small HTTPS/TLS 1.3 POST upload (1KB) to local server
-// /// Tests write path with TLS-encrypted final destination
-// #[tokio::test]
-// async fn test_blazecore_reality_server_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_singbox_reality_vless_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTPS POST upload (1KB)
-//     let upload_data = vec![b'S'; 1024]; // 'S' for Secure REALITY
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY+VLESS server with large HTTPS/TLS 1.3 POST upload (200KB) to local server
-// /// Tests write path with substantial data transfer to TLS-encrypted destination
-// #[tokio::test]
-// async fn test_blazecore_reality_server_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_singbox_reality_vless_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTPS POST upload (200KB)
-//     let upload_data = vec![b'S'; 200_000]; // 'S' for Secure REALITY
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-//
-// // ============================================================================
-// // REALITY Client Tests (blazecore client, sing-box server)
-// // ============================================================================
-
 /// Test blazecore REALITY client with VLESS inner protocol
 /// Chain: curl -> blazecore HTTP proxy (REALITY client) -> sing-box REALITY+VLESS server -> internet
 #[tokio::test]
@@ -385,128 +262,6 @@ async fn test_blazecore_reality_client_vless_local_https_tls13_large()
     Ok(())
 }
 
-// // REALITY Client Tests - POST operations
-// // ============================================================================
-//
-// /// Test blazecore REALITY client with small HTTP POST upload (1KB) to local server
-// /// Tests write path with minimal data transfer
-// #[tokio::test]
-// async fn test_blazecore_reality_client_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_singbox_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTP POST upload (1KB)
-//     let upload_data = vec![b'C'; 1024]; // 'C' for Client
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY client with large HTTP POST upload (200KB) to local server
-// /// Tests write path with substantial data transfer
-// #[tokio::test]
-// async fn test_blazecore_reality_client_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_singbox_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTP POST upload (200KB)
-//     let upload_data = vec![b'C'; 200_000]; // 'C' for Client
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY client with small HTTPS/TLS 1.3 POST upload (1KB) to local server
-// /// Tests write path with TLS-encrypted final destination
-// #[tokio::test]
-// async fn test_blazecore_reality_client_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_singbox_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTPS POST upload (1KB)
-//     let upload_data = vec![b'X'; 1024]; // 'X' for HTTPS Client
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore REALITY client with large HTTPS/TLS 1.3 POST upload (200KB) to local server
-// /// Tests write path with substantial data transfer to TLS-encrypted destination
-// #[tokio::test]
-// async fn test_blazecore_reality_client_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_singbox_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTPS POST upload (200KB)
-//     let upload_data = vec![b'X'; 200_000]; // 'X' for HTTPS Client
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-//
-// // ============================================================================
-// // blazecore-to-blazecore REALITY Tests (blazecore client + blazecore server)
-
 /// Test blazecore REALITY client to blazecore REALITY server with VLESS
 /// Chain: curl -> blazecore HTTP proxy (REALITY client) -> blazecore REALITY+VLESS server -> internet
 /// This tests full blazecore-to-blazecore compatibility
@@ -589,122 +344,6 @@ async fn test_blazecore_to_blazecore_reality_vless_local_https_tls13_large()
     Ok(())
 }
 
-// /// Test blazecore-to-blazecore REALITY with small HTTP POST upload (1KB)
-// /// Tests blazecore-to-blazecore write path with minimal data transfer
-// #[tokio::test]
-// async fn test_blazecore_to_blazecore_reality_vless_small_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTP POST upload (1KB)
-//     let upload_data = vec![b'2'; 1024]; // '2' for blazecore-to-blazecore
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore-to-blazecore REALITY with large HTTP POST upload (200KB)
-// /// Tests blazecore-to-blazecore write path with substantial data transfer
-// #[tokio::test]
-// async fn test_blazecore_to_blazecore_reality_vless_large_http_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_http_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTP POST upload (200KB)
-//     let upload_data = vec![b'2'; 200_000]; // '2' for blazecore-to-blazecore
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             false,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-//
-// /// Test blazecore-to-blazecore REALITY with small HTTPS POST upload (1KB)
-// /// Tests blazecore-to-blazecore write path with TLS-encrypted final destination
-// #[tokio::test]
-// async fn test_blazecore_to_blazecore_reality_vless_small_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test small HTTPS POST upload (1KB)
-//     let upload_data = vec![b'Z'; 1024]; // 'Z' for blazecore-to-blazecore HTTPS
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data.clone()),
-//         )
-//         .await?;
-//
-//     // Verify echo response matches uploaded data
-//     assert_eq!(
-//         output.stdout, upload_data,
-//         "Echoed data doesn't match uploaded data"
-//     );
-//     Ok(())
-// }
-//
-// /// Test blazecore-to-blazecore REALITY with large HTTPS POST upload (200KB)
-// /// Tests blazecore-to-blazecore write path with substantial data to TLS-encrypted destination
-// #[tokio::test]
-// async fn test_blazecore_to_blazecore_reality_vless_large_https_tls13_upload() -> Result<(), Box<dyn std::error::Error>> {
-//     let fixture = ProxyTestFixture::new()
-//         .with_blazecore_reality_client()
-//         .with_blazecore_reality_vless_server()
-//         .with_local_https_tls13_server()
-//         .build()
-//         .await?;
-//
-//     // Test large HTTPS POST upload (200KB)
-//     let upload_data = vec![b'Z'; 200_000]; // 'Z' for blazecore-to-blazecore HTTPS
-//     let output = fixture
-//         .test_local_server_with_options(
-//             "/post",
-//             true,
-//             common::curl::CurlOptions::new()
-//                 .method("POST")
-//                 .body(upload_data),
-//         )
-//         .await?;
-//
-//     assert_eq!(output.stdout.len(), 200_000, "Expected 200KB echoed back");
-//     Ok(())
-// }
-
 /// Test blazecore REALITY server fallback mechanism with invalid authentication
 /// When a client connects with invalid Reality credentials (or plain TLS),
 /// the server should transparently forward the connection to the dest server
@@ -718,48 +357,10 @@ async fn test_blazecore_to_blazecore_reality_vless_local_https_tls13_large()
 /// - We should get google.com's response back
 #[tokio::test]
 async fn test_blazecore_reality_fallback_to_dest() -> Result<(), Box<dyn std::error::Error>> {
-    use common::curl::{CurlOptions, run_curl};
-    use common::test_fixture::{RealityConfig, RealityInnerProtocol, generate_reality_keypair};
+    let (ip, port, mut port_helper, config) = fallback_settings();
 
-    // Create Reality server with known dest
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (ip, port) = port_helper.get_listener_port();
-    let (private_key, _public_key) = generate_reality_keypair();
-
-    let config = RealityConfig {
-        private_key,
-        public_key: String::new(), // Not used for server
-        server_name: "www.google.com".to_string(),
-        short_id: "0123456789abcdef".to_string(),
-        dest: "www.google.com:443".to_string(),
-        inner_protocol: RealityInnerProtocol::Vless,
-    };
-
-    // Manually build the server config
     let server_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "tls",
-      "reality_targets": {{
-        "{}": {{
-          "private_key": "{}",
-          "short_ids": [
-            "{}"
-          ],
-          "dest": "{}",
-          "max_time_diff": 60000,
-          "protocol": {{
-            "type": "vless",
-            "user_id": "{}",
-            "udp_enabled": false
-          }}
-        }}
-      }}
-    }}
-  }}
-]"#,
+        include_str!("reality_integration/blazecore_reality_fallback_to_dest_server.json.in"),
         ip,
         port,
         config.server_name,
@@ -769,41 +370,10 @@ async fn test_blazecore_reality_fallback_to_dest() -> Result<(), Box<dyn std::er
         common::test_fixture::TEST_UUID
     );
 
-    // Start the server directly
     let (_guard, _config_file) = common::test_fixture::start_blazecore_server(&server_config)?;
     port_helper.wait_for_all_ports().await?;
-
-    // Make a direct HTTPS request (plain TLS, no Reality auth) to the Reality server
-    // The server will fail to authenticate and should fallback to google.com
-    // Use --resolve to make curl send the correct SNI and connect to our Reality server
-    let url = format!("https://www.google.com:{}/", port);
-
-    let output = run_curl(
-        &url,
-        CurlOptions::new()
-            .resolve(format!("www.google.com:{}:{}", port, ip))
-            .insecure(true)
-            .timeout(15),
-    )
-    .await?;
-
-    // Check that we got a response from google.com (not an error from Reality server)
-    let body = String::from_utf8_lossy(&output.stdout);
-
-    // Verify we got google's response (fallback worked)
-    // Check for both HTML tags and google-specific content
-    let has_html = body.to_lowercase().contains("<html");
-    let has_google = body.contains("google") || body.contains("Google");
-
-    assert!(
-        output.status.success() && has_html && has_google,
-        "Expected fallback to google.com with HTML content, but got error or wrong content.\nStatus: {:?}\nhas_html: {}\nhas_google: {}\nStderr: {}\nBody preview: {}",
-        output.status.code(),
-        has_html,
-        has_google,
-        String::from_utf8_lossy(&output.stderr),
-        &body[..std::cmp::min(500, body.len())]
-    );
+    let output = request_fallback(ip, port).await?;
+    assert_google_response(output);
 
     Ok(())
 }
@@ -872,3 +442,7 @@ async fn test_blazecore_to_blazecore_reality_500kb_fragmentation()
     assert_eq!(body.len(), 512000, "Expected exactly 500KB");
     Ok(())
 }
+
+#[path = "reality_integration/fallback.rs"]
+mod fallback;
+use fallback::*;

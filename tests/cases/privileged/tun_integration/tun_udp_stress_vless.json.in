@@ -1,0 +1,34 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "tls",
+      "tls_targets": {{
+        "test.local": {{
+          "cert": {},
+          "key": {},
+          "vision": true,
+          "protocol": {{
+            "type": "vless",
+            "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0",
+            "udp_enabled": true
+          }}
+        }}
+      }}
+    }},
+    "rules": [
+      {{
+        "masks": "{}:0",
+        "action": "allow",
+        "override_address": "{}:{}",
+        "client_chain": [
+          {{
+            "protocol": {{
+              "type": "direct"
+            }}
+          }}
+        ]
+      }}
+    ]
+  }}
+]

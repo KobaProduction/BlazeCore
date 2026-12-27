@@ -30,18 +30,40 @@ use super::{NaiveFlowRoute, NaiveServiceConfig, fallback_service, run_naive_tunn
 const DEFAULT_CONCURRENT_STREAMS: usize = 1024;
 const FALLBACK_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(super) async fn serve(
-    stream: impl AsyncStream + 'static,
-    config: Arc<NaiveServiceConfig>,
-) -> io::Result<()> {
-    // Keep the settings used by the Hyper HTTP/2 adapter.
-    const WINDOW_SIZE: u32 = 256 * 1024;
-    let stream_limit = config
+fn stream_limit(config: &NaiveServiceConfig) -> usize {
+    config
         .resources
         .limits()
         .max_streams_per_connection
         .unwrap_or(DEFAULT_CONCURRENT_STREAMS)
-        .min(u32::MAX as usize);
+        .min(u32::MAX as usize)
+}
+pub(super) async fn serve(
+    stream: impl AsyncStream + 'static,
+    config: Arc<NaiveServiceConfig>,
+) -> io::Result<()> {
+    let stream_limit = stream_limit(&config);
+    let mut connection = handshake(stream, stream_limit).await?;
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+                    biased;
+                    _ = streams.join_next(), if !streams.is_empty() => {}
+                    _accepted = connection.accept() => {
+                        let Some(accepted) = _accepted else { return Ok(()) };
+                        let (request, respond) = accepted.map_err(io::Error::other)?;
+        dispatch(&mut streams,request,respond,&config,stream_limit);
+                    }
+                }
+    }
+}
+
+async fn handshake<S: AsyncStream + 'static>(
+    stream: S,
+    stream_limit: usize,
+) -> io::Result<h2::server::Connection<S, Bytes>> {
+    // Keep the settings used by the Hyper HTTP/2 adapter.
+    const WINDOW_SIZE: u32 = 256 * 1024;
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(WINDOW_SIZE)
@@ -51,37 +73,33 @@ pub(super) async fn serve(
         .max_send_buffer_size(400 * 1024)
         .max_concurrent_streams(stream_limit as u32)
         .max_local_error_reset_streams(Some(1024));
-    let mut connection = crate::util::timeout_stream_setup(async {
+    crate::util::timeout_stream_setup(async {
         builder
             .handshake::<_, Bytes>(stream)
             .await
             .map_err(io::Error::other)
     })
-    .await?;
-    let mut streams = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            _ = streams.join_next(), if !streams.is_empty() => {}
-            _accepted = connection.accept() => {
-                let Some(accepted) = _accepted else { return Ok(()) };
-                let (request, mut respond) = accepted.map_err(io::Error::other)?;
-                // A reset can close the transport stream before its task exits.
-                if streams.len() >= stream_limit {
-                    respond.send_reset(Reason::REFUSED_STREAM);
-                    continue;
-                }
-                let config = config.clone();
-                streams.spawn(async move {
-                    if let Err(error) = serve_request(request, respond, config).await {
-                        debug!("NaiveProxy HTTP/2 stream ended: {error}");
-                    }
-                });
-            }
-        }
-    }
+    .await
 }
-
+fn dispatch(
+    streams: &mut JoinSet<()>,
+    request: Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+    config: &Arc<NaiveServiceConfig>,
+    stream_limit: usize,
+) {
+    // A reset can close the transport stream before its task exits.
+    if streams.len() >= stream_limit {
+        respond.send_reset(Reason::REFUSED_STREAM);
+        return;
+    }
+    let config = config.clone();
+    streams.spawn(async move {
+        if let Err(error) = serve_request(request, respond, config).await {
+            debug!("NaiveProxy HTTP/2 stream ended: {error}");
+        }
+    });
+}
 struct ConnectRequest {
     username: String,
     access: Option<AccessSession>,
@@ -101,12 +119,30 @@ impl ConnectRequest {
             debug!("NaiveProxy: missing padding header, returning 400");
             return Err(StatusCode::BAD_REQUEST);
         }
+        let (username, access) = Self::authenticate(headers, config)?;
+        let destination = Self::destination(request)?;
+        debug!("[{username}] NaiveProxy CONNECT to {destination}");
+        let padding = Self::padding(headers, config);
+        let permits = Self::permits(config)?;
+        let tcp = Self::prepare_route(&destination, config)?;
+        Ok(Self {
+            username,
+            access,
+            destination,
+            padding,
+            tcp,
+            permits,
+        })
+    }
+    fn authenticate(
+        headers: &http::HeaderMap,
+        config: &NaiveServiceConfig,
+    ) -> Result<(String, Option<AccessSession>), StatusCode> {
         let auth = headers.get("proxy-authorization").ok_or_else(|| {
             debug!("NaiveProxy: missing auth header, returning 400");
             StatusCode::BAD_REQUEST
         })?;
-        let (username, access) = auth
-            .to_str()
+        auth.to_str()
             .ok()
             .and_then(|value| {
                 config
@@ -116,18 +152,20 @@ impl ConnectRequest {
             .ok_or_else(|| {
                 debug!("NaiveProxy: invalid credentials, returning 400");
                 StatusCode::BAD_REQUEST
-            })?;
-        let destination = request
+            })
+    }
+    fn destination(request: &Request<RecvStream>) -> Result<NetLocation, StatusCode> {
+        request
             .uri()
             .authority()
             .and_then(|authority| NetLocation::from_authority(authority.as_str(), None).ok())
             .ok_or_else(|| {
                 log::warn!("NaiveProxy: invalid CONNECT destination");
                 StatusCode::BAD_REQUEST
-            })?;
-        debug!("[{username}] NaiveProxy CONNECT to {destination}");
-
-        let padding = if config.padding_enabled {
+            })
+    }
+    fn padding(headers: &http::HeaderMap, config: &NaiveServiceConfig) -> PaddingType {
+        if config.padding_enabled {
             headers
                 .get("padding-type-request")
                 .and_then(|value| value.to_str().ok())
@@ -139,27 +177,26 @@ impl ConnectRequest {
                 .unwrap_or(PaddingType::Variant1)
         } else {
             PaddingType::None
-        };
-        let permits = config
+        }
+    }
+    fn permits(config: &NaiveServiceConfig) -> Result<(BudgetPermit, BudgetPermit), StatusCode> {
+        config
             .slots
             .acquire(1)
             .and_then(|local| config.resources.try_stream().map(|global| (local, global)))
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let tcp = match destination.address().hostname() {
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+    fn prepare_route(
+        destination: &NetLocation,
+        config: &NaiveServiceConfig,
+    ) -> Result<Option<PreparedTcp>, StatusCode> {
+        Ok(match destination.address().hostname() {
             Some(UOT_V1_MAGIC_ADDRESS | UOT_V2_MAGIC_ADDRESS) => None,
             _ => Some(
                 PreparedTcp::new(&config.proxy_selector, destination.clone(), Vec::new())
                     .map_err(|_| StatusCode::BAD_GATEWAY)?
                     .with_source(config.peer),
             ),
-        };
-        Ok(Self {
-            username,
-            access,
-            destination,
-            padding,
-            tcp,
-            permits,
         })
     }
 }
@@ -182,16 +219,24 @@ async fn serve_request(
         return Ok(());
     }
 
-    let mut prepared = match ConnectRequest::prepare(&request, &config) {
-        Ok(prepared) => prepared,
-        Err(status) => {
-            let response = Response::builder().status(status).body(()).unwrap();
-            respond
-                .send_response(response, true)
-                .map_err(io::Error::other)?;
-            return Ok(());
-        }
-    };
+    match ConnectRequest::prepare(&request, &config) {
+        Ok(prepared) => authorized(request, respond, prepared, config).await,
+        Err(status) => reject(&mut respond, status),
+    }
+}
+fn reject(respond: &mut SendResponse<Bytes>, status: StatusCode) -> io::Result<()> {
+    let response = Response::builder().status(status).body(()).unwrap();
+    respond
+        .send_response(response, true)
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+async fn authorized(
+    request: Request<RecvStream>,
+    respond: SendResponse<Bytes>,
+    mut prepared: ConnectRequest,
+    config: Arc<NaiveServiceConfig>,
+) -> io::Result<()> {
     // CONNECT is authenticated per HTTP/2 stream. The carrier may also carry
     // streams owned by other subjects or stateless HTTP fallback requests.
     let access = prepared.access.take();
@@ -242,23 +287,15 @@ async fn relay(
     let stream = H2MultiStream::new(send, recv).with_peer_addr(config.peer);
     let reset = stream.reset();
     let finish = stream.finish_handle();
-    let route = NaiveFlowRoute {
-        resolver: config.resolver.clone(),
-        proxy_selector: config.proxy_selector.clone(),
-        udp_enabled: config.udp_enabled,
-        resources: config.resources.clone(),
-    };
+    let route = NaiveFlowRoute::new(&config);
     drop(config);
-    let ConnectRequest {
-        username,
-        access: _,
-        destination,
-        padding,
-        tcp,
-        permits,
-    } = request;
-    blazecore_application::ingress::run_admitted(permits, reset, async move {
-        let result = run_naive_tunnel(stream, destination, tcp, route, &username, padding).await;
+    let target = super::TunnelTarget {
+        destination: request.destination,
+        prepared: request.tcp,
+    };
+    blazecore_application::ingress::run_admitted(request.permits, reset, async move {
+        let result =
+            run_naive_tunnel(stream, target, route, &request.username, request.padding).await;
         let finished = finish().map_err(io::Error::other);
         result.and(finished)
     })
@@ -340,110 +377,4 @@ async fn wait_for_write_capacity(send: &mut SendStream<Bytes>) -> io::Result<usi
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::fallback_file::FileBody;
-    use super::*;
-    use crate::client_proxy_selector::ClientProxySelector;
-    use crate::config::GlobalLimits;
-    use crate::resources::{Budget, test_support::new_scope};
-    use tokio::sync::oneshot;
-    use tokio_util::task::AbortOnDropHandle;
-
-    fn test_config(max_streams_per_connection: Option<usize>) -> Arc<NaiveServiceConfig> {
-        Arc::new(NaiveServiceConfig {
-            peer: None,
-            users: super::super::fixture_users(),
-            fallback_path: None,
-            resolver: Arc::new(crate::resolver::NativeResolver::new()),
-            proxy_selector: Arc::new(ClientProxySelector::new(Vec::new())),
-            udp_enabled: false,
-            padding_enabled: false,
-            slots: Arc::new(Budget::new(max_streams_per_connection)),
-            resources: new_scope(GlobalLimits {
-                max_streams_per_connection,
-                ..Default::default()
-            }),
-        })
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn handshake_without_client_preface_times_out() {
-        let (_client, server) = tokio::io::duplex(8192);
-        let start = tokio::time::Instant::now();
-        let error = serve(server, test_config(None)).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() >= crate::util::STREAM_SETUP_TIMEOUT);
-    }
-
-    #[tokio::test]
-    async fn advertises_default_and_configured_concurrent_stream_limits() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for (limit, expected) in [(None, 1024), (Some(2), 2), (Some(2048), 2048)] {
-                let (client, server) = tokio::io::duplex(8192);
-                let _server =
-                    AbortOnDropHandle::new(tokio::spawn(serve(server, test_config(limit))));
-                let (requests, driver) = h2::client::handshake(client).await.unwrap();
-                let _client = AbortOnDropHandle::new(tokio::spawn(driver));
-                let mut requests = requests.ready().await.unwrap();
-                let (response, _) = requests
-                    .send_request(
-                        Request::options("https://localhost/").body(()).unwrap(),
-                        true,
-                    )
-                    .unwrap();
-                assert_eq!(response.await.unwrap().status(), StatusCode::OK);
-                assert_eq!(requests.current_max_send_streams(), expected);
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn truncated_fallback_body_resets_h2_with_internal_error() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let resources = crate::resources::test_support::new_scope(Default::default());
-            // Make the file's captured size larger than its contents without racing a truncate.
-            let file = tempfile::tempfile().unwrap();
-            let length = 4;
-            let body = FileBody::from_file(file, length, resources.try_stream().unwrap()).boxed();
-            let (client, server) = tokio::io::duplex(8192);
-            let (send_tx, send_rx) = oneshot::channel();
-            let _server = AbortOnDropHandle::new(tokio::spawn(async move {
-                let mut connection = h2::server::handshake(server).await.unwrap();
-                let (_, mut respond) = connection.accept().await.unwrap().unwrap();
-                let headers = Response::builder()
-                    .header(CONTENT_LENGTH, length)
-                    .body(())
-                    .unwrap();
-                let send = respond.send_response(headers, false).unwrap();
-                assert!(send_tx.send(send).is_ok());
-                let _ = connection.accept().await;
-            }));
-            let (requests, driver) = h2::client::handshake(client).await.unwrap();
-            let _client = AbortOnDropHandle::new(tokio::spawn(driver));
-            let request = Request::builder()
-                .uri("https://localhost/file.txt")
-                .body(())
-                .unwrap();
-            let (response, _upload) = requests
-                .ready()
-                .await
-                .unwrap()
-                .send_request(request, true)
-                .unwrap();
-            let response = response.await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let error = send_body(send_rx.await.unwrap(), body).await.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-            let frame = response
-                .into_body()
-                .data()
-                .await
-                .expect("expected RST_STREAM");
-            assert_eq!(frame.unwrap_err().reason(), Some(Reason::INTERNAL_ERROR));
-        })
-        .await
-        .expect("Naive H2 fallback reset did not reach the client");
-    }
-}
+mod tests;

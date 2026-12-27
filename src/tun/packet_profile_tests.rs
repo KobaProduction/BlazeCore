@@ -63,10 +63,22 @@ impl PacketRelay {
 
     async fn start_resolved(config: ResolvedTunConfig, egress: &EgressSockets) -> Self {
         let stack_config = StackConfig::from(&config);
+        let clients = Self::clients(&config, egress);
+
+        let (send_packet, output) = mpsc::channel(64);
+        let (mut device, input) =
+            PacketFlowDevice::new(move |packet| send_packet.try_send(packet.to_vec()).is_ok())
+                .unwrap();
+        let wake = device.take_wake();
+        let stack =
+            TcpStackDirect::with_device_and_wake(device, stack_config.clone(), None, wake).unwrap();
+        Self::launch(stack, stack_config, clients, input, output).await
+    }
+    fn clients(config: &ResolvedTunConfig, egress: &EgressSockets) -> super::runtime::RelayClients {
         let resources = crate::resources::test_support::new_scope(Default::default());
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let selector = proxy_selector_for_workers(
-            &config,
+            config,
             resolver.clone(),
             &ClientTransportFactory::new(
                 &resources,
@@ -76,27 +88,19 @@ impl PacketRelay {
             ),
         )
         .unwrap();
-
-        let (send_packet, output) = mpsc::channel(64);
-        let (mut device, input) =
-            PacketFlowDevice::new(move |packet| send_packet.try_send(packet.to_vec()).is_ok())
-                .unwrap();
-        let wake = device.take_wake();
-        let stack =
-            TcpStackDirect::with_device_and_wake(device, stack_config.clone(), None, wake).unwrap();
+        super::runtime::RelayClients::new(selector, resolver, &resources)
+    }
+    async fn launch(
+        stack: TcpStackDirect,
+        stack_config: StackConfig,
+        clients: super::runtime::RelayClients,
+        input: PacketFlowInput,
+        output: mpsc::Receiver<Vec<u8>>,
+    ) -> Self {
         let (shutdown, stop) = oneshot::channel();
         let (ready, started) = oneshot::channel();
         let worker = AbortOnDropHandle::new(tokio::spawn(async move {
-            relay_tun(
-                stack,
-                stack_config,
-                selector,
-                resolver,
-                stop,
-                &mut Some(ready),
-                &resources,
-            )
-            .await
+            relay_tun(stack, stack_config, clients, stop, &mut Some(ready)).await
         }));
         timeout(STEP_TIMEOUT, started)
             .await
@@ -139,6 +143,22 @@ fn managed_loopback_egress() -> (
     Arc<crate::socket_policy::WindowsSocketPolicy>,
     std::num::NonZeroU32,
 ) {
+    let index = loopback_index();
+    let interfaces = [Some(index), None];
+    let policy = Arc::new(
+        crate::socket_policy::WindowsSocketPolicy::new(
+            interfaces,
+            interfaces,
+            Vec::new(),
+            vec!["192.0.2.53:53".parse().unwrap()],
+        )
+        .unwrap(),
+    );
+    (EgressSockets::ManagedWindows(policy.clone()), policy, index)
+}
+
+#[cfg(windows)]
+fn loopback_index() -> std::num::NonZeroU32 {
     use std::{net::SocketAddr, num::NonZeroU32};
 
     use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
@@ -151,18 +171,7 @@ fn managed_loopback_egress() -> (
         status, 0,
         "Windows could not identify the loopback interface"
     );
-    let index = NonZeroU32::new(index).unwrap();
-    let interfaces = [Some(index), None];
-    let policy = Arc::new(
-        crate::socket_policy::WindowsSocketPolicy::new(
-            interfaces,
-            interfaces,
-            Vec::new(),
-            vec!["192.0.2.53:53".parse().unwrap()],
-        )
-        .unwrap(),
-    );
-    (EgressSockets::ManagedWindows(policy.clone()), policy, index)
+    NonZeroU32::new(index).unwrap()
 }
 
 async fn compiled_config(
@@ -180,6 +189,10 @@ async fn compiled_config(
     let mut source = vec![json!({"global_settings": {"anti_dpi_profiles": profiles}})];
     source.extend(entries);
     source.push(tun);
+    resolve_tun(source).await
+}
+
+async fn resolve_tun(source: Vec<Value>) -> ResolvedTunConfig {
     compile_for_runtime(
         load_config_str(&blazecore_test_support::config::to_string(&Value::Array(source)).unwrap())
             .unwrap(),

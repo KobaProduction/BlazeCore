@@ -94,19 +94,28 @@ pub(super) enum UdpReceiver {
     Detour(super::detour::Receiver),
 }
 
+fn bind_udp(
+    listen: Option<SocketAddr>,
+    interface: Option<String>,
+    egress: &crate::socket_util::EgressSockets,
+) -> io::Result<tokio::net::UdpSocket> {
+    if let Some(listen) = listen {
+        let socket = egress.udp_bound(listen.is_ipv6(), interface, Some(listen), None)?;
+        tokio::net::UdpSocket::from_std(socket.into())
+    } else {
+        egress.hostname_udp(interface)
+    }
+}
+type BoundUdp = (Factory, oneshot::Receiver<()>, SocketAddr);
+
 impl Factory {
     pub fn new(
         listen: Option<SocketAddr>,
         interface: Option<String>,
         drops: Arc<AtomicU64>,
         egress: &crate::socket_util::EgressSockets,
-    ) -> io::Result<(Self, oneshot::Receiver<()>, SocketAddr)> {
-        let socket = if let Some(listen) = listen {
-            let socket = egress.udp_bound(listen.is_ipv6(), interface, Some(listen), None)?;
-            tokio::net::UdpSocket::from_std(socket.into())?
-        } else {
-            egress.hostname_udp(interface)?
-        };
+    ) -> io::Result<BoundUdp> {
+        let socket = bind_udp(listen, interface, egress)?;
         let local = socket.local_addr()?;
         let (closed, released) = oneshot::channel();
         let udp = Udp(
@@ -119,14 +128,8 @@ impl Factory {
             #[cfg(windows)]
             None,
         );
-        Ok((
-            Self(Some((
-                UdpSender::Direct(udp.clone()),
-                UdpReceiver::Direct(udp),
-            ))),
-            released,
-            local,
-        ))
+        let pair = (UdpSender::Direct(udp.clone()), UdpReceiver::Direct(udp));
+        Ok((Self(Some(pair)), released, local))
     }
 
     #[cfg(windows)]
@@ -228,15 +231,18 @@ impl WindowsBridgeRouteGuard {
         }
         self.network.if_current(checkpoint, || {
             if checkpoint.cacheable() {
-                let mut allowed = self.allowed.lock();
-                if allowed.at != checkpoint || allowed.endpoints.len() == 64 {
-                    allowed.at = checkpoint;
-                    allowed.endpoints.clear();
-                }
-                allowed.endpoints.insert(address);
+                self.remember(address, checkpoint);
             }
         })?;
         Ok(())
+    }
+    fn remember(&self, address: std::net::IpAddr, checkpoint: crate::resources::NetworkCheckpoint) {
+        let mut allowed = self.allowed.lock();
+        if allowed.at != checkpoint || allowed.endpoints.len() == 64 {
+            allowed.at = checkpoint;
+            allowed.endpoints.clear();
+        }
+        allowed.endpoints.insert(address);
     }
 }
 
@@ -251,13 +257,8 @@ impl Udp {
         {
             target.set_ip(ip.to_ipv6_mapped().into());
         }
-        let len = self
-            .0
-            .socket
-            .as_ref()
-            .unwrap()
-            .send_to(packet, target)
-            .await?;
+        let socket = self.0.socket.as_ref().unwrap();
+        let len = socket.send_to(packet, target).await?;
         if len != packet.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -292,6 +293,34 @@ mod tests {
     use super::*;
     use gotatun::{packet::PacketBufPool, tun::IpSend};
 
+    async fn assert_capacity(
+        sink: &mut IpSink,
+        receiver: &mut mpsc::Receiver<PacketBuffer>,
+        bytes: &[u8],
+    ) {
+        let pool: PacketBufPool = PacketBufPool::new(4);
+        sink.sender
+            .send(PacketBuffer::copy_from_slice(b"full"))
+            .await
+            .unwrap();
+        let packet = pool.get().overwrite_with(bytes).try_into_ip().unwrap();
+        {
+            let send = sink.send(packet);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            assert_eq!(&*receiver.recv().await.unwrap(), b"full");
+            send.await.unwrap();
+        }
+        assert_eq!(&*receiver.recv().await.unwrap(), bytes);
+    }
+    async fn assert_closed(sink: &mut IpSink, bytes: &[u8]) {
+        let pool: PacketBufPool = PacketBufPool::new(4);
+        let packet = pool.get().overwrite_with(bytes).try_into_ip().unwrap();
+        assert_eq!(
+            sink.send(packet).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
     #[tokio::test]
     async fn decrypted_packets_wait_for_capacity_and_fail_only_when_closed() {
         let (sender, mut receiver) = mpsc::channel(1);
@@ -310,26 +339,9 @@ mod tests {
             "10.77.0.2:2".parse().unwrap(),
         )
         .unwrap();
-        let pool: PacketBufPool = PacketBufPool::new(4);
-        sink.sender
-            .send(PacketBuffer::copy_from_slice(b"full"))
-            .await
-            .unwrap();
-        let packet = pool.get().overwrite_with(&*bytes).try_into_ip().unwrap();
-        {
-            let send = sink.send(packet);
-            tokio::pin!(send);
-            assert!(futures::poll!(&mut send).is_pending());
-            assert_eq!(&*receiver.recv().await.unwrap(), b"full");
-            send.await.unwrap();
-        }
-        assert_eq!(&*receiver.recv().await.unwrap(), &*bytes);
+        assert_capacity(&mut sink, &mut receiver, &bytes).await;
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(receiver);
-        let packet = pool.get().overwrite_with(&*bytes).try_into_ip().unwrap();
-        assert_eq!(
-            sink.send(packet).await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_closed(&mut sink, &bytes).await;
     }
 }

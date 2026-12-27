@@ -116,6 +116,7 @@ mod tls_client_handler;
 mod tls_fingerprint_tests;
 mod tls_server_handler;
 mod trojan_handler;
+mod tuic_packet;
 mod tuic_server;
 mod udp_fragments;
 mod uot;

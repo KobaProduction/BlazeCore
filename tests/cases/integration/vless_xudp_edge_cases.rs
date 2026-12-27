@@ -20,20 +20,14 @@ use common::vless::{
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-async fn start_xudp_client() -> TestResult<(XudpClient<TcpStream>, ProcessGuard, NamedTempFile)> {
+async fn start_xudp_client() -> TestResult<XudpSession> {
     let mut ports = common::port_helper::PortHelper::new();
     let (ip, port) = ports.get_listener_port();
     let config = format!(
-        r#"[
-  {{
-    "address": "{ip}:{port}",
-    "protocol": {{
-      "type": "vless",
-      "user_id": "{TEST_UUID}",
-      "udp_enabled": true
-    }}
-  }}
-]"#
+        include_str!("vless_xudp_edge_cases/start_xudp_client.json.in"),
+        ip = ip,
+        port = port,
+        TEST_UUID = TEST_UUID
     );
     let (guard, config_file) = start_blazecore_server(&config)?;
     ports.wait_for_all_ports().await?;
@@ -127,18 +121,7 @@ async fn session_end_is_isolated_from_other_sessions() -> TestResult {
     let destination_a = socket_a.local_addr()?;
     let destination_b = echo_b.local_addr();
     let (mut client, _blazecore, _config) = start_xudp_client().await?;
-
-    client
-        .send_frame(&new_frame(10, destination_a, b"establish-a"))
-        .await?;
-    let peer_a = receive_udp(&socket_a, b"establish-a").await?;
-    socket_a.send_to(b"a-ready", peer_a).await?;
-    expect_data(&mut client, 10, destination_a, b"a-ready").await?;
-
-    client
-        .send_frame(&new_frame(20, destination_b, b"establish-b"))
-        .await?;
-    expect_data(&mut client, 20, destination_b, b"establish-b [B]").await?;
+    let peer_a = establish_sessions(&mut client, &socket_a, destination_a, destination_b).await?;
 
     client
         .send_frame(&control_frame(10, XUDP_STATUS_END, 0, None))
@@ -146,7 +129,31 @@ async fn session_end_is_isolated_from_other_sessions() -> TestResult {
     client.send_frame(&keep_frame(10, b"stale-a")).await?;
     client.send_frame(&keep_frame(20, b"live-b")).await?;
     expect_data(&mut client, 20, destination_b, b"live-b [B]").await?;
+    check_closed_session(&socket_a, peer_a).await?;
+    check_reopened(client, destination_b).await
+}
 
+async fn establish_sessions(
+    client: &mut XudpClient<TcpStream>,
+    socket_a: &UdpSocket,
+    destination_a: std::net::SocketAddr,
+    destination_b: std::net::SocketAddr,
+) -> TestResult<SocketAddr> {
+    client
+        .send_frame(&new_frame(10, destination_a, b"establish-a"))
+        .await?;
+    let peer_a = receive_udp(socket_a, b"establish-a").await?;
+    socket_a.send_to(b"a-ready", peer_a).await?;
+    expect_data(client, 10, destination_a, b"a-ready").await?;
+
+    client
+        .send_frame(&new_frame(20, destination_b, b"establish-b"))
+        .await?;
+    expect_data(client, 20, destination_b, b"establish-b [B]").await?;
+    Ok(peer_a)
+}
+
+async fn check_closed_session(socket_a: &UdpSocket, peer_a: std::net::SocketAddr) -> TestResult {
     let mut buffer = [0; 64];
     assert!(
         timeout(Duration::from_millis(200), socket_a.recv_from(&mut buffer))
@@ -156,6 +163,13 @@ async fn session_end_is_isolated_from_other_sessions() -> TestResult {
     );
 
     socket_a.send_to(b"late-a", peer_a).await?;
+    Ok(())
+}
+
+async fn check_reopened(
+    mut client: XudpClient<TcpStream>,
+    destination_b: std::net::SocketAddr,
+) -> TestResult {
     client
         .send_frame(&new_frame(10, destination_b, b"reopened"))
         .await?;
@@ -174,8 +188,15 @@ async fn one_wire_session_routes_each_packet_to_its_destination() -> TestResult 
     let echo_b = start_echo(b" [B]").await?;
     let destination_a = echo_a.local_addr();
     let destination_b = echo_b.local_addr();
-    let (mut client, _blazecore, _config) = start_xudp_client().await?;
+    let (client, _blazecore, _config) = start_xudp_client().await?;
+    verify_routed_packets(client, destination_a, destination_b).await
+}
 
+async fn verify_routed_packets(
+    mut client: XudpClient<TcpStream>,
+    destination_a: std::net::SocketAddr,
+    destination_b: std::net::SocketAddr,
+) -> TestResult {
     client
         .send_frame(&new_frame(0, destination_a, b"new-a"))
         .await?;
@@ -203,7 +224,21 @@ async fn control_only_new_establishes_the_default_destination() -> TestResult {
     let destination_a = echo_a.local_addr();
     let destination_b = echo_b.local_addr();
     let (mut client, _blazecore, _config) = start_xudp_client().await?;
+    send_control_new(&mut client, destination_a).await?;
+    client
+        .send_frame(&targeted_keep_frame(17, destination_b, b"target-b"))
+        .await?;
+    expect_data(&mut client, 17, destination_b, b"target-b [B]").await?;
 
+    client.send_frame(&keep_frame(17, b"default-a")).await?;
+    expect_data(&mut client, 17, destination_a, b"default-a [A]").await?;
+    Ok(())
+}
+
+async fn send_control_new(
+    client: &mut XudpClient<TcpStream>,
+    destination_a: std::net::SocketAddr,
+) -> TestResult {
     client
         .send_frame(&XudpFrame {
             session_id: 17,
@@ -213,13 +248,6 @@ async fn control_only_new_establishes_the_default_destination() -> TestResult {
             payload: None,
         })
         .await?;
-    client
-        .send_frame(&targeted_keep_frame(17, destination_b, b"target-b"))
-        .await?;
-    expect_data(&mut client, 17, destination_b, b"target-b [B]").await?;
-
-    client.send_frame(&keep_frame(17, b"default-a")).await?;
-    expect_data(&mut client, 17, destination_a, b"default-a [A]").await?;
     Ok(())
 }
 
@@ -235,7 +263,15 @@ async fn duplicate_new_replaces_the_previous_session_generation() -> TestResult 
         .send_frame(&new_frame(10, destination_a, b"old-generation"))
         .await?;
     let peer_a = receive_udp(&socket_a, b"old-generation").await?;
+    verify_replacement(client, destination_b, socket_a, peer_a).await
+}
 
+async fn verify_replacement(
+    mut client: XudpClient<TcpStream>,
+    destination_b: std::net::SocketAddr,
+    socket_a: UdpSocket,
+    peer_a: std::net::SocketAddr,
+) -> TestResult {
     client
         .send_frame(&new_frame(10, destination_b, b"replacement"))
         .await?;
@@ -258,7 +294,13 @@ async fn keepalive_frames_preserve_following_frame_boundaries() -> TestResult {
         .send_frame(&new_frame(1, destination, b"initial"))
         .await?;
     expect_data(&mut client, 1, destination, b"initial [ECHO]").await?;
+    send_keepalives(&mut client).await?;
+    client.send_frame(&keep_frame(1, b"after")).await?;
+    expect_data(&mut client, 1, destination, b"after [ECHO]").await?;
+    Ok(())
+}
 
+async fn send_keepalives(client: &mut XudpClient<TcpStream>) -> TestResult {
     client
         .send_frame(&control_frame(1, XUDP_STATUS_KEEPALIVE, 0, None))
         .await?;
@@ -270,8 +312,6 @@ async fn keepalive_frames_preserve_following_frame_boundaries() -> TestResult {
             Some(b"discarded-control-data"),
         ))
         .await?;
-    client.send_frame(&keep_frame(1, b"after")).await?;
-    expect_data(&mut client, 1, destination, b"after [ECHO]").await?;
     Ok(())
 }
 
@@ -291,7 +331,13 @@ async fn error_end_is_isolated_from_other_sessions() -> TestResult {
         .send_frame(&new_frame(2, destination_b, b"session-b"))
         .await?;
     expect_data(&mut client, 2, destination_b, b"session-b [B]").await?;
+    verify_unaffected_session(client, destination_b).await
+}
 
+async fn verify_unaffected_session(
+    mut client: XudpClient<TcpStream>,
+    destination_b: std::net::SocketAddr,
+) -> TestResult {
     client
         .send_frame(&control_frame(1, XUDP_STATUS_END, XUDP_OPTION_ERROR, None))
         .await?;
@@ -361,7 +407,20 @@ async fn one_connection_multiplexes_explicit_session_ids() -> TestResult {
         start_echo(b" [B]").await?,
         start_echo(b" [C]").await?,
     ];
-    let sessions = [
+    let sessions = test_sessions(&echoes);
+    let (mut client, _blazecore, _config) = start_xudp_client().await?;
+
+    for (session_id, destination, request, _) in sessions {
+        client
+            .send_frame(&new_frame(session_id, destination, request))
+            .await?;
+    }
+    receive_sessions(&mut client, sessions).await?;
+    repeat_sessions(client, sessions).await
+}
+
+fn test_sessions(echoes: &[TestServer; 3]) -> Sessions {
+    [
         (
             11,
             echoes[0].local_addr(),
@@ -380,14 +439,10 @@ async fn one_connection_multiplexes_explicit_session_ids() -> TestResult {
             b"first-c".as_slice(),
             b"first-c [C]".as_slice(),
         ),
-    ];
-    let (mut client, _blazecore, _config) = start_xudp_client().await?;
+    ]
+}
 
-    for (session_id, destination, request, _) in sessions {
-        client
-            .send_frame(&new_frame(session_id, destination, request))
-            .await?;
-    }
+async fn receive_sessions(client: &mut XudpClient<TcpStream>, sessions: Sessions) -> TestResult {
     let mut received = HashMap::new();
     for _ in sessions {
         let frame = client.recv_frame(Duration::from_secs(5)).await?;
@@ -403,7 +458,10 @@ async fn one_connection_multiplexes_explicit_session_ids() -> TestResult {
         );
     }
     assert!(received.is_empty());
+    Ok(())
+}
 
+async fn repeat_sessions(mut client: XudpClient<TcpStream>, sessions: Sessions) -> TestResult {
     for (session_id, _, _, _) in sessions.into_iter().rev() {
         let payload = format!("again-{session_id}");
         client
@@ -423,3 +481,9 @@ async fn one_connection_multiplexes_explicit_session_ids() -> TestResult {
     assert_eq!(received, expected);
     Ok(())
 }
+
+type SessionPayload = &'static [u8];
+type Session = (u16, SocketAddr, SessionPayload, SessionPayload);
+type Sessions = [Session; 3];
+
+type XudpSession = (XudpClient<TcpStream>, ProcessGuard, NamedTempFile);

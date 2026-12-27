@@ -19,11 +19,8 @@ pub(crate) fn configure_transport(transport: &mut quinn::TransportConfig, limits
         .quic_stream_window
         .min(STREAM_WINDOW)
         .min(connection_window);
-    let mut reno = quinn::congestion::NewRenoConfig::default();
-    reno.initial_window(32 * u64::from(INITIAL_SIZE))
-        .loss_reduction_factor(0.7);
     transport
-        .congestion_controller_factory(Arc::new(reno))
+        .congestion_controller_factory(Arc::new(reno()))
         .initial_mtu(INITIAL_SIZE)
         .min_mtu(INITIAL_SIZE)
         .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
@@ -36,6 +33,12 @@ pub(crate) fn configure_transport(transport: &mut quinn::TransportConfig, limits
             (stream_limit.clamp(H3_CRITICAL_UNI_STREAMS, 103) as u32).into(),
         )
         .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+}
+fn reno() -> quinn::congestion::NewRenoConfig {
+    let mut reno = quinn::congestion::NewRenoConfig::default();
+    reno.initial_window(32 * u64::from(INITIAL_SIZE))
+        .loss_reduction_factor(0.7);
+    reno
 }
 
 pub(crate) fn configure_client(client: &mut quinn::ClientConfig) {

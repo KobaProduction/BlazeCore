@@ -7,11 +7,7 @@ async fn replacement_ignores_old_events_but_fences_an_in_flight_result() {
     old.start();
     let before = revision.checkpoint();
     let current = revision.observer();
-    assert_eq!(
-        revision.checkpoint(),
-        before,
-        "draft observer must not own the active state"
-    );
+    assert_eq!(revision.checkpoint(), before, "draft changed active state");
     current.start();
     let active = revision.checkpoint();
     old.advance();
@@ -36,12 +32,9 @@ fn degraded_observer_reconciles_without_restoring_cache_or_applying_a_stale_bind
     let waiting = observer.checkpoint();
     assert_ne!(before, waiting);
     assert!(revision.if_current(waiting, || ()).is_err());
-    assert_eq!(
-        observer.with_binding_checkpoint(before, || unreachable!()),
-        None::<()>
-    );
+    let stale: Option<()> = observer.with_binding_checkpoint(before, || unreachable!());
+    assert_eq!(stale, None);
     assert_eq!(observer.with_binding_checkpoint(waiting, || ()), Some(()));
-
     observer.finish_reconcile(waiting);
     let after = observer.checkpoint();
     assert!(!after.cacheable());

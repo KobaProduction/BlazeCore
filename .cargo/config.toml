@@ -1,6 +1,6 @@
 [alias]
-build-local = ["build", "--locked", "--features", "ffi", "--config", "profile.dev.incremental=true"]
-test-local = ["test", "--no-fail-fast", "--locked", "--features", "ffi", "--config", "profile.dev.incremental=true"]
+build-local = ["build", "--locked", "--features", "ffi"]
+test-local = ["test", "--no-fail-fast", "--locked", "--features", "ffi"]
 
 # Static linking for musl targets
 [target.'cfg(target_env = "musl")']

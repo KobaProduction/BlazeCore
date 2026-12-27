@@ -7,6 +7,7 @@ use super::{
 
 pub(crate) type DtlsIdentity = [u8; 32];
 const MAX_RECORDS: usize = 4;
+type FlightPreview = ([Span; MAX_RECORDS], usize, usize);
 
 pub(crate) enum DtlsClientHelloStart<'a> {
     Complete(DtlsClientHello<'a>),
@@ -105,6 +106,14 @@ impl DtlsClientHelloFlight {
             return None;
         }
         let records = Fragments::collect(first, rest)?;
+        Self::assemble(first, message_sequence, records, check)
+    }
+    fn assemble<'a>(
+        first: Fragment<'a>,
+        message_sequence: u16,
+        records: Fragments<'a>,
+        check: Option<DtlsCookieCheck<'_>>,
+    ) -> Option<DtlsClientHelloStart<'a>> {
         let mut flight = Self {
             version: first.version,
             message_sequence,
@@ -141,6 +150,46 @@ impl DtlsClientHelloFlight {
         fragments: &[Fragment<'_>],
         check: Option<DtlsCookieCheck<'_>>,
     ) -> Option<DtlsClientHelloProgress<'_>> {
+        let (records, count, covered) = self.preview(fragments, check)?;
+        if count == self.count {
+            return Some(DtlsClientHelloProgress::Duplicate);
+        }
+        if count - self.count != fragments.len() {
+            return None;
+        }
+        let complete = covered == self.body.len();
+        if complete {
+            Self::validate_floor(&records[..count], check)?;
+        }
+        let progress = Self::stage(&mut self.body, fragments, complete, check)?;
+        self.records = records;
+        self.count = count;
+        self.covered = covered;
+        Some(progress)
+    }
+    fn stage<'a>(
+        body: &'a mut [u8],
+        fragments: &[Fragment<'_>],
+        complete: bool,
+        check: Option<DtlsCookieCheck<'_>>,
+    ) -> Option<DtlsClientHelloProgress<'a>> {
+        // These ranges were uncovered. A failed body validation leaves them
+        // uncommitted, so they must be overwritten before they can be read.
+        for fragment in fragments {
+            body[fragment.range()].copy_from_slice(fragment.body);
+        }
+        let progress = if complete {
+            DtlsClientHelloProgress::Complete(DtlsClientHello::validate(body, check)?)
+        } else {
+            DtlsClientHelloProgress::Incomplete
+        };
+        Some(progress)
+    }
+    fn preview(
+        &self,
+        fragments: &[Fragment<'_>],
+        check: Option<DtlsCookieCheck<'_>>,
+    ) -> Option<FlightPreview> {
         let mut records = self.records;
         let mut count = self.count;
         let mut covered = self.covered;
@@ -153,37 +202,14 @@ impl DtlsClientHelloFlight {
             count += 1;
             covered += fragment.body.len();
         }
-        if count == self.count {
-            return Some(DtlsClientHelloProgress::Duplicate);
-        }
-        if count - self.count != fragments.len() {
-            return None;
-        }
-        if covered == self.body.len()
-            && check.is_some_and(|check| {
-                records[..count]
-                    .iter()
-                    .any(|span| span.number <= check.floor)
-            })
-        {
-            return None;
-        }
-        // These ranges were uncovered. A failed body validation leaves them
-        // uncommitted, so they must be overwritten before they can be read.
-        for fragment in fragments {
-            self.body[fragment.range()].copy_from_slice(fragment.body);
-        }
-        let progress = if covered == self.body.len() {
-            DtlsClientHelloProgress::Complete(DtlsClientHello::validate(&self.body, check)?)
-        } else {
-            DtlsClientHelloProgress::Incomplete
-        };
-        self.records = records;
-        self.count = count;
-        self.covered = covered;
-        Some(progress)
+        Some((records, count, covered))
     }
-
+    fn validate_floor(records: &[Span], check: Option<DtlsCookieCheck<'_>>) -> Option<()> {
+        if check.is_some_and(|check| records.iter().any(|span| span.number <= check.floor)) {
+            return None;
+        }
+        Some(())
+    }
     fn check_fragment(
         &self,
         fragment: Fragment<'_>,
@@ -322,17 +348,22 @@ impl<'a> Fragment<'a> {
         if record[0] != 22 || record[3..5] != [0; 2] {
             return None;
         }
+        let fragment = Self::decode(record, handshake, &packet[..packet.len() - rest.len()])?;
+        Some((fragment, rest))
+    }
+    fn validate_length(total: usize, offset: usize, length: usize, declared: usize) -> Option<()> {
+        (total <= MAX_DTLS_REPEAT_BYTES
+            && length != 0
+            && length == declared
+            && offset + length <= total)
+            .then_some(())
+    }
+    fn decode(record: &[u8], handshake: &'a [u8], encoded: &'a [u8]) -> Option<Self> {
         let (header, body) = handshake.split_first_chunk::<DTLS_HANDSHAKE_HEADER_LEN>()?;
         let total = uint24(&header[1..4]);
         let offset = uint24(&header[6..9]);
-        if total > MAX_DTLS_REPEAT_BYTES
-            || body.is_empty()
-            || uint24(&header[9..12]) != body.len()
-            || offset + body.len() > total
-        {
-            return None;
-        }
-        let fragment = Self {
+        Self::validate_length(total, offset, body.len(), uint24(&header[9..12]))?;
+        Some(Self {
             version: record[2],
             sequence: u64::from_be_bytes([
                 0, 0, record[5], record[6], record[7], record[8], record[9], record[10],
@@ -342,9 +373,8 @@ impl<'a> Fragment<'a> {
             total,
             offset,
             body,
-            encoded: &packet[..packet.len() - rest.len()],
-        };
-        Some((fragment, rest))
+            encoded,
+        })
     }
 }
 
@@ -375,6 +405,16 @@ impl<'a> Fragments<'a> {
         Some(batch)
     }
 
+    fn validate_cold(&self) -> Option<()> {
+        if self
+            .as_slice()
+            .iter()
+            .any(|record| record.kind != 1 || record.message_sequence != 0)
+        {
+            return None;
+        }
+        Some(())
+    }
     fn as_slice(&self) -> &[Fragment<'a>] {
         &self.records[..self.count]
     }
@@ -390,13 +430,7 @@ pub(crate) struct DtlsColdRecord<'a> {
 pub(crate) fn dtls_cold_records(packet: &[u8]) -> Option<impl Iterator<Item = DtlsColdRecord<'_>>> {
     let (first, rest) = Fragment::parse_prefix(packet)?;
     let batch = Fragments::collect(first, rest)?;
-    if batch
-        .as_slice()
-        .iter()
-        .any(|record| record.kind != 1 || record.message_sequence != 0)
-    {
-        return None;
-    }
+    batch.validate_cold()?;
     let identity = if first.body.len() == first.total {
         if batch.count != 1 {
             return None;
@@ -405,17 +439,21 @@ pub(crate) fn dtls_cold_records(packet: &[u8]) -> Option<impl Iterator<Item = Dt
     } else {
         None
     };
-    Some(
-        batch
-            .records
-            .into_iter()
-            .take(batch.count)
-            .map(move |record| DtlsColdRecord {
-                number: record.sequence,
-                bytes: record.encoded,
-                identity,
-            }),
-    )
+    Some(cold_records(batch, identity))
+}
+fn cold_records(
+    batch: Fragments<'_>,
+    identity: Option<DtlsIdentity>,
+) -> impl Iterator<Item = DtlsColdRecord<'_>> {
+    batch
+        .records
+        .into_iter()
+        .take(batch.count)
+        .map(move |record| DtlsColdRecord {
+            number: record.sequence,
+            bytes: record.encoded,
+            identity,
+        })
 }
 
 fn uint24(bytes: &[u8]) -> usize {
@@ -423,266 +461,5 @@ fn uint24(bytes: &[u8]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::DTLS_RECORD_HEADER_LEN;
-    use super::*;
-
-    fn fragment(hello: &[u8], sequence: u8, offset: usize, end: usize) -> Vec<u8> {
-        let body_start = DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN;
-        let mut packet = hello[..body_start].to_vec();
-        let length = end - offset;
-        packet[10] = sequence;
-        let record_length = u16::try_from(DTLS_HANDSHAKE_HEADER_LEN + length).unwrap();
-        packet[11..13].copy_from_slice(&record_length.to_be_bytes());
-        let handshake = &mut packet[DTLS_RECORD_HEADER_LEN..];
-        handshake[6..9].copy_from_slice(&(offset as u32).to_be_bytes()[1..]);
-        handshake[9..12].copy_from_slice(&(length as u32).to_be_bytes()[1..]);
-        packet.extend_from_slice(&hello[body_start + offset..body_start + end]);
-        packet
-    }
-
-    fn flight(packet: &[u8]) -> DtlsClientHelloFlight {
-        let Some(DtlsClientHelloStart::Fragmented(flight)) =
-            DtlsClientHelloFlight::start(packet, true)
-        else {
-            panic!("expected a first DTLS fragment");
-        };
-        flight
-    }
-
-    fn push_cold(flight: &mut DtlsClientHelloFlight, bytes: &[u8]) -> Option<bool> {
-        flight
-            .push(bytes, None)
-            .map(|progress| matches!(progress, DtlsClientHelloProgress::Complete(_)))
-    }
-
-    #[test]
-    fn dtls_fragmented_client_hello_requires_contiguous_epoch_zero_flight() {
-        let mut hello = super::super::tests::dtls_packet();
-        let body_start = DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN;
-        let body_end = hello.len() - body_start;
-        let first = fragment(&hello, 0, 0, 40);
-        let second = fragment(&hello, 2, 40, 80);
-        let last = fragment(&hello, 3, 80, body_end);
-
-        assert!(DtlsClientHelloFlight::start(&second, false).is_none());
-        for invalid in [
-            fragment(&hello, 0, 40, 80), // Repeated record sequence.
-            fragment(&hello, 1, 0, 40),  // Offset zero requires record zero.
-            fragment(&hello, 1, 39, 80), // Overlap.
-        ] {
-            assert_eq!(push_cold(&mut flight(&first), &invalid), None);
-        }
-        for (index, replacement) in [(2, 0xff), (4, 1), (18, 1)] {
-            let mut invalid = second.clone();
-            invalid[index] = replacement;
-            assert_eq!(push_cold(&mut flight(&first), &invalid), None);
-        }
-        let mut assembled = flight(&first);
-        assert_eq!(push_cold(&mut assembled, &second), Some(false));
-        assert_eq!(push_cold(&mut assembled, &last), Some(true));
-
-        hello[body_start + 35] = 1; // Nonempty legacy cookie.
-        let mut assembled = flight(&fragment(&hello, 0, 0, 40));
-        assert_eq!(push_cold(&mut assembled, &second), Some(false));
-        assert_eq!(push_cold(&mut assembled, &last), None);
-    }
-
-    #[test]
-    fn dtls_fragmented_client_hello_reassembles_reverse_order_with_exact_duplicates() {
-        let hello = super::super::tests::dtls_packet();
-        let body_end = hello.len() - DTLS_RECORD_HEADER_LEN - DTLS_HANDSHAKE_HEADER_LEN;
-        let first = fragment(&hello, 0, 0, 40);
-        let second = fragment(&hello, 2, 40, 80);
-        let last = fragment(&hello, 3, 80, body_end);
-
-        let mut assembled = flight(&last);
-        assert!(matches!(
-            assembled.push(&second, None),
-            Some(DtlsClientHelloProgress::Incomplete)
-        ));
-        assert!(matches!(
-            assembled.push(&second, None),
-            Some(DtlsClientHelloProgress::Duplicate)
-        ));
-        assert!(matches!(
-            assembled.push(&first, None),
-            Some(DtlsClientHelloProgress::Complete(_))
-        ));
-
-        let mut corrupt = second.clone();
-        *corrupt.last_mut().unwrap() ^= 1;
-        assert!(flight(&second).push(&corrupt, None).is_none());
-        let mut bounded = flight(&fragment(&hello, 4, 4, 5));
-        for offset in (1..=3).rev() {
-            assert!(matches!(
-                bounded.push(&fragment(&hello, offset as u8, offset, offset + 1), None),
-                Some(DtlsClientHelloProgress::Incomplete)
-            ));
-        }
-        assert!(bounded.push(&fragment(&hello, 0, 0, 1), None).is_none());
-    }
-
-    #[test]
-    fn dtls_grouped_records_are_validated_atomically() {
-        let hello = super::super::tests::dtls_packet();
-        let end = hello.len() - DTLS_RECORD_HEADER_LEN - DTLS_HANDSHAKE_HEADER_LEN;
-        let first = fragment(&hello, 0, 0, 20);
-        let middle = fragment(&hello, 4, 20, 40);
-        let last = fragment(&hello, 2, 40, end);
-        let grouped = [last.as_slice(), middle.as_slice()].concat();
-        let all = [grouped.as_slice(), first.as_slice()].concat();
-        assert!(DtlsClientHelloFlight::start(&all, false).is_none());
-        assert!(matches!(
-            DtlsClientHelloFlight::start(&all, true),
-            Some(DtlsClientHelloStart::Assembled(Some(_)))
-        ));
-        let records = dtls_cold_records(&all).unwrap().collect::<Vec<_>>();
-        assert_eq!(
-            records
-                .iter()
-                .map(|record| record.number)
-                .collect::<Vec<_>>(),
-            [2, 4, 0]
-        );
-        assert_eq!(records[1].bytes, middle.as_slice());
-
-        let mut assembled = flight(&grouped);
-        assert!(matches!(
-            assembled.push(&grouped, None),
-            Some(DtlsClientHelloProgress::Duplicate)
-        ));
-        let mixed = [first.as_slice(), last.as_slice()].concat();
-        assert!(assembled.push(&mixed, None).is_none());
-        let repeated = [last.as_slice(), last.as_slice()].concat();
-        assert!(assembled.push(&repeated, None).is_none());
-        let mut trailing = first.clone();
-        trailing.extend_from_slice(&last[..last.len() - 1]);
-        assert!(assembled.push(&trailing, None).is_none());
-        let oversized: Vec<_> = (0..5)
-            .flat_map(|offset| fragment(&hello, offset as u8, offset, offset + 1))
-            .collect();
-        assert!(DtlsClientHelloFlight::start(&oversized, true).is_none());
-        assert_eq!(push_cold(&mut assembled, &first), Some(true));
-    }
-
-    #[test]
-    fn dtls_cookie_continuation_checks_echoed_cookie_identity_and_record_floor() {
-        const COOKIE: &[u8] = b"echo";
-        let cold_packet = super::super::tests::dtls_packet();
-        let Some(DtlsClientHelloStart::Complete(cold)) =
-            DtlsClientHelloFlight::start(&cold_packet, false)
-        else {
-            panic!("expected a complete initial ClientHello");
-        };
-        let identity = cold.identity();
-        let check = DtlsCookieCheck {
-            cookie: COOKIE,
-            identity: &identity,
-            floor: 2,
-        };
-        let start = DTLS_RECORD_HEADER_LEN + DTLS_HANDSHAKE_HEADER_LEN;
-        let mut reply = cold_packet.clone();
-        reply[start + 35] = COOKIE.len() as u8;
-        reply.splice(start + 36..start + 36, COOKIE.iter().copied());
-        let total = reply.len() - start;
-        reply[14..17].copy_from_slice(&(total as u32).to_be_bytes()[1..]);
-        reply[18] = 1;
-
-        let single = fragment(&reply, 3, 0, total);
-        assert!(matches!(
-            DtlsClientHelloFlight::start_cookie(&single, check, false),
-            Some(DtlsClientHelloStart::Complete(_))
-        ));
-        assert!(
-            DtlsClientHelloFlight::start_cookie(
-                &single,
-                DtlsCookieCheck { floor: 3, ..check },
-                false
-            )
-            .is_none()
-        );
-        assert!(
-            DtlsClientHelloFlight::start_cookie(
-                &single,
-                DtlsCookieCheck {
-                    cookie: b"other",
-                    ..check
-                },
-                false,
-            )
-            .is_none()
-        );
-        check_fragmented_cookie_hello(&reply, total, check);
-
-        reply[start + 2] ^= 1; // Change the client random.
-        assert!(
-            DtlsClientHelloFlight::start_cookie(&fragment(&reply, 3, 0, total), check, false)
-                .is_none()
-        );
-
-        let mut verify = cold_packet[..start].to_vec();
-        verify[10] = 2;
-        verify[11..13].copy_from_slice(&19u16.to_be_bytes());
-        verify[13] = 3;
-        verify[16] = 7;
-        verify[24] = 7;
-        verify.extend_from_slice(&[0xfe, 0xff, COOKIE.len() as u8]);
-        verify.extend_from_slice(COOKIE);
-        let parsed = DtlsHelloVerify::parse(&verify).unwrap();
-        assert_eq!(parsed.record_number, 2);
-        let challenge = parsed.into_challenge();
-        assert!(challenge.matches(&DtlsHelloVerify::parse(&verify).unwrap()));
-        *verify.last_mut().unwrap() ^= 1;
-        assert!(!challenge.matches(&DtlsHelloVerify::parse(&verify).unwrap()));
-    }
-
-    fn check_fragmented_cookie_hello(reply: &[u8], total: usize, check: DtlsCookieCheck<'_>) {
-        let first = fragment(reply, 3, 0, 40);
-        let Some(DtlsClientHelloStart::Fragmented(mut assembled)) =
-            DtlsClientHelloFlight::start_cookie(&first, check, true)
-        else {
-            panic!("expected a cookie ClientHello fragment");
-        };
-        let last = fragment(reply, 4, 40, total);
-        let grouped = [last.as_slice(), first.as_slice()].concat();
-        assert!(matches!(
-            DtlsClientHelloFlight::start_cookie(&grouped, check, true),
-            Some(DtlsClientHelloStart::Assembled(None))
-        ));
-        assert!(
-            DtlsClientHelloFlight::start_cookie(
-                &grouped,
-                DtlsCookieCheck { floor: 3, ..check },
-                true
-            )
-            .is_none()
-        );
-        assert!(matches!(
-            assembled.push(&last, Some(check)),
-            Some(DtlsClientHelloProgress::Complete(_))
-        ));
-
-        assert!(DtlsClientHelloFlight::start_cookie(&last, check, false).is_none());
-        let Some(DtlsClientHelloStart::Fragmented(mut assembled)) =
-            DtlsClientHelloFlight::start_cookie(&last, check, true)
-        else {
-            panic!("expected a cookie ClientHello tail");
-        };
-        assert!(matches!(
-            assembled.push(&first, Some(check)),
-            Some(DtlsClientHelloProgress::Complete(_))
-        ));
-
-        let Some(DtlsClientHelloStart::Fragmented(mut assembled)) =
-            DtlsClientHelloFlight::start_cookie(&first, check, true)
-        else {
-            panic!("expected a cookie ClientHello head");
-        };
-        assert!(
-            assembled
-                .push(&last, Some(DtlsCookieCheck { floor: 3, ..check }))
-                .is_none()
-        );
-    }
-}
+#[path = "dtls_flight_tests.rs"]
+mod tests;

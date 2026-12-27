@@ -1,0 +1,28 @@
+{{
+  "log": {{
+    "level": "debug"
+  }},
+  "inbounds": [
+    {{
+      "type": "socks",
+      "tag": "socks-in",
+      "listen": "{}",
+      "listen_port": {}
+    }}
+  ],
+  "outbounds": [
+    {{
+      "type": "socks",
+      "tag": "socks-out",
+      "server": "{}",
+      "server_port": {},
+      "udp_over_tcp": {{
+        "enabled": true,
+        "version": 1
+      }}
+    }}
+  ],
+  "route": {{
+    "final": "socks-out"
+  }}
+}}

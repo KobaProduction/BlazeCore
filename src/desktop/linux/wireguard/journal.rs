@@ -35,24 +35,10 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn lock(fingerprint: [u8; 32]) -> io::Result<Self> {
         let journal = NamespaceJournal::lock_wireguard()?;
-        let record = journal.load_record::<Generation>()?.unwrap_or(Generation {
-            version: 5,
-            fingerprint,
-            interfaces: BTreeMap::new(),
-            filter_pending: false,
-            fence_pending: false,
-            fence_authorized: false,
-            fence_identity: None,
-            indices: BTreeMap::new(),
-        });
-        if record.version != 5
-            || record.fingerprint != fingerprint
-            || record.fence_authorized != record.fence_identity.is_some()
-        {
-            return Err(io::Error::other(
-                "native generation journal requires its original canonical interface and peer set",
-            ));
-        }
+        let record = journal
+            .load_record::<Generation>()?
+            .unwrap_or_else(|| Self::empty(fingerprint));
+        Self::validate(&record, fingerprint)?;
         let namespace = journal.namespace.clone();
         Ok(Self {
             shared: Arc::new(Shared {
@@ -62,6 +48,31 @@ impl Journal {
             key: String::new(),
             namespace,
         })
+    }
+
+    fn validate(record: &Generation, fingerprint: [u8; 32]) -> io::Result<()> {
+        if record.version != 5
+            || record.fingerprint != fingerprint
+            || record.fence_authorized != record.fence_identity.is_some()
+        {
+            return Err(io::Error::other(
+                "native generation journal requires its original canonical interface and peer set",
+            ));
+        }
+        Ok(())
+    }
+
+    fn empty(fingerprint: [u8; 32]) -> Generation {
+        Generation {
+            version: 5,
+            fingerprint,
+            interfaces: BTreeMap::new(),
+            filter_pending: false,
+            fence_pending: false,
+            fence_authorized: false,
+            fence_identity: None,
+            indices: BTreeMap::new(),
+        }
     }
     pub(super) fn interface(&self, key: &str) -> Self {
         Self {
@@ -169,58 +180,48 @@ fn durable_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_journal_clear_retains_recovery_authority_for_retry() {
-        let mut record = Generation {
+    fn fenced() -> Generation {
+        Generation {
             version: 5,
             fingerprint: [1; 32],
-            interfaces: BTreeMap::from([("native0".into(), serde_json::json!({"owned":true}))]),
+            interfaces: BTreeMap::new(),
             filter_pending: true,
-            fence_pending: true,
+            fence_pending: false,
             fence_authorized: true,
             fence_identity: Some(FenceIdentity {
                 table: "owned_fence".into(),
                 policy_fingerprint: [2; 32],
             }),
             indices: BTreeMap::from([("native0".into(), 2)]),
-        };
-        let error = durable_update(
-            &mut record,
-            |next| {
-                next.interfaces.clear();
-                next.filter_pending = false;
-                next.fence_pending = false;
-                next.indices.clear();
-            },
-            |_| Err(io::Error::other("injected durable failure")),
-        );
+        }
+    }
+    fn clear(next: &mut Generation) {
+        next.interfaces.clear();
+        next.filter_pending = false;
+        next.fence_pending = false;
+        next.indices.clear();
+    }
+    #[test]
+    fn failed_journal_clear_retains_recovery_authority_for_retry() {
+        let mut record = fenced();
+        record
+            .interfaces
+            .insert("native0".into(), serde_json::json!({"owned":true}));
+        record.fence_pending = true;
+        let error = durable_update(&mut record, clear, |_| {
+            Err(io::Error::other("injected durable failure"))
+        });
         assert!(error.is_err());
         assert!(record.interfaces.contains_key("native0"));
         assert!(record.filter_pending && record.fence_pending);
         assert_eq!(record.indices["native0"], 2);
-        durable_update(
-            &mut record,
-            |next| {
-                next.interfaces.clear();
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
+        durable_update(&mut record, |next| next.interfaces.clear(), |_| Ok(())).unwrap();
         assert!(record.interfaces.is_empty());
         assert!(record.filter_pending && record.fence_pending);
     }
     #[test]
     fn failed_guard_journal_write_does_not_claim_guard_ownership() {
-        let mut record = Generation {
-            version: 5,
-            fingerprint: [1; 32],
-            interfaces: BTreeMap::new(),
-            filter_pending: false,
-            fence_pending: false,
-            fence_authorized: false,
-            fence_identity: None,
-            indices: BTreeMap::new(),
-        };
+        let mut record = Journal::empty([1; 32]);
         assert!(
             durable_update(
                 &mut record,
@@ -236,19 +237,7 @@ mod tests {
     }
     #[test]
     fn failed_stop_phase_write_retains_predeclared_fence_authority() {
-        let mut record = Generation {
-            version: 5,
-            fingerprint: [1; 32],
-            interfaces: BTreeMap::new(),
-            filter_pending: true,
-            fence_pending: false,
-            fence_authorized: true,
-            fence_identity: Some(FenceIdentity {
-                table: "owned_fence".into(),
-                policy_fingerprint: [2; 32],
-            }),
-            indices: BTreeMap::from([("native0".into(), 2)]),
-        };
+        let mut record = fenced();
         assert!(
             durable_update(
                 &mut record,

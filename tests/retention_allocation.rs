@@ -37,11 +37,7 @@ fn assert_same_live_allocations(before: Allocations, after: Allocations) {
 // One test per executable: a mutex would not isolate libtest's other allocations.
 #[test]
 fn compiled_generations_and_rejected_partial_builds_release_their_allocations() {
-    println!("allocator=System; requested Rust heap only; warmup=8; cycles=64; pinned=4");
-    for index in 0..8 {
-        drop(generation(index));
-        failed_compilation();
-    }
+    warmup();
     let empty = ALLOCATOR.snapshot();
     let mut current = generation(0);
     let baseline = ALLOCATOR.snapshot();
@@ -52,37 +48,25 @@ fn compiled_generations_and_rejected_partial_builds_release_their_allocations() 
     for (index, sample) in samples.iter_mut().enumerate() {
         failed_compilation();
         assert_same_live_allocations(baseline, ALLOCATOR.snapshot());
-
-        let previous_owner = Arc::downgrade(&current);
-        let pins: [Arc<Predicate>; 4] =
-            std::array::from_fn(|offset| generation(index * 4 + offset));
-        let weak_pins = pins.each_ref().map(Arc::downgrade);
-        current = generation(index + 1);
-        assert!(
-            previous_owner.upgrade().is_none(),
-            "replaced owner retained"
-        );
-        for (offset, predicate) in pins.iter().enumerate() {
-            assert_eq!(
-                predicate.evaluate(
-                    Some(&format!("host-042-{:04}.test", index * 4 + offset)),
-                    None,
-                    443
-                ),
-                Outcome::Match
-            );
-        }
-        assert!(ALLOCATOR.snapshot().live_bytes > baseline.live_bytes);
-        drop(pins);
-        assert!(weak_pins.iter().all(|pin| pin.upgrade().is_none()));
-        drop(weak_pins);
-        drop(previous_owner);
+        replace_owner(&mut current, index, baseline);
         *sample = ALLOCATOR.snapshot();
         assert_same_live_allocations(baseline, *sample);
     }
     drop(current);
     let destroyed = ALLOCATOR.snapshot();
     assert_same_live_allocations(empty, destroyed);
+    report(&samples, empty, destroyed);
+}
+
+fn warmup() {
+    println!("allocator=System; requested Rust heap only; warmup=8; cycles=64; pinned=4");
+    for index in 0..8 {
+        drop(generation(index));
+        failed_compilation();
+    }
+}
+
+fn report(samples: &[Allocations], empty: Allocations, destroyed: Allocations) {
     for (cycle, sample) in samples.iter().enumerate() {
         println!(
             "cycle={cycle} state=one_owner live_bytes={} live_allocations={} allocations={} peak_bytes={}",
@@ -90,4 +74,34 @@ fn compiled_generations_and_rejected_partial_builds_release_their_allocations() 
         );
     }
     println!("state=owner_destroyed before={empty:?} after={destroyed:?}");
+}
+
+fn verify_pins(pins: &[Arc<Predicate>], index: usize) {
+    for (offset, predicate) in pins.iter().enumerate() {
+        assert_eq!(
+            predicate.evaluate(
+                Some(&format!("host-042-{:04}.test", index * 4 + offset)),
+                None,
+                443
+            ),
+            Outcome::Match
+        );
+    }
+}
+
+fn replace_owner(current: &mut Arc<Predicate>, index: usize, baseline: Allocations) {
+    let previous_owner = Arc::downgrade(current);
+    let pins: [Arc<Predicate>; 4] = std::array::from_fn(|offset| generation(index * 4 + offset));
+    let weak_pins = pins.each_ref().map(Arc::downgrade);
+    *current = generation(index + 1);
+    assert!(
+        previous_owner.upgrade().is_none(),
+        "replaced owner retained"
+    );
+    verify_pins(&pins, index);
+    assert!(ALLOCATOR.snapshot().live_bytes > baseline.live_bytes);
+    drop(pins);
+    assert!(weak_pins.iter().all(|pin| pin.upgrade().is_none()));
+    drop(weak_pins);
+    drop(previous_owner);
 }

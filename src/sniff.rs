@@ -116,37 +116,33 @@ impl StreamProbe {
             self.acceptor = None;
             return;
         }
-        let acceptor = self.acceptor.get_or_insert_with(Box::default);
-        while self.fed < limit {
-            // An exhausted slice signals EOF to rustls, not a temporary read boundary.
-            match acceptor.read_tls(&mut &self.prefix[self.fed..limit]) {
-                Ok(0) | Err(_) => {
-                    self.finished = true;
-                    break;
-                }
-                Ok(read) => self.fed += read,
-            }
-            match acceptor.accept() {
-                Ok(None) => {}
-                Ok(Some(accepted)) => {
-                    self.protocol = Some(Protocol::Tls);
-                    self.hostname = visible_hostname(accepted.client_hello());
-                    self.finished = true;
-                    break;
-                }
-                Err(_) => {
-                    // This is passive inspection: never send the returned TLS alert.
-                    self.finished = true;
-                    break;
-                }
-            }
-        }
+        self.inspect_tls(limit);
         self.finished |= limit == self.max_bytes;
         if self.finished {
             self.acceptor = None;
         }
     }
-
+    fn inspect_tls(&mut self, limit: usize) {
+        let acceptor = self.acceptor.get_or_insert_with(Box::default);
+        while self.fed < limit {
+            // An exhausted slice signals EOF to rustls, not a temporary read boundary.
+            let Ok(read @ 1..) = acceptor.read_tls(&mut &self.prefix[self.fed..limit]) else {
+                self.finished = true;
+                break;
+            };
+            self.fed += read;
+            match acceptor.accept() {
+                Ok(None) => continue,
+                Ok(Some(accepted)) => {
+                    self.protocol = Some(Protocol::Tls);
+                    self.hostname = visible_hostname(accepted.client_hello());
+                }
+                Err(_) => {} // Passive inspection never sends a TLS alert.
+            }
+            self.finished = true;
+            break;
+        }
+    }
     fn inspect_http(&mut self, limit: usize) {
         if let http::Inspection::Finished(head) = self.http.inspect(&self.prefix[..limit]) {
             if let Some(head) = head {

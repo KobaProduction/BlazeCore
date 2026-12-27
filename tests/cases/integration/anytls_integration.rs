@@ -146,12 +146,7 @@ async fn test_anytls_local_https_tls13() -> Result<(), Box<dyn std::error::Error
 /// Test AnyTLS large data transfer (1MB)
 #[tokio::test]
 async fn test_anytls_large_transfer() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_singbox_anytls_client()
-        .with_blazecore_anytls_server()
-        .with_local_http_server()
-        .build()
-        .await?;
+    let fixture = peer_fixture().await?;
 
     // Test 1MB transfer
     let elapsed = timeout(
@@ -175,12 +170,7 @@ async fn test_anytls_large_transfer() -> Result<(), Box<dyn std::error::Error>> 
 /// Test AnyTLS streaming with 10MB transfer
 #[tokio::test]
 async fn test_anytls_streaming_10mb() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_singbox_anytls_client()
-        .with_blazecore_anytls_server()
-        .with_local_http_server()
-        .build()
-        .await?;
+    let fixture = peer_fixture().await?;
 
     // 10MB = 10485760 bytes, timeout 60 seconds
     let elapsed = timeout(
@@ -347,13 +337,20 @@ async fn test_anytls_blazecore_to_singbox_1mb() -> Result<(), Box<dyn std::error
 /// Repeatedly creates and closes streams, then verifies that another request succeeds.
 #[tokio::test]
 async fn test_anytls_rapid_stream_cycles() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_anytls_client()
-        .with_blazecore_anytls_server()
-        .with_local_http_server()
-        .build()
-        .await?;
+    let fixture = native_fixture().await?;
+    run_cycles(&fixture).await?;
 
+    // Final request should still work (proves no resource exhaustion)
+    let result = fixture.test_local_server("/bytes/1024", false).await?;
+    assert!(!result.is_empty(), "Final request should return data");
+
+    eprintln!("[TEST] Rapid stream cycles test passed!");
+    Ok(())
+}
+
+async fn run_cycles(
+    fixture: &common::test_fixture::BuiltFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
     const NUM_CYCLES: usize = 100;
     eprintln!(
         "[TEST] Running {} rapid stream open/close cycles",
@@ -372,24 +369,13 @@ async fn test_anytls_rapid_stream_cycles() -> Result<(), Box<dyn std::error::Err
         "[TEST] Completed {} cycles, verifying session still healthy",
         NUM_CYCLES
     );
-
-    // Final request should still work (proves no resource exhaustion)
-    let result = fixture.test_local_server("/bytes/1024", false).await?;
-    assert!(!result.is_empty(), "Final request should return data");
-
-    eprintln!("[TEST] Rapid stream cycles test passed!");
     Ok(())
 }
 
 /// Test concurrent streams can close simultaneously without exhausting the session
 #[tokio::test]
 async fn test_anytls_concurrent_stream_cleanup() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_blazecore_anytls_client()
-        .with_blazecore_anytls_server()
-        .with_local_http_server()
-        .build()
-        .await?;
+    let fixture = native_fixture().await?;
 
     const NUM_BATCHES: usize = 10;
     const STREAMS_PER_BATCH: usize = 5;
@@ -398,8 +384,21 @@ async fn test_anytls_concurrent_stream_cleanup() -> Result<(), Box<dyn std::erro
         "[TEST] Running {} batches of {} concurrent streams",
         NUM_BATCHES, STREAMS_PER_BATCH
     );
+    run_batches(&fixture, NUM_BATCHES).await?;
 
-    for batch in 0..NUM_BATCHES {
+    // Verify session is still healthy after all the churn
+    let final_result = fixture.test_local_server("/bytes/2048", false).await?;
+    assert!(!final_result.is_empty());
+
+    eprintln!("[TEST] Concurrent stream cleanup test passed!");
+    Ok(())
+}
+
+async fn run_batches(
+    fixture: &common::test_fixture::BuiltFixture,
+    batches: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for batch in 0..batches {
         // Launch concurrent requests using fixed paths
         let (r1, r2, r3, r4, r5) = tokio::join!(
             fixture.test_local_server("/bytes/1024", false),
@@ -413,11 +412,26 @@ async fn test_anytls_concurrent_stream_cleanup() -> Result<(), Box<dyn std::erro
             result.map_err(|error| format!("batch {batch} stream {index} failed: {error}"))?;
         }
     }
-
-    // Verify session is still healthy after all the churn
-    let final_result = fixture.test_local_server("/bytes/2048", false).await?;
-    assert!(!final_result.is_empty());
-
-    eprintln!("[TEST] Concurrent stream cleanup test passed!");
     Ok(())
+}
+
+async fn peer_fixture() -> Result<common::test_fixture::BuiltFixture, Box<dyn std::error::Error>> {
+    let fixture = ProxyTestFixture::new()
+        .with_singbox_anytls_client()
+        .with_blazecore_anytls_server()
+        .with_local_http_server()
+        .build()
+        .await?;
+    Ok(fixture)
+}
+
+async fn native_fixture() -> Result<common::test_fixture::BuiltFixture, Box<dyn std::error::Error>>
+{
+    let fixture = ProxyTestFixture::new()
+        .with_blazecore_anytls_client()
+        .with_blazecore_anytls_server()
+        .with_local_http_server()
+        .build()
+        .await?;
+    Ok(fixture)
 }

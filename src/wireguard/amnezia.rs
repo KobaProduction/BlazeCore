@@ -20,7 +20,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use super::{
     MAX_DATAGRAM, PeerSettings,
-    io::{IpSink, IpSource, UdpReceiver, UdpSender},
+    io::{Factory, IpSink, UdpSender},
     peer_refresh::PeerEndpointUpdate,
 };
 use crate::atomic::AtomicU64;
@@ -59,6 +59,21 @@ pub(super) struct Device {
     sessions: Vec<Session>,
 }
 
+struct Outputs {
+    sender: UdpSender,
+    sink: IpSink,
+}
+impl Outputs {
+    fn new(sender: UdpSender, sink: IpSink) -> Self {
+        Self { sender, sink }
+    }
+}
+fn periodic(period: Duration) -> tokio::time::Interval {
+    let mut timer = interval(period);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timer
+}
+
 impl Device {
     pub fn new(
         config: Amnezia3Config,
@@ -72,85 +87,107 @@ impl Device {
         let secret = StaticSecret::from(secret);
         let public = PublicKey::from(&secret);
         let limiter = Arc::new(RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT));
-        let mut by_key = HashMap::with_capacity(peers.len());
-        let mut by_index = HashMap::with_capacity(peers.len());
-        let mut sessions = Vec::with_capacity(peers.len());
-        for peer in peers {
-            let key = peer.public_key.0;
-            let position = sessions.len();
-            let index = loop {
-                let index = rand::random::<u32>() >> 8;
-                if let Entry::Vacant(entry) = by_index.entry(index) {
-                    entry.insert(position);
-                    break index;
-                }
-            };
-            let tunnel = Tunn::new_with_amnezia3(
-                secret.clone(),
-                PublicKey::from(key),
-                peer.preshared_key.map(|key| key.0),
-                peer.keepalive,
-                index,
-                Some(limiter.clone()),
-                config.clone(),
-            )
-            .map_err(|_| io::Error::other("invalid AmneziaWG provider configuration"))?;
-            by_key.insert(key, position);
-            sessions.push(Session {
-                public_key: key,
-                allowed_ips: peer.allowed_ips,
-                endpoint: peer.endpoint,
-                tunnel,
-            });
-        }
-        Ok(Self {
+        let mut device = Self {
             config,
             secret,
             public,
             limiter,
-            by_key,
-            by_index,
-            sessions,
-        })
+            by_key: HashMap::with_capacity(peers.len()),
+            by_index: HashMap::with_capacity(peers.len()),
+            sessions: Vec::with_capacity(peers.len()),
+        };
+        for peer in peers {
+            device.add_peer(peer)?;
+        }
+        Ok(device)
+    }
+    fn session_index(&mut self, position: usize) -> u32 {
+        loop {
+            let index = rand::random::<u32>() >> 8;
+            if let Entry::Vacant(entry) = self.by_index.entry(index) {
+                entry.insert(position);
+                return index;
+            }
+        }
+    }
+    fn add_peer(&mut self, peer: PeerSettings) -> io::Result<()> {
+        let key = peer.public_key.0;
+        let position = self.sessions.len();
+        let index = self.session_index(position);
+        let tunnel = self.tunnel(&peer, index)?;
+        self.by_key.insert(key, position);
+        self.sessions.push(Session {
+            public_key: key,
+            allowed_ips: peer.allowed_ips,
+            endpoint: peer.endpoint,
+            tunnel,
+        });
+        Ok(())
+    }
+    fn tunnel(&self, peer: &PeerSettings, index: u32) -> io::Result<Tunn> {
+        Tunn::new_with_amnezia3(
+            self.secret.clone(),
+            PublicKey::from(peer.public_key.0),
+            peer.preshared_key.as_ref().map(|key| key.0),
+            peer.keepalive,
+            index,
+            Some(self.limiter.clone()),
+            self.config.clone(),
+        )
+        .map_err(|_| io::Error::other("invalid AmneziaWG provider configuration"))
     }
 
     pub async fn run(
         mut self,
         name: &str,
-        sender: UdpSender,
-        mut receiver: UdpReceiver,
-        sink: IpSink,
-        mut source: IpSource,
+        udp: Factory,
+        ip: super::backend::IpPair,
         mut updates: tokio::sync::mpsc::Receiver<Vec<PeerEndpointUpdate>>,
     ) -> io::Result<()> {
+        let (sender, mut receiver) = udp.into_pair();
+        let mut source = ip.source;
+        let outputs = Outputs::new(sender, ip.sink);
         // An additional byte lets the direct socket detect oversized datagrams.
         let mut input = [0; MAX_DATAGRAM + 1];
         let mut output = [0; MAX_DATAGRAM];
-        let mut ticks = interval(Duration::from_millis(250));
-        let mut report = interval(Duration::from_secs(60));
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        report.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut ticks = periodic(Duration::from_millis(250));
+        let mut report = periodic(Duration::from_secs(60));
         loop {
             tokio::select! {
-                _received = receiver.recv_datagram(&mut input) => {
-                    let (length, address) = _received?;
-                    if length > MAX_DATAGRAM {
-                        sink.drops.fetch_add(1, Ordering::Relaxed);
-                        continue;
+            received = receiver.recv_datagram(&mut input) => self.handle_datagram(received?, &mut input, &mut output, &outputs).await?,
+                packet = source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
+                        Some(updates) = updates.recv() => self.update_endpoints(updates),
+                        _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,
+                        _ = report.tick() => self.report(name),
                     }
-                    self.receive(&mut input[..length], address, &mut output, &sender, &sink).await?;
-                }
-                _packet = source.receiver.recv() => {
-                    let packet = _packet.ok_or(io::ErrorKind::BrokenPipe)?;
-                    self.send(&packet, &mut output, &sender, &sink).await;
-                }
-                Some(_updates) = updates.recv() => self.update_endpoints(_updates),
-                _ = ticks.tick() => self.tick(&mut output, &sender, &sink.drops).await,
-                _ = report.tick() => self.report(name),
-            }
         }
     }
-
+    async fn send_packet(
+        &mut self,
+        packet: Option<crate::ip_stack::packet::PacketBuffer>,
+        output: &mut [u8],
+        outputs: &Outputs,
+    ) -> io::Result<()> {
+        let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
+        self.send(&packet, output, &outputs.sender, &outputs.sink)
+            .await;
+        Ok(())
+    }
+    async fn handle_datagram(
+        &mut self,
+        received: (usize, SocketAddr),
+        input: &mut [u8],
+        output: &mut [u8],
+        outputs: &Outputs,
+    ) -> io::Result<()> {
+        let (length, address) = received;
+        if length > MAX_DATAGRAM {
+            outputs.sink.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.receive(&mut input[..length], address, output, outputs)
+            .await
+    }
     fn update_endpoints(&mut self, updates: Vec<PeerEndpointUpdate>) {
         for update in updates {
             if let Some(&peer) = self.by_key.get(&update.key) {
@@ -177,8 +214,7 @@ impl Device {
         datagram: &mut [u8],
         address: SocketAddr,
         output: &mut [u8],
-        sender: &UdpSender,
-        sink: &IpSink,
+        outputs: &Outputs,
     ) -> io::Result<()> {
         let verified = PacketClassifier::from_config(&self.config).verify_datagram(
             &self.limiter,
@@ -190,21 +226,29 @@ impl Device {
         let packet = match verified {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(reply)) => {
-                send_datagram(sender, reply, address, &sink.drops).await;
+                send_datagram(&outputs.sender, reply, address, &outputs.sink.drops).await;
                 return Ok(());
             }
             Err(_) => return Ok(()),
         };
+        self.dispatch(packet, address, output, outputs).await
+    }
+    async fn dispatch(
+        &mut self,
+        packet: Packet<'_>,
+        address: SocketAddr,
+        output: &mut [u8],
+        outputs: &Outputs,
+    ) -> io::Result<()> {
         let Some(index) = self.peer_index(&packet) else {
             return Ok(());
         };
         let session = &mut self.sessions[index];
-        if !sender.supports_roaming() && session.endpoint != Some(address) {
+        if !outputs.sender.supports_roaming() && session.endpoint != Some(address) {
             return Ok(());
         }
-        session.receive(packet, address, output, sender, sink).await
+        session.receive(packet, address, output, outputs).await
     }
-
     async fn send(&mut self, packet: &[u8], output: &mut [u8], sender: &UdpSender, sink: &IpSink) {
         let Some((session, address)) = self.route(packet, sink.mtu) else {
             sink.drops.fetch_add(1, Ordering::Relaxed);
@@ -261,16 +305,29 @@ impl Session {
         packet: Packet<'_>,
         address: SocketAddr,
         output: &mut [u8],
-        sender: &UdpSender,
-        sink: &IpSink,
+        outputs: &Outputs,
     ) -> io::Result<()> {
         // A cookie reply is not proof of the peer's static identity or session key.
         let cookie = matches!(packet, Packet::PacketCookieReply(_));
         let result = self.tunnel.handle_verified_packet(packet, output);
-        let allowed = match result {
-            TunnResult::Done if cookie => return Ok(()),
-            TunnResult::Done => true,
-            TunnResult::Err(_) => return Ok(()),
+        if self.accept(result, cookie, address, outputs).await? {
+            self.update_endpoint(address);
+            self.flush(output, address, &outputs.sender, &outputs.sink.drops)
+                .await;
+        }
+        Ok(())
+    }
+    async fn accept(
+        &mut self,
+        result: TunnResult<'_>,
+        cookie: bool,
+        address: SocketAddr,
+        outputs: &Outputs,
+    ) -> io::Result<bool> {
+        let Outputs { sender, sink } = outputs;
+        Ok(match result {
+            TunnResult::Done => !cookie,
+            TunnResult::Err(_) => false,
             TunnResult::WriteToNetwork(response) => {
                 send_datagram(sender, response, address, &sink.drops).await;
                 true
@@ -281,14 +338,8 @@ impl Session {
             TunnResult::WriteToTunnelV6(packet, source) => {
                 self.deliver(packet, source.into(), sink)?
             }
-        };
-        if allowed {
-            self.update_endpoint(address);
-            self.flush(output, address, sender, &sink.drops).await;
-        }
-        Ok(())
+        })
     }
-
     fn deliver(&self, packet: &[u8], source: IpAddr, sink: &IpSink) -> io::Result<bool> {
         if !self.allows(source) {
             sink.drops.fetch_add(1, Ordering::Relaxed);
@@ -341,195 +392,4 @@ async fn send_datagram(sender: &UdpSender, packet: &[u8], address: SocketAddr, d
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{config::wireguard::WireguardKey, ip_stack::wake::Wake};
-    use awgtun::amnezia::PaddingConfig;
-    use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
-
-    fn network_packet(result: TunnResult<'_>) -> Vec<u8> {
-        match result {
-            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
-            other => panic!("expected AWG network packet, received {other:?}"),
-        }
-    }
-
-    fn protected_profile() -> Amnezia3Config {
-        let mut profile = Amnezia3Config::wireguard_compatible();
-        profile.paddings = PaddingConfig::new(12, 12, 12, 12).unwrap();
-        profile.header_protection_key = Some([3; 32]);
-        profile.random_trailers = true;
-        profile
-    }
-
-    #[test]
-    fn protected_cookie_challenge_allows_a_retry_under_load() {
-        let profile = protected_profile();
-        let address = "127.0.0.1".parse().unwrap();
-        let public = PublicKey::from(&StaticSecret::from([1; 32]));
-        let limiter = RateLimiter::new(&public, 0);
-        let mut peer = Tunn::new_with_amnezia3(
-            StaticSecret::from([2; 32]),
-            public,
-            None,
-            None,
-            123,
-            None,
-            profile.clone(),
-        )
-        .unwrap();
-        let mut scratch = [0; MAX_DATAGRAM];
-        let mut init = network_packet(peer.format_handshake_initiation(&mut scratch, false));
-        let mut response = [0; MAX_DATAGRAM];
-        let classifier = PacketClassifier::from_config(&profile);
-        let cookie = classifier
-            .verify_datagram(&limiter, address, &mut init, &mut response, false)
-            .expect_err("the first handshake does not know the cookie");
-        let cookie = network_packet(cookie);
-        assert!((76..awgtun::amnezia::AWG31_DEFAULT_UDP_WINDOW as usize).contains(&cookie.len()));
-        assert!(matches!(
-            peer.decapsulate(Some(address), &cookie, &mut scratch),
-            TunnResult::Done
-        ));
-        let mut retry = network_packet(peer.format_handshake_initiation(&mut scratch, true));
-        assert!(matches!(
-            classifier.verify_datagram(&limiter, address, &mut retry, &mut response, false),
-            Ok(Packet::HandshakeInit(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn direct_roaming_requires_authentication_and_allowed_source() {
-        let profile = protected_profile();
-
-        let original = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let original_addr = original.local_addr().unwrap();
-        let roaming = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let new_addr = roaming.local_addr().unwrap();
-        let server_secret = [1; 32];
-        let client_secret = StaticSecret::from([2; 32]);
-        let client_public = PublicKey::from(&client_secret);
-        let preshared_key = [4; 32];
-        let peer = PeerSettings {
-            public_key: WireguardKey(*client_public.as_bytes()),
-            preshared_key: Some(WireguardKey(preshared_key)),
-            allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
-            endpoint: None,
-            keepalive: Some(25),
-        };
-        let mut server = Device::new(profile.clone(), server_secret, vec![peer]).unwrap();
-        assert_eq!(server.sessions[0].tunnel.persistent_keepalive(), Some(25));
-        let mut client = Tunn::new_with_amnezia3(
-            client_secret,
-            PublicKey::from(&StaticSecret::from(server_secret)),
-            Some(preshared_key),
-            None,
-            123,
-            None,
-            profile,
-        )
-        .unwrap();
-        let drops = Arc::default();
-        let (factory, _, _) = super::super::io::Factory::new(
-            Some("127.0.0.1:0".parse().unwrap()),
-            None,
-            Arc::clone(&drops),
-            &crate::socket_util::EgressSockets::Standalone,
-        )
-        .unwrap();
-        let (sender, _receiver) = factory.into_pair();
-        let (wake, _wake_reader) = Wake::new().unwrap();
-        let (incoming, mut delivered) = mpsc::channel(1);
-        let sink = IpSink {
-            sender: incoming,
-            wake: Some(wake),
-            mtu: 1408,
-            drops,
-            budget: None,
-        };
-        let mut scratch = [0; MAX_DATAGRAM];
-
-        let init = network_packet(client.format_handshake_initiation(&mut scratch, false));
-        server
-            .receive(
-                &mut init.clone(),
-                original_addr,
-                &mut scratch,
-                &sender,
-                &sink,
-            )
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
-        let mut response = [0; MAX_DATAGRAM];
-        let (len, source) = timeout(Duration::from_secs(2), original.recv_from(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        let keepalive =
-            network_packet(client.decapsulate(Some(source.ip()), &response[..len], &mut scratch));
-        server
-            .receive(&mut init.clone(), new_addr, &mut scratch, &sender, &sink)
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
-
-        let mut forged_keepalive = keepalive.clone();
-        *forged_keepalive.last_mut().unwrap() ^= 1;
-        server
-            .receive(
-                &mut forged_keepalive,
-                new_addr,
-                &mut scratch,
-                &sender,
-                &sink,
-            )
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
-
-        let mut inner = [0; 20];
-        inner[0] = 0x45;
-        inner[3] = 20;
-        inner[12..16].copy_from_slice(&[10, 0, 0, 3]);
-        inner[16..20].copy_from_slice(&[10, 0, 0, 1]);
-        let mut data = network_packet(client.encapsulate(&inner, &mut scratch));
-        server
-            .receive(&mut data, new_addr, &mut scratch, &sender, &sink)
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(original_addr));
-        assert!(delivered.try_recv().is_err());
-
-        server
-            .receive(
-                &mut keepalive.clone(),
-                new_addr,
-                &mut scratch,
-                &sender,
-                &sink,
-            )
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(new_addr));
-        server
-            .receive(
-                &mut keepalive.clone(),
-                original_addr,
-                &mut scratch,
-                &sender,
-                &sink,
-            )
-            .await
-            .unwrap();
-        assert_eq!(server.sessions[0].endpoint, Some(new_addr));
-
-        inner[15] = 2;
-        let mut data = network_packet(client.encapsulate(&inner, &mut scratch));
-        server
-            .receive(&mut data, new_addr, &mut scratch, &sender, &sink)
-            .await
-            .unwrap();
-        assert_eq!(&*delivered.try_recv().unwrap(), &inner);
-    }
-}
+mod tests;

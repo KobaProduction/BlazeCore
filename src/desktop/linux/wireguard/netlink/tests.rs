@@ -23,19 +23,22 @@ async fn netlink_refuses_invalid_set_before_sending_it() {
         .set_device(
             WireguardFamily(42, Protocol::Wireguard),
             index,
-            DeviceChanges::Configure {
+            DeviceChanges::Configure(DeviceConfig {
                 private_key: &[1; 32],
                 listen_port: 0,
                 fwmark: 0,
-                peers: &[PeerConfig {
-                    public_key: &[2; 32],
-                    preshared_key: None,
-                    endpoint: Some("192.0.2.2:51820".parse().unwrap()),
-                    keepalive: 0,
-                    allowed_ips: &[],
-                }],
-            },
+                peers: &[invalid_peer()],
+            }),
         )
         .await;
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+fn invalid_peer() -> PeerConfig<'static> {
+    PeerConfig {
+        public_key: &[2; 32],
+        preshared_key: None,
+        endpoint: Some("192.0.2.2:51820".parse().unwrap()),
+        keepalive: 0,
+        allowed_ips: &[],
+    }
 }

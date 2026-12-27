@@ -68,32 +68,36 @@ async fn egress(label: u8) -> io::Result<(SocketAddr, tokio_util::task::AbortOnD
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let address = tcp.local_addr()?;
     let udp = UdpSocket::bind(address).await?;
-    let task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut bytes = [0; 2048];
-        loop {
-            tokio::select! {
-                _accepted = tcp.accept() => {
-                    let (mut socket, _) = _accepted.unwrap();
-                    tasks.spawn(async move {
-                        let mut bytes = [0; 2048];
-                        while let Ok(n) = socket.read(&mut bytes).await {
-                            if n == 0 { break; }
-                            socket.write_all(&[label]).await?;
-                            socket.write_all(&bytes[..n]).await?;
-                        }
-                        io::Result::Ok(())
-                    });
-                }
-                _received = udp.recv_from(&mut bytes) => {
-                    let (n, peer) = _received.unwrap();
-                    udp.send_to(&[&[label], &bytes[..n]].concat(), peer).await.unwrap();
-                }
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-            }
-        }
-    });
+    let task = tokio::spawn(serve_egress(tcp, udp, label));
     Ok((address, tokio_util::task::AbortOnDropHandle::new(task)))
+}
+async fn serve_egress(tcp: TcpListener, udp: UdpSocket, label: u8) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut bytes = [0; 2048];
+    loop {
+        tokio::select! {
+                        _accepted = tcp.accept() => {
+                            let (socket, _) = _accepted.unwrap();
+        tasks.spawn(echo_label(socket,label));
+                        }
+                        _received = udp.recv_from(&mut bytes) => {
+                            let (n, peer) = _received.unwrap();
+                            udp.send_to(&[&[label], &bytes[..n]].concat(), peer).await.unwrap();
+                        }
+                        _ = tasks.join_next(), if !tasks.is_empty() => {}
+                    }
+    }
+}
+async fn echo_label(mut socket: TcpStream, label: u8) -> io::Result<()> {
+    let mut bytes = [0; 2048];
+    while let Ok(n) = socket.read(&mut bytes).await {
+        if n == 0 {
+            break;
+        }
+        socket.write_all(&[label]).await?;
+        socket.write_all(&bytes[..n]).await?;
+    }
+    io::Result::Ok(())
 }
 
 fn config(
@@ -167,6 +171,14 @@ fn embedded_selector_preserves_live_tcp_udp_and_rejects_previous_session() -> an
         .build()?;
     let (east, _east) = runtime.block_on(egress(b'E'))?;
     let (west, _west) = runtime.block_on(egress(b'W'))?;
+    let (ports, yaml) = reserve_ports(east, west);
+    let old_id = first_session(&runtime, ports[0], &yaml)?;
+    check_released(&ports)?;
+    next_session(&runtime, ports[0], &yaml, old_id)?;
+    attached_session(&runtime, ports[0], yaml, old_id)?;
+    check_released(&ports)
+}
+fn reserve_ports(east: SocketAddr, west: SocketAddr) -> (Vec<SocketAddr>, String) {
     let reservations: Vec<_> = (0..3)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -176,33 +188,21 @@ fn embedded_selector_preserves_live_tcp_udp_and_rejects_previous_session() -> an
         .collect();
     let yaml = config(ports[0], east, west, [ports[1], ports[2]]);
     drop(reservations);
-    let (first, mut output) = start(&yaml);
-    let entry = ports[0];
-    let mut retained = runtime.block_on(async {
-        timeout(Duration::from_secs(10), async {
-            blazecore_test_support::xray::wait_socks(entry).await?;
-            let mut stream = tcp(entry).await?;
-            echo(&mut stream, b'E').await?;
-            udp(first.0, &mut output, 40001, b'E').await?;
-            io::Result::Ok(stream)
-        })
-        .await
-    })??;
+    (ports, yaml)
+}
+
+type Runtime = tokio::runtime::Runtime;
+type Output = mpsc::Receiver<PacketBuffer>;
+
+fn first_session(runtime: &Runtime, entry: SocketAddr, yaml: &str) -> anyhow::Result<c_long> {
+    let (first, mut output) = start(yaml);
+    let mut retained = runtime.block_on(initial_stream(first.0, entry, &mut output))?;
     let active_id = first.0;
     let status = runtime.block_on(async {
         tokio::task::spawn_blocking(move || select_outbound(active_id, "route", "west")).await
     })?;
     assert_eq!(status, SelectorStatus::Applied);
-    runtime.block_on(async {
-        timeout(Duration::from_secs(10), async {
-            echo(&mut retained, b'E').await?;
-            echo(&mut tcp(entry).await?, b'W').await?;
-            udp(first.0, &mut output, 40001, b'E').await?;
-            udp(first.0, &mut output, 40002, b'W').await?;
-            io::Result::Ok(())
-        })
-        .await
-    })??;
+    runtime.block_on(switched(first.0, entry, &mut output, &mut retained))?;
     assert!(PROTECTED.load(Ordering::Relaxed) > 0);
     assert_eq!(CALLBACK_ERRORS.load(Ordering::Relaxed), 0);
     let old_id = first.0;
@@ -212,17 +212,64 @@ fn embedded_selector_preserves_live_tcp_udp_and_rejects_previous_session() -> an
         select_outbound(old_id, "route", "east"),
         SelectorStatus::NotRunning
     );
-    for port in &ports {
+    Ok(old_id)
+}
+
+async fn initial_stream(
+    id: c_long,
+    entry: SocketAddr,
+    output: &mut Output,
+) -> anyhow::Result<TcpStream> {
+    Ok(timeout(Duration::from_secs(10), async {
+        blazecore_test_support::xray::wait_socks(entry).await?;
+        let mut stream = tcp(entry).await?;
+        echo(&mut stream, b'E').await?;
+        udp(id, output, 40001, b'E').await?;
+        io::Result::Ok(stream)
+    })
+    .await??)
+}
+async fn switched(
+    id: c_long,
+    entry: SocketAddr,
+    output: &mut Output,
+    retained: &mut TcpStream,
+) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        echo(retained, b'E').await?;
+        echo(&mut tcp(entry).await?, b'W').await?;
+        udp(id, output, 40001, b'E').await?;
+        udp(id, output, 40002, b'W').await?;
+        io::Result::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+fn check_released(ports: &[SocketAddr]) -> anyhow::Result<()> {
+    for port in ports {
         drop(std::net::TcpListener::bind(port)?);
     }
-
-    let (second, _output) = start(&yaml);
+    Ok(())
+}
+fn next_session(
+    runtime: &Runtime,
+    entry: SocketAddr,
+    yaml: &str,
+    old_id: c_long,
+) -> anyhow::Result<()> {
+    let (second, _output) = start(yaml);
     assert!(second.0 > old_id);
     ios::blazecore_stop(old_id);
     assert_eq!(
         select_outbound(old_id, "route", "west"),
         SelectorStatus::NotRunning
     );
+    check_default(runtime, entry)?;
+    drop(second);
+    assert!(!common::is_service_running());
+    Ok(())
+}
+fn check_default(runtime: &Runtime, entry: SocketAddr) -> anyhow::Result<()> {
     runtime.block_on(async {
         timeout(Duration::from_secs(10), async {
             blazecore_test_support::xray::wait_socks(entry).await?;
@@ -230,28 +277,23 @@ fn embedded_selector_preserves_live_tcp_udp_and_rejects_previous_session() -> an
         })
         .await
     })??;
-    drop(second);
-    assert!(!common::is_service_running());
+    Ok(())
+}
+
+fn attached_session(
+    runtime: &Runtime,
+    entry: SocketAddr,
+    yaml: String,
+    old_id: c_long,
+) -> anyhow::Result<()> {
     let (peer, fd) = std::os::unix::net::UnixStream::pair()?;
-    let start = common::ServiceStart::acquire().unwrap();
-    let third = start.start(
-        yaml,
-        common::TunnelSource::AttachedFd(fd.into()),
-        Arc::new(crate::tun::FnSocketProtector::new(|_| Ok(()))),
-        None,
-    )?;
+    let third = start_attached(yaml, fd)?;
     assert!(third > old_id);
     assert_eq!(
         select_outbound(old_id, "route", "west"),
         SelectorStatus::NotRunning
     );
-    runtime.block_on(async {
-        timeout(Duration::from_secs(10), async {
-            blazecore_test_support::xray::wait_socks(entry).await?;
-            echo(&mut tcp(entry).await?, b'E').await
-        })
-        .await
-    })??;
+    check_default(runtime, entry)?;
     assert_eq!(
         select_outbound(third, "route", "west"),
         SelectorStatus::Applied
@@ -260,8 +302,16 @@ fn embedded_selector_preserves_live_tcp_udp_and_rejects_previous_session() -> an
     assert!(common::is_service_running());
     ios::blazecore_stop(third);
     drop(peer);
-    for port in ports {
-        drop(std::net::TcpListener::bind(port)?);
-    }
     Ok(())
+}
+
+fn start_attached(yaml: String, fd: std::os::unix::net::UnixStream) -> anyhow::Result<c_long> {
+    let start = common::ServiceStart::acquire().unwrap();
+    let third = start.start(
+        yaml,
+        common::TunnelSource::AttachedFd(fd.into()),
+        Arc::new(crate::tun::FnSocketProtector::new(|_| Ok(()))),
+        None,
+    )?;
+    Ok(third)
 }

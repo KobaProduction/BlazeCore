@@ -68,14 +68,7 @@ async fn exchange(client: &mut TcpStream, upstream: &mut TcpStream) {
 async fn anti_dpi_profile_reload_updates_new_flows_and_retains_established_flows() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin.local_addr().unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_addr = reservation.local_addr().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.json");
-    replace_config(&path, &config(proxy_addr, origin_addr, "hOsT"));
-    drop(reservation);
-    let mut process = Process::start(&path, &[]);
-    process.wait_for("Servers ready").await;
+    let (proxy_addr, mut process, _directory, path) = start_reload(origin_addr).await;
     let (mut client, mut upstream) = open_flow(proxy_addr, &origin, "hOsT").await;
 
     replace_config(&path, &config(proxy_addr, origin_addr, "invalid"));
@@ -91,19 +84,47 @@ async fn anti_dpi_profile_reload_updates_new_flows_and_retains_established_flows
     exchange(&mut client, &mut upstream).await;
 }
 
+async fn start_reload(
+    origin_addr: SocketAddr,
+) -> (SocketAddr, Process, tempfile::TempDir, std::path::PathBuf) {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = reservation.local_addr().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    replace_config(&path, &config(proxy_addr, origin_addr, "hOsT"));
+    drop(reservation);
+    let mut process = Process::start(&path, &[]);
+    process.wait_for("Servers ready").await;
+    (proxy_addr, process, directory, path)
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_config_edit_switches_disables_and_restores_anti_dpi_for_new_flows() {
-    use crate::clash_api::runtime_config::{AdminFixture, set};
+    let (origin, proxy, mut fixture, binding) = open_admin_case().await;
+    let original = fixture.runtime().await;
+    let (mut client, mut upstream) = open_flow(proxy, &origin, "hOsT").await;
+    invalid_edit(&fixture, &original, &binding).await;
+    drop(open_flow(proxy, &origin, "hOsT").await);
+    let switched = switch_profile(&fixture, &original, &binding).await;
+    assert_stale(&fixture, &original, &binding).await;
+    drop(open_flow(proxy, &origin, "HOST").await);
+    exchange(&mut client, &mut upstream).await;
+    reload_and_disable(&mut fixture, proxy, &origin, switched, binding).await;
+    drop(open_flow(proxy, &origin, "Host").await);
+    fixture.assert_file_unchanged();
 
+    fixture.reset().await;
+    drop(open_flow(proxy, &origin, "hOsT").await);
+}
+
+#[cfg(unix)]
+async fn open_admin_case() -> (TcpListener, SocketAddr, AdminFixture, String) {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = reservation.local_addr().unwrap();
-    let document = blazecore_test_support::config::document(&config(
-        proxy,
-        origin.local_addr().unwrap(),
-        "hOsT",
-    ));
+    let config = config(proxy, origin.local_addr().unwrap(), "hOsT");
+    let document = blazecore_test_support::config::document(&config);
     let inbound = document["inbounds"]
         .as_object()
         .unwrap()
@@ -114,24 +135,28 @@ async fn runtime_config_edit_switches_disables_and_restores_anti_dpi_for_new_flo
     let binding = format!("/routing/{routing}/rules/0/anti_dpi");
     drop(reservation);
 
-    let mut fixture = AdminFixture::start(document).await;
-    let original = fixture.runtime().await;
-    let (mut client, mut upstream) = open_flow(proxy, &origin, "hOsT").await;
+    let fixture = AdminFixture::start(document).await;
+    (origin, proxy, fixture, binding)
+}
 
+#[cfg(unix)]
+async fn invalid_edit(fixture: &AdminFixture, original: &Value, binding: &str) {
     let invalid = json!([
         set(
             "/settings/anti_dpi_profiles/host-case/host_spelling",
             "HOST"
         ),
-        set(&binding, "unknown-profile"),
+        set(binding, "unknown-profile"),
     ]);
-    assert_eq!(fixture.edit(&original, invalid).await.0, 422);
-    assert_eq!(fixture.runtime().await, original);
-    drop(open_flow(proxy, &origin, "hOsT").await);
+    assert_eq!(fixture.edit(original, invalid).await.0, 422);
+    assert_eq!(fixture.runtime().await, *original);
+}
 
-    let switched = fixture
+#[cfg(unix)]
+async fn switch_profile(fixture: &AdminFixture, original: &Value, binding: &str) -> Value {
+    fixture
         .apply(
-            &original,
+            original,
             json!([
                 set(
                     "/settings/anti_dpi_profiles/new~1case~0",
@@ -139,24 +164,35 @@ async fn runtime_config_edit_switches_disables_and_restores_anti_dpi_for_new_flo
                         "strategy": "http_host_case", "host_spelling": "HOST"
                     })
                 ),
-                set(&binding, "new/case~"),
+                set(binding, "new/case~"),
             ]),
         )
-        .await;
+        .await
+}
+
+#[cfg(unix)]
+async fn assert_stale(fixture: &AdminFixture, original: &Value, binding: &str) {
     assert_eq!(
         fixture
-            .edit(&original, json!([set(&binding, "host-case")]))
+            .edit(original, json!([set(binding, "host-case")]))
             .await
             .0,
         409
     );
-    drop(open_flow(proxy, &origin, "HOST").await);
-    exchange(&mut client, &mut upstream).await;
+}
 
+#[cfg(unix)]
+async fn reload_and_disable(
+    fixture: &mut AdminFixture,
+    proxy: SocketAddr,
+    origin: &TcpListener,
+    switched: Value,
+    binding: String,
+) {
     fixture.process.wait_for("Servers ready").await;
     fixture.process.signal(libc::SIGHUP);
     fixture.process.wait_for("Servers ready").await;
-    drop(open_flow(proxy, &origin, "HOST").await);
+    drop(open_flow(proxy, origin, "HOST").await);
     let after_signal = fixture.runtime().await;
     assert_eq!(after_signal["epoch"], switched["epoch"]);
 
@@ -169,9 +205,7 @@ async fn runtime_config_edit_switches_disables_and_restores_anti_dpi_for_new_flo
             ]),
         )
         .await;
-    drop(open_flow(proxy, &origin, "Host").await);
-    fixture.assert_file_unchanged();
-
-    fixture.reset().await;
-    drop(open_flow(proxy, &origin, "hOsT").await);
 }
+
+#[cfg(unix)]
+use crate::clash_api::runtime_config::{AdminFixture, set};

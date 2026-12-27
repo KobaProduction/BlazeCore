@@ -55,17 +55,7 @@ impl Dialer {
         else {
             return Ok(Self::Native);
         };
-        let address: SocketAddr = address
-            .to_str()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .parse()
-            .map_err(io::Error::other)?;
-        if !address.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XHTTP Browser Dialer requires a loopback address",
-            ));
-        }
+        let address = browser_address(&address)?;
         if dry_run {
             return Ok(Self::Check);
         }
@@ -175,6 +165,20 @@ struct Extra<'a> {
     cookies: BTreeMap<&'a str, &'a str>,
 }
 
+impl Listener {
+    fn new(bound: SocketAddr, sender: mpsc::Sender<Worker>, bridge: &Arc<Bridge>) -> Self {
+        let token = crate::uuid_util::generate_uuid();
+        Self {
+            authority: bound.to_string(),
+            origin: format!("http://{bound}"),
+            page: Bytes::from(include_str!("browser.html").replace("__DIALER_TOKEN__", &token)),
+            token,
+            workers: Arc::new(Semaphore::new(MAX_WORKERS)),
+            ready: sender,
+            bridge: Arc::downgrade(bridge),
+        }
+    }
+}
 impl Bridge {
     async fn listen(address: SocketAddr) -> io::Result<(Arc<Self>, SocketAddr)> {
         let listener = TcpListener::bind(address).await?;
@@ -184,20 +188,19 @@ impl Bridge {
             ready: Mutex::new(receiver),
             tasks: Tasks::new(),
         });
-        let token = crate::uuid_util::generate_uuid();
-        let state = Arc::new(Listener {
-            authority: bound.to_string(),
-            origin: format!("http://{bound}"),
-            page: Bytes::from(include_str!("browser.html").replace("__DIALER_TOKEN__", &token)),
-            token,
-            workers: Arc::new(Semaphore::new(MAX_WORKERS)),
-            ready: sender,
-            bridge: Arc::downgrade(&bridge),
-        });
+        let state = Arc::new(Listener::new(bound, sender, &bridge));
         bridge.tasks.spawn(serve(listener, state));
         Ok((bridge, bound))
     }
 
+    async fn worker(&self) -> io::Result<Worker> {
+        self.ready
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
     pub(super) async fn dial(
         &self,
         request: &http::request::Parts,
@@ -211,19 +214,9 @@ impl Bridge {
         };
         let data = serde_json::to_string(&task)?;
         loop {
-            let mut worker = self
-                .ready
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or(io::ErrorKind::BrokenPipe)?;
-            if worker
-                .socket
-                .send(Message::Text(data.clone().into()))
-                .await
-                .is_ok()
-            {
+            let mut worker = self.worker().await?;
+            let message = Message::Text(data.clone().into());
+            if worker.socket.send(message).await.is_ok() {
                 worker.expect_ok().await?;
                 return Ok(worker);
             }
@@ -296,25 +289,46 @@ async fn serve(listener: TcpListener, state: Arc<Listener>) {
         let Some(bridge) = state.bridge.upgrade() else {
             return;
         };
-        let state = state.clone();
-        bridge.tasks.spawn(async move {
-            let permit = Mutex::new(Some(permit));
-            let service = hyper::service::service_fn(|request| async {
-                Ok::<_, Infallible>(state.route(request, &permit).await)
-            });
-            let mut http = hyper::server::conn::http1::Builder::new();
-            http.keep_alive(false).max_buf_size(8192);
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                http.serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades(),
-            )
-            .await;
-        });
+        bridge
+            .tasks
+            .spawn(state.clone().serve_connection(stream, permit));
     }
 }
 
+fn browser_address(address: &std::ffi::OsStr) -> io::Result<SocketAddr> {
+    let address: SocketAddr = address
+        .to_str()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .parse()
+        .map_err(io::Error::other)?;
+    if !address.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XHTTP Browser Dialer requires a loopback address",
+        ));
+    }
+    Ok(address)
+}
 impl Listener {
+    async fn serve_connection(
+        self: Arc<Self>,
+        stream: tokio::net::TcpStream,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let state = self;
+        let permit = Mutex::new(Some(permit));
+        let service = hyper::service::service_fn(|request| async {
+            Ok::<_, Infallible>(state.route(request, &permit).await)
+        });
+        let mut http = hyper::server::conn::http1::Builder::new();
+        http.keep_alive(false).max_buf_size(8192);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            http.serve_connection(TokioIo::new(stream), service)
+                .with_upgrades(),
+        )
+        .await;
+    }
     async fn route(
         &self,
         request: Request<Incoming>,
@@ -330,28 +344,25 @@ impl Listener {
             return response(StatusCode::BAD_REQUEST, Bytes::new());
         }
         match request.uri().path() {
-            "/" => {
-                let mut page = response(StatusCode::OK, self.page.clone());
-                page.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    http::HeaderValue::from_static("text/html; charset=utf-8"),
-                );
-                page.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
-                page
-            }
+            "/" => self.index(),
             "/websocket" => self.upgrade(request, permit).await,
             _ => response(StatusCode::NOT_FOUND, Bytes::new()),
         }
     }
 
-    async fn upgrade(
-        &self,
-        request: Request<Incoming>,
-        permit: &Mutex<Option<OwnedSemaphorePermit>>,
-    ) -> BrowserResponse {
+    fn index(&self) -> BrowserResponse {
+        let mut page = response(StatusCode::OK, self.page.clone());
+        page.headers_mut().insert(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        page.headers_mut().insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        page
+    }
+    fn authorized(&self, request: &Request<Incoming>) -> bool {
         let valid_origin = request
             .headers()
             .get(header::ORIGIN)
@@ -362,15 +373,26 @@ impl Listener {
             .query()
             .and_then(|query| query.strip_prefix("token="))
             == Some(&self.token);
-        if !valid_origin || !valid_token {
+        valid_origin && valid_token
+    }
+    fn websocket_config() -> hyper_tungstenite::tungstenite::protocol::WebSocketConfig {
+        let mut config = hyper_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        config.max_message_size = Some(MAX_FRAME);
+        config.max_frame_size = Some(MAX_FRAME);
+        config
+    }
+    async fn upgrade(
+        &self,
+        request: Request<Incoming>,
+        permit: &Mutex<Option<OwnedSemaphorePermit>>,
+    ) -> BrowserResponse {
+        if !self.authorized(&request) {
             return response(StatusCode::FORBIDDEN, Bytes::new());
         }
         if !hyper_tungstenite::is_upgrade_request(&request) {
             return response(StatusCode::BAD_REQUEST, Bytes::new());
         }
-        let mut config = hyper_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-        config.max_message_size = Some(MAX_FRAME);
-        config.max_frame_size = Some(MAX_FRAME);
+        let config = Self::websocket_config();
         let Ok((response, upgrade)) = hyper_tungstenite::upgrade(request, Some(config)) else {
             return self::response(StatusCode::BAD_REQUEST, Bytes::new());
         };
@@ -380,6 +402,15 @@ impl Listener {
         let Some(bridge) = self.bridge.upgrade() else {
             return self::response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
         };
+        self.register(&bridge, permit, upgrade);
+        response
+    }
+    fn register(
+        &self,
+        bridge: &Bridge,
+        permit: OwnedSemaphorePermit,
+        upgrade: hyper_tungstenite::HyperWebsocket,
+    ) {
         let sender = self.ready.clone();
         bridge.tasks.spawn(async move {
             if let Ok(socket) = upgrade.await {
@@ -389,7 +420,6 @@ impl Listener {
                 });
             }
         });
-        response
     }
 }
 

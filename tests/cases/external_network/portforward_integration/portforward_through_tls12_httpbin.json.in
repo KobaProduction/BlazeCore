@@ -1,0 +1,25 @@
+[
+  {{
+    "address": "{}:{}",
+    "protocol": {{
+      "type": "portforward",
+      "target": "192.0.2.1:80"
+    }},
+    "rules": [
+      {{
+        "mask": "0.0.0.0/0",
+        "action": "allow",
+        "client_proxy": {{
+          "address": "httpbin.org:443",
+          "protocol": {{
+            "type": "tls",
+            "verify": true,
+            "protocol": {{
+              "type": "portforward"
+            }}
+          }}
+        }}
+      }}
+    ]
+  }}
+]

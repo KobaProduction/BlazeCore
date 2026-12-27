@@ -2,6 +2,12 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/../.."
+source downstream/scripts/cargo-cache.sh
+blazecore_use_cargo_cache
+if [[ -z ${CARGO_BUILD_TARGET:-} ]]; then
+    toolchain=$(blazecore_cache_toolchain)
+    export CARGO_BUILD_TARGET=${toolchain#*-}
+fi
 
 run_tests() {
   bash .github/require-tests.sh cargo test -p blazecore --locked "$@"

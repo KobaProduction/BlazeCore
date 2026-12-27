@@ -47,44 +47,16 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
     let (echo_ip, echo_port) = ports.get_port();
     let _echo = start_udp_echo_server(&echo_ip, echo_port).await?;
     let (_server, _config) = start_blazecore_server(&format!(
-        r#"[
-  {{
-    "address": "{ip}:{port}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#
+        include_str!(
+            "socks5_udp_associate_test/udp_associate_accepts_private_and_cross_family_hints.json.in"
+        ),
+        ip = ip,
+        port = port
     ))?;
     ports.wait_for_all_ports().await?;
     let target: std::net::SocketAddr = format!("{echo_ip}:{echo_port}").parse()?;
     for hint in ["[::1]:0", "10.0.0.1:0", "[fd00::1]:0", "127.0.0.2:0"] {
-        let mut control = TcpStream::connect((ip.as_str(), port)).await?;
-        control.write_all(&[5, 1, 0]).await?;
-        let mut auth = [0; 2];
-        control.read_exact(&mut auth).await?;
-        assert_eq!(auth, [5, 0]);
-        let mut request = encode_udp_datagram(&SocksDestination::Ip(hint.parse()?), b"")?;
-        request[..3].copy_from_slice(&[5, 3, 0]);
-        control.write_all(&request).await?;
-        let mut reply = [0; 10];
-        control.read_exact(&mut reply).await?;
-        assert_eq!(&reply[..4], &[5, 0, 0, 1]);
-        let relay = std::net::SocketAddr::from((
-            [reply[4], reply[5], reply[6], reply[7]],
-            u16::from_be_bytes([reply[8], reply[9]]),
-        ));
-        let socket = tokio::net::UdpSocket::bind((control.local_addr()?.ip(), 0)).await?;
-        let response = send_udp_datagram(
-            &socket,
-            relay,
-            &SocksDestination::Ip(target),
-            b"hint",
-            Duration::from_secs(3),
-        )
-        .await?;
-        assert_eq!(response, b"hint [ECHO]");
+        check_hint(&ip, port, hint, target).await?;
     }
     Ok(())
 }
@@ -92,32 +64,8 @@ async fn udp_associate_accepts_private_and_cross_family_hints()
 /// Test basic UDP ASSOCIATE - single packet echo
 #[tokio::test]
 async fn test_udp_associate_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!(
-        "[TEST] Basic UDP ASSOCIATE: blazecore={}, echo={}",
-        blazecore_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
@@ -139,31 +87,8 @@ async fn test_udp_associate_basic() -> Result<(), Box<dyn std::error::Error + Se
 /// Test UDP ASSOCIATE with authentication
 #[tokio::test]
 async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] UDP ASSOCIATE with auth");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "username": "testuser",
-      "password": "testpass123",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_with_auth().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect_with_password(
@@ -187,29 +112,8 @@ async fn test_udp_associate_with_auth() -> Result<(), Box<dyn std::error::Error 
 /// Test many packets through same UDP association
 #[tokio::test]
 async fn test_udp_associate_many_packets() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Many packets through UDP ASSOCIATE");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
@@ -233,29 +137,8 @@ async fn test_udp_associate_many_packets() -> Result<(), Box<dyn std::error::Err
 /// Test rapid-fire packets (stress test)
 #[tokio::test]
 async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Rapid-fire UDP packets");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
@@ -265,41 +148,7 @@ async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error
     let mut pending: HashSet<Vec<u8>> = (0..20)
         .map(|i| format!("RAPID-{i:04} [ECHO]").into_bytes())
         .collect();
-
-    for i in 0..20 {
-        let request = encode_udp_datagram(&target, format!("RAPID-{i:04}").as_bytes())?;
-        let sent = association
-            .socket()
-            .send_to(&request, association.relay_addr())
-            .await?;
-        assert_eq!(sent, request.len());
-    }
-
-    let mut response_buf = vec![0u8; 65536];
-    timeout(Duration::from_secs(5), async {
-        while !pending.is_empty() {
-            let (length, source) = association.socket().recv_from(&mut response_buf).await?;
-            if source != association.relay_addr() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "SOCKS5 UDP response came from {source}, expected {}",
-                        association.relay_addr()
-                    ),
-                ));
-            }
-            let payload = decode_udp_datagram(&response_buf[..length])?;
-            if !pending.remove(payload) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected or duplicate rapid response: {payload:?}"),
-                ));
-            }
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rapid responses timed out"))??;
+    send_rapid(&association, &target, &mut pending).await?;
     assert!(pending.is_empty());
 
     eprintln!("[TEST] Rapid-fire test PASSED");
@@ -312,74 +161,15 @@ async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error
 #[tokio::test]
 async fn test_udp_associate_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip1, udp_echo_port1) = port_helper.get_port();
-    let (udp_echo_ip2, udp_echo_port2) = port_helper.get_port();
-    let (udp_echo_ip3, udp_echo_port3) = port_helper.get_port();
-
-    eprintln!("[TEST] Multi-destination UDP ASSOCIATE");
-
-    let _echo_server1 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip1, udp_echo_port1, b" [SERVER-1]").await?;
-    let _echo_server2 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip2, udp_echo_port2, b" [SERVER-2]").await?;
-    let _echo_server3 =
-        start_udp_echo_server_with_suffix(&udp_echo_ip3, udp_echo_port3, b" [SERVER-3]").await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (ip, port), [one, two, three]) = start_multi_destination().await?;
     sleep(Duration::from_millis(200)).await;
-
-    let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
-
-    // Send to each destination and verify responses come from correct server
+    let association = Socks5UdpAssociation::connect(&ip, port).await?;
     let targets = [
-        (
-            format!("{udp_echo_ip1}:{udp_echo_port1}").parse()?,
-            ("Server1", b" [SERVER-1]".as_slice()),
-        ),
-        (
-            format!("{udp_echo_ip2}:{udp_echo_port2}").parse()?,
-            ("Server2", b" [SERVER-2]".as_slice()),
-        ),
-        (
-            format!("{udp_echo_ip3}:{udp_echo_port3}").parse()?,
-            ("Server3", b" [SERVER-3]".as_slice()),
-        ),
+        (address(one)?, ("Server1", b" [SERVER-1]".as_slice())),
+        (address(two)?, ("Server2", b" [SERVER-2]".as_slice())),
+        (address(three)?, ("Server3", b" [SERVER-3]".as_slice())),
     ];
-
-    for (target, (name, suffix)) in &targets {
-        let msg = format!("Hello {}", name);
-        let response = association.send_to(*target, msg.as_bytes()).await?;
-        assert_eq!(response, [msg.as_bytes(), *suffix].concat());
-        eprintln!("[TEST] {} responded correctly", name);
-    }
-
-    // Interleave packets to different destinations
-    for i in 0..5 {
-        for (target, (name, suffix)) in &targets {
-            let msg = format!("{}-round-{}", name, i);
-            let response = association.send_to(*target, msg.as_bytes()).await?;
-            assert_eq!(response, [msg.as_bytes(), *suffix].concat());
-        }
-    }
-
-    eprintln!("[TEST] Multi-destination test PASSED");
-    Ok(())
+    check_endpoints(association, targets).await
 }
 
 // TCP CLOSE BEHAVIOR TESTS (CRITICAL)
@@ -388,29 +178,8 @@ async fn test_udp_associate_multi_destination()
 #[tokio::test]
 async fn test_udp_associate_tcp_close_terminates_relay()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] TCP close terminates UDP relay");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
@@ -422,36 +191,8 @@ async fn test_udp_associate_tcp_close_terminates_relay()
         .await?;
     assert_eq!(response, b"Before close [ECHO]");
     eprintln!("[TEST] UDP works before TCP close");
-
-    let (socket, relay) = association.close_control();
-    eprintln!("[TEST] TCP connection dropped");
-
-    // Give server time to detect the close
-    sleep(Duration::from_millis(500)).await;
-
-    // UDP should no longer work - the relay should be terminated
-    // We expect this to timeout or fail
-    let result = send_udp_datagram(
-        &socket,
-        relay,
-        &target,
-        b"After close",
-        Duration::from_millis(500),
-    )
-    .await;
-
-    let error =
-        result.expect_err("UDP relay remained available after its control connection closed");
-    // Winsock reports ICMP Port Unreachable for UDP as WSAECONNRESET.
-    const WSAECONNRESET: i32 = 10054;
-    assert!(
-        matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
-        ) || (cfg!(windows) && error.raw_os_error() == Some(WSAECONNRESET)),
-        "unexpected error after closing UDP relay control connection: {error}"
-    );
-    eprintln!("[TEST] UDP correctly fails after TCP close");
+    let error = close_then_send(association, target).await;
+    assert_relay_closed(error);
 
     eprintln!("[TEST] TCP close terminates relay test PASSED");
     Ok(())
@@ -461,51 +202,15 @@ async fn test_udp_associate_tcp_close_terminates_relay()
 #[tokio::test]
 async fn test_udp_associate_reestablish_after_close()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Re-establish UDP ASSOCIATE after close");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
-
-    // First association
-    {
-        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
-        let response = association.send_to(target, b"First").await?;
-        assert_eq!(response, b"First [ECHO]");
-        eprintln!("[TEST] First association works");
-        // tcp drops here
-    }
+    single_exchange(&blazecore_ip, blazecore_port, target, b"First").await?;
 
     sleep(Duration::from_millis(300)).await;
-
-    // Second association (should get a new port)
-    {
-        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
-        let response = association.send_to(target, b"Second").await?;
-        assert_eq!(response, b"Second [ECHO]");
-        eprintln!("[TEST] Second association works");
-    }
+    single_exchange(&blazecore_ip, blazecore_port, target, b"Second").await?;
 
     eprintln!("[TEST] Re-establish after close test PASSED");
     Ok(())
@@ -517,69 +222,17 @@ async fn test_udp_associate_reestablish_after_close()
 #[tokio::test]
 async fn test_udp_associate_multiple_concurrent()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Multiple concurrent UDP associations");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (ip, port), echo) = start_basic().await?;
     sleep(Duration::from_millis(200)).await;
-
-    let target = format!("{udp_echo_ip}:{udp_echo_port}").parse()?;
-
-    // Create multiple associations, each with its own UDP socket
-    let num_associations = 5;
-    let mut associations = Vec::new();
-
-    for i in 0..num_associations {
-        let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
-        eprintln!(
-            "[TEST] Created association {} at {}",
-            i,
-            association.relay_addr()
-        );
-        associations.push((association, i));
-    }
-
-    // Verify all associations work independently
-    for (association, id) in &associations {
-        let msg = format!("Association-{}", id);
-        let response = association.send_to(target, msg.as_bytes()).await?;
-        assert_eq!(response, [msg.as_bytes(), b" [ECHO]"].concat());
-    }
-
-    eprintln!(
-        "[TEST] All {} associations work independently",
-        num_associations
-    );
+    let target = address(echo)?;
+    let mut associations = open_connections(ip, port, 5).await?;
+    check_connections(&associations, target, "Association").await?;
 
     // Close some associations and verify others still work
     drop(associations.remove(0));
     drop(associations.remove(0));
     sleep(Duration::from_millis(200)).await;
-
-    for (association, id) in &associations {
-        let msg = format!("StillAlive-{}", id);
-        let response = association.send_to(target, msg.as_bytes()).await?;
-        assert_eq!(response, [msg.as_bytes(), b" [ECHO]"].concat());
-    }
+    check_connections(&associations, target, "StillAlive").await?;
 
     eprintln!("[TEST] Remaining associations still work after others closed");
     eprintln!("[TEST] Multiple concurrent associations test PASSED");
@@ -591,28 +244,7 @@ async fn test_udp_associate_multiple_concurrent()
 /// Test that UDP ASSOCIATE is rejected when udp_enabled is false
 #[tokio::test]
 async fn test_udp_associate_disabled() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-
-    eprintln!("[TEST] UDP ASSOCIATE disabled");
-
-    // Explicitly disable UDP
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": false
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (blazecore_ip, blazecore_port)) = start_disabled().await?;
     // UDP ASSOCIATE should fail with command not supported (0x07)
     let error = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port)
         .await
@@ -630,72 +262,16 @@ async fn test_udp_associate_disabled() -> Result<(), Box<dyn std::error::Error +
 /// Test wrong authentication fails
 #[tokio::test]
 async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-
-    eprintln!("[TEST] Wrong authentication");
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "username": "correctuser",
-      "password": "correctpass",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
+    let (_servers, (blazecore_ip, blazecore_port)) = start_wrong_auth().await?;
     let mut control = TcpStream::connect((blazecore_ip.as_str(), blazecore_port)).await?;
     control.write_all(&[5, 1, 2]).await?;
 
     let mut greeting = [0; 2];
     timeout(Duration::from_secs(5), control.read_exact(&mut greeting)).await??;
     assert_eq!(greeting, [5, 2]);
-
-    let username = b"wronguser";
-    let password = b"wrongpass";
-    let mut auth_request = Vec::with_capacity(username.len() + password.len() + 3);
-    auth_request.extend_from_slice(&[1, username.len() as u8]);
-    auth_request.extend_from_slice(username);
-    auth_request.push(password.len() as u8);
-    auth_request.extend_from_slice(password);
-    control.write_all(&auth_request).await?;
-
-    let mut response = [0; 2];
-    timeout(Duration::from_secs(5), control.read_exact(&mut response)).await??;
-    assert_eq!(response, [1, 1]);
-    match timeout(Duration::from_secs(5), control.read(&mut response))
-        .await
-        .expect("server did not close the connection after rejecting credentials")
-    {
-        Ok(0) => {}
-        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-        Ok(length) => panic!(
-            "server sent bytes after authentication rejection: {:02x?}",
-            &response[..length]
-        ),
-        Err(error) => panic!("unexpected authentication rejection error: {error}"),
-    }
-
-    let _association = timeout(
-        Duration::from_secs(5),
-        Socks5UdpAssociation::connect_with_password(
-            &blazecore_ip,
-            blazecore_port,
-            "correctuser",
-            "correctpass",
-        ),
-    )
-    .await
-    .expect("server stopped accepting connections after rejecting credentials")?;
+    send_wrong_auth(&mut control).await?;
+    assert_auth_rejected(&mut control).await?;
+    retry_correct_password(blazecore_ip, blazecore_port).await?;
 
     eprintln!("[TEST] Wrong authentication test PASSED");
     Ok(())
@@ -707,29 +283,8 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
 #[tokio::test]
 async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Various UDP packet sizes");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "socks",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_basic().await?;
     sleep(Duration::from_millis(200)).await;
 
     let association = Socks5UdpAssociation::connect(&blazecore_ip, blazecore_port).await?;
@@ -755,29 +310,8 @@ async fn test_udp_associate_various_sizes() -> Result<(), Box<dyn std::error::Er
 /// Test UDP ASSOCIATE through mixed HTTP+SOCKS5 server
 #[tokio::test]
 async fn test_mixed_server_udp_associate() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut port_helper = PortHelper::new();
-    let (blazecore_ip, blazecore_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
-
-    eprintln!("[TEST] Mixed server UDP ASSOCIATE");
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let blazecore_config = format!(
-        r#"[
-  {{
-    "address": "{}:{}",
-    "protocol": {{
-      "type": "mixed",
-      "udp_enabled": true
-    }}
-  }}
-]"#,
-        blazecore_ip, blazecore_port
-    );
-    let (_blazecore_guard, _blazecore_cfg) = start_blazecore_server(&blazecore_config)?;
-
-    port_helper.wait_for_all_ports().await?;
+    let (_servers, (blazecore_ip, blazecore_port), (udp_echo_ip, udp_echo_port)) =
+        start_mixed_server_udp_associate().await?;
     sleep(Duration::from_millis(200)).await;
 
     // SOCKS5 through mixed server should work
@@ -790,3 +324,29 @@ async fn test_mixed_server_udp_associate() -> Result<(), Box<dyn std::error::Err
     eprintln!("[TEST] Mixed server UDP ASSOCIATE test PASSED");
     Ok(())
 }
+
+type RelayAddress = (String, u16);
+struct Servers {
+    _proxies: Vec<(
+        blazecore_test_support::process::ProcessGuard,
+        tempfile::NamedTempFile,
+    )>,
+    _echoes: Vec<blazecore_test_support::test_servers::TestServer>,
+}
+
+#[path = "socks5_udp_associate_test/config.rs"]
+mod config;
+use config::*;
+
+#[path = "socks5_udp_associate_test/fixtures.rs"]
+mod fixtures;
+use fixtures::*;
+
+type ExpectedReply = (&'static str, &'static [u8]);
+type Endpoint = (std::net::SocketAddr, ExpectedReply);
+
+type Connections = Vec<(Socks5UdpAssociation, usize)>;
+
+#[path = "socks5_udp_associate_test/exchange.rs"]
+mod exchange;
+use exchange::*;

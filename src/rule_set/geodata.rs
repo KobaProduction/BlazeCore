@@ -63,16 +63,7 @@ fn fields<'a>(
             WireType::Varint => {
                 Field::Number(decode_varint(&mut bytes).map_err(|e| invalid(e.to_string()))?)
             }
-            WireType::LengthDelimited => {
-                let len = decode_varint(&mut bytes).map_err(|e| invalid(e.to_string()))?;
-                let len = usize::try_from(len).map_err(|_| invalid("DAT length overflow"))?;
-                if len > bytes.len() {
-                    return Err(invalid("truncated DAT field"));
-                }
-                let (value, remaining) = bytes.split_at(len);
-                bytes = remaining;
-                Field::Bytes(value)
-            }
+            WireType::LengthDelimited => Field::Bytes(length_delimited(&mut bytes)?),
             _ => return Err(invalid("unsupported DAT wire type")),
         };
         visit(tag, value)?;
@@ -80,6 +71,16 @@ fn fields<'a>(
     Ok(())
 }
 
+fn length_delimited<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let len = decode_varint(bytes).map_err(|e| invalid(e.to_string()))?;
+    let len = usize::try_from(len).map_err(|_| invalid("DAT length overflow"))?;
+    if len > bytes.len() {
+        return Err(invalid("truncated DAT field"));
+    }
+    let (value, remaining) = bytes.split_at(len);
+    *bytes = remaining;
+    Ok(value)
+}
 fn selector(value: &str, category: bool) -> io::Result<()> {
     if value.is_empty()
         || value.len() > 128
@@ -102,13 +103,7 @@ pub(super) fn decode(
     attributes: &[String],
     budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
-    selector(code, true)?;
-    for attr in attributes {
-        selector(attr, false)?;
-    }
-    if geoip && !attributes.is_empty() {
-        return Err(invalid("GeoIP has no attribute filters"));
-    }
+    validate_selector(code, geoip, attributes)?;
     let mut selected = None;
     fields(bytes, |tag, field| {
         let (1, Field::Bytes(category)) = (tag, field) else {
@@ -126,6 +121,16 @@ pub(super) fn decode(
     selected.ok_or_else(|| invalid(format!("DAT category {code:?} not found")))
 }
 
+fn validate_selector(code: &str, geoip: bool, attributes: &[String]) -> io::Result<()> {
+    selector(code, true)?;
+    for attr in attributes {
+        selector(attr, false)?;
+    }
+    if geoip && !attributes.is_empty() {
+        return Err(invalid("GeoIP has no attribute filters"));
+    }
+    Ok(())
+}
 fn category_code(category: &[u8], geoip: bool) -> io::Result<&str> {
     let mut code = None;
     fields(category, |tag, field| {
@@ -150,37 +155,54 @@ fn category_entries(
     attributes: &[String],
     budget: &mut dyn Charge,
 ) -> io::Result<Expression> {
-    let mut count = 0;
-    let mut rules = Vec::new();
-    let mut ips = IpRanges::default();
-    let mut invert = None;
-    fields(category, |tag, field| {
-        match (tag, field) {
-            (1, _) => {}
-            (3, Field::Number(value)) if invert.is_none() => invert = Some(value != 0),
-            (2, Field::Bytes(item)) => {
-                count += 1;
-                if count > MAX_ENTRIES {
-                    return Err(invalid("DAT entry limit exceeded"));
-                }
-                budget
-                    .charge(item.len().saturating_mul(8).saturating_add(256), 1)
-                    .map_err(invalid_error)?;
-                if geoip {
-                    cidr(item, &mut ips)?;
-                } else if let Some(rule) = domain(item, attributes, budget)? {
-                    rules.push(rule);
-                }
-            }
-            _ => return Err(invalid("duplicate or unsupported DAT category field")),
+    let mut entries = Category::default();
+    fields(category, |tag, field| match (tag, field) {
+        (1, _) => Ok(()),
+        (3, Field::Number(value)) if entries.invert.is_none() => {
+            entries.invert = Some(value != 0);
+            Ok(())
+        }
+        (2, Field::Bytes(item)) => entries.add(item, geoip, attributes, budget),
+        _ => Err(invalid("duplicate or unsupported DAT category field")),
+    })?;
+    Ok(entries.finish(geoip))
+}
+#[derive(Default)]
+struct Category {
+    count: usize,
+    rules: Vec<Expression>,
+    ips: IpRanges,
+    invert: Option<bool>,
+}
+impl Category {
+    fn add(
+        &mut self,
+        item: &[u8],
+        geoip: bool,
+        attributes: &[String],
+        budget: &mut dyn Charge,
+    ) -> io::Result<()> {
+        self.count += 1;
+        if self.count > MAX_ENTRIES {
+            return Err(invalid("DAT entry limit exceeded"));
+        }
+        budget
+            .charge(item.len().saturating_mul(8).saturating_add(256), 1)
+            .map_err(invalid_error)?;
+        if geoip {
+            cidr(item, &mut self.ips)?;
+        } else if let Some(rule) = domain(item, attributes, budget)? {
+            self.rules.push(rule);
         }
         Ok(())
-    })?;
-    Ok(if geoip {
-        Expression::Ranges(ips, false).inverted(invert.unwrap_or(false))
-    } else {
-        Expression::or(rules)
-    })
+    }
+    fn finish(self, geoip: bool) -> Expression {
+        if geoip {
+            Expression::Ranges(self.ips, false).inverted(self.invert.unwrap_or(false))
+        } else {
+            Expression::or(self.rules)
+        }
+    }
 }
 
 fn domain(
@@ -188,40 +210,14 @@ fn domain(
     attributes: &[String],
     budget: &mut dyn Charge,
 ) -> io::Result<Option<Expression>> {
-    let mut kind_seen = false;
-    let mut value_seen = false;
-    fields(bytes, |tag, field| {
-        match (tag, field) {
-            (1, Field::Number(0..=3)) if !kind_seen => kind_seen = true,
-            (2, Field::Bytes(value)) if !value_seen => {
-                value_seen = true;
-                if value.is_empty() || value.len() > MAX_STRING_BYTES {
-                    return Err(invalid("invalid DAT domain value length"));
-                }
-            }
-            (3, Field::Bytes(attr)) => {
-                // Prost grows the repeated field geometrically; include old and
-                // new vector storage before decoding even an empty attribute.
-                budget
-                    .charge(4 * std::mem::size_of::<Attribute>(), 1)
-                    .map_err(invalid_error)?;
-                validate_attribute(attr)?;
-            }
-            _ => return Err(invalid("unsupported DAT domain field or enum")),
-        }
-        Ok(())
-    })?;
+    validate_domain(bytes, budget)?;
     let domain = Domain::decode(bytes).map_err(|e| invalid(e.to_string()))?;
     if domain.value.is_empty() || !domain.value.is_ascii() {
         return Err(invalid(
             "DAT domains require nonempty ASCII A-label spelling",
         ));
     }
-    if !attributes.iter().all(|key| {
-        domain.attributes.iter().any(|a| {
-            a.key.eq_ignore_ascii_case(key) && a.value == Some(attribute::Value::Bool(true))
-        })
-    }) {
+    if !attributes.iter().all(|key| enabled(&domain, key)) {
         return Ok(None);
     }
     let v = vec![domain.value];
@@ -234,6 +230,38 @@ fn domain(
     }))
 }
 
+fn enabled(domain: &Domain, key: &str) -> bool {
+    domain
+        .attributes
+        .iter()
+        .any(|a| a.key.eq_ignore_ascii_case(key) && a.value == Some(attribute::Value::Bool(true)))
+}
+fn validate_domain(bytes: &[u8], budget: &mut dyn Charge) -> io::Result<()> {
+    let mut kind_seen = false;
+    let mut value_seen = false;
+    fields(bytes, |tag, field| {
+        match (tag, field) {
+            (1, Field::Number(0..=3)) if !kind_seen => kind_seen = true,
+            (2, Field::Bytes(value)) if !value_seen => {
+                value_seen = true;
+                if value.is_empty() || value.len() > MAX_STRING_BYTES {
+                    return Err(invalid("invalid DAT domain value length"));
+                }
+            }
+            (3, Field::Bytes(attr)) => check_attribute(attr, budget)?,
+            _ => return Err(invalid("unsupported DAT domain field or enum")),
+        }
+        Ok(())
+    })
+}
+fn check_attribute(attr: &[u8], budget: &mut dyn Charge) -> io::Result<()> {
+    // Prost grows the repeated field geometrically; include old and
+    // new vector storage before decoding even an empty attribute.
+    budget
+        .charge(4 * std::mem::size_of::<Attribute>(), 1)
+        .map_err(invalid_error)?;
+    validate_attribute(attr)
+}
 fn validate_attribute(bytes: &[u8]) -> io::Result<()> {
     let mut key_seen = false;
     let mut value_seen = false;
@@ -250,16 +278,7 @@ fn validate_attribute(bytes: &[u8]) -> io::Result<()> {
 }
 
 fn cidr(bytes: &[u8], ranges: &mut IpRanges) -> io::Result<()> {
-    let mut ip_seen = false;
-    let mut prefix_seen = false;
-    fields(bytes, |tag, field| {
-        match (tag, field) {
-            (1, Field::Bytes(ip)) if matches!(ip.len(), 4 | 16) && !ip_seen => ip_seen = true,
-            (2, Field::Number(0..=128)) if !prefix_seen => prefix_seen = true,
-            _ => return Err(invalid("unsupported DAT CIDR field")),
-        }
-        Ok(())
-    })?;
+    validate_cidr(bytes)?;
     let cidr = Cidr::decode(bytes).map_err(|e| invalid(e.to_string()))?;
     match cidr.ip.len() {
         4 if cidr.prefix <= 32 => {
@@ -276,5 +295,17 @@ fn cidr(bytes: &[u8], ranges: &mut IpRanges) -> io::Result<()> {
     }
 }
 
+fn validate_cidr(bytes: &[u8]) -> io::Result<()> {
+    let mut ip_seen = false;
+    let mut prefix_seen = false;
+    fields(bytes, |tag, field| {
+        match (tag, field) {
+            (1, Field::Bytes(ip)) if matches!(ip.len(), 4 | 16) && !ip_seen => ip_seen = true,
+            (2, Field::Number(0..=128)) if !prefix_seen => prefix_seen = true,
+            _ => return Err(invalid("unsupported DAT CIDR field")),
+        }
+        Ok(())
+    })
+}
 #[cfg(test)]
 mod tests;

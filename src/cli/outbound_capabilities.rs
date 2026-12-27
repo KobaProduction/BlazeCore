@@ -13,17 +13,18 @@ pub(super) fn command(args: &[String]) -> Option<i32> {
         eprintln!("{NAME} expects no options or arguments");
         return Some(2);
     }
+    Some(write_snapshot())
+}
+fn write_snapshot() -> i32 {
     let mut stdout = io::stdout().lock();
-    Some(
-        match serde_json::to_writer(&mut stdout, &snapshot())
-            .map_err(io::Error::other)
-            .and_then(|_| writeln!(stdout))
-        {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("{NAME}: {error}");
-                1
-            }
-        },
-    )
+    match serde_json::to_writer(&mut stdout, &snapshot())
+        .map_err(io::Error::other)
+        .and_then(|_| writeln!(stdout))
+    {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{NAME}: {error}");
+            1
+        }
+    }
 }

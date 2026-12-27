@@ -1,0 +1,22 @@
+{{
+  "log": {{"level": "debug"}},
+  "dns": {dns},
+  "inbounds": [{{
+    "type": "http",
+    "tag": "http-in",
+    "listen": "{}",
+    "listen_port": {}
+  }}],
+  "outbounds": [{{
+    "type": "naive",
+    "tag": "naive-out",
+    "server": "{}",
+    "server_port": {},
+    "username": "{}",
+    "password": "{}",
+    "tls": {{
+      "enabled": true,
+      "server_name": "{}"
+    }}
+  }}]
+}}
