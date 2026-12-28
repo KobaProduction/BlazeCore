@@ -9,7 +9,7 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 | Linux amd64/arm64 | x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu | На amd64 в изолированном сетевом пространстве WSL подтверждены TCP/UDP через ядро Linux для IPv4 и IPv6 и пересоздание TUN при reload | Сборка и runtime на arm64, управляемые маршруты и DNS, замеры ресурсов |
 | macOS amd64/arm64 | x86_64-apple-darwin / aarch64-apple-darwin | Общие тесты Apple Packet Flow и проверка C-заголовка в WSL | Нативная сборка, Developer ID и сетевой прогон встроенного Packet Tunnel |
 | Android | `arm64-v8a`, `armeabi-v7a` (API 21), `x86_64` AVD (Android 15, API 35) | Release-сборки ARM на Rust 1.99.1 и NDK r30 с проверкой ABI, API и JNI-экспортов `startWithFd`, `isRunning` и `stop`. На AVD подтверждены TCP и UDP через TUN/`VpnService`, остановка и повторный запуск через JNI, переключение `leastPing` и сохранение открытого соединения. ARM64 JNI прошёл отдельный прогон TCP/UDP и перезапуска через NativeBridge. | Прогон на физическом ARM64-устройстве, замеры памяти и расхода батареи |
-| iOS | Device/simulator ABI выбираются | C ABI принимает пакеты `NEPacketTunnelFlow` через ограниченную очередь | Подписанный Packet Tunnel, сетевой обмен на устройстве, lifecycle и battery/memory |
+| iOS | `aarch64-apple-ios` (iPhone), `aarch64-apple-ios-sim` и `x86_64-apple-ios` (симулятор) | C ABI принимает пакеты `NEPacketTunnelFlow` через ограниченную очередь | Подписанный Packet Tunnel, сетевой обмен на устройстве, lifecycle и battery/memory |
 | Router/OpenWrt | ARM/MIPS/другие по устройству; glibc/musl и kernel ABI | Source-level upstream ARM/MIPS paths, own profile не принят | Устройство/ISA/атомики/CPU crypto/libc/kernel, storage/память, real traffic и reboot recovery |
 
 Первый local gate относится к Windows amd64. Upstream README заявляет userspace WireGuard через GotaTun для Unix и TUN для Linux/Android/iOS. Не следует переносить эти утверждения на Windows TUN или объявлять macOS/Windows system VPN готовым по успешному proxy build. В исходном bootstrap протоколы и платформенный network stack сохранялись без изменений.
@@ -46,15 +46,15 @@ Build, локальный runtime, data path и продуктовый VPN-сц�
 `notifyNetworkChanged(handle)` через JNI или `blazecore_notify_network_changed(handle)`
 через C ABI. Ядро обновляет состояние выбора выхода и пересоздаёт прокси-транспорт
 WireGuard/AmneziaWG, сохраняя системный TUN и пакетный маршрутизатор.
-Для macOS статическую библиотеку с C ABI
-собирают с `--features ffi`. Нативная проверка macOS сверяет C-экспорты
-Packet Tunnel и кладёт `libblazecore.a` и `blazecore.h` в один каталог
-артефактов с контрольными суммами. Упаковка, подпись и запуск проверяются
+Для iOS 16 и macOS 13 [сборщик Apple](../downstream/README.md#сборка-для-apple)
+включает `ffi`, сверяет экспорты Packet Tunnel с C-заголовком и помещает
+`libblazecore.a`, `blazecore.h` и `SHA256SUMS` в один каталог. Упаковка, подпись и запуск проверяются
 при интеграции с системным провайдером. В WSL прошли 25 тестов общего FFI
 и Packet Flow, включая передачу TCP/UDP по IPv4 и IPv6, замену сеанса
 и освобождение контекста обратных вызовов.
-[Проверка macOS](../.github/workflows/verify.yml) ·
-[Сборки Android и iOS](../.github/workflows/mobile.yml)
+[Apple CI](../.github/workflows/apple.yml) собирает библиотеки для обеих архитектур macOS,
+для iPhone и для обоих симуляторов. Подпись и сетевые проверки на устройстве
+остаются отдельными этапами приёмки.
 
 В изолированном инструментальном тесте на Android 15 x86_64 прошла
 последовательность `leastPing` A → B → резервный C → A и подтверждено отклонение

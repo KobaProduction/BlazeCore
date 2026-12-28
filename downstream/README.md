@@ -26,6 +26,34 @@ Build не добавляет binary в PATH. Пример проверки ло
 
 После успешной валидации тот же binary запускается с examples/quickstart_socks.json без подкоманды check; для других targets используется соответствующий путь artifacts. Запуск proxy не доказывает VPN Connected и не настраивает системный туннель. Фактическая готовность платформы указана в [platforms](../docs/platforms.md).
 
+## Сборка для Apple
+
+Нужны Mac с Xcode, PowerShell 7 и rustup. Из корня BlazeCore установите
+инструменты и соберите статическую библиотеку Packet Tunnel для iPhone.
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component llvm-tools
+rustup target add --toolchain 1.99.1 aarch64-apple-ios
+pwsh -NoProfile -File downstream/scripts/build.ps1 -Target aarch64-apple-ios -Release
+```
+
+Для симулятора выберите `aarch64-apple-ios-sim` на Apple Silicon или
+`x86_64-apple-ios` на Intel в обеих командах с target. Для macOS используйте
+`aarch64-apple-darwin` либо `x86_64-apple-darwin`. Сборка macOS также создаёт CLI.
+В `downstream/artifacts/<target>/release` находятся `libblazecore.a`,
+`blazecore.h`, лицензии и `SHA256SUMS`. Сборщик сверяет символы библиотеки
+с заголовком через LLVM. Проверку самого контракта можно запустить на любой
+платформе через `pwsh -NoProfile -File downstream/scripts/test-apple-abi.ps1`.
+
+[Apple CI](../.github/workflows/apple.yml) запускается при push в `master`,
+для pull request в эту ветку и вручную. Для каждой из пяти целей GitHub Actions
+хранит архив `blazecore-<target>.tar.gz` семь дней. Распакуйте его через `tar -xzf`,
+чтобы сохранить права на запуск CLI. Архивы Apple доступны в соответствующем
+запуске Actions отдельно от Nightly и Stable.
+
+Приложение и расширение подписывает Blazer. Статус сетевых проверок
+приведён в [контракте платформ](../docs/platforms.md).
+
 ## Релизы GitHub
 
 В [RELEASE-VERSION](../RELEASE-VERSION) задаётся целое X. При push в `master`
@@ -42,6 +70,6 @@ GitHub снимает признак prerelease у существующего в
 Архивы `blazecore-<платформа>-<архитектура>` содержат файлы в корне.
 Выпуск содержит шесть архивов. Windows (ZIP) и Linux (tar.gz) для amd64 и arm64
 содержат только CLI. Android ZIP для arm64 и armv7 содержит `libblazecore.so`.
-Автоматические сборки macOS, iOS и симулятора временно отключены. Тексты лицензий
+Тексты лицензий
 встроены в бинарные файлы и доступны в CLI через `--licenses`. Для проверки
 целостности используйте digest вложения GitHub и аттестацию сборки.
