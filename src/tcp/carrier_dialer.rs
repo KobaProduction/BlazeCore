@@ -60,6 +60,12 @@ pub trait CarrierDialer: Debug + Send + Sync {
             "alternate XHTTP socket requires a first-hop proxy",
         ))
     }
+    fn native_tcp(
+        &self,
+        _alternate: Option<&NetLocation>,
+    ) -> Option<super::socket_connector_impl::NativeTcp<'_>> {
+        None
+    }
     async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>>;
     async fn open_stream_to(&self, _target: &NetLocation) -> io::Result<Box<dyn AsyncStream>> {
         Err(io::Error::new(

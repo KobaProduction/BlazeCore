@@ -43,6 +43,83 @@ impl TcpSocketOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+/// A first-hop TCP dial, bound to the selected route's resolver and egress policy.
+pub struct NativeTcp<'a> {
+    socket: &'a SocketConnectorImpl,
+    resolver: &'a Arc<dyn Resolver>,
+    target: ResolvedLocation,
+    options: &'a TcpSocketOptions,
+}
+
+impl<'a> NativeTcp<'a> {
+    pub(super) fn new(
+        socket: &'a SocketConnectorImpl,
+        resolver: &'a Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> Option<Self> {
+        let TransportConfig::Tcp(options) = &socket.transport else {
+            return None;
+        };
+        Some(Self {
+            socket,
+            resolver,
+            target,
+            options,
+        })
+    }
+
+    /// The caller must stop at transport readiness. No application request may enter this race.
+    pub(crate) async fn setup<T, F>(
+        self,
+        prepare: impl Fn(Box<dyn AsyncStream>) -> F + Copy,
+    ) -> io::Result<T>
+    where
+        F: std::future::Future<Output = io::Result<io::Result<T>>>,
+    {
+        let mut addresses = self
+            .socket
+            .tcp_addresses(self.resolver, &self.target, self.options)
+            .await?;
+        distinct_peers(&mut addresses);
+        self.socket
+            .connect_addresses(addresses, self.options, |stream| prepare(Box::new(stream)))
+            .await?
+    }
+}
+
+fn scope_id(address: &SocketAddr) -> u32 {
+    match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(v6) => v6.scope_id(),
+    }
+}
+
+fn distinct_peers(addresses: &mut Vec<SocketAddr>) {
+    if addresses.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let native: std::collections::HashSet<_> = addresses
+        .iter()
+        .copied()
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+    addresses.retain(|address| {
+        let scope = scope_id(address);
+        let ip = address.ip().to_canonical();
+        // Keep a permitted native IPv4 socket over its possibly IPv6-only mapped alias.
+        if address.is_ipv6() && scope == 0 && native.contains(&SocketAddr::new(ip, address.port()))
+        {
+            return false;
+        }
+        seen.insert((ip, address.port(), scope))
+    });
+}
+
 impl SocketConnectorImpl {
     pub(super) async fn connect_native_tcp(
         &self,
@@ -85,6 +162,16 @@ impl SocketConnectorImpl {
     where
         F: std::future::Future<Output = io::Result<T>>,
     {
+        let addresses = self.tcp_addresses(resolver, address, options).await?;
+        self.connect_addresses(addresses, options, prepare).await
+    }
+
+    async fn tcp_addresses(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        address: &ResolvedLocation,
+        options: &TcpSocketOptions,
+    ) -> io::Result<Vec<SocketAddr>> {
         let mut target_addrs = self
             .egress
             .resolve_tcp_candidates(resolver, address, self.direct_ip_family)
@@ -92,7 +179,19 @@ impl SocketConnectorImpl {
         if self.direct_ip_family == Some(DirectIpFamily::Ipv4Only) || options.hop_limit.is_some() {
             canonicalize_mapped_tcp_candidates(&mut target_addrs);
         }
-        connect_tcp_candidates(target_addrs, |address| {
+        Ok(target_addrs)
+    }
+
+    async fn connect_addresses<T, F>(
+        &self,
+        addresses: Vec<SocketAddr>,
+        options: &TcpSocketOptions,
+        prepare: impl Fn(TcpStream) -> F + Copy,
+    ) -> io::Result<T>
+    where
+        F: std::future::Future<Output = io::Result<T>>,
+    {
+        connect_tcp_candidates(addresses, |address| {
             let socket = self.egress.tcp_for(self.bind_interface.clone(), address)?;
             options.configure(&socket, address)?;
             Ok(async move {

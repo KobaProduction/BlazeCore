@@ -46,6 +46,7 @@ mod udp_ipv4_options;
 
 mod candidates;
 mod native_tcp;
+pub use native_tcp::NativeTcp;
 mod quic;
 mod quic_config;
 mod udp;
@@ -246,6 +247,14 @@ impl SocketConnector for SocketConnectorImpl {
     ) -> std::io::Result<super::carrier_dialer::QuicCarrier> {
         self.connect_quic_candidates(resolver, address, async |carrier| Ok(carrier))
             .await
+    }
+
+    fn native_tcp<'a>(
+        &'a self,
+        resolver: &'a Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> Option<NativeTcp<'a>> {
+        NativeTcp::new(self, resolver, target)
     }
 
     async fn connect_greeted(

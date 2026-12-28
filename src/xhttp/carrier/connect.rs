@@ -87,7 +87,7 @@ async fn h2(
         .handshake(errors.wrap(stream))
         .await
         .map_err(|error| errors.map(error))?;
-    let terminal = start_h2(connection, &errors, idle, tasks).await?;
+    let terminal = start_h2(connection, &sender, &errors, idle, tasks).await?;
     let downloads = download_slots(windows);
     Ok(Sender::H2 {
         sender,
@@ -115,6 +115,7 @@ fn download_slots((stream_window, connection_window): (u32, u32)) -> Arc<tokio::
 }
 async fn start_h2<T>(
     mut connection: h2::client::Connection<T, Bytes>,
+    sender: &h2::client::SendRequest<Bytes>,
     errors: &TransportErrors,
     idle: Option<IdlePing>,
     tasks: &Tasks,
@@ -124,14 +125,32 @@ where
 {
     errors.start_driver();
     let mut ping = connection.ping_pong().unwrap();
+    // PING loses the reason when the driver drops. Poll both until peer SETTINGS apply.
+    tokio::select! {
+        biased;
+        result = &mut connection => return Err(before_pong(sender, errors, result).await),
+        pong = ping.ping(h2::Ping::opaque()) => pong.map_err(|error| errors.map(error))?,
+    };
     let terminal = Arc::new(OnceLock::new());
     drive(connection, errors, tasks, &terminal);
-    // The handshake alone does not read peer SETTINGS. PONG follows their application.
-    ping.ping(h2::Ping::opaque())
-        .await
-        .map_err(|error| errors.map(error))?;
     start_health(idle, ping, tasks, &terminal);
     Ok(terminal)
+}
+async fn before_pong(
+    sender: &h2::client::SendRequest<Bytes>,
+    errors: &TransportErrors,
+    driver: Result<(), h2::Error>,
+) -> io::Error {
+    // The driver can finish successfully on both EOF and GOAWAY(NO_ERROR).
+    // The unused sender retains the peer's GOAWAY even if socket shutdown also failed.
+    let cause = match sender.clone().ready().await.err() {
+        Some(error) if error.is_go_away() => Some(error),
+        other => driver.err().or(other),
+    };
+    cause.map_or_else(
+        || io::Error::other("XHTTP H2 connection ended before PONG"),
+        |error| errors.map(error),
+    )
 }
 fn drive(
     connection: impl Future<Output = Result<(), h2::Error>> + Send + 'static,

@@ -62,6 +62,15 @@ pub trait SocketConnector: Send + Sync + Debug {
         ))
     }
 
+    /// Allow a first-hop carrier to finish setup inside the native TCP address race.
+    fn native_tcp<'a>(
+        &'a self,
+        _resolver: &'a Arc<dyn Resolver>,
+        _target: ResolvedLocation,
+    ) -> Option<super::socket_connector_impl::NativeTcp<'a>> {
+        None
+    }
+
     async fn connect_greeted(
         &self,
         resolver: &Arc<dyn Resolver>,

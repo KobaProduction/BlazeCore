@@ -1,5 +1,6 @@
 use super::*;
 type Io = Box<dyn crate::async_stream::AsyncStream>;
+mod setup;
 impl Client {
     pub(super) fn download_version(&self) -> XhttpVersion {
         self.download
@@ -36,16 +37,13 @@ impl Client {
         if version == XhttpVersion::H3 {
             return Carrier::quic(self.open_quic(dialer, alternate).await?, header_limit).await;
         }
+        if let Some(tcp) = self.first_hop_tls(dialer, alternate).await? {
+            return tcp
+                .setup(|raw| self.prepare_tcp(raw, alternate, version))
+                .await;
+        }
         let stream = self.open_tcp(dialer, alternate, version).await?;
-        let keep_alive = self.keep_alive(alternate.is_some());
-        Carrier::tcp_with_keep_alive(
-            stream,
-            version,
-            header_limit,
-            self.config.limits.h2_client_windows(),
-            keep_alive,
-        )
-        .await
+        self.start_tcp(stream, alternate, version).await
     }
     fn keep_alive(&self, separate_download: bool) -> Option<Duration> {
         let xmux = if separate_download {
@@ -89,7 +87,18 @@ impl Client {
     ) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
         let endpoint = download.map_or(&self.endpoint, |download| &download.address);
         let alternate = download.and_then(|download| download.carrier.as_ref());
-        let mut stream = raw_tcp(dialer, endpoint, alternate, download.is_some()).await?;
+        let stream = raw_tcp(dialer, endpoint, alternate, download.is_some()).await?;
+        self.wrap_tcp(stream, download, version).await
+    }
+
+    async fn wrap_tcp(
+        &self,
+        mut stream: Io,
+        download: Option<&Download>,
+        version: XhttpVersion,
+    ) -> io::Result<Io> {
+        let endpoint = download.map_or(&self.endpoint, |download| &download.address);
+        let alternate = download.and_then(|download| download.carrier.as_ref());
         let masks = alternate.map_or(&self.masks, |carrier| &carrier.masks);
         for config in masks {
             stream = Box::new(crate::sudoku_mask::SudokuStream::new(

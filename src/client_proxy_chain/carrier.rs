@@ -191,6 +191,17 @@ impl CarrierDialer for PrefixDialer {
         Ok(&self.route.resolver)
     }
 
+    fn native_tcp(
+        &self,
+        alternate: Option<&NetLocation>,
+    ) -> Option<crate::tcp::socket_connector_impl::NativeTcp<'_>> {
+        if !self.native_socket {
+            return None;
+        }
+        let target = alternate.map_or_else(|| self.target.clone(), ResolvedLocation::from);
+        self.route.socket().native_tcp(&self.route.resolver, target)
+    }
+
     async fn open_stream(&self) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
         self.stream_to(&self.target).await
     }
