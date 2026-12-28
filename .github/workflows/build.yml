@@ -66,11 +66,7 @@ jobs:
             os: windows-2025
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-          # Apple builds are temporarily paused.
-          # - target: x86_64-apple-darwin
-          #   os: macos-15-intel
-          # - target: aarch64-apple-darwin
-          #   os: macos-15
+          # Apple targets run separately in apple.yml.
     env:
       TARGET: ${{ matrix.target }}
     steps:

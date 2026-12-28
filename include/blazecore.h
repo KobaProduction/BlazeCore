@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #define BLAZECORE_CAP_SELECTOR_CONTROL UINT64_C(1)
+#define BLAZECORE_CAP_NETWORK_CHANGE (UINT64_C(1) << 1)
 #define BLAZECORE_CAP_RUNTIME_CONFIG (UINT64_C(1) << 4)
 
 /**

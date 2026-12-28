@@ -40,19 +40,19 @@ function Get-AndroidNdk {
 
 Push-Location $script:RepositoryRoot
 try {
-    $targetRoot = Get-BlazeCoreCargoTargetRoot
     if ($Platform -eq 'iOS') {
         if (!$IsMacOS) { throw 'The iOS build requires a macOS host with Xcode.' }
-        $env:IPHONEOS_DEPLOYMENT_TARGET = '16.0'
-        foreach ($target in @('aarch64-apple-ios', 'aarch64-apple-ios-sim')) {
-            Invoke-CargoChecked @('build', '--release', '--lib', '--locked', '--target', $target)
-            $library = Join-Path $targetRoot "$target/release/libblazecore.a"
+        $simulator = if ((Get-HostTarget) -eq 'aarch64-apple-darwin') { 'aarch64-apple-ios-sim' } else { 'x86_64-apple-ios' }
+        foreach ($target in @('aarch64-apple-ios', $simulator)) {
+            & (Join-Path $PSScriptRoot 'build.ps1') -Target $target -Release
+            $library = Join-Path (Get-ArtifactDirectory) "$target/release/libblazecore.a"
             Assert-MobileLibrary $library
             if ($target -eq 'aarch64-apple-ios') { Export-MobileArchive $target $library }
         }
         return
     }
 
+    $targetRoot = Get-BlazeCoreCargoTargetRoot
     $env:ANDROID_NDK_HOME = Get-AndroidNdk
     $executable = if ($IsWindows) { 'llvm-readelf.exe' } else { 'llvm-readelf' }
     $readelf = Get-ChildItem -LiteralPath (Join-Path $env:ANDROID_NDK_HOME 'toolchains/llvm/prebuilt') -Directory |

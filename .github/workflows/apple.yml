@@ -1,0 +1,75 @@
+name: BlazeCore Apple builds
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blazecore-apple-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  apple:
+    name: Build ${{ matrix.target }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - aarch64-apple-ios
+          - aarch64-apple-ios-sim
+          - x86_64-apple-ios
+    env:
+      TARGET: ${{ matrix.target }}
+      BLAZECORE_BUILD_REVISION: ${{ github.sha }}
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust and LLVM tools
+        shell: pwsh
+        run: ./downstream/scripts/initialize.ps1 -InstallToolchain
+
+      - name: Install Rust target
+        run: rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: apple-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Test ABI checks and verify native exports
+        shell: pwsh
+        run: |
+          ./downstream/scripts/test-apple-abi.ps1
+          ./downstream/scripts/build.ps1 -Target $env:TARGET -Release
+
+      - name: Verify checksums and preserve executable permissions
+        shell: bash
+        run: |
+          cd "downstream/artifacts/$TARGET/release"
+          shasum -a 256 -c SHA256SUMS
+          if [[ "$TARGET" == *-darwin ]]; then
+            test -x blazecore
+          fi
+          tar -czf "$GITHUB_WORKSPACE/blazecore-$TARGET.tar.gz" .
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: blazecore-${{ matrix.target }}
+          path: blazecore-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7

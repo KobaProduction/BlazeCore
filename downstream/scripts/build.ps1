@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('native', 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin')]
+    [ValidateSet('native', 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', 'aarch64-apple-ios', 'aarch64-apple-ios-sim', 'x86_64-apple-ios')]
     [string]$Target = 'native',
     [switch]$Release
 )
@@ -12,7 +12,15 @@ $staged = $null
 $lease = $null
 try {
     if ($Target -eq 'native') { $Target = Get-HostTarget }
-    $arguments = @('build', '--workspace', '--locked', '--features', 'ffi', '--target', $Target)
+    $isIos = $Target -like '*-apple-ios*'
+    $isAppleTarget = $isIos -or $Target -like '*-apple-darwin'
+    if ($isAppleTarget) {
+        if (!$IsMacOS) { throw 'Apple libraries require a macOS host with Xcode.' }
+        if ($isIos) { $env:IPHONEOS_DEPLOYMENT_TARGET = '16.0' }
+        else { $env:MACOSX_DEPLOYMENT_TARGET = '13.0' }
+    }
+    $arguments = @('build', '--locked', '--features', 'ffi', '--target', $Target)
+    if ($isIos) { $arguments += '--lib' } else { $arguments += '--workspace' }
     $profile = 'debug'
     if ($Release) { $arguments += '--release'; $profile = 'release' }
     $targetRoot = Get-BlazeCoreCargoTargetRoot
@@ -27,10 +35,11 @@ try {
     Repair-BlazeCoreArtifactSlot -ArtifactRoot $artifactRoot -Destination $destination -Staged $slotStage
     Invoke-CargoChecked $arguments
     $source = Join-Path $targetRoot "$Target/$profile"
-    $names = if ($Target -like '*windows*') { @('blazecore.exe', 'blazecore.dll', 'blazecore.lib', 'blazecore.dll.lib') }
+    $names = if ($isIos) { 'libblazecore.a' }
+        elseif ($Target -like '*windows*') { @('blazecore.exe', 'blazecore.dll', 'blazecore.lib', 'blazecore.dll.lib') }
         elseif ($Target -like '*apple*') { @('blazecore', 'libblazecore.dylib', 'libblazecore.a') }
         else { @('blazecore', 'libblazecore.so', 'libblazecore.a') }
-    $requiredNames = @($names[0..1])
+    $requiredNames = if ($isIos) { $names } else { $names[0..1] }
     if ($Target -like '*apple-darwin') { $requiredNames += 'libblazecore.a' }
     if ($Target -like '*windows*') {
         Restore-BlazeCoreWintun -Target $Target -CargoTargetRoot $targetRoot -Profile $profile
@@ -40,7 +49,7 @@ try {
     foreach ($required in $requiredNames) {
         if (-not (Test-Path -LiteralPath (Join-Path $source $required) -PathType Leaf)) { throw "Expected build artifact is missing: $required" }
     }
-    if ($IsMacOS -and $Target -like '*apple-darwin') {
+    if ($isAppleTarget) {
         $archive = Join-Path $source 'libblazecore.a'
         $hostTarget = Get-HostTarget
         $sysroot = & rustc "+$script:Toolchain" --print sysroot
@@ -52,9 +61,8 @@ try {
         $exports = & $llvmNm --extern-only --defined-only --format=just-symbols --quiet $archive |
             Where-Object { $_ -like '_blazecore_*' }
         if ($LASTEXITCODE -ne 0) { throw "Could not inspect the Packet Tunnel library: $archive" }
-        foreach ($entry in @('init', 'start', 'start_packet_flow', 'submit_packets', 'stop', 'is_running', 'get_version', 'get_capabilities', 'select_outbound', 'set_log_file')) {
-            if ($exports -cnotcontains "_blazecore_$entry") { throw "Missing Packet Tunnel export: blazecore_$entry" }
-        }
+        . (Join-Path $PSScriptRoot 'apple-abi.ps1')
+        Assert-BlazeCoreAppleAbi -Exports @($exports) -Header (Join-Path $script:RepositoryRoot 'include/blazecore.h')
     }
     $staged = $slotStage
     Assert-BlazeCoreBuildPath -Root $artifactRoot -Path $staged
@@ -72,7 +80,7 @@ try {
     foreach ($notice in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot $notice) -Destination $staged
     }
-    if ($Target -like '*apple-darwin') {
+    if ($isAppleTarget) {
         Copy-Item -LiteralPath (Join-Path $script:RepositoryRoot 'include/blazecore.h') -Destination $staged
         $copied += 'blazecore.h'
     }
