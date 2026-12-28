@@ -51,7 +51,10 @@ impl State {
         else {
             return;
         };
-        request.extensions_mut().insert(peer);
+        request.extensions_mut().insert(Endpoints {
+            peer: Some(peer),
+            local: None,
+        });
         state.h3_request(request, stream).await;
     }
     async fn h3_request(self: &Arc<Self>, request: Request<()>, stream: H3Stream) {

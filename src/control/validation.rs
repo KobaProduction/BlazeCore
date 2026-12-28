@@ -73,7 +73,7 @@ impl Reservations {
                 }
                 Ok(())
             }
-            BindLocation::Unspecified {} => Err(io::Error::new(
+            BindLocation::Unspecified {} | BindLocation::Internal { .. } => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Clash API has no listener address",
             )),

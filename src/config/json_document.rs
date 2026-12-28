@@ -8,6 +8,7 @@ use super::{Config, presets};
 use presets::child;
 
 mod dns;
+mod edges;
 mod inbound;
 mod managed;
 mod outbound;
@@ -112,7 +113,8 @@ impl Source {
         let document = Document::deserialize(&self.document)
             .map_err(|_| "invalid_config_field at #".to_owned())?;
         let mode = document.managed_access;
-        let configs = Lowerer::new(&self.origins).lower(document)?;
+        let mut configs = Lowerer::new(&self.origins).lower(document)?;
+        edges::resolve(&mut configs)?;
         if mode == ManagedAccessMode::Tagged {
             Self::checked_managed_access_tags(&configs)?;
         }

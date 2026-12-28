@@ -211,7 +211,7 @@ fn quic_bind_addresses(
     egress: &crate::socket_util::EgressSockets,
 ) -> std::io::Result<Vec<SocketAddr>> {
     match location {
-        BindLocation::Unspecified {} => {
+        BindLocation::Unspecified {} | BindLocation::Internal { .. } => {
             Err(std::io::Error::other("QUIC listener requires an address"))
         }
         BindLocation::Address(addresses) => {

@@ -7,6 +7,8 @@ pub enum ResolvedServerProxyConfig {
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedServerProxyConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardServerConfig>),
     Xhttp(Box<crate::config::resolved::ResolvedXhttpServerConfig>),
+    #[serde(rename = "http_router")]
+    HttpRouter(Box<crate::http_router::HttpConfig>),
     Http {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -61,6 +63,8 @@ pub enum ResolvedServerProxyConfig {
         default_tls_target: Option<Box<crate::config::resolved::ResolvedTlsServerConfig>>,
         shadowtls_targets: HashMap<String, crate::config::resolved::ResolvedShadowTlsServerConfig>,
         reality_targets: HashMap<String, crate::config::resolved::ResolvedRealityServerConfig>,
+        #[serde(skip_serializing_if = "HashMap::is_empty")]
+        passthrough_targets: HashMap<String, crate::http_router::Target>,
 
         #[serde(skip_serializing_if = "Option::is_none")]
         tls_buffer_size: Option<usize>,

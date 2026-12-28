@@ -25,6 +25,23 @@ fn independent_runtime_scopes_do_not_share_peer_or_global_capacity() {
 }
 
 #[test]
+fn proxied_connections_share_per_ip_admission_with_direct_peers() {
+    let scope = crate::resources::test_support::new_scope(limits(2, 1));
+    let ip = "192.0.2.1".parse().unwrap();
+    let mut first = scope.try_connection(None).unwrap();
+    let mut second = scope.try_connection(None).unwrap();
+    assert!(scope.try_connection(None).is_none());
+    assert!(first.bind_peer(ip));
+    assert!(!second.bind_peer("::ffff:192.0.2.1".parse().unwrap()));
+    assert!(second.bind_peer("192.0.2.2".parse().unwrap()));
+    drop(second);
+    assert!(scope.try_connection(Some(ip)).is_none());
+    drop(first);
+    assert!(scope.try_connection(Some(ip)).is_some());
+    assert!(scope.peers.lock().is_empty());
+}
+
+#[test]
 fn per_peer_rejection_releases_global_but_keeps_peak() {
     let scope = crate::resources::test_support::new_scope(limits(8, 1));
     let peer = "192.0.2.1".parse().unwrap();

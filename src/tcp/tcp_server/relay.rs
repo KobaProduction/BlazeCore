@@ -59,6 +59,10 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
 ) -> std::io::Result<()> {
     let source = stream.peer_addr();
     let setup = handshake(stream, server_handler, admission.timeout).await?;
+    let (resolver, setup) = match setup {
+        Setup::Internal(inner) => (inner.resolver, inner.setup),
+        setup => (resolver, setup),
+    };
     let relay = Relay {
         resolver,
         resources,
@@ -188,6 +192,7 @@ async fn finish_session(setup: Setup, resolver: Arc<dyn Resolver>) -> io::Result
             session.await;
             Ok(())
         }
+        Setup::Internal(_) => Err(io::Error::other("nested internal inbound")),
         Setup::Authorized(_) => Err(io::Error::other("nested inbound authorization")),
         _ => unreachable!("non-session setup reached session dispatch"),
     }

@@ -15,7 +15,7 @@ use super::dns::DnsConfig;
 use super::rules::{ClientChainHop, RuleConfig};
 use super::selection::ConfigSelection;
 use super::shadowsocks::ShadowsocksConfig;
-use super::transport::{BindLocation, ServerQuicConfig, TcpConfig, Transport};
+use super::transport::{BindLocation, ServerQuicConfig, ServerTcpConfig, Transport};
 
 /// AnyTLS user configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -102,7 +102,7 @@ pub struct ServerRecord<P, R, D> {
     )]
     pub transport: Transport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_settings: Option<TcpConfig>,
+    pub tcp_settings: Option<ServerTcpConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_settings: Option<ServerQuicConfig>,
     #[serde(
@@ -284,6 +284,8 @@ pub enum ServerProxyConfig {
     Wireguard(Box<super::wireguard::WireguardServerConfig>),
     #[serde(alias = "splithttp")]
     Xhttp(Box<super::xhttp::XhttpServerConfig>),
+    #[serde(rename = "http_router")]
+    HttpRouter(Box<crate::http_router::HttpConfig>),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -369,6 +371,8 @@ pub enum ServerProxyConfig {
         shadowtls_targets: HashMap<String, ShadowTlsServerConfig>,
         #[serde(default)]
         reality_targets: HashMap<String, RealityServerConfig>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        passthrough_targets: HashMap<String, crate::http_router::Target>,
 
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_buffer_size: Option<usize>,

@@ -17,6 +17,14 @@ protocol. `path`, `host`, and `matching_headers` select which requests are
 accepted; `mode: auto` accepts all supported modes by default. Add `limits`
 to constrain sessions, requests, and buffered bytes on an exposed listener.
 
+To share a TLS listener across XHTTP servers, use an
+[HTTP router](/protocols/http-router/) with a `path_prefix` per inbound.
+Place each `xhttp` target under the listener's `internal_inbounds` for direct
+HTTP/1.1 and HTTP/2 delivery. Set its `protocol.path` to match both legs
+of the session. These targets reject HTTP/3 and `h2_params`. See the
+[router limits](/protocols/http-router/#request-limits) for shared HTTP/2
+windows and per-inbound request quotas.
+
 ## Client
 
 Place `type: xhttp` in a client hop's `protocol`. `protocol` is the required
@@ -106,8 +114,8 @@ client's pool after the final response is drained. A later session can reuse it
 on the same route. Idle upload sockets count toward `pool.max_h1_connections`
 and can be evicted to admit new connections.
 
-Server `h2_params` accepts Xray `h2Params` field names for stream limits,
-HPACK encoder and decoder tables, frame size, and receive windows. BlazeCore
+On a dedicated XHTTP listener, server `h2_params` accepts Xray `h2Params`
+field names for stream limits, HPACK encoder and decoder tables, frame size, and receive windows. BlazeCore
 applies its resource limits to the windows and request capacity. `SendPingTimeout`,
 `PingTimeout` and `WriteByteTimeout` use integer nanoseconds. A nonpositive
 `SendPingTimeout` disables idle probes, and a nonpositive `PingTimeout` uses 15

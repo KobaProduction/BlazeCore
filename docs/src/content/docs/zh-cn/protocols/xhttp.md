@@ -12,6 +12,12 @@ description: "XHTTP 客户端和服务器配置、模式、限制和互操作性
 
 将 `type: xhttp` 放置在监听器的 `protocol` 中：对于明文 H1/h2c，直接放在 TCP 上；对于 H3，直接放在 QUIC 上；或者对于 H1/H2，放在 TLS/REALITY 目标内。 `protocol` 是必需的内部服务器协议。 `path`、`host`和`matching_headers`选择接受哪些请求； `mode: auto` 默认接受所有支持的模式。添加 `limits` 以限制公开监听器上的会话、请求和缓冲字节。
 
+多个 XHTTP 服务共享 TLS 监听器时，请在 [HTTP 路由器](/zh-cn/protocols/http-router/)
+中为每个入站设置 `path_prefix`。将 `xhttp` 目标放在监听器的 `internal_inbounds` 中，
+即可直接接收 HTTP/1.1 请求和 HTTP/2 流。目标的 `protocol.path` 应同时匹配上传和下载。
+这些目标不支持 HTTP/3 和 `h2_params`。有关共享 HTTP/2 窗口和各入站请求配额的说明，
+请参见[路由器的请求限制](/zh-cn/protocols/http-router/#request-limits)。
+
 <a id="client"></a>
 ## 客户端
 
@@ -49,7 +55,7 @@ BlazeCore 也接受 Xray 字段名 `sessionIDPlacement`、`sessionIDKey`、`seqP
 `h_keep_alive_period` 设置 H2 和 H3 的保活周期，单位为秒。H2 默认 45 秒，H3 默认 10 秒。设置 `-1` 可以关闭健康检查。
 H1 的上传和下载使用不同的请求通道。在同一端点上，两者共用逻辑客户端。packet-up 读完最后一个响应后，会将上传连接归还该客户端的连接池。以后使用同一路由的会话可以复用该连接。空闲的上传套接字计入 `pool.max_h1_connections`，也可被逐出以容纳新连接。
 
-服务端 `h2_params` 接受 Xray `h2Params` 的字段名，用于设置流数量上限、HPACK 编码器和解码器表、帧大小及接收窗口。BlazeCore 会对窗口和请求容量应用自身的资源限制。`SendPingTimeout`、`PingTimeout` 和 `WriteByteTimeout` 使用整数纳秒。`SendPingTimeout` 为非正值时会禁用空闲探测。启用探测时，`PingTimeout` 为非正值则使用 15 秒。`PermitProhibitedCipherSuites` 可允许监听器已启用的旧版 TLS 1.2 密码套件。`StrictMaxConcurrentRequests` 仅适用于 Go 的出站 HTTP 传输。在 JSON 中，Go 的 `CountError` 回调仅支持 `null`。
+在独立 XHTTP 监听器上，服务端 `h2_params` 接受 Xray `h2Params` 的字段名，用于设置流数量上限、HPACK 编码器和解码器表、帧大小及接收窗口。BlazeCore 会对窗口和请求容量应用自身的资源限制。`SendPingTimeout`、`PingTimeout` 和 `WriteByteTimeout` 使用整数纳秒。`SendPingTimeout` 为非正值时会禁用空闲探测。启用探测时，`PingTimeout` 为非正值则使用 15 秒。`PermitProhibitedCipherSuites` 可允许监听器已启用的旧版 TLS 1.2 密码套件。`StrictMaxConcurrentRequests` 仅适用于 Go 的出站 HTTP 传输。在 JSON 中，Go 的 `CountError` 回调仅支持 `null`。
 
 对 H3，可在客户端、服务端或 `download_settings` 中使用 `quic_params`。该配置块接受 Xray 的 `quicParams` 字段名称，可设置拥塞控制（`bbr`、`reno` 或 `force-brutal`）、接收窗口、`maxIncomingStreams`、`maxIdleTimeout`、`keepAlivePeriod`、`disablePathMTUDiscovery` 和 `disableGSO`。空闲时限和客户端保活周期以秒为单位。Quinn 使用固定接收窗口，受已配置的初始值和最大值以及 BlazeCore 的全局 QUIC 限制约束。显式设置的 QUIC 保活优先于 XMUX 保活。服务端启用 `disableStatelessReset: true` 时不发送 QUIC 无状态重置响应。监听器仍会在握手中发放重置令牌。
 

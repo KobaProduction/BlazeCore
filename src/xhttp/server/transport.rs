@@ -1,5 +1,4 @@
 use super::*;
-use std::net::SocketAddr;
 use tokio::{task::JoinSet, time::Instant};
 type H2Connection = h2::server::Connection<TimedIo, Bytes>;
 type H2Response = h2::server::SendResponse<Bytes>;
@@ -70,13 +69,13 @@ impl State {
         stream: Box<dyn AsyncStream>,
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
-        let peer = stream.peer_addr();
+        let endpoints = Endpoints::from_stream(stream.as_ref());
         let header_limit = self.config.header_limit();
         let first_header = Arc::new(Notify::new());
         let received_header = first_header.clone();
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             received_header.notify_one();
-            self.clone().h1_request(request, peer)
+            self.clone().h1_request(request, endpoints)
         });
         let builder = h1_builder(header_limit);
         let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
@@ -88,15 +87,15 @@ impl State {
         connection.await.map_err(io::Error::other)
     }
 
-    async fn h1_request(
+    pub(super) async fn h1_request(
         self: Arc<Self>,
         request: Request<Incoming>,
-        peer: Option<SocketAddr>,
+        endpoints: Endpoints,
     ) -> io::Result<Response<Body>> {
         let Some(request_permit) = self.requests.acquire(1) else {
             return Ok(h1_refused());
         };
-        let (request, body) = split_request(request, peer);
+        let (request, body) = split_request(request, endpoints);
         let streaming_upload = self.streaming_upload(&request);
         let (tasks, reader, eof) = self.h1_upload(body);
         let response = self.handle(request, reader).await;
@@ -133,7 +132,7 @@ impl State {
         stream: Box<dyn AsyncStream>,
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
-        let peer = stream.peer_addr();
+        let endpoints = Endpoints::from_stream(stream.as_ref());
         let (mut connection, idle) = self.h2_connection(stream, deadline).await?;
         let ping = idle.as_ref().and_then(|_| connection.ping_pong());
         let health = IdlePing::run(idle, ping);
@@ -149,7 +148,7 @@ impl State {
                 return Ok(());
             };
             let (request, respond) = request.map_err(io::Error::other)?;
-            self.accept_h2(&mut requests, request, respond, peer);
+            self.accept_h2(&mut requests, request, respond, endpoints);
         }
     }
     fn accept_h2(
@@ -157,7 +156,7 @@ impl State {
         requests: &mut JoinSet<()>,
         request: Request<h2::RecvStream>,
         mut respond: H2Response,
-        peer: Option<SocketAddr>,
+        endpoints: Endpoints,
     ) {
         let Some(request_permit) = self.request_permit(requests) else {
             respond.send_reset(h2::Reason::REFUSED_STREAM);
@@ -165,7 +164,7 @@ impl State {
         };
         requests.spawn(
             self.clone()
-                .serve_h2_request(request, respond, peer, request_permit),
+                .serve_h2_request(request, respond, endpoints, request_permit),
         );
     }
     fn h2_builder(&self) -> h2::server::Builder {
@@ -222,16 +221,16 @@ impl State {
         Ok((connection, idle))
     }
 
-    async fn serve_h2_request(
+    pub(super) async fn serve_h2_request(
         self: Arc<Self>,
         request: Request<h2::RecvStream>,
         mut respond: h2::server::SendResponse<Bytes>,
-        peer: Option<std::net::SocketAddr>,
+        endpoints: Endpoints,
         request_permit: BudgetPermit,
     ) {
         let state = self;
         let _request_permit = request_permit;
-        let (request, body) = split_request(request, peer);
+        let (request, body) = split_request(request, endpoints);
         let streaming_upload = state.streaming_upload(&request);
         let tasks = Tasks::new();
         let (reader, upload_closed) = state.h2_upload(body, &tasks);
@@ -315,12 +314,10 @@ async fn reject_cipher(
     .map_err(io::Error::other)?;
     Err(io::Error::other("XHTTP H2 prohibited TLS cipher suite"))
 }
-fn split_request<B>(request: Request<B>, peer: Option<SocketAddr>) -> (Request<()>, B) {
+fn split_request<B>(request: Request<B>, endpoints: Endpoints) -> (Request<()>, B) {
     let (parts, body) = request.into_parts();
     let mut request = Request::from_parts(parts, ());
-    if let Some(peer) = peer {
-        request.extensions_mut().insert(peer);
-    }
+    request.extensions_mut().insert(endpoints);
     (request, body)
 }
 fn h1_refused() -> Response<Body> {

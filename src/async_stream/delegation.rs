@@ -207,6 +207,12 @@ impl<T: ?Sized + AsyncWriteSourcedMessage + Unpin> AsyncWriteSourcedMessage for 
 }
 
 impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
+    fn proxy_destination(&self) -> Option<std::net::SocketAddr> {
+        (**self).proxy_destination()
+    }
+    fn tls_alpn(&self) -> Option<&[u8]> {
+        (**self).tls_alpn()
+    }
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).local_addr()
     }
@@ -229,6 +235,12 @@ impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
     }
 }
 impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for &mut T {
+    fn proxy_destination(&self) -> Option<std::net::SocketAddr> {
+        (**self).proxy_destination()
+    }
+    fn tls_alpn(&self) -> Option<&[u8]> {
+        (**self).tls_alpn()
+    }
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).local_addr()
     }

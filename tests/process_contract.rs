@@ -63,6 +63,9 @@ mod anti_dpi;
 #[path = "cases/process_contract/direct_mss.rs"]
 mod direct_mss;
 
+#[path = "cases/process_contract/edge.rs"]
+mod edge;
+
 #[path = "cases/process_contract/xhttp_browser.rs"]
 mod xhttp_browser;
 

@@ -13,7 +13,7 @@ struct Startup {
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     services: HandlerServices,
-    tcp_config: TcpConfig,
+    tcp_config: ServerTcpConfig,
     resources: Arc<ResourceScope>,
     admission: Option<CancellationToken>,
 }
@@ -28,15 +28,19 @@ pub(super) async fn start_tcp_servers(
     sockets: &mut TcpListeners,
     factory: &ClientTransportFactory<'_>,
     security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    internal: &mut InternalInbounds,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let bind_location = config.bind_location.clone();
     println!(
         "Starting {} TCP server at {}",
         config.protocol, bind_location
     );
-    let startup = Startup::new(config, resolver, sockets, factory, security)?;
+    let services = internal.services(config.name.as_deref(), factory, security)?;
+    let startup = Startup::new(config, resolver, sockets, factory, services)?;
     match bind_location {
-        BindLocation::Unspecified {} => Err(io::Error::other("TCP listener requires an address")),
+        BindLocation::Unspecified {} | BindLocation::Internal { .. } => {
+            Err(io::Error::other("TCP listener requires an address"))
+        }
         BindLocation::Address(addresses) => {
             startup.bind(addresses.into_vec(), sockets, factory.egress())
         }
@@ -50,14 +54,14 @@ impl Startup {
         resolver: Arc<dyn Resolver>,
         sockets: &TcpListeners,
         factory: &ClientTransportFactory<'_>,
-        security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
+        services: HandlerServices,
     ) -> std::io::Result<Self> {
         let selector = selector(&config, &resolver, factory)?;
         Ok(Self {
             protocol: config.protocol,
             selector,
             resolver,
-            services: HandlerServices::for_listener(factory, security, config.name.as_deref()),
+            services,
             tcp_config: config.tcp_settings.unwrap_or_default(),
             resources: factory.resources().clone(),
             admission: sockets.admission.clone(),
@@ -105,24 +109,29 @@ impl Startup {
                 listeners.push(Bound { listener, handler });
             }
         }
+        // Only accept loops own this guard. Draining sessions may finish, but
+        // must never dial a port reassigned to the next generation.
+        let owner = Arc::new(self.services.lifetime.clone().drop_guard());
         Ok(listeners
             .into_iter()
-            .map(|bound| self.spawn(bound))
+            .map(|bound| self.spawn(bound, owner.clone()))
             .collect())
     }
     fn server(&self, handler: Handler) -> Server {
         Server {
+            pending: self.services.pending.clone(),
             handler,
             resolver: self.resolver.clone(),
             resources: self.resources.clone(),
         }
     }
 
-    fn spawn(&self, bound: Bound) -> JoinHandle<()> {
+    fn spawn(&self, bound: Bound, owner: Arc<tokio_util::sync::DropGuard>) -> JoinHandle<()> {
         let server = self.server(bound.handler);
         let admission = self.admission.clone();
         let tcp_config = self.tcp_config.clone();
         tokio::spawn(async move {
+            let _owner = owner;
             admit(admission).await;
             server.tcp(bound.listener, tcp_config).await;
         })
@@ -155,7 +164,7 @@ async fn admit(admission: Option<CancellationToken>) {
         admission.cancelled().await;
     }
 }
-fn selector(
+pub(super) fn selector(
     config: &ResolvedServerConfig,
     resolver: &Arc<dyn Resolver>,
     factory: &ClientTransportFactory<'_>,

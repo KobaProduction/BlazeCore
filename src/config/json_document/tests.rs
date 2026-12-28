@@ -115,6 +115,26 @@ fn tagged_mode_rejects_managed_non_vless_instead_of_falling_back() {
     );
 }
 
+#[test]
+fn tagged_internal_xhttp_uses_child_identity_without_exposing_a_listener() {
+    let edge = json!({"type":"http_router","routes":[
+        {"path_prefix":"/down","action":{"type":"forward","inbound":"managed-child"}}
+    ]});
+    let mut document = managed_document("entry", edge);
+    document["managed_access"] = json!("tagged");
+    document["inbounds"]["entry"]["internal_inbounds"] = json!({
+        "managed-child":{"routing":"main","protocol":{"type":"xhttp","path":"/down",
+            "protocol":{"type":"vless","managed_users":true}}}
+    });
+    let mut batch = Batch::default();
+    batch.add(&document.to_string(), None).unwrap();
+    let source = batch.resolve().unwrap();
+    let configs = source.compile().unwrap();
+    let tags = source.managed_access_tags(&configs).unwrap().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].as_str(), "managed-child");
+}
+
 const CERTIFICATES: &str = r#"{
         "version":1,
         "certificates":{

@@ -22,6 +22,16 @@ describes the version 1 document and its named sections.
   direct resolver timeouts, and DNS through a proxy. The
   [DNS reference](../docs/src/content/docs/dns/configuration.md) explains the
   resolver and cache defaults.
+- [shared_port_internal.json](shared_port_internal.json) serves two independent
+  REALITY handshakes and two XHTTP paths on `127.0.0.1:8443`. Only `entry`
+  listens. Its four internal inbounds receive the client address directly.
+  Supply `site.pem` and `site-key.pem` beside the JSON for `site.test`.
+- [shared_port.json](shared_port.json) uses the same routes and certificate
+  files with four extra loopback listeners on ports 18441–18444. Choose this
+  variant to expose separate local TCP endpoints. Restrict access to trusted
+  processes because each listener accepts a PROXY header from loopback.
+  See the [HTTP router](../docs/src/content/docs/protocols/http-router.md)
+  for both configurations and reload behavior.
 - [xhttp.json](xhttp.json) demonstrates H1 stream-up, H2 packet-up, and H3
   stream-one. Supply `cert.pem` and `key.pem` for the TLS and QUIC listeners.
   Enable certificate verification for deployed clients. QUIC XHTTP must

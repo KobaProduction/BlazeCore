@@ -102,6 +102,9 @@ impl<S: AsyncStream> AsyncStream for PrependStream<S> {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.local_addr()
     }
+    fn proxy_destination(&self) -> Option<std::net::SocketAddr> {
+        self.inner.proxy_destination()
+    }
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.peer_addr()
     }

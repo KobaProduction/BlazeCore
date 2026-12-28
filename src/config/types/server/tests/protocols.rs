@@ -47,6 +47,7 @@ fn tls_protocol() -> ServerProxyConfig {
         default_tls_target: Some(Box::new(tls_target("default"))),
         shadowtls_targets: HashMap::new(),
         reality_targets: HashMap::new(),
+        passthrough_targets: HashMap::new(),
         tls_buffer_size: Some(8192),
     }
 }
@@ -87,7 +88,7 @@ fn create_test_server_config_http() -> ServerConfig {
             password: Some("pass".to_string()),
         },
         transport: Transport::Tcp,
-        tcp_settings: Some(TcpConfig { no_delay: true }),
+        tcp_settings: Some(ServerTcpConfig::default()),
         quic_settings: None,
         rules: NoneOrSome::None,
         dns: None,

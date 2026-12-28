@@ -1,4 +1,5 @@
 use super::*;
+use crate::tcp::tcp_server::{InternalInbounds, TcpListeners};
 use blazecore_application::runtime;
 use blazecore_domain::runtime::{Mode, Step};
 mod setup;
@@ -26,18 +27,22 @@ async fn start_listeners(
     transport: &ClientTransportFactory<'_>,
     security: &ServerSecurity,
 ) -> std::io::Result<()> {
-    for config in configs {
+    let mut internal = InternalInbounds::prepare(configs.iter(), dns);
+    for config in configs
+        .into_iter()
+        .filter(|server| !InternalInbounds::is_child(server))
+    {
         let resolver = dns.get_for_server(config.dns.as_ref());
-        tasks.0.extend(
-            start_servers_with_listeners(
-                ResolvedConfig::Server(config),
-                resolver,
-                &mut crate::tcp::tcp_server::TcpListeners::default(),
-                transport,
-                security,
-            )
-            .await?,
-        );
+        let handles = start_servers_with_listeners(
+            ResolvedConfig::Server(config),
+            resolver,
+            &mut TcpListeners::default(),
+            transport,
+            security,
+            &mut internal,
+        )
+        .await?;
+        tasks.0.extend(handles);
     }
     Ok(())
 }

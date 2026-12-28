@@ -190,7 +190,7 @@ impl ClashApiConfig {
                 map.serialize_entry("clash_api_address", addresses)?
             }
             BindLocation::Path(path) => map.serialize_entry("clash_api_path", path)?,
-            BindLocation::Unspecified {} => {
+            BindLocation::Internal { .. } | BindLocation::Unspecified {} => {
                 return Err(serde::ser::Error::custom("Clash API listener has no bind"));
             }
         }

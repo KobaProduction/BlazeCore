@@ -1,5 +1,6 @@
 use super::bindings::{Target, visit};
 use super::*;
+use crate::config::{BindLocation, ServerConfig};
 use std::net::SocketAddr;
 fn validate_acme(config: &AcmeConfig) -> io::Result<()> {
     acme::validate_url(&config.directory_url)?;
@@ -284,13 +285,15 @@ fn check_sni(binding: &Option<Arc<Source>>, sni: Option<&str>) -> io::Result<()>
     Ok(())
 }
 fn check_coverage(configs: &[Config], sources: &Sources) -> io::Result<()> {
+    let children = std::cell::LazyCell::new(|| challenge_children(configs));
     for source in sources.values() {
         if let Spec::Acme(acme) = &source.spec
             && acme.challenge == ChallengeConfig::TlsAlpn01
-            && !acme
-                .domains
-                .iter()
-                .all(|domain| configs.iter().any(|config| covers(config, domain, source)))
+            && !acme.domains.iter().all(|domain| {
+                configs
+                    .iter()
+                    .any(|config| covers(config, domain, source, &children))
+            })
         {
             return Err(invalid(
                 "TLS-ALPN-01 requires an outer TCP TLS target covering every ACME domain",
@@ -299,20 +302,63 @@ fn check_coverage(configs: &[Config], sources: &Sources) -> io::Result<()> {
     }
     Ok(())
 }
-fn covers(config: &Config, domain: &str, source: &Source) -> bool {
+type Children<'a> = HashMap<(&'a str, &'a str), &'a ServerProxyConfig>;
+
+fn challenge_children(configs: &[Config]) -> Children<'_> {
+    let mut children = HashMap::new();
+    for config in configs {
+        if let Config::Server(server) = config
+            && let BindLocation::Internal { owner } = &server.bind_location
+            && let Some(name) = server.name.as_deref()
+            && server.transport == Transport::Tcp
+        {
+            children.insert((owner.as_str(), name), &server.protocol);
+        }
+    }
+    children
+}
+
+fn covers(config: &Config, domain: &str, source: &Source, children: &Children<'_>) -> bool {
     let Config::Server(server) = config else {
         return false;
     };
     if server.transport != Transport::Tcp
-        || !matches!(
-            server.bind_location,
-            crate::config::BindLocation::Address(_)
-        )
+        || !matches!(server.bind_location, BindLocation::Address(_))
     {
         return false;
     }
-    tls_covers(&server.protocol, domain, source)
+    challenge_handler(server, domain, children)
+        .is_some_and(|protocol| tls_covers(protocol, domain, source))
 }
+
+// At this stage passthrough keys still have their original case. The runtime
+// normalizes them before SNI lookup and never falls back after a match.
+fn challenge_handler<'a>(
+    server: &'a ServerConfig,
+    domain: &str,
+    children: &Children<'a>,
+) -> Option<&'a ServerProxyConfig> {
+    let ServerProxyConfig::Tls {
+        passthrough_targets,
+        ..
+    } = &server.protocol
+    else {
+        return None;
+    };
+    let Some((_, target)) = passthrough_targets
+        .iter()
+        .find(|(sni, _)| sni.eq_ignore_ascii_case(domain))
+    else {
+        return Some(&server.protocol);
+    };
+    if !target.is_internal() {
+        // A socket target is checked separately as a TCP listener.
+        return None;
+    }
+    let key = (server.name.as_deref()?, target.inbound.as_str());
+    children.get(&key).copied()
+}
+
 fn tls_covers(protocol: &ServerProxyConfig, domain: &str, source: &Source) -> bool {
     let ServerProxyConfig::Tls {
         tls_targets,

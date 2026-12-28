@@ -10,7 +10,7 @@ pub(super) fn resolve_server_config(
     workers: WorkerCount,
 ) -> io::Result<ResolvedServerConfig> {
     prepare(&mut server_config, bindings.pems, workers)?;
-    let context = server_context(&server_config.transport);
+    let context = server_context(&server_config);
     let (protocol, rules) = resolve_protocol(
         server_config.protocol,
         server_config.rules,
@@ -30,9 +30,13 @@ pub(super) fn resolve_server_config(
     })
 }
 
-fn server_context(transport: &Transport) -> ServerProtocolContext {
-    if *transport == Transport::Quic {
+fn server_context(server: &ServerConfig) -> ServerProtocolContext {
+    if server.transport == Transport::Quic {
         ServerProtocolContext::Quic
+    } else if server.transport == Transport::Tcp
+        && matches!(server.bind_location, BindLocation::Address(_))
+    {
+        ServerProtocolContext::NetworkTcp
     } else {
         ServerProtocolContext::Stream
     }
@@ -52,6 +56,7 @@ fn prepare(
     if let Some(settings) = &mut server_config.quic_settings {
         prepare_quic(&server_config.protocol, settings, pems)?;
     }
+    check_proxy_protocol(server_config)?;
     check_sockets(server_config, workers)
 }
 
@@ -135,8 +140,9 @@ fn wireguard(
 }
 
 fn check_transport(server_config: &ServerConfig) -> io::Result<()> {
-    let listener_target = server_config.bind_location.listener_target();
-    if listener_target.is_absent() {
+    if matches!(server_config.bind_location, BindLocation::Internal { .. }) {
+        check_internal(server_config)?;
+    } else if server_config.bind_location.listener_target().is_absent() {
         return Err(crate::config::types::wireguard::invalid(
             "server requires an address or path",
         ));
@@ -154,6 +160,23 @@ fn check_transport(server_config: &ServerConfig) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn check_internal(server: &ServerConfig) -> io::Result<()> {
+    if server.transport != Transport::Tcp
+        || server.tcp_settings.is_some()
+        || server.quic_settings.is_some()
+    {
+        return Err(invalid("internal inbounds cannot configure a listener"));
+    }
+    match &server.protocol {
+        ServerProxyConfig::Tls { .. } => Ok(()),
+        ServerProxyConfig::Xhttp(xhttp) if xhttp.h2_params.is_some() => Err(invalid(
+            "internal XHTTP cannot override shared HTTP/2 connection settings",
+        )),
+        ServerProxyConfig::Xhttp(_) => Ok(()),
+        _ => Err(invalid("internal inbounds require TLS or XHTTP")),
+    }
 }
 
 fn check_alpn(server_config: &ServerConfig) -> io::Result<()> {
@@ -196,6 +219,21 @@ fn prepare_quic(
         &settings.client_ca_certs,
         settings.certificate_binding.as_ref(),
     )
+}
+
+fn check_proxy_protocol(server: &ServerConfig) -> io::Result<()> {
+    if server
+        .tcp_settings
+        .as_ref()
+        .is_some_and(|tcp| tcp.proxy_protocol.is_some())
+        && !matches!(server.bind_location, BindLocation::Address(_))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "PROXY protocol requires a TCP address",
+        ));
+    }
+    Ok(())
 }
 
 fn check_sockets(server_config: &mut ServerConfig, workers: WorkerCount) -> io::Result<()> {

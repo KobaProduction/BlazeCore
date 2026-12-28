@@ -6,6 +6,7 @@ struct TlsLabels {
     reality: bool,
     shadowtls: bool,
     vision: bool,
+    passthrough: bool,
 }
 impl Display for TlsLabels {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -19,6 +20,9 @@ impl Display for TlsLabels {
         if self.shadowtls {
             parts.push("ShadowTLSv3");
         }
+        if self.passthrough {
+            parts.push("SNI passthrough");
+        }
         if self.vision {
             parts.push("Vision");
         }
@@ -31,15 +35,17 @@ fn tls_labels<P, R, H, S>(
     default: Option<&TlsServerRecord<P, R>>,
     shadow: &HashMap<String, S>,
     reality: &HashMap<String, RealityServerRecord<P, R, H>>,
+    passthrough: bool,
 ) -> TlsLabels {
     let vision = tls.values().any(|cfg| cfg.vision)
         || default.is_some_and(|cfg| cfg.vision)
         || reality.values().any(|cfg| cfg.vision);
     TlsLabels {
-        tls: !tls.is_empty(),
+        tls: !tls.is_empty() || default.is_some(),
         reality: !reality.is_empty(),
         shadowtls: !shadow.is_empty(),
         vision,
+        passthrough,
     }
 }
 
@@ -50,8 +56,8 @@ macro_rules! server_display {
             fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
                 match self {
                     Self::SudokuMask(config) => write!(f, "Sudoku mask ({})", config.protocol),
-                    Self::Tls { tls_targets, default_tls_target, shadowtls_targets, reality_targets, .. } =>
-                        tls_labels(tls_targets, default_tls_target.as_deref(), shadowtls_targets, reality_targets).fmt(f),
+                    Self::Tls { tls_targets, default_tls_target, shadowtls_targets, reality_targets, passthrough_targets, .. } =>
+                        tls_labels(tls_targets, default_tls_target.as_deref(), shadowtls_targets, reality_targets, !passthrough_targets.is_empty()).fmt(f),
                     $(Self::$variant { .. } => f.write_str($name),)+
                 }
             }
@@ -68,6 +74,7 @@ macro_rules! server_names {
 server_names! {
     Wireguard => "WireGuard",
     Xhttp => "XHTTP",
+    HttpRouter => "HTTP router",
     Http => "HTTP",
     Socks => "SOCKS",
     Shadowsocks => "Shadowsocks",

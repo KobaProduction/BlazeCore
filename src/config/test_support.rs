@@ -143,6 +143,7 @@ impl Inline for ResolvedServerProxyConfig {
         match source {
             ServerProxyConfig::SudokuMask(config) => Self::SudokuMask(inline_sudoku(config)),
             ServerProxyConfig::Wireguard(config) => inline_wireguard(*config),
+            ServerProxyConfig::HttpRouter(config) => Self::HttpRouter(config),
             ServerProxyConfig::Xhttp(config) => {
                 Self::Xhttp(Box::new(ResolvedXhttpServerConfig::inline(*config)))
             }
@@ -161,6 +162,7 @@ fn inline_tls(source: ServerProxyConfig) -> ResolvedServerProxyConfig {
         default_tls_target,
         shadowtls_targets,
         reality_targets,
+        passthrough_targets,
         tls_buffer_size,
     } = source
     else {
@@ -172,6 +174,7 @@ fn inline_tls(source: ServerProxyConfig) -> ResolvedServerProxyConfig {
             .map(|config| Box::new(ResolvedTlsServerConfig::inline(*config))),
         shadowtls_targets: inline_targets::<ResolvedShadowTlsServerConfig>(shadowtls_targets),
         reality_targets: inline_targets::<ResolvedRealityServerConfig>(reality_targets),
+        passthrough_targets,
         tls_buffer_size,
     }
 }

@@ -10,7 +10,8 @@ mod server;
 mod stream;
 pub(crate) mod wire;
 
-pub(crate) use server::XhttpServer;
+pub(crate) use server::{Endpoints, XhttpServer};
+pub(crate) use stream::Body as ResponseBody;
 
 #[cfg(test)]
 mod tests;

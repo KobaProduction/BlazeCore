@@ -14,6 +14,12 @@ The field sketches below contain placeholders, not runnable values. Use a comple
 
 ## Server
 
+For independent handshakes, map each SNI in `passthrough_targets` to an
+inbound of type `tls`. Define it under the listener's `internal_inbounds`
+to give it its own certificate or REALITY key without another TCP port.
+For path routing after termination, place `http_router` inside the selected
+TLS target. See [sharing a port](/protocols/http-router/).
+
 Standard TLS targets (by SNI)
 Default TLS target (for unmatched/no SNI)
 ... same fields as tls_targets

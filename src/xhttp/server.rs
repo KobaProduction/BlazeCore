@@ -8,7 +8,10 @@ use std::{
 
 use crate::resources::ResourceScope;
 use crate::tcp::tcp_server_handler_factory::HandlerServices;
+mod direct;
 mod http3;
+mod inbound;
+pub(crate) use inbound::Endpoints;
 mod packets;
 mod sessions;
 mod streams;
@@ -268,14 +271,15 @@ impl State {
             log::debug!("XHTTP request rejected: headers do not match");
             return Err(StatusCode::NOT_FOUND.into());
         }
+        let endpoints = request
+            .extensions()
+            .get::<Endpoints>()
+            .copied()
+            .unwrap_or_default();
         match wire::classify(&self.config, &self.path, request)? {
             Kind::Options => Ok((Body::Empty, false)),
-            Kind::One => self
-                .stream_one(body, request.extensions().get().copied())
-                .map_err(Into::into),
-            Kind::Download(id) => self
-                .download(id, request.extensions().get().copied())
-                .map_err(Into::into),
+            Kind::One => self.stream_one(body, endpoints).map_err(Into::into),
+            Kind::Download(id) => self.download(id, endpoints).map_err(Into::into),
             Kind::Upload(id) => self.stream_upload(request, body, id).map_err(Into::into),
             Kind::Packet(id, sequence) => self.packet(request, body, id, sequence).await,
         }

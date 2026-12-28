@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "inbounds": {
+    "entry": {
+      "listen": "127.0.0.1:8443",
+      "protocol": {
+        "type": "tls",
+        "passthrough_targets": {
+          "alpha.example.org": {
+            "inbound": "alpha"
+          },
+          "beta.example.org": {
+            "inbound": "beta"
+          }
+        },
+        "tls_targets": {
+          "site.test": {
+            "cert": "site.pem",
+            "key": "site-key.pem",
+            "alpn_protocols": [
+              "h2",
+              "http/1.1"
+            ],
+            "protocol": {
+              "type": "http_router",
+              "routes": [
+                {
+                  "host": "site.test",
+                  "path_prefix": "/one",
+                  "action": {
+                    "type": "forward",
+                    "inbound": "one"
+                  }
+                },
+                {
+                  "host": "site.test",
+                  "path_prefix": "/two",
+                  "action": {
+                    "type": "forward",
+                    "inbound": "two"
+                  }
+                },
+                {
+                  "host": "site.test",
+                  "path": "/",
+                  "action": {
+                    "type": "redirect",
+                    "status": 302,
+                    "location": "https://www.example.org/"
+                  }
+                }
+              ],
+              "default": {
+                "type": "error",
+                "status": 404
+              }
+            }
+          }
+        },
+        "default_tls_target": {
+          "cert": "site.pem",
+          "key": "site-key.pem",
+          "alpn_protocols": [
+            "h2",
+            "http/1.1"
+          ],
+          "protocol": {
+            "type": "http_router"
+          }
+        }
+      },
+      "routing": "closed",
+      "internal_inbounds": {
+        "alpha": {
+          "protocol": {
+            "type": "tls",
+            "reality_targets": {
+              "alpha.example.org": {
+                "private_key": "ERERERERERERERERERERERERERERERERERERERERERE",
+                "short_ids": [
+                  "0123456789abcdef"
+                ],
+                "dest": "alpha.example.org:443",
+                "protocol": {
+                  "type": "vless",
+                  "user_id": "550e8400-e29b-41d4-a716-446655440001"
+                }
+              }
+            }
+          },
+          "routing": "direct"
+        },
+        "beta": {
+          "protocol": {
+            "type": "tls",
+            "reality_targets": {
+              "beta.example.org": {
+                "private_key": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+                "short_ids": [
+                  "feedcafe01234567"
+                ],
+                "dest": "beta.example.org:443",
+                "protocol": {
+                  "type": "vless",
+                  "user_id": "550e8400-e29b-41d4-a716-446655440002"
+                }
+              }
+            }
+          },
+          "routing": "direct"
+        },
+        "one": {
+          "protocol": {
+            "type": "xhttp",
+            "path": "/one",
+            "host": "site.test",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440003"
+            }
+          },
+          "routing": "direct"
+        },
+        "two": {
+          "protocol": {
+            "type": "xhttp",
+            "path": "/two",
+            "host": "site.test",
+            "protocol": {
+              "type": "vless",
+              "user_id": "550e8400-e29b-41d4-a716-446655440004"
+            }
+          },
+          "routing": "direct"
+        }
+      }
+    }
+  },
+  "outbounds": {
+    "direct": {
+      "protocol": {
+        "type": "direct"
+      }
+    }
+  },
+  "routing": {
+    "closed": {
+      "rules": [],
+      "default": {
+        "type": "reject"
+      }
+    },
+    "direct": {
+      "rules": [],
+      "default": {
+        "type": "route",
+        "target": "direct"
+      }
+    }
+  }
+}

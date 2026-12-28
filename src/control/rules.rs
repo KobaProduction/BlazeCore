@@ -275,6 +275,7 @@ fn transport_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Websocket { .. } => "WebSocket",
         ResolvedServerProxyConfig::SudokuMask(config) => inbound_type(&config.protocol),
         ResolvedServerProxyConfig::Xhttp(_) => "XHTTP",
+        ResolvedServerProxyConfig::HttpRouter(_) => "HTTP router",
         _ => "BlazeCore",
     }
 }

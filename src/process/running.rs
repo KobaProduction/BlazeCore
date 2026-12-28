@@ -1,6 +1,6 @@
 //! Listener lifetimes, TUN descriptors and orderly shutdown.
 use super::*;
-use crate::tcp::tcp_server::start_servers_with_listeners;
+use crate::tcp::tcp_server::{InternalInbounds, start_servers_with_listeners};
 impl RunningServers {
     #[cfg(all(
         any(unix, windows),
@@ -139,9 +139,16 @@ impl RunningServers {
         &mut self,
         prepared: &mut PreparedServers,
     ) -> io::Result<()> {
+        let mut internal =
+            InternalInbounds::prepare_listeners(&prepared.validated.configs, &mut prepared.dns);
         for index in 0..prepared.validated.configs.len() {
-            let config = prepared.validated.configs[index].clone();
-            self.start_listener(config, prepared).await?;
+            let config = &prepared.validated.configs[index];
+            if matches!(config, ResolvedConfig::Server(server) if InternalInbounds::is_child(server))
+            {
+                continue;
+            }
+            self.start_listener(config.clone(), prepared, &mut internal)
+                .await?;
         }
         Ok(())
     }
@@ -150,6 +157,7 @@ impl RunningServers {
         &mut self,
         config: ResolvedConfig,
         prepared: &mut PreparedServers,
+        internal: &mut InternalInbounds,
     ) -> io::Result<()> {
         #[cfg(any(unix, windows))]
         if let ResolvedConfig::TunServer(config) = config {
@@ -162,12 +170,13 @@ impl RunningServers {
             }
             return Box::pin(self.start_tun(config, prepared)).await;
         }
-        self.start_socket(config, prepared).await
+        self.start_socket(config, prepared, internal).await
     }
     async fn start_socket(
         &mut self,
         config: ResolvedConfig,
         prepared: &mut PreparedServers,
+        internal: &mut InternalInbounds,
     ) -> io::Result<()> {
         let resolver = resolve_server(&mut prepared.dns, &config);
         let security = &prepared.security;
@@ -179,7 +188,8 @@ impl RunningServers {
             prepared.generation.as_deref(),
         );
         let tcp = &mut prepared.tcp;
-        let startup = start_servers_with_listeners(config, resolver, tcp, &factory, security);
+        let startup =
+            start_servers_with_listeners(config, resolver, tcp, &factory, security, internal);
         self.listeners
             .extend(self.quic_retirements.track(startup).await?);
         Ok(())

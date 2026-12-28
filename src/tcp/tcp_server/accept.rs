@@ -1,6 +1,9 @@
 use super::*;
 use crate::listener_tasks::ListenerTasks;
+use crate::tcp::proxy_protocol::Trusted;
+use tokio::net::TcpStream;
 pub(super) struct Server {
+    pub pending: Arc<crate::tcp::loopback::Pending>,
     pub resolver: Arc<dyn Resolver>,
     pub handler: Arc<dyn TcpServerHandler>,
     pub resources: Arc<ResourceScope>,
@@ -52,7 +55,59 @@ impl Server {
             }
         });
     }
-    pub(super) async fn tcp(self, listener: Arc<tokio::net::TcpListener>, tcp_config: TcpConfig) {
+    fn serve_proxy(
+        &self,
+        tasks: &mut ListenerTasks,
+        trusted: Trusted,
+        admission: crate::tcp::loopback::Admission,
+    ) {
+        let Some(mut permit) = self.resources.try_connection(None) else {
+            return;
+        };
+        admission.confirm();
+        let handler = self.handler.clone();
+        let resolver = self.resolver.clone();
+        tasks.spawn(async move {
+            let stream = match trusted.receive().await {
+                Ok(stream) => stream,
+                Err(error) => return debug!("Rejected PROXY header: {error}"),
+            };
+            let source = stream.source();
+            if !permit.bind_peer(source.ip()) {
+                return;
+            }
+            let result = process_stream(stream, handler, resolver, permit.resource_scope()).await;
+            if let Err(error) = result {
+                error!("{source:?} finished with error: {error:?}");
+            }
+        });
+    }
+
+    fn serve_tcp(
+        &self,
+        tasks: &mut ListenerTasks,
+        stream: TcpStream,
+        addr: SocketAddr,
+        config: &ServerTcpConfig,
+    ) {
+        let admission = self.pending.admission(&stream, addr);
+        let Some(proxy) = &config.proxy_protocol else {
+            return self.serve(tasks, (stream, addr), Some(addr.ip()), |stream| {
+                configure(stream, config.no_delay);
+                admission.confirm();
+            });
+        };
+        configure(&stream, config.no_delay);
+        if let Some(trusted) = proxy.authorize(stream) {
+            self.serve_proxy(tasks, trusted, admission);
+        }
+    }
+
+    pub(super) async fn tcp(
+        self,
+        listener: Arc<tokio::net::TcpListener>,
+        tcp_config: ServerTcpConfig,
+    ) {
         let mut tasks = ListenerTasks::new(&self.resources);
         loop {
             let result = tokio::select! {
@@ -60,9 +115,7 @@ impl Server {
                 _ = tasks.join_next(), if !tasks.is_empty() => continue,
             };
             if let Some((stream, addr)) = accepted(result).await {
-                self.serve(&mut tasks, (stream, addr), Some(addr.ip()), |stream| {
-                    configure(stream, tcp_config.no_delay)
-                });
+                self.serve_tcp(&mut tasks, stream, addr, &tcp_config);
             }
         }
     }

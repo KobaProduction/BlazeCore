@@ -70,6 +70,17 @@ pub enum TlsServerTarget {
     },
     ShadowTls(ShadowTlsServerTarget),
     Reality(RealityServerTarget),
+    Passthrough(crate::http_router::Target),
+    Internal {
+        handler: Arc<TlsServerHandler>,
+        lifetime: tokio_util::sync::CancellationToken,
+    },
+}
+
+impl TlsServerTarget {
+    fn is_passthrough(&self) -> bool {
+        matches!(self, Self::Passthrough(_) | Self::Internal { .. })
+    }
 }
 
 use std::io;
@@ -86,6 +97,7 @@ pub(crate) struct TlsRuntime {
 #[derive(Debug)]
 pub struct TlsServerHandler {
     runtime: TlsRuntime,
+    has_passthrough: bool,
     sni_targets: FxHashMap<String, TlsServerTarget>,
     default_target: Option<TlsServerTarget>,
     tls_buffer_size: Option<usize>,
@@ -119,15 +131,37 @@ impl TlsServerHandler {
     ) -> Self {
         Self {
             runtime,
+            has_passthrough: sni_targets.values().any(TlsServerTarget::is_passthrough),
             sni_targets,
             default_target,
             tls_buffer_size,
         }
     }
+    fn named_target(&self, name: &str) -> Option<&TlsServerTarget> {
+        if let Some(target) = self.sni_targets.get(name) {
+            return Some(target);
+        }
+        if !self.has_passthrough {
+            return None;
+        }
+        self.sni_targets
+            .get(&name.to_ascii_lowercase())
+            .filter(|target| target.is_passthrough())
+    }
+
+    async fn hello(&self, stream: &mut Stream) -> io::Result<ParsedClientHello> {
+        let read = read_client_hello(stream);
+        if self.has_passthrough {
+            tokio::time::timeout(std::time::Duration::from_secs(5), read).await?
+        } else {
+            read.await
+        }
+    }
+
     fn target(&self, parsed_client_hello: &ParsedClientHello) -> io::Result<&TlsServerTarget> {
         let name = parsed_client_hello.requested_server_name.as_deref();
         let mut target = name
-            .and_then(|name| self.sni_targets.get(name))
+            .and_then(|name| self.named_target(name))
             .or(self.default_target.as_ref());
         // Case-insensitive ACME lookup must not change REALITY/ShadowTLS routing.
         if parsed_client_hello.acme_alpn
@@ -311,30 +345,78 @@ impl TlsRuntime {
 
 #[async_trait]
 impl TcpServerHandler for TlsServerHandler {
-    async fn setup_server_stream(
-        &self,
-        mut server_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<TcpServerSetupResult> {
-        let parsed_client_hello = read_client_hello(&mut server_stream).await?;
-        let target = self.target(&parsed_client_hello)?;
-        match target {
-            TlsServerTarget::Tls { .. } => {
-                self.plain_tls(server_stream, parsed_client_hello, target)
-                    .await
+    async fn setup_server_stream(&self, mut stream: Stream) -> Setup {
+        let hello = self.hello(&mut stream).await?;
+        match self.target(&hello)? {
+            TlsServerTarget::Internal { handler, lifetime } => {
+                handler.accept_internal(stream, hello, lifetime).await
             }
-            TlsServerTarget::ShadowTls(target) => {
-                self.runtime
-                    .shadow(server_stream, target, parsed_client_hello)
-                    .await
-            }
-            TlsServerTarget::Reality(target) => {
-                self.runtime
-                    .reality(server_stream, target, parsed_client_hello)
-                    .await
-            }
+            TlsServerTarget::Passthrough(t) => passthrough(stream, hello, t).await,
+            target => self.terminate(stream, hello, target).await,
         }
     }
 }
+impl TlsServerHandler {
+    async fn accept_internal(
+        &self,
+        stream: Stream,
+        hello: ParsedClientHello,
+        lifetime: &tokio_util::sync::CancellationToken,
+    ) -> Setup {
+        use crate::tcp::tcp_handler::InternalSetup;
+        let target = self.target(&hello)?;
+        let handshake = Box::pin(self.terminate(stream, hello, target));
+        let setup = tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+            result = handshake => result?,
+        };
+        // Once admitted, the existing relay may drain with the retiring listener.
+        if lifetime.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(TcpServerSetupResult::Internal(Box::new(InternalSetup {
+            resolver: self.runtime.resolver.clone(),
+            setup,
+        })))
+    }
+
+    async fn terminate(
+        &self,
+        stream: Stream,
+        hello: ParsedClientHello,
+        target: &TlsServerTarget,
+    ) -> Setup {
+        match target {
+            TlsServerTarget::Tls { .. } => self.plain_tls(stream, hello, target).await,
+            TlsServerTarget::ShadowTls(t) => self.runtime.shadow(stream, t, hello).await,
+            TlsServerTarget::Reality(t) => self.runtime.reality(stream, t, hello).await,
+            _ => Err(io::Error::other("nested TLS passthrough")),
+        }
+    }
+}
+
+async fn passthrough(
+    mut stream: Stream,
+    hello: ParsedClientHello,
+    target: &crate::http_router::Target,
+) -> Setup {
+    use tokio::io::AsyncWriteExt;
+    let destination = stream.proxy_destination().or_else(|| stream.local_addr());
+    let mut backend = target.connect(stream.peer_addr(), destination).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        backend.write_all(&hello.client_hello_frame).await?;
+        backend.write_all(hello.client_reader.unparsed_data()).await
+    })
+    .await??;
+    Ok(TcpServerSetupResult::Session(Box::pin(async move {
+        let tunnel = tokio::io::copy_bidirectional(&mut stream, &mut backend);
+        if tunnel.await.is_err() {
+            log::debug!("TLS passthrough connection ended with an error");
+        }
+    })))
+}
+
 fn challenge_connection(
     source: Option<&crate::certificates::Source>,
     hello: &ParsedClientHello,

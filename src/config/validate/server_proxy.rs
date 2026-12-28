@@ -22,8 +22,9 @@ pub(super) fn resolve_server_proxy_config(
         Source::Wireguard(_) => unreachable!("nested WireGuard rejected by structure validation"),
         Source::SudokuMask(config) => sudoku(config, bindings),
         Source::Xhttp(config) => xhttp(*config, bindings),
+        Source::HttpRouter(config) => Ok(Proxy::HttpRouter(config)),
         Source::Websocket { targets } => websocket(*targets, bindings),
-        Source::Tls { .. } => resolve_tls(source, bindings),
+        Source::Tls { .. } => resolve_tls(source, bindings, context),
         leaf => Ok(crate::config::lower::server_leaf(leaf)),
     }
 }
@@ -98,21 +99,29 @@ struct TlsTargets {
     default: Option<Box<ResolvedTlsServerConfig>>,
     shadow: Targets<ResolvedShadowTlsServerConfig>,
     reality: Targets<ResolvedRealityServerConfig>,
+    passthrough: Targets<crate::http_router::Target>,
+    names: HashMap<String, &'static str>,
 }
 
-fn resolve_tls(source: Source, bindings: &Bindings<'_>) -> io::Result<Proxy> {
+fn resolve_tls(
+    source: Source,
+    bindings: &Bindings<'_>,
+    context: ServerProtocolContext,
+) -> io::Result<Proxy> {
     let Source::Tls {
         tls_targets,
         default_tls_target,
         shadowtls_targets,
         reality_targets,
+        passthrough_targets,
         tls_buffer_size,
     } = source
     else {
         unreachable!("expected TLS listener")
     };
     let mut targets = TlsTargets::default();
-    targets.standard(tls_targets, default_tls_target, bindings)?;
+    targets.passthrough(passthrough_targets)?;
+    targets.standard(tls_targets, default_tls_target, bindings, context)?;
     targets.shadows(shadowtls_targets, bindings)?;
     targets.realities(reality_targets, bindings)?;
     targets.finish(tls_buffer_size)
@@ -124,12 +133,15 @@ impl TlsTargets {
         targets: Targets<TlsServerConfig>,
         default: Option<Box<TlsServerConfig>>,
         bindings: &Bindings<'_>,
+        context: ServerProtocolContext,
     ) -> io::Result<()> {
         for (name, config) in targets {
-            self.tls.insert(name, resolve_tls_server(config, bindings)?);
+            self.register(&name, "TLS")?;
+            self.tls
+                .insert(name, resolve_tls_server(config, bindings, context)?);
         }
         self.default = default
-            .map(|config| resolve_tls_server(*config, bindings).map(Box::new))
+            .map(|config| resolve_tls_server(*config, bindings, context).map(Box::new))
             .transpose()?;
         Ok(())
     }
@@ -140,9 +152,7 @@ impl TlsTargets {
     ) -> io::Result<()> {
         for (name, config) in targets {
             validate_nonempty_secret(&config.password, "ShadowTLS")?;
-            if self.tls.contains_key(&name) {
-                return Err(duplicate(&name, "TLS", "ShadowTLS"));
-            }
+            self.register(&name, "ShadowTLS")?;
             self.shadow.insert(name, shadow(config, bindings)?);
         }
         Ok(())
@@ -154,22 +164,40 @@ impl TlsTargets {
     ) -> io::Result<()> {
         for (name, config) in targets {
             validate_server_vision(config.vision, &config.protocol)?;
-            if self.tls.contains_key(&name) {
-                return Err(duplicate(&name, "TLS", "REALITY"));
-            }
-            if self.shadow.contains_key(&name) {
-                return Err(duplicate(&name, "ShadowTLS", "REALITY"));
-            }
+            self.register(&name, "REALITY")?;
             let server = reality(&name, config, bindings)?;
             self.reality.insert(name, server);
         }
         Ok(())
     }
+    fn register(&mut self, name: &str, kind: &'static str) -> io::Result<()> {
+        if let Some(first) = self.names.insert(name.to_ascii_lowercase(), kind) {
+            return Err(duplicate(name, first, kind));
+        }
+        Ok(())
+    }
+
+    fn passthrough(&mut self, targets: Targets<crate::http_router::Target>) -> io::Result<()> {
+        for (name, target) in targets {
+            if name.ends_with('.') || rustls::pki_types::DnsName::try_from(name.as_str()).is_err() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "expected a DNS name in passthrough_targets",
+                ));
+            }
+            self.register(&name, "passthrough")?;
+            target.validate()?;
+            self.passthrough.insert(name.to_ascii_lowercase(), target);
+        }
+        Ok(())
+    }
+
     fn empty(&self) -> bool {
         self.tls.is_empty()
             && self.default.is_none()
             && self.shadow.is_empty()
             && self.reality.is_empty()
+            && self.passthrough.is_empty()
     }
     fn finish(self, tls_buffer_size: Option<usize>) -> io::Result<Proxy> {
         if self.empty() {
@@ -184,6 +212,7 @@ impl TlsTargets {
             default_tls_target: self.default,
             shadowtls_targets: self.shadow,
             reality_targets: self.reality,
+            passthrough_targets: self.passthrough,
             tls_buffer_size,
         })
     }
@@ -285,6 +314,7 @@ fn destination(
 
 fn check_tls(config: &TlsServerConfig) -> io::Result<()> {
     config.key_exchange_groups.validate_vision(config.vision)?;
+    check_router_alpn(config)?;
     if config.allow_legacy_tls12_cbc
         && (config.vision || config.key_exchange_groups.requires_hybrid())
     {
@@ -295,6 +325,22 @@ fn check_tls(config: &TlsServerConfig) -> io::Result<()> {
     }
     validate_server_vision(config.vision, &config.protocol)
 }
+
+fn check_router_alpn(config: &TlsServerConfig) -> io::Result<()> {
+    if matches!(config.protocol, Source::HttpRouter(_))
+        && config
+            .alpn_protocols
+            .iter()
+            .any(|p| !matches!(p.as_str(), "h2" | "http/1.1"))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "http_router requires HTTP/2 or HTTP/1.1 ALPN",
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_tls(config: &mut TlsServerConfig, pems: &NamedPems) -> io::Result<()> {
     embed_pem_from_map(&mut config.cert, pems)?;
     embed_pem_from_map(&mut config.key, pems)?;
@@ -313,10 +359,15 @@ fn prepare_tls(config: &mut TlsServerConfig, pems: &NamedPems) -> io::Result<()>
 fn resolve_tls_server(
     mut config: TlsServerConfig,
     bindings: &Bindings<'_>,
+    context: ServerProtocolContext,
 ) -> io::Result<ResolvedTlsServerConfig> {
     check_tls(&config)?;
     prepare_tls(&mut config, bindings.pems)?;
-    let protocol = resolve_server_proxy_config(config.protocol, bindings, Tls)?;
+    let inner = match context {
+        ServerProtocolContext::NetworkTcp => ServerProtocolContext::NetworkTls,
+        _ => Tls,
+    };
+    let protocol = resolve_server_proxy_config(config.protocol, bindings, inner)?;
     let override_rules = bindings.resolve(config.override_rules)?;
     Ok(
         rebind_record!(ResolvedTlsServerConfig,config,{protocol,override_rules},

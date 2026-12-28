@@ -15,6 +15,11 @@ pub enum BindLocation {
     #[serde(alias = "addresses")]
     Address(OneOrSome<NetLocationPortRange>),
     Path(PathBuf),
+    /// A named child of one TCP entry. Only the document compiler creates this binding.
+    #[serde(skip_deserializing)]
+    Internal {
+        owner: String,
+    },
     #[serde(untagged)]
     Unspecified {},
 }
@@ -27,7 +32,7 @@ impl BindLocation {
         match self {
             Self::Address(_) => ListenerTarget::Network,
             Self::Path(path) => ListenerTarget::Unix(path),
-            Self::Unspecified {} => ListenerTarget::Absent,
+            Self::Internal { .. } | Self::Unspecified {} => ListenerTarget::Absent,
         }
     }
 }
@@ -45,6 +50,7 @@ impl std::fmt::Display for BindLocation {
                 Ok(())
             }
             BindLocation::Path(p) => write!(f, "{}", p.display()),
+            BindLocation::Internal { owner } => write!(f, "internal to {owner}"),
             BindLocation::Unspecified {} => f.write_str("no listener"),
         }
     }
@@ -76,6 +82,34 @@ pub struct TcpConfig {
 impl Default for TcpConfig {
     fn default() -> Self {
         TcpConfig { no_delay: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTcpConfig {
+    #[serde(default = "default_true")]
+    pub no_delay: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "proxy_protocol"
+    )]
+    pub proxy_protocol: Option<crate::tcp::proxy_protocol::Config>,
+}
+
+fn proxy_protocol<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<crate::tcp::proxy_protocol::Config>, D::Error> {
+    crate::tcp::proxy_protocol::Config::deserialize(input).map(Some)
+}
+
+impl Default for ServerTcpConfig {
+    fn default() -> Self {
+        Self {
+            no_delay: true,
+            proxy_protocol: None,
+        }
     }
 }
 

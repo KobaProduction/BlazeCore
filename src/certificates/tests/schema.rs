@@ -60,6 +60,83 @@ fn check_binding(good: &Value) {
     assert!(crate::config::load_config_str(&duplicate).is_err());
 }
 
+fn shared_entry(state: &Path, sni: &str) -> Value {
+    let mut config = managed_config(state);
+    let entry = &mut config["inbounds"]["proxy"];
+    let protocol = entry["protocol"].take();
+    entry["internal_inbounds"] = json!({"child":{"routing":"main","protocol":protocol}});
+    entry["protocol"] = json!({
+        "type":"tls", "passthrough_targets":{(sni):{"inbound":"child"}}
+    });
+    config
+}
+
+fn assert_uncovered(config: &Value) {
+    let error = compile(config).err().unwrap().to_string();
+    assert!(error.contains("TLS-ALPN-01 requires"), "{error}");
+}
+
+#[test]
+fn tls_alpn_coverage_requires_sni_to_reach_the_internal_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = shared_entry(dir.path(), "PrOxY.Test");
+    compile(&config).unwrap();
+    config["certificates"]["public"]["domains"] = json!(["proxy.test", "other.test"]);
+    assert_uncovered(&config);
+    let mut config = shared_entry(dir.path(), "other.test");
+    assert_uncovered(&config);
+    config["inbounds"]["proxy"]["protocol"]["default_tls_target"] =
+        json!({"certificate_source":"public","protocol":{"type":"socks"}});
+    compile(&config).unwrap();
+}
+
+#[test]
+fn tls_alpn_coverage_rejects_default_when_reality_intercepts_sni() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = shared_entry(dir.path(), "PROXY.test");
+    let entry = &mut config["inbounds"]["proxy"];
+    entry["protocol"]["default_tls_target"] =
+        json!({"certificate_source":"public","protocol":{"type":"socks"}});
+    entry["internal_inbounds"]["child"]["protocol"] = json!({
+        "type":"tls", "reality_targets":{"proxy.test":{
+            "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "dest":"proxy.test:443", "protocol":{"type":"socks"}
+        }}
+    });
+    assert_uncovered(&config);
+    expose_child_socket(&mut config);
+    assert_uncovered(&config);
+}
+
+fn expose_child_socket(config: &mut Value) {
+    let entry = &mut config["inbounds"]["proxy"];
+    let mut socket = entry
+        .as_object_mut()
+        .unwrap()
+        .remove("internal_inbounds")
+        .unwrap()["child"]
+        .take();
+    socket["listen"] = json!("127.0.0.1:18444");
+    config["inbounds"]["child"] = socket;
+}
+
+#[test]
+fn tls_alpn_coverage_checks_the_child_source_before_its_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = shared_entry(dir.path(), "proxy.test");
+    let child = &mut config["inbounds"]["proxy"]["internal_inbounds"]["child"]["protocol"];
+    let managed = child["tls_targets"]["proxy.test"].take();
+    let pair = certificate();
+    child["tls_targets"]["proxy.test"] = json!({
+        "cert":pair.cert.pem(),"key":pair.signing_key.serialize_pem(),"protocol":{"type":"socks"}
+    });
+    child["default_tls_target"] = managed;
+    assert_uncovered(&config);
+    let child = &mut config["inbounds"]["proxy"]["internal_inbounds"]["child"]["protocol"];
+    child["tls_targets"] = json!({});
+    compile(&config).unwrap();
+}
+
 pub(super) fn errors() {
     let dir = tempfile::tempdir().unwrap();
     let good = managed_config(&dir.path().join("state"));

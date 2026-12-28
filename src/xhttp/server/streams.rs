@@ -3,20 +3,23 @@ fn inner_stream(
     read: Reader,
     write: Writer,
     tasks: Arc<Tasks>,
-    peer: Option<std::net::SocketAddr>,
-) -> Stream {
-    Stream {
-        read,
-        write,
-        _tasks: tasks,
-        peer,
+    endpoints: Endpoints,
+) -> inbound::InboundStream {
+    inbound::InboundStream {
+        inner: Stream {
+            read,
+            write,
+            _tasks: tasks,
+            peer: endpoints.peer,
+        },
+        local: endpoints.local,
     }
 }
 
 impl State {
     fn spawn_inner_session(
         &self,
-        stream: Stream,
+        stream: inbound::InboundStream,
         permit: BudgetPermit,
         cancel: CancellationToken,
         finished: impl FnOnce() + Send + 'static,
@@ -44,7 +47,7 @@ impl State {
     pub(super) fn stream_one(
         self: &Arc<Self>,
         body: Reader,
-        peer: Option<std::net::SocketAddr>,
+        endpoints: Endpoints,
     ) -> Result<(Body, bool), StatusCode> {
         let admission = self
             .admission
@@ -57,7 +60,7 @@ impl State {
         let memory = self.new_memory();
         let (writer, reader) = pipe(memory);
         let tasks = Arc::new(Tasks::new());
-        let stream = inner_stream(body, writer, tasks.clone(), peer);
+        let stream = inner_stream(body, writer, tasks.clone(), endpoints);
         self.spawn_inner_session(stream, permit, tasks.cancel.clone(), move || {
             drop(admission)
         });
@@ -68,14 +71,14 @@ impl State {
     pub(super) fn download(
         self: &Arc<Self>,
         id: String,
-        peer: Option<std::net::SocketAddr>,
+        endpoints: Endpoints,
     ) -> Result<(Body, bool), StatusCode> {
         let session = self.session(&id)?;
         let (reader, permit) = session.claim_download()?;
         session.progress.notify_waiters();
         let (writer, output) = pipe(self.new_memory());
         let tasks = Arc::new(Tasks::new());
-        let stream = inner_stream(reader, writer, tasks, peer);
+        let stream = inner_stream(reader, writer, tasks, endpoints);
         let finished = self.finish_download(&session, id.clone());
         self.spawn_inner_session(stream, permit, session.cancel.clone(), finished);
         let guard = DownloadGuard {

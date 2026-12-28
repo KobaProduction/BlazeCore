@@ -4,22 +4,29 @@ pub(super) async fn exercise() {
     for (ipv6, dual_stack) in [(false, false), (true, false), (false, true)] {
         let mode = Mode { ipv6, dual_stack };
         for wrapped in [false, true] {
-            mode.run(wrapped).await;
+            mode.run(wrapped, mode.wildcard()).await;
         }
     }
+    // An internal SOCKS handler has no configured listener family of its own.
+    Mode {
+        ipv6: true,
+        dual_stack: false,
+    }
+    .run(true, Ipv4Addr::UNSPECIFIED.into())
+    .await;
 }
 struct Mode {
     ipv6: bool,
     dual_stack: bool,
 }
 impl Mode {
-    async fn run(&self, wrapped: bool) {
+    async fn run(&self, wrapped: bool, relay_ip: IpAddr) {
         let wildcard = self.wildcard();
         let loopback: IpAddr = if self.ipv6 { "::1" } else { "127.0.0.1" }.parse().unwrap();
         let listener = self.bind(wildcard);
         let echo = tokio::net::UdpSocket::bind((loopback, 0)).await.unwrap();
         let target = echo.local_addr().unwrap();
-        let handler = server(wildcard);
+        let handler = server(relay_ip);
         let (mut control, task) = connect(listener, loopback, handler, wrapped).await;
         let relay = associate(&mut control, loopback).await;
         exchange(&echo, loopback, target, relay).await;

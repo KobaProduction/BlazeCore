@@ -47,6 +47,8 @@ pub(super) fn validate_vmess_cipher(cipher: &str) -> std::io::Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServerProtocolContext {
+    NetworkTcp,
+    NetworkTls,
     Stream,
     Tls,
     Quic,
@@ -360,6 +362,7 @@ pub(super) fn validate_server_proxy_scalars(
             c.prepare()?;
         }
         Proxy::Xhttp(c) => c.validate()?,
+        Proxy::HttpRouter(c) => c.validate()?,
         Proxy::Anytls {
             padding_scheme: Some(lines),
             ..
@@ -372,19 +375,32 @@ pub(super) fn validate_server_proxy_scalars(
     Ok(())
 }
 fn check_context(proxy: &Proxy, context: ServerProtocolContext) -> io::Result<()> {
+    use ServerProtocolContext::{NetworkTls, Quic, Tls};
     match proxy {
         Proxy::Wireguard(_) => Err(crate::config::types::wireguard::invalid(
             "WireGuard requires a top-level server protocol",
         )),
-        Proxy::Hysteria2 { .. } | Proxy::TuicV5 { .. }
-            if context != ServerProtocolContext::Quic =>
-        {
-            Err(invalid(format!(
-                "{proxy} requires a top-level QUIC listener"
-            )))
-        }
-        Proxy::Naiveproxy { .. } if context != ServerProtocolContext::Tls => Err(invalid(
+        Proxy::Hysteria2 { .. } | Proxy::TuicV5 { .. } if context != Quic => Err(invalid(format!(
+            "{proxy} requires a top-level QUIC listener"
+        ))),
+        Proxy::Naiveproxy { .. } if !matches!(context, Tls | NetworkTls) => Err(invalid(
             "NaiveProxy must be used inside a TLS or Reality protocol. Configure it as the inner protocol of tls: or reality: targets.",
+        )),
+        _ => check_router_context(proxy, context),
+    }
+}
+
+fn check_router_context(proxy: &Proxy, context: ServerProtocolContext) -> io::Result<()> {
+    use ServerProtocolContext::{NetworkTcp, NetworkTls};
+    match proxy {
+        Proxy::HttpRouter(_) if !matches!(context, NetworkTcp | NetworkTls) => Err(invalid(
+            "http_router requires TCP or a terminating TLS target on TCP",
+        )),
+        Proxy::Tls {
+            passthrough_targets,
+            ..
+        } if !passthrough_targets.is_empty() && context != NetworkTcp => Err(invalid(
+            "passthrough_targets requires a top-level TCP listener",
         )),
         _ => Ok(()),
     }

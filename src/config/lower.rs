@@ -39,7 +39,7 @@ pub(super) fn server_leaf(source: super::ServerProxyConfig) -> ResolvedServerPro
     use ResolvedServerProxyConfig as Proxy;
     rebind_variants! {
         source, Source => Proxy,
-        [Source::Wireguard(_) | Source::SudokuMask(_) | Source::Xhttp(_)
+        [Source::Wireguard(_) | Source::SudokuMask(_) | Source::Xhttp(_) | Source::HttpRouter(_)
         | Source::Websocket { .. } | Source::Tls { .. }];
         Http { username, password },
         Socks { username, password, udp_enabled },

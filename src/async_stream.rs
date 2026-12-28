@@ -222,10 +222,18 @@ impl AsyncShutdownMessage for UdpSocket {
 }
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + AsyncPing + Unpin + Send + Sync {
+    /// Destination supplied by a trusted PROXY header. Never use it to bind sockets.
+    fn proxy_destination(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+    /// Address of the local transport, including the actual interface of a wildcard listener.
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+    fn tls_alpn(&self) -> Option<&[u8]> {
         None
     }
     fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {

@@ -72,6 +72,7 @@ fn scoped_managed_vless(protocol: &Protocol) -> Result<bool, String> {
         | Naiveproxy { managed_users, .. } => unsupported_managed(*managed_users),
         Tls { .. } | Websocket { .. } | SudokuMask(_) | Xhttp(_) => scoped_transport(protocol),
         Wireguard(_)
+        | HttpRouter(_)
         | Http { .. }
         | Socks { .. }
         | Shadowsocks { .. }

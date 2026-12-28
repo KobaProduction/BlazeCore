@@ -192,6 +192,20 @@ pub(crate) struct ConnectionPermit {
 }
 
 impl ConnectionPermit {
+    /// Complete a global-only reservation once a trusted proxy identifies its client.
+    pub(crate) fn bind_peer(&mut self, peer: IpAddr) -> bool {
+        let mut effects = ConnectionAdmission {
+            scope: &self.scope,
+            limits: self.scope.limits.read(),
+        };
+        let peer = blazecore_domain::resources::canonical_peer(peer);
+        if self.peer.is_some() || !effects.reserve_peer(peer) {
+            return false;
+        }
+        self.peer = Some(peer);
+        true
+    }
+
     pub(crate) fn resource_scope(&self) -> &Arc<ResourceScope> {
         &self.scope
     }

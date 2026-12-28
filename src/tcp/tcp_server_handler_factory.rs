@@ -44,6 +44,7 @@ use super::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_work
 
 use crate::config::ResolvedServerProxyConfig as Protocol;
 use std::io;
+mod internal;
 mod protocols;
 mod targets;
 #[cfg(test)]
@@ -80,12 +81,15 @@ impl ServerSecurity {
 }
 
 pub(crate) struct HandlerServices {
+    pub(super) lifetime: tokio_util::sync::CancellationToken,
+    pub(super) pending: Arc<super::loopback::Pending>,
     security: ServerSecurity,
     resources: Arc<crate::resources::ResourceScope>,
     managed_vless: Result<Option<Arc<crate::inbound_access::InboundAccess>>, Arc<std::io::Error>>,
     workers: WorkerCount,
     egress: EgressSockets,
     unix_udp_control: bool,
+    internal: FxHashMap<String, internal::Service>,
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
 }
@@ -108,12 +112,15 @@ impl HandlerServices {
         security: &ServerSecurity,
     ) -> Self {
         Self {
+            lifetime: Default::default(),
+            pending: Default::default(),
             security: security.clone(),
             resources: factory.resources().clone(),
             managed_vless: Ok(None),
             workers: factory.workers(),
             egress: factory.egress().clone(),
             unix_udp_control: false,
+            internal: Default::default(),
             xhttp: Default::default(),
             vless: Default::default(),
         }
@@ -161,6 +168,14 @@ impl HandlerServices {
 impl HandlerServices {
     pub(crate) fn resources(&self) -> &Arc<crate::resources::ResourceScope> {
         &self.resources
+    }
+
+    fn http_router(&self, mut config: crate::http_router::HttpConfig) -> io::Result<Handler> {
+        for target in config.targets_mut() {
+            self.bind_http(target)?;
+        }
+        let router = crate::http_router::HttpRouter::new(config, self.resources.clone())?;
+        Ok(Box::new(router))
     }
 
     fn nested_xhttp(&self) -> Self {
@@ -306,7 +321,8 @@ impl Routing<'_> {
                 }))
             }
             Xhttp(config) => self.xhttp(*config, scope),
-            Tls { .. } => self.tls(protocol, scope),
+            HttpRouter(config) => scope.services.http_router(*config),
+            Tls { .. } => Ok(Box::new(self.tls(protocol, scope)?)),
             Websocket { targets } => self.websocket(*targets, scope),
             protocol => self.protocols(protocol, scope),
         }

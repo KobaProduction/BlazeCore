@@ -12,7 +12,8 @@ use tokio::time::timeout;
 use super::tcp_client_handler_factory::create_tcp_client_proxy_selector_for_workers;
 
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
-use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
+use crate::config::transport::ServerTcpConfig;
+use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, Transport};
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers_for_workers;
@@ -34,7 +35,9 @@ use crate::thread_util::WorkerCount;
 use crate::tun::start_tun_server_for_workers;
 
 mod accept;
+mod internal;
 mod listeners;
+pub(crate) use internal::InternalInbounds;
 mod relay;
 mod startup;
 use crate::config::ResolvedTunConfig;
@@ -61,6 +64,7 @@ pub async fn start_servers(
         &mut TcpListeners::default(),
         &factory,
         &security,
+        &mut InternalInbounds::default(),
     )
     .await
 }
@@ -80,11 +84,13 @@ pub(crate) async fn start_servers_with_listeners(
     listeners: &mut TcpListeners,
     factory: &ClientTransportFactory<'_>,
     security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    internal: &mut InternalInbounds,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     match config {
         ResolvedConfig::TunServer(tun) => start_tun(tun, resolver, factory).await,
-        ResolvedConfig::Server(server_config) => {
-            start_tcp_or_quic_servers(server_config, resolver, listeners, factory, security).await
+        ResolvedConfig::Server(server) => {
+            start_tcp_or_quic_servers(server, resolver, listeners, factory, security, internal)
+                .await
         }
     }
 }
@@ -138,10 +144,13 @@ async fn start_tcp_or_quic_servers(
     listeners: &mut TcpListeners,
     factory: &ClientTransportFactory<'_>,
     security: &crate::tcp::tcp_server_handler_factory::ServerSecurity,
+    internal: &mut InternalInbounds,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let bind_location = config.bind_location.to_string();
     let join_handles = match config.transport {
-        Transport::Tcp => start_tcp_servers(config, resolver, listeners, factory, security).await?,
+        Transport::Tcp => {
+            start_tcp_servers(config, resolver, listeners, factory, security, internal).await?
+        }
         Transport::Quic => {
             start_quic_servers_for_workers(config, resolver, factory, security).await?
         }

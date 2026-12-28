@@ -291,8 +291,14 @@ impl<IO: AsyncStream> AsyncStream for CryptoTlsStream<IO> {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.io.local_addr()
     }
+    fn proxy_destination(&self) -> Option<std::net::SocketAddr> {
+        self.io.proxy_destination()
+    }
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.io.peer_addr()
+    }
+    fn tls_alpn(&self) -> Option<&[u8]> {
+        self.alpn_protocol()
     }
     fn tls_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
         self.session.negotiated_cipher_suite()

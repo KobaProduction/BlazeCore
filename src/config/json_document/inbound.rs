@@ -2,12 +2,18 @@ use super::{
     BTreeMap, BTreeSet, Config, Lowerer, Map, PathBuf, Value, child, decode, insert_field,
     optional_field,
 };
+use crate::config::{
+    BindLocation, ConfigSelection, DnsConfig, ServerConfig, ServerProxyConfig, Transport,
+};
+use crate::option_util::NoneOrSome;
 use serde::Deserialize;
 use serde_json::json;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inbound {
+    #[serde(default)]
+    internal_inbounds: BTreeMap<String, Value>,
     listen: Option<Value>,
     path: Option<PathBuf>,
     tun: Option<Map<String, Value>>,
@@ -20,16 +26,71 @@ struct Inbound {
     sniff: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InternalInbound {
+    protocol: ServerProxyConfig,
+    routing: String,
+    #[serde(default)]
+    sniff: bool,
+    dns: Option<DnsConfig>,
+}
+
+impl InternalInbound {
+    fn lower(self, owner: &str, name: String) -> Config {
+        Config::Server(ServerConfig {
+            name: Some(name),
+            bind_location: BindLocation::Internal {
+                owner: owner.to_owned(),
+            },
+            transport: Transport::Tcp,
+            tcp_settings: None,
+            quic_settings: None,
+            protocol: self.protocol,
+            rules: NoneOrSome::One(ConfigSelection::GroupName(self.routing)),
+            sniff: self.sniff,
+            dns: self.dns,
+        })
+    }
+}
+
 impl Lowerer<'_> {
     pub(super) fn lower_inbounds(
         &mut self,
         inbounds: BTreeMap<String, Value>,
         policies: &BTreeSet<String>,
     ) -> Result<(), String> {
+        let mut names = inbounds.keys().cloned().collect::<BTreeSet<_>>();
         for (name, value) in inbounds {
             let path = child("/inbounds", &name);
-            let inbound: Inbound = decode(value, &path)?;
+            let mut inbound: Inbound = decode(value, &path)?;
+            let children = std::mem::take(&mut inbound.internal_inbounds);
+            if !children.is_empty() {
+                if inbound.listen.is_none() || name.trim().is_empty() {
+                    return Err(format!("expected_internal_inbound_owner at {path}"));
+                }
+                self.lower_internal(&name, children, policies, &mut names)?;
+            }
             self.emit(inbound.lower(name, policies, &path)?, &path);
+        }
+        Ok(())
+    }
+    fn lower_internal(
+        &mut self,
+        owner: &str,
+        children: BTreeMap<String, Value>,
+        policies: &BTreeSet<String>,
+        names: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let prefix = child(&child("/inbounds", owner), "internal_inbounds");
+        for (name, value) in children {
+            let path = child(&prefix, &name);
+            if name.trim().is_empty() || name.trim() != name || !names.insert(name.clone()) {
+                return Err(format!("invalid_or_duplicate_config_name at {path}"));
+            }
+            let inbound: InternalInbound = decode(value, &path)?;
+            validate_policy(&inbound.routing, policies, &child(&path, "routing"))?;
+            self.emit(inbound.lower(owner, name), &path);
         }
         Ok(())
     }

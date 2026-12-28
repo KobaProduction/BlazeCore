@@ -69,7 +69,7 @@ impl<'a> Inline<'a> {
             }
             return Ok(format!("wireguard:{id}"));
         }
-        let bind = bind_identity(&config.bind_location);
+        let bind = bind_identity(&config.bind_location, config.name.as_deref());
         Ok(format!("server:{:?}:{bind}", config.transport))
     }
 
@@ -123,7 +123,7 @@ impl<'a> Inline<'a> {
     }
 }
 
-fn bind_identity(location: &BindLocation) -> String {
+fn bind_identity(location: &BindLocation, name: Option<&str>) -> String {
     match location {
         BindLocation::Path(path) => format!(
             "path:{}",
@@ -132,6 +132,11 @@ fn bind_identity(location: &BindLocation) -> String {
         BindLocation::Address(_) => {
             format!("address:{}", URL_SAFE_NO_PAD.encode(location.to_string()))
         }
+        BindLocation::Internal { owner } => format!(
+            "internal:{}:{}",
+            URL_SAFE_NO_PAD.encode(owner),
+            URL_SAFE_NO_PAD.encode(name.unwrap_or_default())
+        ),
         BindLocation::Unspecified {} => "no-listener".into(),
     }
 }

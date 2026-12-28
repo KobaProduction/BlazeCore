@@ -8,33 +8,45 @@ impl Routing<'_> {
         self,
         protocol: Protocol,
         scope: &mut ServiceScope<'_>,
-    ) -> io::Result<Handler> {
+    ) -> io::Result<TlsServerHandler> {
         let Protocol::Tls {
             tls_targets,
             default_tls_target,
             shadowtls_targets,
             reality_targets,
+            passthrough_targets,
             tls_buffer_size,
         } = protocol
         else {
             unreachable!()
         };
         let mut named = scope.targets("tls", tls_targets, |c, s| self.tls_target(c, s))?;
-        let default = default_tls_target
-            .map(|c| self.tls_target(*c, &mut scope.child("default".into())))
-            .transpose()?;
+        let default = self.default_target(default_tls_target, scope)?;
         named.extend(scope.targets("shadowtls", shadowtls_targets, |c, s| self.shadow(c, s))?);
         named.extend(scope.targets("reality", reality_targets, |c, s| self.reality(c, s))?);
+        for (name, target) in passthrough_targets {
+            named.insert(name, scope.services.passthrough(target)?);
+        }
         Ok(self.tls_handler(named, default, tls_buffer_size, scope.services))
     }
+    fn default_target(
+        self,
+        config: Option<Box<ResolvedTlsServerConfig>>,
+        scope: &mut ServiceScope<'_>,
+    ) -> io::Result<Option<TlsServerTarget>> {
+        config
+            .map(|c| self.tls_target(*c, &mut scope.child("default".into())))
+            .transpose()
+    }
+
     fn tls_handler(
         self,
         named: Targets,
         default: Option<TlsServerTarget>,
         buffer_size: Option<usize>,
         services: &HandlerServices,
-    ) -> Handler {
-        Box::new(TlsServerHandler::with_clock(
+    ) -> TlsServerHandler {
+        TlsServerHandler::with_clock(
             named,
             default,
             buffer_size,
@@ -43,7 +55,7 @@ impl Routing<'_> {
                 clock: services.security.clock.clone(),
                 egress: services.egress.clone(),
             },
-        ))
+        )
     }
     fn tls_target(
         self,
@@ -264,6 +276,8 @@ fn alpn(protocol: &Protocol, alpn_protocols: NoneOrSome<String>) -> io::Result<V
             );
         }
         naive_alpn
+    } else if matches!(protocol, Protocol::HttpRouter(_)) && alpn_protocols.is_unspecified() {
+        vec!["h2".into(), "http/1.1".into()]
     } else if let ResolvedServerProxyConfig::Xhttp(config) = protocol {
         config.tls_alpn(&alpn_protocols)?
     } else {

@@ -65,6 +65,7 @@ mod file_watcher;
 mod h2mux;
 mod http2;
 mod http_handler;
+mod http_router;
 mod hysteria2_server;
 mod inbound_access;
 mod listener_tasks;

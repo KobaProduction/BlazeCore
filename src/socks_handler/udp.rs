@@ -149,7 +149,7 @@ fn bind_address(bind_ip: IpAddr, server_stream: &dyn AsyncStream) -> SocketAddr 
     let mut udp_bind_addr = if bind_ip.is_unspecified() {
         server_stream
             .local_addr()
-            .filter(|address| address.is_ipv6() == bind_ip.is_ipv6())
+            .filter(|address| !address.ip().is_unspecified())
             .map(|mut address| {
                 address.set_port(0);
                 address

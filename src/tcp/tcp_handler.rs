@@ -13,7 +13,14 @@ pub use crate::routing::ingress::targeted::TargetedUdpIngress;
 
 pub type FailureResponse = fn(std::io::ErrorKind) -> Vec<u8>;
 
+/// The selected handler has its own DNS policy. Admission stays with the entry.
+pub struct InternalSetup {
+    pub resolver: Arc<dyn crate::resolver::Resolver>,
+    pub setup: TcpServerSetupResult,
+}
+
 pub enum TcpServerSetupResult {
+    Internal(Box<InternalSetup>),
     TcpForward {
         remote_location: NetLocation,
         stream: Box<dyn AsyncStream>,
@@ -65,6 +72,7 @@ impl TcpServerSetupResult {
                 need_initial_flush, ..
             } => *need_initial_flush = required,
             Self::Session(_) => {}
+            Self::Internal(inner) => inner.setup.set_need_initial_flush(required),
             Self::Authorized(setup) => setup.1.set_need_initial_flush(required),
         }
     }

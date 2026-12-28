@@ -12,6 +12,12 @@ REALITY 和 ShadowTLS 服务器目标在此 TLS 监听器内配置；它们的�
 <a id="server"></a>
 ## 服务端
 
+需要独立握手时，在 `passthrough_targets` 中将各个 SNI 映射到类型为 `tls` 的入站。
+在监听器的 `internal_inbounds` 中定义该入站，即可使用独立的证书或 REALITY 密钥，
+无需额外的 TCP 端口。
+需要在 TLS 终止后按路径路由时，请在指定的 TLS 目标内配置 `http_router`。
+参见[共享端口](/zh-cn/protocols/http-router/)。
+
 Standard TLS targets (by SNI)
 Default TLS target (for unmatched/no SNI)
 ... same fields as tls_targets
