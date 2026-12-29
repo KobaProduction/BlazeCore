@@ -138,13 +138,24 @@ impl ServerVersion<'_> {
     ) -> Response<Body> {
         let result = match *method {
             Method::GET => server.snapshot(),
-            Method::POST => self.apply(server, runtime, body).await,
+            Method::POST => self
+                .apply(server, runtime, body)
+                .await
+                .inspect(|state| self.log_revision(state.revision))
+                .inspect_err(|_| log::warn!("peers.rejected generation={}", self.generation)),
             _ => return error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
         };
         match result {
             Ok(state) => snapshot(self.id, self.epoch, self.generation, &state),
             Err(reason) => failure(reason),
         }
+    }
+
+    fn log_revision(&self, revision: u64) {
+        log::info!(
+            "peers.applied generation={} revision={revision}",
+            self.generation
+        );
     }
 
     async fn apply(

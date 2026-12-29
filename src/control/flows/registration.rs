@@ -8,7 +8,9 @@ impl FlowContext {
         rule_payload: &str,
         info: FlowInfo,
     ) -> FlowGuard {
-        let entry = Arc::new(self.entry(network, target, chains, rule_payload, info));
+        let mut entry = self.entry(network, target, chains, rule_payload, info);
+        entry.counters = accounting_counters(self, &entry);
+        let entry = Arc::new(entry);
         self.registry
             .state
             .lock()
@@ -44,7 +46,7 @@ impl FlowContext {
             metadata,
             chains: normalize(chains),
             rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
-            counters: accounting_counters(self),
+            counters: FlowCounters::default(),
             cancel: CancellationToken::new(),
             notes: info.notes,
             auto_selection: info.auto_selection,
@@ -90,24 +92,41 @@ fn restored_host(info: &mut FlowInfo, destination: &NetLocation) -> String {
         .take()
         .unwrap_or_else(|| hostname.unwrap_or("").to_owned())
 }
-fn accounting_counters(context: &FlowContext) -> FlowCounters {
+fn accounting_counters(context: &FlowContext, entry: &FlowEntry) -> FlowCounters {
     let access = crate::inbound_access::accounting();
-    let traffic = register_traffic(context, access.as_deref());
-    FlowCounters {
-        subject: access.map(|session| session.totals.clone()),
-        traffic,
+    let mut counters = FlowCounters {
+        subject: access.as_ref().map(|session| session.totals.clone()),
         ..FlowCounters::default()
+    };
+    if let Some(registry) = context.registry.traffic.get() {
+        let hub = &registry.diagnostics;
+        if context.scope != "wireguard" || hub.enabled(log::Level::Info) {
+            let key = dimensions(context, access.as_deref(), registry);
+            counters.span = diagnostics::Span::open(hub, entry, &key);
+            counters.traffic = register_traffic(context, registry, key);
+        }
     }
+    counters
 }
 
 fn register_traffic(
     context: &FlowContext,
-    access: Option<&crate::inbound_access::Attribution>,
+    registry: &crate::traffic::Registry,
+    key: crate::traffic::query::Dimensions,
 ) -> Option<Arc<crate::traffic::Counters>> {
-    let registry = context.registry.traffic.get()?;
     if context.scope == "wireguard" {
         return None;
     }
+    let row = registry.counters(key)?;
+    row.connect();
+    Some(row)
+}
+
+pub(super) fn dimensions(
+    context: &FlowContext,
+    access: Option<&crate::inbound_access::Attribution>,
+    registry: &crate::traffic::Registry,
+) -> crate::traffic::query::Dimensions {
     let mut key = crate::traffic::query::Dimensions {
         inbound_tag: Some(context.inbound.clone()),
         protocol: Some(context.protocol.to_ascii_lowercase()),
@@ -118,9 +137,7 @@ fn register_traffic(
     } else if context.protocol == "Shadowsocks" {
         key.subject_id = registry.shared_subject(context.generation, &context.inbound);
     }
-    let row = registry.counters(key)?;
-    row.connect();
-    Some(row)
+    key
 }
 fn normalize(chains: Vec<String>) -> Vec<String> {
     if chains.is_empty() {

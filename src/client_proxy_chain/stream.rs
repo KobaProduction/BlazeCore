@@ -172,7 +172,8 @@ impl ClientChainGroup {
             .map(|tracking| TcpRegistration::new(tracking, path, remote_location.clone(), info));
         let result = path
             .with_route_activity(path.connect_tcp(remote_location, resolver))
-            .await?;
+            .await
+            .inspect_err(|err| self.report_dial_error("tcp", err))?;
         Ok(DialedTcp {
             result,
             registration,

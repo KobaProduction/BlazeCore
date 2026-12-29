@@ -15,7 +15,7 @@ pub(crate) struct Dimensions {
 }
 
 impl Dimensions {
-    fn matches(&self, filter: &Self) -> bool {
+    pub(crate) fn matches(&self, filter: &Self) -> bool {
         let matches = |a: &Option<String>, b: &Option<String>| b.is_none() || a == b;
         matches(&self.subject_id, &filter.subject_id)
             && matches(&self.device_id, &filter.device_id)

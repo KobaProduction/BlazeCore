@@ -15,6 +15,7 @@ use crate::address::{NetLocation, ResolvedLocation};
 pub struct FlowCounters {
     upload: AtomicU64,
     download: AtomicU64,
+    span: Option<Box<diagnostics::Span>>,
     subject: Option<Arc<crate::inbound_access::Accounting>>,
     traffic: Option<Arc<crate::traffic::Counters>>,
     udp_repeats: OnceLock<Box<Mutex<UdpRepeatCounts>>>,
@@ -32,6 +33,9 @@ impl FlowCounters {
         if let Some(row) = &self.traffic {
             row.record(bytes, 0);
         }
+        if let Some(span) = &self.span {
+            span.transfer(bytes, 0);
+        }
     }
     pub fn download(&self, bytes: usize) {
         self.download.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -40,6 +44,9 @@ impl FlowCounters {
         }
         if let Some(row) = &self.traffic {
             row.record(0, bytes);
+        }
+        if let Some(span) = &self.span {
+            span.transfer(0, bytes);
         }
     }
     pub fn totals(&self) -> (u64, u64) {
@@ -319,6 +326,7 @@ pub struct FlowGuard {
     pub entry: Arc<FlowEntry>,
 }
 
+mod diagnostics;
 mod registration;
 mod retirement;
 mod snapshot;
@@ -406,6 +414,9 @@ impl FlowRegistry {
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
+        if let Some(span) = &self.entry.counters.span {
+            span.close(&self.entry);
+        }
         let mut state = self.registry.state.lock();
         if state.entries.remove(&self.entry.id).is_some() {
             if let Some(row) = &self.entry.counters.traffic {

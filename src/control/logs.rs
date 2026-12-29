@@ -45,6 +45,9 @@ fn format_message(args: fmt::Arguments<'_>) -> String {
 
 #[derive(Clone)]
 pub struct LogEvent {
+    pub component: &'static str,
+    pub line: Option<u32>,
+    pub critical: bool,
     pub level: log::Level,
     pub time: String,
     pub message: String,
@@ -76,6 +79,9 @@ impl crate::logging::LogWriter for Writer {
         }
         let message = format_message(*record.args());
         let _ = hub.sender.send(LogEvent {
+            component: record.module_path_static().unwrap_or("external"),
+            line: record.line(),
+            critical: record.target() == "blazecore::critical",
             level: record.level(),
             time: chrono::Utc::now().to_rfc3339(),
             message,

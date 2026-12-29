@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod diagnostics;
 pub(crate) mod query;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ struct SharedBindings {
 pub(crate) struct Registry {
     pub readers: Arc<tokio::sync::Semaphore>,
     index: RwLock<Index>,
+    pub diagnostics: Arc<diagnostics::Hub>,
     shared: RwLock<SharedBindings>,
 }
 
@@ -48,6 +50,7 @@ impl Default for Registry {
             readers: Arc::new(tokio::sync::Semaphore::new(2)),
             index: RwLock::default(),
             shared: RwLock::default(),
+            diagnostics: Arc::default(),
         }
     }
 }

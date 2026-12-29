@@ -192,6 +192,8 @@ impl Supervisor<'_> {
         if matches!(activation, Ok(true)) {
             #[cfg(unix)]
             running.commit_tun_descriptors(prepared);
+            let id = prepared.generation.as_ref().map(|g| g.id);
+            log::info!("runtime.ready generation={id:?} listeners active");
             report_ready(io::stdout().lock());
             return Ok(true);
         }

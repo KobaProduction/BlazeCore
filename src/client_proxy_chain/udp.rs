@@ -82,7 +82,8 @@ impl ClientChainGroup {
             .await?;
         let stream = plan
             .dial(&path, resolver, &info, tracking.is_some())
-            .await?;
+            .await
+            .inspect_err(|err| self.report_dial_error("udp", err))?;
         self.complete_udp(&path, plan, info, stream)
     }
     fn udp_profile(&self) -> io::Result<Option<UdpProfiles>> {

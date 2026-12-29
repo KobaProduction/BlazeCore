@@ -168,6 +168,11 @@ struct MutationResponse<'a> {
 
 impl<'a> From<Receipt<'a>> for MutationResponse<'a> {
     fn from(receipt: Receipt<'a>) -> Self {
+        log::info!(
+            "access.applied revision={} replay={}",
+            receipt.revision,
+            receipt.replay
+        );
         Self {
             epoch: receipt.epoch,
             revision: receipt.revision,
@@ -256,6 +261,10 @@ fn apply_error(failure: ApplyError) -> Response<Body> {
         ),
         ApplyError::Change(failure) => change_error(failure),
     };
+    log::warn!(
+        "access.rejected status={} reason={message}",
+        status.as_u16()
+    );
     error(status, message)
 }
 fn change_error(failure: Error) -> (StatusCode, &'static str) {

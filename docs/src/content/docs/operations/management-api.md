@@ -442,6 +442,32 @@ Clash or grant counters to this API.
    retry. Correct invalid queries (400), authentication or Origin (401/403),
    missing routes or tags (404), unsupported methods (405) and large bodies (413).
 
+## Live diagnostic channels
+
+Check `log_channels: 1` in `GET /v1/runtime/capabilities`. Use the management socket or named pipe and send the bearer token in the Authorization header. Both HTTP (one JSON object per line) and WebSocket (one text frame per event) support these requests.
+
+```http
+GET /logs?channel=core&level=warning HTTP/1.1
+GET /logs?channel=traffic&subject_id=family&level=info HTTP/1.1
+GET /logs?channel=traffic&device_id=phone&level=trace&details=destination HTTP/1.1
+```
+
+The existing `/logs` formats stay unchanged without a channel. Channels reject a TCP controller, Origin, query tokens and unknown filters. Treat filter values as private metadata and avoid logging the request URI.
+
+- **Core** opens with a `runtime_state` frame (ready flag and generation). Subsequent records carry UTC time, component (Rust module), line, message, level and severity_number. Use `component` for a module prefix. The process log filter still applies. Debug messages from the general logger can include network addresses. Keep this stream private. Capture stderr separately for early startup and terminal errors.
+- **Traffic** accepts exact `subject_id`, `device_id`, `peer_id`, `inbound_tag`, `server_id`, `protocol` and `trace_id` filters. Missing identities stay null. Only `details=destination` adds IP, port, host, sniff_host and process when known. A hostname is a service hint, not proof of an application. Route metadata includes up to eight chain labels, limited to 255 bytes each. No payloads, rule text or credentials are attached.
+- Levels in increasing verbosity are `critical`, `error`, `warning`, `info` (default), `debug`, `trace`. The first two apply to core only. Severity numbers follow OpenTelemetry (21, 17, 13, 9, 5, 1). The stream does not start an exporter.
+
+Each traffic frame includes time, identity, generation, trace_id, span_id, elapsed_ms since span start and a data object. Match a flow to Connections by removing dashes from its UUID. A sample frame looks like this.
+
+```json
+{"channel":"traffic","time":"2026-01-01T00:00:00Z","elapsed_ms":4,"generation":2,"level":"info","severity_number":9,"trace_id":"415e79c12bf744d88f90120cd7abcdee","span_id":"8f90120cd7abcdee","identity":{"subject_id":"family","device_id":"phone","peer_id":null,"inbound_tag":"entry","protocol":"vless","server_id":null},"data":{"event":"flow_closed","uplink_bytes":5,"downlink_bytes":3,"cancelled":false}}
+```
+
+- `dial_failed` reports a TCP or UDP dial error kind at warning level on its own trace. Successful registrations emit `route_selected` with the network, detected protocol, DNS mode and chain. `flow_closed` provides final relay totals and cancellation status. Destination details require info or more verbose.
+- Debug adds `setup_timings` when connection notes are enabled and available. Elapsed microseconds are relative to the beginning of setup. Trace samples `transfer` operations and `peer_transfer` inner IP traffic in the same directions as statistics. The first four nonempty operations, then powers of two and every 1024th are sampled per span while trace is active. A peer meter has its own trace, a null generation and no inferred linkage to a relay flow.
+- Subscribe before opening a flow. There is no replay. Existing flows registered without a traffic subscriber have no span. Slow readers can receive `lagged` with `skipped_before_filter` counting discarded channel events before filtering. The shared buffers hold 512 traffic events and 1024 core records. Use `/v1/traffic` for accounting, never sum these samples.
+
 ## Configuration and readiness
 
 `GET /v1/runtime` returns the process `epoch` and a consistent snapshot of the

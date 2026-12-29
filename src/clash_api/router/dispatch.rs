@@ -80,6 +80,7 @@ impl<'a> Parsed<'a> {
             request,
             state,
             sub,
+            &self.query,
             matches!(self.transport, Transport::Socket),
             channel,
         )
@@ -123,17 +124,35 @@ impl Transport {
         };
         let supported = matches!(path, "connections" | "traffic" | "memory" | "logs");
         let websocket = supported && hyper_tungstenite::is_upgrade_request(request);
-        if !auth::authenticated(request, config, websocket) {
+        let diagnostics = path == "logs" && query(request).contains_key("channel");
+        if diagnostics {
+            authorize_logs(request, config)?;
+        }
+        if !auth::authenticated(request, config, websocket && !diagnostics) {
             return Err(Rejection::Unauthorized);
         }
-        Ok(if websocket {
+        Ok(Self::choose(websocket, path))
+    }
+
+    fn choose(websocket: bool, path: &str) -> Self {
+        if websocket {
             Self::Socket
-        } else if supported && path != "connections" {
+        } else if matches!(path, "traffic" | "memory" | "logs") {
             Self::Http
         } else {
             Self::Single
-        })
+        }
     }
+}
+fn authorize_logs(request: &Request<Incoming>, config: &ClashApiConfig) -> Result<(), Rejection> {
+    if !config.management_api || !matches!(config.bind, crate::config::BindLocation::Path(_)) {
+        return Err(Rejection::Invalid(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    if request.headers().contains_key(hyper::header::ORIGIN) || query(request).contains_key("token")
+    {
+        return Err(Rejection::Invalid(StatusCode::FORBIDDEN, "Forbidden"));
+    }
+    Ok(())
 }
 fn query(request: &Request<Incoming>) -> HashMap<String, String> {
     url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
@@ -171,26 +190,23 @@ fn subscribe(
     request: &mut Request<Incoming>,
     state: &Arc<ApiState>,
     subscription: streams::Subscription,
+    query: &HashMap<String, String>,
     websocket: bool,
     channel: Connection,
 ) -> Response<Body> {
-    let permit = match state.runtime.subscribers.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "subscription limit reached",
-            );
-        }
+    let Ok(permit) = state.runtime.subscribers.clone().try_acquire_owned() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscription limit reached",
+        );
+    };
+    let subscription = match subscription.attach(state, query) {
+        Ok(sub) => sub,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     if websocket {
-        upgrade(
-            request,
-            state,
-            subscription,
-            permit,
-            channel.connection_permit,
-        )
+        let connection = channel.connection_permit;
+        upgrade(request, state, subscription, permit, connection)
     } else {
         http(state, subscription, permit, channel.connection)
     }

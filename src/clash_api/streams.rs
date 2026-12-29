@@ -154,7 +154,10 @@ pub enum Kind {
     Logs,
 }
 
+mod diagnostics;
+
 pub struct Subscription {
+    channel: Option<Box<diagnostics::Channel>>,
     pub kind: Kind,
     interval: Duration,
     level: log::LevelFilter,
@@ -176,6 +179,7 @@ impl Subscription {
         let structured = Self::structured(query)?;
         Ok(Self {
             kind,
+            channel: None,
             interval: Duration::from_millis(interval),
             level,
             structured,
@@ -208,6 +212,7 @@ impl Subscription {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid stream parameters");
         let level = query.get("level").map(String::as_str).unwrap_or("info");
         crate::logging::parse_log_level(match level {
+            "critical" if query.get("channel").is_some_and(|c| c == "core") => "error",
             "warning" => "warn",
             "silent" => "off",
             level => level,
@@ -234,8 +239,8 @@ impl Source {
             subscription.interval,
         );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let logs =
-            matches!(subscription.kind, Kind::Logs).then(|| state.runtime.logs.sender.subscribe());
+        let logs = (matches!(subscription.kind, Kind::Logs) && subscription.channel.is_none())
+            .then(|| state.runtime.logs.sender.subscribe());
         let mut samples = state.samples.clone();
         samples.borrow_and_update();
         Self {
@@ -252,7 +257,10 @@ impl Source {
 
     async fn next(&mut self) -> io::Result<Bytes> {
         match self.subscription.kind {
-            Kind::Logs => self.log().await,
+            Kind::Logs => match self.subscription.channel.as_mut() {
+                Some(channel) => channel.next().await,
+                None => self.log().await,
+            },
             Kind::Connections => self.connections().await,
             Kind::Traffic | Kind::Memory => self.metric().await,
         }

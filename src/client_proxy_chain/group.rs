@@ -9,6 +9,12 @@ impl std::fmt::Debug for ClientChainGroup {
 }
 
 impl ClientChainGroup {
+    pub(super) fn report_dial_error(&self, network: &'static str, error: &std::io::Error) {
+        if let Some((_, context)) = self.tracking() {
+            context.dial_failed(network, error);
+        }
+    }
+
     pub(crate) fn tracking(&self) -> Option<(&RuleDescription, &FlowContext)> {
         let description = self.description.as_deref()?;
         Some((description, description.context.as_deref()?))

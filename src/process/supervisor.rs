@@ -57,7 +57,20 @@ pub(super) async fn run(
         shutdown,
         reload,
     };
-    host.serve(options, resources).await
+    let started = std::time::Instant::now();
+    log::info!("runtime.start preparing listeners and network resources");
+    let result = host.serve(options, resources).await;
+    report_exit(&result, started.elapsed());
+    result
+}
+
+fn report_exit(result: &io::Result<()>, elapsed: std::time::Duration) {
+    let ms = elapsed.as_millis();
+    match result {
+        Ok(()) => log::info!("runtime.stopped uptime_ms={ms}"),
+        Err(error) => log::error!(target: "blazecore::critical",
+            "runtime.failed uptime_ms={ms} error_kind={:?}", error.kind()),
+    }
 }
 
 impl Supervisor<'_> {
@@ -227,6 +240,11 @@ impl Supervisor<'_> {
             let Some((input, reload)) = self.request(trigger, prepared, &history).await else {
                 continue;
             };
+            log::debug!(
+                "reload.start api={} files={}",
+                reload.from_api,
+                reload.from_files
+            );
             let attempt = self.reload(running, prepared, input, reload, &mut history);
             if !Box::pin(attempt).await? {
                 break;
@@ -296,6 +314,7 @@ impl Supervisor<'_> {
         match Box::pin(activation).await? {
             ReloadActivation::Shutdown => return Ok(false),
             ReloadActivation::Restored => {
+                log::error!("reload.rolled_back activation failed, previous generation restored");
                 reload.trigger.notify(ApiReloadOutcome::Rejected);
                 return Ok(true);
             }
@@ -356,6 +375,7 @@ impl Reload {
         retired.certificates.shutdown().await;
         report_ready(io::stdout().lock());
         if let Some(generation) = &prepared.generation {
+            log::info!("reload.applied generation={}", generation.id);
             self.trigger
                 .notify(ApiReloadOutcome::Applied(generation.id));
         }
@@ -376,6 +396,10 @@ async fn reload_work<T>(
 }
 
 fn reject_reload(trigger: ReloadTrigger, from_api: bool, error: io::Error) {
+    log::warn!(
+        "reload.rejected api={from_api} error_kind={:?} current servers retained",
+        error.kind()
+    );
     if from_api {
         eprintln!("Runtime edit rejected; current servers retained");
     } else {

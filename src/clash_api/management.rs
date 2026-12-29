@@ -262,12 +262,17 @@ fn config_capabilities() -> serde_json::Value {
     })
 }
 
-fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
-    let mut capabilities = config_capabilities();
+fn add_observation_capabilities(capabilities: &mut serde_json::Value) {
+    capabilities["log_channels"] = value!(1);
     capabilities["traffic_stats"] = value!(1);
     capabilities["shared_inbound_subject"] = value!(1);
     capabilities["traffic_max_series"] = value!(crate::traffic::MAX_SERIES);
     capabilities["traffic_max_page"] = value!(super::traffic::MAX_PAGE);
+}
+
+fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
+    let mut capabilities = config_capabilities();
+    add_observation_capabilities(&mut capabilities);
     if runtime
         .with_ready_generation(None, |active| active.has_scoped_inbound_access())
         .unwrap_or(false)

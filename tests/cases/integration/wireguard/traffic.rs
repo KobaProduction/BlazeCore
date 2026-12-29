@@ -1,4 +1,6 @@
 use super::*;
+#[path = "diagnostics.rs"]
+mod diagnostics;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 async fn bind_shared(path: &Path) {
@@ -177,7 +179,11 @@ async fn check_server(path: &Path, server: &Value, port: u16) -> io::Result<()> 
     let awg = server["protocol"] == "amneziawg";
     let uri = format!("{ROOT}/{}", server["server_id"].as_str().unwrap());
     let state = provision_peers(path, &uri).await;
+    let mut logs =
+        diagnostics::Stream::start(path, "/logs?channel=traffic&level=trace&peer_id=p3").await;
     one_datagram(port, awg).await?;
+    diagnostics::peer(&mut logs, server).await;
+    drop(logs);
     check_datagram(path, &state).await;
     let mut first = Flow::start(port, awg, 42, 2).await?;
     let mut second = Flow::start(port, awg, 44, 4).await?;
@@ -338,6 +344,8 @@ async fn grant(path: &Path) -> Value {
 
 async fn proxy(path: &Path, port: u16) -> io::Result<()> {
     let state = grant(path).await;
+    diagnostics::access(path).await;
+    let mut logs = diagnostics::Stream::start(path, "/logs?channel=traffic&device_id=phone").await;
     let (mut a, _sink) = open(port, A, b"hello").await?;
     let _b = open(port, B, b"two").await?;
     check_proxy(path).await;
@@ -345,6 +353,7 @@ async fn proxy(path: &Path, port: u16) -> io::Result<()> {
         json!({"epoch":state["epoch"],"revision":1,"change":{"op":"revoke","subject":SUBJECT}});
     post(path, ACCESS, revoke, 200).await;
     assert_eq!(a.read(&mut [0]).await.unwrap_or_default(), 0);
+    diagnostics::proxy(&mut logs).await;
     let total = get(path, TRAFFIC).await;
     assert_eq!(total["rows"][0]["uplink_bytes"], "8");
     Ok(())

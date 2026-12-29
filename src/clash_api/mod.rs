@@ -59,6 +59,10 @@ impl ApiService {
                 )))
             })
             .collect();
+        log::info!(
+            "controller.started management={}",
+            state.management.is_some()
+        );
         Ok(Self { state, listeners })
     }
 
