@@ -107,7 +107,9 @@ async fn connect(
     let target = NetLocation::from_ip_addr(server_addr.ip(), server_addr.port());
 
     let started = std::time::Instant::now();
-    let connect_future = chain_group.connect_tcp(target.into(), &resolver);
+    // DNS can dial a second proxy chain while the original request is being routed.
+    // Keep that nested dial out of the timeout's stack frame.
+    let connect_future = Box::pin(chain_group.connect_tcp(target.into(), &resolver));
     let result = tokio::time::timeout(timeout, connect_future)
         .await
         .map_err(|_| connection_timeout(server_addr, timeout, started))?
