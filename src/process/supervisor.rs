@@ -57,21 +57,11 @@ pub(super) async fn run(
         shutdown,
         reload,
     };
-    let started = std::time::Instant::now();
-    log::info!("runtime.start preparing listeners and network resources");
-    let result = host.serve(options, resources).await;
-    report_exit(&result, started.elapsed());
-    result
+    host.serve(options, resources).await
 }
 
-fn report_exit(result: &io::Result<()>, elapsed: std::time::Duration) {
-    let ms = elapsed.as_millis();
-    match result {
-        Ok(()) => log::info!("runtime.stopped uptime_ms={ms}"),
-        Err(error) => log::error!(target: "blazecore::critical",
-            "runtime.failed uptime_ms={ms} error_kind={:?}", error.kind()),
-    }
-}
+mod diagnostics;
+pub(super) use diagnostics::{allow_log_delivery, finish, start};
 
 impl Supervisor<'_> {
     async fn run(&mut self, inherited_tun_fds: super::InheritedTunFds) -> io::Result<()> {
@@ -117,6 +107,7 @@ enum WaitOutcome<T> {
 
 enum ReloadTrigger {
     Signal,
+    RemoteRules,
     Watch,
     Api(ApiReload),
     NetworkRecovery(u64),
@@ -217,7 +208,8 @@ struct Reload {
     trigger: ReloadTrigger,
     policy: crate::config::runtime_change::FlowPolicy,
     from_files: bool,
-    from_api: bool,
+    staged: bool,
+    origin: &'static str,
 }
 impl ReloadTrigger {
     fn policy(&self) -> crate::config::runtime_change::FlowPolicy {
@@ -240,11 +232,7 @@ impl Supervisor<'_> {
             let Some((input, reload)) = self.request(trigger, prepared, &history).await else {
                 continue;
             };
-            log::debug!(
-                "reload.start api={} files={}",
-                reload.from_api,
-                reload.from_files
-            );
+            reload.report_start();
             let attempt = self.reload(running, prepared, input, reload, &mut history);
             if !Box::pin(attempt).await? {
                 break;
@@ -258,8 +246,9 @@ impl Supervisor<'_> {
         prepared: &mut PreparedServers,
         history: &transactions::History,
     ) -> Option<(ReloadInput, Reload)> {
+        let origin = trigger.report_request();
         if !trigger.should_apply(prepared.generation.as_ref().map(|generation| generation.id)) {
-            trigger.notify(ApiReloadOutcome::Stale);
+            trigger.complete_request(origin, ApiReloadOutcome::Stale);
             return None;
         }
         self.recovery.attempting(&trigger);
@@ -267,11 +256,11 @@ impl Supervisor<'_> {
         let input = match history.input(&mut trigger, prepared, &self.paths).await {
             Ok(input) => input,
             Err(outcome) => {
-                trigger.notify(outcome);
+                trigger.complete_request(origin, outcome);
                 return None;
             }
         };
-        let reload = Reload::new(trigger, policy, &input);
+        let reload = Reload::new(trigger, policy, &input, origin);
         Some((input, reload))
     }
     async fn reload(
@@ -314,8 +303,7 @@ impl Supervisor<'_> {
         match Box::pin(activation).await? {
             ReloadActivation::Shutdown => return Ok(false),
             ReloadActivation::Restored => {
-                log::error!("reload.rolled_back activation failed, previous generation restored");
-                reload.trigger.notify(ApiReloadOutcome::Rejected);
+                reload.rolled_back();
                 return Ok(true);
             }
             ReloadActivation::Applied => {}
@@ -334,14 +322,14 @@ impl Reload {
         trigger: ReloadTrigger,
         policy: crate::config::runtime_change::FlowPolicy,
         input: &ReloadInput,
+        origin: &'static str,
     ) -> Self {
-        let from_files = input.reads_files();
-        let from_api = matches!(input, ReloadInput::Staged(..));
         Self {
             trigger,
             policy,
-            from_files,
-            from_api,
+            from_files: input.reads_files(),
+            staged: matches!(input, ReloadInput::Staged(..)),
+            origin,
         }
     }
     async fn stage(
@@ -351,7 +339,7 @@ impl Reload {
         running: &mut RunningServers,
         control: Option<&ControlService>,
     ) -> io::Result<()> {
-        stage_reload(prepared, candidate, running, control, self.from_api).await
+        stage_reload(prepared, candidate, running, control, self.staged).await
     }
     fn finish_watches(
         &self,
@@ -367,7 +355,7 @@ impl Reload {
         );
     }
     fn reject(self, error: io::Error) -> io::Result<bool> {
-        reject_reload(self.trigger, self.from_api, error);
+        reject_reload(self.trigger, self.origin, error);
         Ok(true)
     }
     async fn commit(self, prepared: &mut PreparedServers, candidate: PreparedServers) {
@@ -375,7 +363,11 @@ impl Reload {
         retired.certificates.shutdown().await;
         report_ready(io::stdout().lock());
         if let Some(generation) = &prepared.generation {
-            log::info!("reload.applied generation={}", generation.id);
+            log::info!(
+                "reload.applied generation={} source={}",
+                generation.id,
+                self.origin
+            );
             self.trigger
                 .notify(ApiReloadOutcome::Applied(generation.id));
         }
@@ -395,12 +387,12 @@ async fn reload_work<T>(
     }
 }
 
-fn reject_reload(trigger: ReloadTrigger, from_api: bool, error: io::Error) {
+fn reject_reload(trigger: ReloadTrigger, origin: &str, error: io::Error) {
     log::warn!(
-        "reload.rejected api={from_api} error_kind={:?} current servers retained",
+        "reload.rejected source={origin} error_kind={:?} current servers retained",
         error.kind()
     );
-    if from_api {
+    if matches!(trigger, ReloadTrigger::Api(_)) {
         eprintln!("Runtime edit rejected; current servers retained");
     } else {
         eprintln!("Reload rejected; current servers retained: {error}");

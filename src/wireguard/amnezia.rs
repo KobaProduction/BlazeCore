@@ -235,6 +235,12 @@ impl Device {
         outputs: &Outputs,
     ) -> io::Result<()> {
         let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
+        // Peer changes and route selection run on this same device task.
+        #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+        if packet.peer.retired() {
+            outputs.sink.drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         self.send(&packet, output, &outputs.sender, &outputs.sink)
             .await;
         Ok(())
@@ -413,7 +419,7 @@ impl Session {
             sink.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
-        sink.send_datagram(packet)?;
+        sink.send_datagram(packet, self.meter.as_deref())?;
         Ok(true)
     }
 

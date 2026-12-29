@@ -20,7 +20,7 @@ use crate::dns::DnsContext;
 use crate::resolver::{Resolver, resolve_single_address};
 use crate::vless::VlessMessageStream;
 
-use super::{ForwardRoute, PeekMessageStream, UdpSetup, policy_error, select_udp_target};
+use super::{Attempt, ForwardRoute, PeekMessageStream, UdpSetup, policy_error, select_udp_target};
 
 pub(crate) use blazecore_domain::datagram_setup::{DeadlineProfile, EarlyAction};
 
@@ -253,7 +253,9 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
     request: FixedRequest,
 ) -> Result<FixedSetup, FixedError> {
     let mut context = FixedContext::new(inbound, selector, resolver, request.source);
-    let result = datagram_setup::setup(&mut context, &timeout, request.into_setup()).await?;
+    let result = datagram_setup::setup(&mut context, &timeout, request.into_setup())
+        .await
+        .inspect_err(|error| context.attempt.fail(failure_kind(error)))?;
     context.inbound.replay(result.replay);
     Ok(FixedSetup {
         outbound: UdpSetup {
@@ -267,7 +269,16 @@ pub(crate) async fn setup_fixed<I: FixedInbound + ?Sized>(
     })
 }
 
+fn failure_kind(error: &FixedError) -> io::ErrorKind {
+    match &error.cause {
+        Cause::Blocked => io::ErrorKind::PermissionDenied,
+        Cause::Effect(error) => error.kind(),
+        Cause::EndOfStream => io::ErrorKind::UnexpectedEof,
+    }
+}
+
 struct FixedContext<'a, I: ?Sized> {
+    attempt: Attempt,
     inbound: &'a mut I,
     selector: &'a ClientProxySelector,
     resolver: &'a Arc<dyn Resolver>,
@@ -288,6 +299,7 @@ impl<'a, I: ?Sized> FixedContext<'a, I> {
             resolver,
             source,
             auto_authority: None,
+            attempt: Attempt::default(),
         }
     }
 }
@@ -304,7 +316,9 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
     type Error = io::Error;
 
     fn prepare(&mut self, requested: NetLocation) -> io::Result<Preparation<Self>> {
-        match self.selector.prepare(requested.into())? {
+        let (target, attempt) = self.selector.prepare_ingress("udp", requested)?;
+        self.attempt = attempt;
+        match target {
             IngressTarget::LocalDns {
                 wire_destination,
                 context,
@@ -349,7 +363,7 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
         prepared: Self::Prepared,
         hint: Option<Self::Hint>,
     ) -> SelectionResult<Self> {
-        select_udp_target(self.selector, self.resolver, prepared, hint).await
+        select_udp_target(self.selector, self.resolver, prepared, hint, &self.attempt).await
     }
 
     async fn resolve_local_reply(&mut self, wire: &NetLocation) -> io::Result<SocketAddr> {
@@ -361,6 +375,7 @@ impl<'a, I: FixedInbound + ?Sized> Context for FixedContext<'a, I> {
         route: &mut Self::Route,
         target: &mut ResolvedEndpoint<NetLocation>,
     ) -> io::Result<SocketAddr> {
+        self.attempt.phase("dns");
         resolve_single_address(&route.routing_resolver, target.endpoint()).await
     }
 

@@ -23,7 +23,9 @@ pub(crate) async fn setup<S: AsyncStream>(
     prepare: impl FnOnce(&IngressService) -> io::Result<PreparedTcp> + Send,
     on_connected: impl FnOnce(&NetLocation) + Send,
 ) -> io::Result<Option<RoutedTcp>> {
+    let mut attempt = super::Attempt::default();
     let acquired = ingress::acquire_route(&mut Routing {
+        attempt: &mut attempt,
         stream: &mut *stream,
         service: &service,
         prepare: Some(prepare),
@@ -32,20 +34,20 @@ pub(crate) async fn setup<S: AsyncStream>(
     .await;
     drop(service);
 
-    ingress::finish(
-        &mut Wire {
-            stream,
-            on_connected: Some(on_connected),
-        },
-        acquired,
-    )
-    .await
-    .map_err(|failure| failure.error)
+    let mut wire = Wire {
+        stream,
+        on_connected: Some(on_connected),
+        attempt,
+    };
+    ingress::finish(&mut wire, acquired)
+        .await
+        .map_err(|failure| failure.error)
 }
 
 struct Routing<'a, 's, S, P> {
     stream: &'s mut S,
     service: &'a IngressService,
+    attempt: &'s mut super::Attempt,
     prepare: Option<P>,
     route_deadline: Option<Instant>,
 }
@@ -85,15 +87,20 @@ where
     }
 
     async fn inspect(&mut self, prepared: PreparedTcp) -> io::Result<InspectedTcp> {
-        before(self.route_deadline.unwrap(), prepared.inspect(self.stream)).await
+        let attempt = prepared.attempt.clone();
+        before(self.route_deadline.unwrap(), prepared.inspect(self.stream))
+            .await
+            .inspect_err(|e| attempt.fail(e.kind()))
     }
 
     async fn evaluate_route(&mut self, inspected: InspectedTcp) -> io::Result<TcpRoute<'a>> {
+        let attempt = inspected.attempt.clone();
         before(
             self.route_deadline.unwrap(),
             self.service.evaluate(inspected),
         )
         .await
+        .inspect_err(|e| attempt.fail(e.kind()))
     }
 
     fn disposition(&self, route: &TcpRoute<'a>) -> Disposition {
@@ -101,7 +108,10 @@ where
     }
 
     async fn acquire(&mut self, route: TcpRoute<'a>) -> io::Result<RoutedTcp> {
-        timeout_stream_setup(route.connect(self.service.resolver())).await
+        *self.attempt = route.info.attempt.clone();
+        timeout_stream_setup(route.connect(self.service.resolver()))
+            .await
+            .inspect_err(|e| self.attempt.fail(e.kind()))
     }
 
     async fn final_ack(&mut self, _: &mut RoutedTcp) -> io::Result<()> {
@@ -131,6 +141,7 @@ async fn before<T>(
 struct Wire<'a, S, C> {
     stream: &'a mut S,
     on_connected: Option<C>,
+    attempt: super::Attempt,
 }
 
 impl<S: AsyncStream, C> Wire<'_, S, C> {
@@ -169,13 +180,17 @@ where
             .setup
             .as_mut()
             .expect("acquired routes have a stream");
-        self.send_early_data(setup).await?;
+        if let Err(error) = self.send_early_data(setup).await {
+            routed.setup_failed(&self.attempt, "initial_data", &error);
+            return Err(error);
+        }
         if !routed.prefix.is_empty() {
             timeout_stream_setup(async {
                 setup.client_stream.write_all(&routed.prefix).await?;
                 setup.client_stream.flush().await
             })
-            .await?;
+            .await
+            .inspect_err(|error| routed.setup_failed(&self.attempt, "initial_data", error))?;
         }
         drop(std::mem::take(&mut routed.prefix));
         Ok(())

@@ -67,7 +67,7 @@ impl From<WireGuardError> for TunnResult {
 
 /// Plaintext projection of the peer counters for userspace management.
 /// Implementations must not block or retain packet buffers.
-pub trait PeerTraffic: Send + Sync + std::fmt::Debug {
+pub trait PeerTraffic: Send + Sync + std::fmt::Debug + std::any::Any {
     /// Report inner IP lengths without wire framing, padding or control messages.
     fn record(&self, received: usize, sent: usize);
 }

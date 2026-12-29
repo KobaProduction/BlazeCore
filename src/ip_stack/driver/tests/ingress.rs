@@ -14,10 +14,75 @@ pub(super) async fn publish(source: SocketAddr, target: SocketAddr, fin: bool) {
     let packet = tcp_segment_with_data(source, target, 1001, flag, Some(ack), b"request");
     send(&stack, packet).await;
     let flow = accepted.recv().await.unwrap();
-    assert_eq!(flow.source, source);
-    assert_eq!(flow.target, target);
+    assert!(flow.peer.0.is_none());
+    assert_eq!((flow.source, flow.target), (source, target));
     exchange(flow, fin, &mut output).await;
     empty(&mut accepted);
+}
+
+#[tokio::test]
+async fn reassigned_peer_cannot_finish_another_tcp_handshake() {
+    tokio::time::timeout(Duration::from_secs(3), reassigned_ack())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_tcp_response_keeps_the_original_peer_lifetime() {
+    tokio::time::timeout(Duration::from_secs(3), queued_reply())
+        .await
+        .unwrap();
+}
+
+async fn queued_reply() {
+    let source = "10.77.0.2:40000".parse().unwrap();
+    let target: SocketAddr = "10.77.0.1:443".parse().unwrap();
+    let mut stack = test_stack(target.ip(), true);
+    let mut output = stack.output.take().unwrap();
+    let mut syn = tcp_segment(source, target, 1000, TcpControl::Syn, None);
+    syn.peer.0 = Some(Arc::default());
+    let owner = syn.peer.clone();
+    send(&stack, syn).await;
+    let ack = read_synack(&mut output).await;
+    let mut packet = tcp_segment(source, target, 1001, TcpControl::None, Some(ack));
+    packet.peer = owner.clone();
+    send(&stack, packet).await;
+    let flow = stack.tcp.as_mut().unwrap().recv().await.unwrap();
+    let response = read_data_reply(flow, &mut output).await;
+    owner.0.as_ref().unwrap().retired.cancel();
+    assert!(response.peer.same_peer(&owner) && response.peer.retired());
+}
+
+async fn read_data_reply(mut flow: AcceptedTcp, output: &mut Output) -> PacketBuffer {
+    use tokio::io::AsyncWriteExt;
+    flow.connection.write_all(b"delayed").await.unwrap();
+    loop {
+        let reply = output.recv().await.unwrap();
+        let info = packet_info(&reply).unwrap();
+        let tcp = TcpPacket::new_checked(&reply[info.transport_offset..]).unwrap();
+        if tcp.payload() == b"delayed" {
+            return reply;
+        }
+    }
+}
+
+async fn reassigned_ack() {
+    let source = "10.77.0.2:40000".parse().unwrap();
+    let target: SocketAddr = "10.77.0.1:443".parse().unwrap();
+    let mut stack = test_stack(target.ip(), true);
+    let mut output = stack.output.take().unwrap();
+    let mut syn = tcp_segment(source, target, 1000, TcpControl::Syn, None);
+    syn.peer.0 = Some(Arc::default());
+    send(&stack, syn).await;
+    let ack = read_synack(&mut output).await;
+    let mut packet = tcp_segment(source, target, 1001, TcpControl::None, Some(ack));
+    packet.peer.0 = Some(Arc::default());
+    send(&stack, packet).await;
+    let reply = output.recv().await.unwrap();
+    let info = packet_info(&reply).unwrap();
+    let tcp = TcpPacket::new_checked(&reply[info.transport_offset..]).unwrap();
+    assert!(tcp.rst());
+    empty(stack.tcp.as_mut().unwrap());
 }
 
 async fn duplicate_syn(stack: &PacketStack, source: SocketAddr, target: SocketAddr) {

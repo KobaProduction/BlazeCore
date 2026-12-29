@@ -1,4 +1,5 @@
 mod application_contract;
+mod diagnostics;
 use super::*;
 use crate::address::{NetLocationMask, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};

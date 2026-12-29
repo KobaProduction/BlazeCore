@@ -100,6 +100,10 @@ struct Entry {
 
 impl Entry {
     fn identity(&self) -> &Dimensions {
+        &self.lease().dimensions
+    }
+
+    fn lease(&self) -> &Arc<crate::ip_stack::packet::PeerLease> {
         &self
             .prepared
             .config
@@ -192,6 +196,27 @@ pub(super) struct Command {
     reply: oneshot::Sender<Result<Arc<Snapshot>, Error>>,
 }
 
+impl Delta {
+    fn retire_on_commit(&mut self, base: &Snapshot) {
+        let retired: Vec<_> = self
+            .remove
+            .iter()
+            .map(|key| base.entries[key].lease().retired.clone())
+            .collect();
+        let valid = std::mem::replace(&mut self.valid, Box::new(|| false));
+        // Both providers invoke this callback inside their exclusive update, after staging.
+        self.valid = Box::new(move || {
+            if !valid() {
+                return false;
+            }
+            for token in retired {
+                token.cancel();
+            }
+            true
+        });
+    }
+}
+
 impl Server {
     pub(super) fn new(
         config: &WireguardDeviceConfig,
@@ -275,6 +300,7 @@ impl Server {
             valid,
         };
         let entries = self.stage_entries(&base, upsert, revoke, &mut delta)?;
+        delta.retire_on_commit(&base);
         let revision = revision.checked_add(1).ok_or(Error::Conflict)?;
         let next = Arc::new(Snapshot { revision, entries });
         Ok(Command { next, delta, reply })

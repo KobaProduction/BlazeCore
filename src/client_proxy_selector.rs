@@ -26,7 +26,7 @@ use crate::address::NetLocationMask;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::client_proxy_chain::ClientChainGroup;
 use crate::control::connection_notes::{ConnectionNotes, Phase};
-use crate::control::flows::FlowRegistry;
+use crate::control::flows::{FlowContext, FlowRegistry, attempt::Attempt};
 use crate::dns::DnsContext;
 use crate::resolver::Resolver;
 #[cfg(test)]
@@ -173,7 +173,7 @@ pub struct ClientProxySelector {
     cache_policy: CachePolicy,
     inspection: Inspection,
     sniff_enabled: bool,
-    tracks_flows: bool,
+    flow_context: Option<Arc<FlowContext>>,
     notes_registry: Option<Arc<FlowRegistry>>,
     fake_dns: Option<Arc<DnsContext>>,
     dns_interception: Option<Arc<DnsContext>>,
@@ -271,7 +271,7 @@ impl ClientProxySelector {
         Self {
             strategy: policy_strategy(&rules),
             inspection: Inspection::new(&rules),
-            tracks_flows: rules.iter().any(ConnectRule::tracks_flows),
+            flow_context: rules.iter().find_map(ConnectRule::flow_context),
             notes_registry: rules.iter().find_map(ConnectRule::notes_registry),
             cache: cache_policy.capacity().map(|n| RoutingCache::new(n.get())),
             cache_policy,
@@ -347,7 +347,7 @@ impl ClientProxySelector {
     }
 
     pub(crate) fn tracks_flows(&self) -> bool {
-        self.tracks_flows
+        self.flow_context.is_some()
     }
 
     pub(crate) fn start_notes(&self) -> Option<Arc<ConnectionNotes>> {

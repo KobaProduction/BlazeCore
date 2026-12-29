@@ -109,12 +109,13 @@ async fn forward(
         connection.target
     );
     let target = NetLocation::from_ip_addr(connection.target.ip(), connection.target.port());
-    let _ = crate::routing::packet_tcp::handle_tcp_connection(
+    let task = crate::routing::packet_tcp::handle_tcp_connection(
         connection.connection,
         target,
         crate::routing::PacketRoute::new(selector, resolver),
         Some(connection.source),
         &resources,
-    )
-    .await;
+    );
+    // Keep the large routing future out of the cancellation select's stack frame.
+    crate::wireguard::with_peer(connection.peer, Box::pin(task)).await;
 }

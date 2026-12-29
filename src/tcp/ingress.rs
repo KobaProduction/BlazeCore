@@ -24,7 +24,7 @@ use crate::sniff::{HttpHeadFields, SNIFF_TIMEOUT, StreamProbe, ValidatedTls};
 use super::tcp_handler::TcpClientSetupResult;
 
 use crate::client_proxy_chain::ConnectedTcp;
-use crate::control::flows::FlowInfo;
+use crate::control::flows::{FlowInfo, attempt::Attempt};
 use crate::sniff::SniffResult;
 pub(crate) struct PreparedTcp {
     target: IngressTarget,
@@ -33,6 +33,7 @@ pub(crate) struct PreparedTcp {
     selected_profile: Option<TcpInspectionSettings>,
     source: Option<std::net::SocketAddr>,
     notes: Option<Arc<ConnectionNotes>>,
+    attempt: Attempt,
 }
 
 pub(crate) struct InspectedTcp {
@@ -43,6 +44,7 @@ pub(crate) struct InspectedTcp {
     tls: Option<ValidatedTls>,
     source: Option<std::net::SocketAddr>,
     notes: Option<Arc<ConnectionNotes>>,
+    attempt: Attempt,
 }
 
 pub(crate) struct RoutedTcp {
@@ -51,6 +53,20 @@ pub(crate) struct RoutedTcp {
     pub setup: Option<TcpClientSetupResult>,
     pub prefix: Vec<u8>,
     direct_bound_addr: Option<std::net::SocketAddr>,
+}
+
+impl RoutedTcp {
+    fn setup_failed(&self, attempt: &Attempt, phase: &'static str, error: &io::Error) {
+        attempt.phase(phase);
+        attempt.fail(error.kind());
+        if let Some(entry) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.client_stream.flow())
+        {
+            entry.mark_setup_failed();
+        }
+    }
 }
 
 pub(crate) struct TcpRoute<'a> {
@@ -157,7 +173,7 @@ impl PreparedTcp {
         if let Some(notes) = &notes {
             notes.event(Phase::Prepare, format_args!("destination {target}"));
         }
-        let target = selector.prepare(target.into())?;
+        let (target, attempt) = selector.prepare_ingress("tcp", target)?;
         let notes = notes.filter(|_| matches!(target, IngressTarget::Forward(_)));
         let mut prepared = Self {
             target,
@@ -166,6 +182,7 @@ impl PreparedTcp {
             selected_profile: None,
             source: None,
             notes,
+            attempt,
         };
         prepared.plan_probe(selector);
         Ok(prepared)
@@ -202,6 +219,11 @@ impl PreparedTcp {
         self.probe
             .as_ref()
             .is_some_and(|(probe, _)| probe.needs_more())
+    }
+
+    fn inspection_timeout(&self) -> std::time::Duration {
+        self.selected_profile
+            .map_or(SNIFF_TIMEOUT, |settings| settings.timeout.as_duration())
     }
 
     fn take_selected_profile_probe(&mut self) -> Option<(StreamProbe, TcpInspectionBudget)> {
@@ -245,20 +267,20 @@ impl PreparedTcp {
         self,
         inbound: &mut R,
     ) -> io::Result<InspectedTcp> {
+        let timeout = self.inspection_timeout();
         let mut inspected = InspectedTcp {
             target: self.target,
             prefix: self.prefix,
             source: self.source,
             notes: self.notes,
+            attempt: self.attempt,
             hostname: None,
             http_head_fields: None,
             tls: None,
         };
         if let Some((probe, use_hostname)) = self.probe {
-            let timeout = self
-                .selected_profile
-                .map_or(SNIFF_TIMEOUT, |settings| settings.timeout.as_duration());
-            let result = probe.finish(inbound, timeout).await?;
+            let result = probe.finish(inbound, timeout).await;
+            let result = result.inspect_err(|e| inspected.attempt.fail(e.kind()))?;
             inspected.apply(result, use_hostname);
         }
         Ok(inspected)
@@ -288,6 +310,8 @@ impl InspectedTcp {
             info.sniff_host = self.hostname.clone();
         }
         info.notes = self.notes.take();
+        info.attempt = std::mem::take(&mut self.attempt);
+        info.attempt.phase("routing");
         info
     }
     fn protocol(&self) -> Option<TcpProtocol> {
@@ -334,7 +358,9 @@ async fn select_target<'a>(
     let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
     let routed = selector
         .judge_prepared_with_notes(target, hostname, &resolver, info.notes.as_deref())
-        .await?;
+        .await
+        .inspect_err(|e| info.attempt.fail(e.kind()))?;
+    routed.decision.observe(&info.attempt, hostname);
     Ok((
         routed.wire_destination,
         TcpRouteTarget::Forward(routed.decision),

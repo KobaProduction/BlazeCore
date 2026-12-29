@@ -45,8 +45,10 @@ impl Endpoints {
         bytes: &[u8],
         cancellation: Option<CancellationToken>,
     ) -> DestinationResponse {
+        let mut payload = PacketBuffer::copy_from_slice(bytes);
+        payload.peer = crate::wireguard::flow_peer();
         DestinationResponse {
-            message: (PacketBuffer::copy_from_slice(bytes), self.source, self.peer),
+            message: (payload, self.source, self.peer),
             cancellation,
         }
     }

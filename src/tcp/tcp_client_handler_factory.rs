@@ -134,11 +134,15 @@ pub(crate) fn create_tcp_client_proxy_selector_for_workers(
     resolver: Arc<dyn Resolver>,
     factory: &ClientTransportFactory<'_>,
 ) -> std::io::Result<ClientProxySelector> {
+    let context = rules
+        .iter()
+        .find_map(|rule| rule.criteria.description.as_ref()?.context.clone());
     let rules = rules
         .into_iter()
         .map(|rule| compile_rule(rule, &resolver, factory))
         .collect::<std::io::Result<Vec<_>>>()?;
     ClientProxySelector::new(rules)
+        .with_flow_context(context)
         .with_egress(factory.egress())
         .with_fake_dns_context(resolver.fake_dns_context())
 }

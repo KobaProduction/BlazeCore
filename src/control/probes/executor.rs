@@ -76,7 +76,8 @@ pub(super) async fn request_with_tls_config(
     let started = Instant::now();
     let target = resolver.target.clone();
     let resolver: Arc<dyn Resolver> = Arc::new(resolver);
-    let setup = chain.connect_tcp(target.into(), &resolver).await?;
+    // A group probe nests this dial inside the scheduler, deadline and epoch guards.
+    let setup = Box::pin(chain.connect_tcp(target.into(), &resolver)).await?;
     let response = request_http_sample(
         setup,
         &query.url,

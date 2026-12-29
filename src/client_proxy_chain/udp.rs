@@ -72,6 +72,20 @@ impl ClientChainGroup {
         info: FlowInfo,
         selected: Option<Box<UdpSelection<'_>>>,
     ) -> io::Result<Stream> {
+        let mut info = info;
+        let attempt = self.begin_dial(&mut info, "udp", &target);
+        self.connect_prepared_udp(resolver, target, info, selected)
+            .await
+            .inspect_err(|error| attempt.fail(error.kind()))
+    }
+
+    async fn connect_prepared_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+        info: FlowInfo,
+        selected: Option<Box<UdpSelection<'_>>>,
+    ) -> io::Result<Stream> {
         let UdpSelection { path, strategy } = match selected {
             Some(selection) => *selection,
             None => self.select_udp(&info)?,
@@ -80,10 +94,10 @@ impl ClientChainGroup {
         let plan = self
             .plan_udp(&path, resolver, Plan::new(target, strategy), &info)
             .await?;
+        info.attempt.phase("dial");
         let stream = plan
             .dial(&path, resolver, &info, tracking.is_some())
-            .await
-            .inspect_err(|err| self.report_dial_error("udp", err))?;
+            .await?;
         self.complete_udp(&path, plan, info, stream)
     }
     fn udp_profile(&self) -> io::Result<Option<UdpProfiles>> {

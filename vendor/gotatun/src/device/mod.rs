@@ -826,7 +826,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                     }
 
                     tunnel.record_inner(zerocopy::IntoBytes::as_bytes(&*packet).len(), 0);
-                    if let Err(e) = tun_tx.send(packet).await {
+                    if let Err(e) = tun_tx.send_from_peer(packet, tunnel.traffic.clone()).await {
                         tracing::trace!("buffered_tun_send.send failed");
                         return Err(Error::IoError(e));
                     }
@@ -852,7 +852,7 @@ impl<T: DeviceTransports> DeviceState<T> {
         };
 
         loop {
-            let packets = match tun_rx.recv(&mut packet_pool).await {
+            let packets = match tun_rx.recv_bound(&mut packet_pool).await {
                 Ok(packets) => packets,
                 Err(e) => {
                     tracing::error!("Unexpected error on tun interface: {e:?}");
@@ -860,7 +860,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 }
             };
 
-            for packet in packets {
+            for (packet, retired) in packets {
                 // Determine peer to use from the destination address
                 let Some(dst_addr) = packet.destination() else {
                     continue;
@@ -871,6 +871,10 @@ impl<T: DeviceTransports> DeviceState<T> {
                 };
 
                 let device_guard = device_arc.read().await;
+                // Checked under the same lock used to retire the binding and replace routes.
+                if retired.as_ref().is_some_and(|token| token.is_cancelled()) {
+                    continue;
+                }
 
                 let Some(peer_arc) = device_guard.peers_by_ip.find(dst_addr).cloned() else {
                     if cfg!(debug_assertions) {

@@ -78,6 +78,7 @@ fn existing_target(target: IngressTarget) -> DatagramTarget {
     DatagramTarget {
         buffered: BufferedTarget::new(split_target(target), hint),
         first: None,
+        attempt: Attempt::default(),
     }
 }
 

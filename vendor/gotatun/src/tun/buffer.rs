@@ -16,7 +16,7 @@ use std::{io, sync::Arc, time::Duration};
 use crate::{
     packet::{Ip, Packet, PacketBufPool},
     task::Task,
-    tun::{IpRecv, IpSend, MtuWatcher},
+    tun::{IpRecv, IpSend, MtuWatcher, OutboundPacket},
 };
 use tokio::{
     sync::{Mutex, mpsc},
@@ -44,13 +44,15 @@ pub async fn channel<S: IpSend, R: IpRecv>(
     (buffer_send, buffer_recv)
 }
 
+type Incoming = (Packet<Ip>, Option<Arc<dyn crate::noise::PeerTraffic>>);
+
 /// An [`IpSend`] that wraps another [`IpSend`] to provide buffering.
 ///
 /// Packets sent on this [`IpSend::send`] will be buffered on a channel, and asynchronously
 /// processed on another task. This means [`IpSend::send`] won't block unless the channel is full.
 #[derive(Clone)]
 pub struct BufferedIpSend {
-    tx: mpsc::Sender<Packet<Ip>>,
+    tx: mpsc::Sender<Incoming>,
     _task: Arc<Task>,
 }
 
@@ -64,7 +66,7 @@ impl BufferedIpSend {
     /// # Panics
     /// Panics if the lock is already taken.
     fn new<I: IpSend>(capacity: usize, inner: Arc<Mutex<I>>, token: CancellationToken) -> Self {
-        let (tx, mut rx) = mpsc::channel::<Packet<Ip>>(capacity);
+        let (tx, mut rx) = mpsc::channel::<Incoming>(capacity);
 
         let drop_guard = token.clone().drop_guard();
 
@@ -73,8 +75,8 @@ impl BufferedIpSend {
                 .await
                 .expect("Deadlock on IpSend. There must be no more than one IpSend active at any given time.");
 
-            while let Some(packet) = rx.recv().await {
-                if let Err(e) = inner.send(packet).await {
+            while let Some((packet, peer)) = rx.recv().await {
+                if let Err(e) = inner.send_from_peer(packet, peer).await {
                     if is_fatal_tun_error(&e) {
                         tracing::error!("TUN device was deleted: {e}");
                         break;
@@ -99,8 +101,16 @@ impl BufferedIpSend {
 
 impl IpSend for BufferedIpSend {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
+        self.send_from_peer(packet, None).await
+    }
+
+    async fn send_from_peer(
+        &mut self,
+        packet: Packet<Ip>,
+        peer: Option<Arc<dyn crate::noise::PeerTraffic>>,
+    ) -> io::Result<()> {
         self.tx
-            .send(packet)
+            .send((packet, peer))
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
         Ok(())
@@ -112,8 +122,8 @@ impl IpSend for BufferedIpSend {
 /// This will spawn a background task that continuously calls [`IpRecv::recv`] until the buffer is
 /// full. Any call to [`IpRecv::recv`] on _this_ object will not block unless the buffer is empty.
 pub struct BufferedIpRecv<I> {
-    rx: mpsc::Receiver<Packet<Ip>>,
-    rx_packet_buf: Vec<Packet<Ip>>,
+    rx: mpsc::Receiver<OutboundPacket>,
+    rx_packet_buf: Vec<OutboundPacket>,
     _task: Arc<Task>,
     _phantom: std::marker::PhantomData<I>,
     mtu: MtuWatcher,
@@ -131,7 +141,7 @@ impl<I: IpRecv> BufferedIpRecv<I> {
         inner: Arc<Mutex<I>>,
         token: CancellationToken,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<Packet<Ip>>(capacity);
+        let (tx, rx) = mpsc::channel::<OutboundPacket>(capacity);
 
         // We use a timeout instead of a try_lock().expect() because there may still be an old
         // BufferedIpRecv that is in the process of being dropped. Otherwise, there would be a
@@ -146,7 +156,7 @@ impl<I: IpRecv> BufferedIpRecv<I> {
 
         let task = async move {
             loop {
-                match inner.recv(&mut pool).await {
+                match inner.recv_bound(&mut pool).await {
                     Ok(packets) => {
                         for packet in packets {
                             if tx.send(packet).await.is_err() {
@@ -182,8 +192,15 @@ impl<I: IpRecv> BufferedIpRecv<I> {
 impl<I: IpRecv> IpRecv for BufferedIpRecv<I> {
     async fn recv<'a>(
         &'a mut self,
-        _pool: &mut PacketBufPool,
+        pool: &mut PacketBufPool,
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + 'a> {
+        Ok(self.recv_bound(pool).await?.map(|(packet, _)| packet))
+    }
+
+    async fn recv_bound<'a>(
+        &'a mut self,
+        _pool: &mut PacketBufPool,
+    ) -> io::Result<impl Iterator<Item = OutboundPacket> + 'a> {
         let max_n = self.rx.max_capacity();
         let n = self.rx.recv_many(&mut self.rx_packet_buf, max_n).await;
         if n == 0 {

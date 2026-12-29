@@ -287,19 +287,19 @@ GET /logs?channel=traffic&device_id=phone&level=trace&details=destination HTTP/1
 
 不指定频道时，已有的 `/logs` 格式保持不变。频道拒绝 TCP 控制器、Origin、查询令牌和未知过滤条件。过滤值属于隐私元数据，请避免记录请求 URI。
 
-- **核心**首先发送 `runtime_state` 帧（就绪状态和配置代次）。后续记录包含 UTC 时间、组件（Rust 模块）、行号、消息、级别和 severity_number。使用 `component` 按模块前缀过滤。进程的日志过滤规则仍然有效。常规调试消息可能包含网络地址，请限制访问。请单独收集标准错误输出以查看启动初期和退出时的错误。
-- **流量**支持精确匹配 `subject_id`、`device_id`、`peer_id`、`inbound_tag`、`server_id`、`protocol` 和 `trace_id`。未知身份为 null。仅 `details=destination` 会在可用时添加 IP、端口、host、sniff_host 和进程。主机名只能提示服务，无法证明应用身份。路由元数据最多包含八个链路标签，每个上限为 255 字节。不会附带数据包内容、规则文本或凭据。
+- **核心**首先发送 `runtime_state` 帧（就绪状态和配置代次）。记录包含 UTC 时间、组件、可选行号、消息、级别和 severity_number。使用 `component` 按模块前缀过滤。进程的日志过滤规则仍然有效。发布版保留部分进程调试和追踪记录（如重载来源和结果），可通过 `RUST_LOG=error,blazecore::process=trace` 启用。普通调试和追踪宏在发布版编译时移除。请单独收集标准错误输出以查看启动和退出情况。无法保证送达 `runtime.stopped` 和 `runtime.failed`。常规日志可能包含网络地址。
+- **流量**支持精确匹配 `subject_id`、`device_id`、`peer_id`、`inbound_tag`、`server_id`、`protocol` 和 `trace_id`。未知身份为 null。仅 `details=destination` 会在路由和失败事件中添加已知的 IP、端口、host、sniff_host 和进程，包括警告。可通过 detected_protocol 和主机名推测服务，无法推断远端可执行文件。路由元数据最多包含八个链路标签，每个上限为 255 字节。标识符和标签中请勿包含秘密。不会附带数据包内容或规则文本。
 - 按详细程度排列的级别为 `critical`、`error`、`warning`、`info`（默认）、`debug`、`trace`。前两个仅适用于核心。严重性编号遵循 OpenTelemetry（21、17、13、9、5、1）。不会启动导出器。
 
-每个流量帧包含 time、identity、generation、trace_id、span_id、从跨度开始计算的 elapsed_ms 和 data 对象。删除 Connections 中 UUID 的连字符即可关联连接。示例如下。
+每个流量帧包含 time、identity、generation、trace_id、span_id、parent_span_id、从追踪开始计算的 elapsed_ms 和 data 对象。删除 Connections 中 UUID 的连字符即可关联连接。示例如下。
 
 ```json
-{"channel":"traffic","time":"2026-01-01T00:00:00Z","elapsed_ms":4,"generation":2,"level":"info","severity_number":9,"trace_id":"415e79c12bf744d88f90120cd7abcdee","span_id":"8f90120cd7abcdee","identity":{"subject_id":"family","device_id":"phone","peer_id":null,"inbound_tag":"entry","protocol":"vless","server_id":null},"data":{"event":"flow_closed","uplink_bytes":5,"downlink_bytes":3,"cancelled":false}}
+{"channel":"traffic","time":"2026-01-01T00:00:00Z","elapsed_ms":4,"generation":2,"level":"info","severity_number":9,"trace_id":"415e79c12bf744d88f90120cd7abcdee","span_id":"8f90120cd7abcdee","parent_span_id":null,"identity":{"subject_id":"family","device_id":"phone","peer_id":null,"inbound_tag":"entry","protocol":"vless","server_id":null},"data":{"event":"flow_closed","uplink_bytes":5,"downlink_bytes":3,"cancelled":false,"close_reason":"closed"}}
 ```
 
-- `dial_failed` 使用独立追踪，以警告级别报告 TCP 或 UDP 拨号错误类型。连接注册时，`route_selected` 提供网络、识别的协议、DNS 模式和链路。`flow_closed` 提供中继总字节数和取消标志。目的地详情需要 info 或更详细的级别。
-- 启用连接注释且存在记录时，调试级别提供 `setup_timings`，以微秒表示从建立过程开始经过的时间。追踪级别采样 `transfer` 操作和 `peer_transfer` 内部 IP 流量，方向与统计一致。每个跨度在追踪开启时采样前四次非空操作、此后的二次幂和每第 1024 次操作。对等端计量器使用独立追踪，配置代次为 null，不推测与中继连接的关联。
-- 请先订阅再建立连接。没有历史回放。未订阅流量时注册的连接没有跨度。慢速读取可能收到 `lagged`，其中 `skipped_before_filter` 是过滤前丢弃的频道事件数。共享缓冲区分别容纳 512 条流量事件和 1024 条核心记录。计量使用 `/v1/traffic`，请勿累加采样值。
+- `dial_failed` 以警告级别报告 TCP 或 UDP 建立失败的阶段 phase、错误类型 error_kind 和已知链路。即使进程日志过滤了警告，允许此类消息的核心订阅仍会收到对应的 `blazecore::routing` 警告。通过 trace_id 和 span_id 关联。注册后，TCP 最终确认或初始写入失败仍会产生 `dial_failed`，随后是带有 `setup_failed` 的 `flow_closed`。成功注册时，`route_selected` 提供网络、识别的协议、DNS 模式和链路。`flow_closed` 提供中继总字节数、取消标志和关闭原因 close_reason（例如 `access_revoked`，或隧道绑定移除或替换时的 `peer_retired`）。
+- 启用连接注释且存在记录时，调试级别提供 `setup_timings`，以微秒表示从建立过程开始经过的时间。追踪级别采样 `transfer` 操作和 `peer_transfer` 内部 IP 流量，方向与统计一致。每个活动跨度采样前四次非空操作、此后的二次幂和每第 1024 次操作。WireGuard 和 AmneziaWG 内层路由携带已认证的对等端身份。通过 peer_id 和 server_id 匹配。对等端计量器使用独立追踪，配置代次为 null。
+- 请先订阅再建立连接。没有历史回放。每个订阅可缓冲 512 条匹配的流量事件或 1024 条匹配的核心记录。路由警告另有 512 条缓冲。`lagged` 帧中的 `skipped` 表示丢弃的匹配事件数。兼容字段 `skipped_before_filter` 数值相同。计量使用 `/v1/traffic`。请勿累加采样值或将内层中继与隧道总量相加。
 
 ## 配置和就绪状态
 

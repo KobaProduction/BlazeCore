@@ -41,7 +41,19 @@ pub trait IpSend: Send + Sync + 'static {
     /// Send a complete IP packet.
     // TODO: consider refactoring trait with methods that take `Packet<Ipv4>` and `Packet<Ipv6>`
     fn send(&mut self, packet: Packet<Ip>) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Preserve the authenticated peer across buffering for interested IP sinks.
+    fn send_from_peer(
+        &mut self,
+        packet: Packet<Ip>,
+        _peer: Option<std::sync::Arc<dyn crate::noise::PeerTraffic>>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        self.send(packet)
+    }
 }
+
+/// Packet and optional lifetime of the authenticated peer that originated the flow.
+pub type OutboundPacket = (Packet<Ip>, Option<tokio_util::sync::CancellationToken>);
 
 /// A type that let's you receive an IP packet.
 ///
@@ -54,6 +66,18 @@ pub trait IpRecv: Send + Sync + 'static {
         &'a mut self,
         pool: &mut PacketBufPool,
     ) -> impl Future<Output = io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a>> + Send;
+
+    /// Keep a reply's lifetime across buffering. Ordinary TUN packets are unbound.
+    fn recv_bound<'a>(
+        &'a mut self,
+        pool: &mut PacketBufPool,
+    ) -> impl Future<Output = io::Result<impl Iterator<Item = OutboundPacket> + Send + 'a>> + Send
+    {
+        async move {
+            let packets = self.recv(pool).await?;
+            Ok(packets.map(|packet| (packet, None)))
+        }
+    }
 
     /// Get an MTU watcher for this [`IpRecv`].
     ///

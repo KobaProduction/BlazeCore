@@ -30,6 +30,20 @@ impl ClientChainGroup {
         info: FlowInfo,
         prefix: Option<TcpPrefix<'_>>,
     ) -> std::io::Result<ConnectedTcp> {
+        let mut info = info;
+        let attempt = self.begin_dial(&mut info, "tcp", &remote_location);
+        self.connect_prepared_tcp(remote_location, resolver, info, prefix)
+            .await
+            .inspect_err(|error| attempt.fail(error.kind()))
+    }
+
+    async fn connect_prepared_tcp(
+        &self,
+        remote_location: ResolvedLocation,
+        resolver: &Arc<dyn Resolver>,
+        info: FlowInfo,
+        prefix: Option<TcpPrefix<'_>>,
+    ) -> io::Result<ConnectedTcp> {
         let path = self.select_tcp_path(&info)?;
         if let Some(auto) = self.anti_dpi_auto.as_deref() {
             let request = Request {
@@ -164,6 +178,7 @@ impl ClientChainGroup {
         resolver: &Arc<dyn Resolver>,
         info: FlowInfo,
     ) -> std::io::Result<DialedTcp<'_>> {
+        info.attempt.phase("dial");
         let tracking = self.tracking();
         let noted = tracking
             .map(|_| connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial));
@@ -172,8 +187,7 @@ impl ClientChainGroup {
             .map(|tracking| TcpRegistration::new(tracking, path, remote_location.clone(), info));
         let result = path
             .with_route_activity(path.connect_tcp(remote_location, resolver))
-            .await
-            .inspect_err(|err| self.report_dial_error("tcp", err))?;
+            .await?;
         Ok(DialedTcp {
             result,
             registration,
@@ -277,7 +291,13 @@ impl<'a> TcpRegistration<'a> {
             info,
         }
     }
-    fn register(self, early_bytes: usize) -> FlowGuard {
+    fn register(self, early_bytes: usize, stream: &dyn AsyncStream) -> FlowGuard {
+        if let Some(notes) = &self.info.notes {
+            notes.event(
+                Phase::Setup,
+                format_args!("outbound ready; peer {:?}", stream.peer_addr()),
+            );
+        }
         let mut guard = register_flow(
             (self.description, self.context),
             "tcp",
@@ -347,9 +367,9 @@ impl<'a> DialedTcp<'a> {
         prepared: PreparedSplits,
     ) -> TcpClientSetupResult {
         let early_bytes = self.result.early_data.as_ref().map_or(0, Vec::len);
-        let guard = self
-            .registration
-            .map(|registration| registration.register(early_bytes));
+        let guard = self.registration.map(|registration| {
+            registration.register(early_bytes, self.result.client_stream.as_ref())
+        });
         if let Some(strategy) = strategy {
             self.result.client_stream = crate::anti_dpi::wrap_tcp(
                 self.result.client_stream,
@@ -366,12 +386,6 @@ impl<'a> DialedTcp<'a> {
 }
 
 fn track(stream: Box<dyn AsyncStream>, guard: FlowGuard) -> Box<dyn AsyncStream> {
-    if let Some(notes) = &guard.entry.notes {
-        notes.event(
-            Phase::Setup,
-            format_args!("outbound ready; peer {:?}", stream.peer_addr()),
-        );
-    }
     Box::new(crate::control::tracked_stream::TrackedStream::new(
         stream, guard,
     ))

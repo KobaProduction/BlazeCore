@@ -35,6 +35,7 @@ impl Fixture {
     fn entry(&self, control: Arc<TcpConnectionControl>) -> TcpEntry {
         let (source, target) = (self.source, self.target);
         TcpEntry {
+            peer: Default::default(),
             control,
             remote: source,
             local: target,
@@ -159,6 +160,7 @@ impl Fixture {
 fn device() -> (QueueDevice, Output) {
     let (output, packets) = mpsc::channel(QUEUE_CAPACITY);
     let device = QueueDevice {
+        owners: Default::default(),
         packet: None,
         output,
         probes: Arc::default(),
@@ -209,6 +211,7 @@ fn pending_accept(
 ) -> TcpEntry {
     let mut entry = f.entry(control.clone());
     let flow = AcceptedTcp {
+        peer: Default::default(),
         connection: TcpConnection::new(control, Wake::new().unwrap().0),
         source: f.source,
         target: f.target,

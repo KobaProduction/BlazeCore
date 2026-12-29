@@ -24,8 +24,18 @@ impl IpSink {
         }
     }
 
-    pub fn packet(&self, bytes: &[u8]) -> Option<PacketBuffer> {
+    pub fn packet(
+        &self,
+        bytes: &[u8],
+        _meter: Option<&super::traffic::PeerMeter>,
+    ) -> Option<PacketBuffer> {
         let packet = PacketBuffer::copy_from_slice(bytes);
+        #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+        let packet = {
+            let mut packet = packet;
+            packet.peer.0 = _meter.map(|meter| meter.key.clone());
+            packet
+        };
         match &self.budget {
             Some(budget) => packet.reserve(budget),
             None => Some(packet),
@@ -34,12 +44,16 @@ impl IpSink {
 }
 #[cfg(feature = "amneziawg")]
 impl IpSink {
-    pub fn send_datagram(&self, packet: &[u8]) -> io::Result<()> {
+    pub fn send_datagram(
+        &self,
+        packet: &[u8],
+        meter: Option<&super::traffic::PeerMeter>,
+    ) -> io::Result<()> {
         if packet.len() > self.mtu as usize {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let Some(packet) = self.packet(packet) else {
+        let Some(packet) = self.packet(packet, meter) else {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };

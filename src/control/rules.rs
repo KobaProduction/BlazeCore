@@ -265,7 +265,7 @@ pub fn inbound_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Snell { .. } => "Snell",
         ResolvedServerProxyConfig::Trojan { .. } => "Trojan",
         ResolvedServerProxyConfig::Anytls { .. } => "AnyTLS",
-        ResolvedServerProxyConfig::Wireguard(_) => "WireGuard",
+        ResolvedServerProxyConfig::Wireguard(config) => tunnel_name(config.amnezia.is_some()),
         _ => transport_type(protocol),
     }
 }
@@ -278,6 +278,10 @@ fn transport_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::HttpRouter(_) => "HTTP router",
         _ => "BlazeCore",
     }
+}
+
+fn tunnel_name(amnezia: bool) -> &'static str {
+    if amnezia { "AmneziaWG" } else { "WireGuard" }
 }
 
 pub fn attach(
@@ -299,7 +303,7 @@ pub fn attach(
                 &mut inbound.rules,
                 inbound.name.as_deref().unwrap_or(&endpoint.id),
                 "wireguard",
-                "WireGuard",
+                tunnel_name(endpoint.amnezia.is_some()),
             );
         }
     }

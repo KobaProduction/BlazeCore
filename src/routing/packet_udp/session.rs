@@ -32,11 +32,14 @@ use crate::routing::PacketRoute;
 use crate::routing::ingress::{DatagramCapability, DatagramTarget};
 use crate::routing::quic_startup::{self, HostnameReceiver, PendingQuic};
 
-use crate::ip_stack::{packet::PacketBuffer, udp_packet::UdpMessage};
+use crate::ip_stack::{
+    packet::{PacketBuffer, PeerBinding},
+    udp_packet::UdpMessage,
+};
 
 use super::channel::{UdpReader, UdpWriter};
 
-type PacketSendError = mpsc::error::TrySendError<(SocketAddr, QueuedPacket)>;
+type PacketSendError = mpsc::error::TrySendError<QueuedPacket>;
 
 mod destinations;
 mod driver;
@@ -132,6 +135,7 @@ struct SessionPacket {
 
 /// A UDP session for a single local (app) address.
 struct Session {
+    peer: PeerBinding,
     /// Channel to send outgoing packets to the session task
     tx: mpsc::Sender<(SocketAddr, SessionPacket)>,
     /// Shared by the ingress channel and packets retained while opening destinations.
@@ -151,7 +155,7 @@ impl Session {
         use mpsc::error::TrySendError;
 
         let Ok(slot) = self.backlog.clone().try_acquire_owned() else {
-            return Err(TrySendError::Full((address, packet)));
+            return Err(TrySendError::Full(packet));
         };
         let packet = SessionPacket {
             packet,
@@ -160,8 +164,8 @@ impl Session {
         self.tx
             .try_send((address, packet))
             .map_err(|error| match error {
-                TrySendError::Full((addr, packet)) => TrySendError::Full((addr, packet.packet)),
-                TrySendError::Closed((addr, packet)) => TrySendError::Closed((addr, packet.packet)),
+                TrySendError::Full((_, packet)) => TrySendError::Full(packet.packet),
+                TrySendError::Closed((_, packet)) => TrySendError::Closed(packet.packet),
             })
     }
 }
@@ -250,8 +254,18 @@ impl PacketUdpManager {
             payload.len()
         );
 
-        self.handle_packet(local_addr, remote_addr, payload);
+        if !payload.peer.retired() {
+            self.handle_packet(local_addr, remote_addr, payload);
+        }
     }
+    fn current_response(&self, message: &UdpMessage) -> bool {
+        let binding = &message.0.peer;
+        match self.sessions.peek(&message.2) {
+            Some(session) => !binding.retired() && session.peer.same_peer(binding),
+            None => binding.0.is_none(),
+        }
+    }
+
     async fn write_response(
         &mut self,
         DestinationResponse {
@@ -259,21 +273,28 @@ impl PacketUdpManager {
             cancellation,
         }: DestinationResponse,
     ) -> io::Result<()> {
-        let (src_addr, dst_addr, len) = (message.1, message.2, message.0.len());
+        if !self.current_response(&message) {
+            return Ok(());
+        }
+        let dst_addr = message.2;
+        let binding = message.0.peer.clone();
         let received_at = Instant::now();
         let result = tokio::select! {
             biased;
             () = wait_response_cancel(cancellation.as_ref()) => return Ok(()),
+            () = wait_response_cancel(binding.0.as_ref().map(|p| &p.retired)) => return Ok(()),
             _result = self.writer.send(message) => _result,
         };
-        if let Some(session) = self.sessions.get_mut(&dst_addr) {
+        if result.is_ok() && !binding.retired() {
+            self.note_response(dst_addr, received_at);
+        }
+        write_result(result)
+    }
+
+    fn note_response(&mut self, address: SocketAddr, received_at: Instant) {
+        if let Some(session) = self.sessions.get_mut(&address) {
             session.last_active = received_at;
         }
-        debug!(
-            "[TunUdpManager] Response: {} -> {} ({} bytes)",
-            src_addr, dst_addr, len
-        );
-        write_result(result)
     }
 
     /// Handle an incoming UDP packet from the TUN.
@@ -284,51 +305,54 @@ impl PacketUdpManager {
         &mut self,
         local_addr: SocketAddr,
         remote_addr: SocketAddr,
-        payload: PacketBuffer,
+        mut payload: PacketBuffer,
     ) {
+        let peer = std::mem::take(&mut payload.peer);
         let Some(packet) =
             QueuedPacket::reserve(payload, &self.queued_bytes, self.compact_payloads)
         else {
             debug!("[TunUdpManager] UDP queued byte budget exhausted, dropping packet");
             return;
         };
-        self.ensure_session(local_addr);
+        self.ensure_session(local_addr, &peer);
         let session = self.sessions.get_mut(&local_addr).unwrap();
         match session.try_send(remote_addr, packet) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 debug!("[TunUdpManager] Session queue full for {local_addr}, dropping packet")
             }
-            Err(mpsc::error::TrySendError::Closed((address, packet))) => {
-                self.retry(local_addr, address, packet)
+            Err(mpsc::error::TrySendError::Closed(packet)) => {
+                self.retry(local_addr, remote_addr, packet, peer)
             }
         }
     }
 
-    fn ensure_session(&mut self, local_addr: SocketAddr) {
-        if let Some(session) = self.sessions.get_mut(&local_addr) {
+    fn ensure_session(&mut self, local_addr: SocketAddr, peer: &PeerBinding) {
+        if let Some(session) = self.sessions.get_mut(&local_addr)
+            && session.is_alive()
+            && session.peer.same_peer(peer)
+        {
             session.last_active = Instant::now();
-
-            if !session.is_alive() {
-                debug!(
-                    "[TunUdpManager] Session for {} died, recreating",
-                    local_addr
-                );
-                self.sessions.pop(&local_addr);
-                self.create_session(local_addr);
-            }
-        } else {
-            self.create_session(local_addr);
+            return;
         }
+        // Reassignment of the same IP and port invalidates pending destinations too.
+        self.sessions.pop(&local_addr);
+        self.create_session(local_addr, peer.clone());
     }
 
-    fn retry(&mut self, local_addr: SocketAddr, address: SocketAddr, packet: QueuedPacket) {
+    fn retry(
+        &mut self,
+        local_addr: SocketAddr,
+        address: SocketAddr,
+        packet: QueuedPacket,
+        peer: PeerBinding,
+    ) {
         debug!(
             "[TunUdpManager] Session for {} closed, recreating",
             local_addr
         );
         self.sessions.pop(&local_addr);
-        self.create_session(local_addr);
+        self.create_session(local_addr, peer);
         // Retry once on the fresh session
         if let Some(session) = self.sessions.get_mut(&local_addr) {
             let _ = session.try_send(address, packet);
@@ -336,19 +360,19 @@ impl PacketUdpManager {
     }
 
     /// Create a new session for a local address.
-    fn create_session(&mut self, peer_addr: SocketAddr) {
-        debug!("[TunUdpManager] Creating session for {}", peer_addr);
+    fn create_session(&mut self, peer_addr: SocketAddr, peer: PeerBinding) {
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
-
-        let handle = self.destination_tasks.tracker.spawn(session_task(
+        let task = session_task(
             peer_addr,
             rx,
             self.destination_tasks.clone(),
             self.route.clone(),
             self.destination_limits.clone(),
-        ));
-
+        );
+        let task = crate::wireguard::with_peer(peer.clone(), Box::pin(task));
+        let handle = self.destination_tasks.tracker.spawn(task);
         let session = Session {
+            peer,
             tx,
             backlog: Arc::new(Semaphore::new(CHANNEL_SIZE)),
             handle,

@@ -1,4 +1,5 @@
 use super::{ApiState, Bytes, HashMap, Kind, Subscription, io, json, json_bytes};
+use crate::control::logs::Records;
 use crate::control::logs::{LogEvent, level_name};
 use crate::traffic::{
     diagnostics::{Data, Event, Feed, Hub},
@@ -6,7 +7,7 @@ use crate::traffic::{
 };
 use log::{Level, LevelFilter};
 use std::sync::Arc;
-use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::sync::broadcast::error::RecvError;
 
 type Query = HashMap<String, String>;
 
@@ -16,18 +17,13 @@ pub(super) enum Channel {
 }
 
 pub(super) struct Core {
-    rx: Receiver<LogEvent>,
+    records: Records,
+    failures: Option<Feed>,
     initial: Option<Bytes>,
-    level: LevelFilter,
-    critical: bool,
-    component: Option<String>,
 }
 
 pub(super) struct Traffic {
     feed: Feed,
-    level: LevelFilter,
-    filter: Dimensions,
-    trace_id: Option<String>,
     detailed: bool,
 }
 
@@ -90,35 +86,77 @@ fn validate(query: &Query, extra: &[&str]) -> io::Result<()> {
 impl Core {
     fn new(state: &ApiState, query: &Query, level: LevelFilter) -> io::Result<Self> {
         validate(query, &["component"])?;
+        let critical = query.get("level").is_some_and(|s| s == "critical");
+        let records =
+            state
+                .runtime
+                .logs
+                .subscribe(level, critical, query.get("component").cloned());
+        let management = state.management.as_ref().ok_or_else(invalid)?;
+        let hub = &management.access.traffic.diagnostics;
+        let failures = records
+            .filter
+            .accepts(Level::Warn, FAILURE_COMPONENT, false)
+            .then(|| hub.subscribe(LevelFilter::Warn, Dimensions::default(), None, false));
         Ok(Self {
-            rx: state.runtime.logs.sender.subscribe(),
+            records,
+            failures,
             initial: Some(readiness(state)?),
-            level,
-            critical: query.get("level").is_some_and(|s| s == "critical"),
-            component: query.get("component").cloned(),
         })
-    }
-
-    fn accepts(&self, event: &LogEvent) -> bool {
-        event.level.to_level_filter() <= self.level
-            && (!self.critical || event.critical)
-            && self
-                .component
-                .as_ref()
-                .is_none_or(|name| event.component.starts_with(name))
     }
 
     async fn next(&mut self) -> io::Result<Bytes> {
         if let Some(frame) = self.initial.take() {
             return Ok(frame);
         }
-        loop {
-            match self.rx.recv().await {
-                Ok(event) if self.accepts(&event) => return core_frame(&event),
-                Ok(_) => (),
-                Err(error) => return gap("core", error),
-            }
+        tokio::select! {
+            result = self.records.rx.recv() => match result {
+                Ok(event) => core_frame(&event),
+                Err(error) => gap("core", error),
+            },
+            result = failure_frame(&mut self.failures) => result,
         }
+    }
+}
+
+const FAILURE_COMPONENT: &str = "blazecore::routing";
+
+async fn failure_frame(failures: &mut Option<Feed>) -> io::Result<Bytes> {
+    let Some(feed) = failures else {
+        return std::future::pending().await;
+    };
+    match feed.rx.recv().await {
+        Ok(event) => core_frame(&failure_record(&event)),
+        Err(error) => gap("core", error),
+    }
+}
+
+fn failure_message(event: &Event) -> String {
+    match &event.data {
+        Data::DialFailed {
+            network,
+            phase,
+            error_kind,
+            ..
+        } => format!(
+            "routing.failed network={network} phase={phase} error_kind={error_kind} elapsed_ms={}",
+            event.elapsed_ms
+        ),
+        _ => "routing.failed".to_owned(),
+    }
+}
+
+fn failure_record(event: &Event) -> LogEvent {
+    let message = failure_message(event);
+    LogEvent {
+        time: event.time.to_rfc3339(),
+        trace_id: Some(event.context.trace_id.clone()),
+        span_id: Some(event.span().0),
+        level: Level::Warn,
+        critical: false,
+        component: FAILURE_COMPONENT,
+        line: None,
+        message,
     }
 }
 
@@ -139,7 +177,7 @@ fn core_frame(event: &LogEvent) -> io::Result<Bytes> {
     json_bytes(&json!({
         "channel":"core", "time":event.time, "event":"log",
         "level":level, "severity_number":number, "component":event.component,
-        "line":event.line, "message":event.message,
+        "line":event.line, "message":event.message, "trace_id":event.trace_id, "span_id":event.span_id,
     }))
 }
 
@@ -151,34 +189,19 @@ impl Traffic {
         let filter = dimensions(query)?;
         let detailed = match query.get("details").map(String::as_str) {
             None => false,
-            Some("destination") if level >= LevelFilter::Info => true,
+            Some("destination") => true,
             _ => return Err(invalid()),
         };
         Ok(Self {
-            feed: hub.subscribe(level, detailed),
-            level,
-            filter,
+            feed: hub.subscribe(level, filter, query.get("trace_id").cloned(), detailed),
             detailed,
-            trace_id: query.get("trace_id").cloned(),
         })
     }
 
-    fn accepts(&self, event: &Event) -> bool {
-        event.level.to_level_filter() <= self.level
-            && event.context.identity.matches(&self.filter)
-            && self
-                .trace_id
-                .as_ref()
-                .is_none_or(|id| id == &event.context.trace_id)
-    }
-
     async fn next(&mut self) -> io::Result<Bytes> {
-        loop {
-            match self.feed.rx.recv().await {
-                Ok(event) if self.accepts(&event) => return traffic_frame(&event, self.detailed),
-                Ok(_) => (),
-                Err(error) => return gap("traffic", error),
-            }
+        match self.feed.rx.recv().await {
+            Ok(event) => traffic_frame(&event, self.detailed),
+            Err(error) => gap("traffic", error),
         }
     }
 }
@@ -210,14 +233,18 @@ fn traffic_frame(event: &Event, detailed: bool) -> io::Result<Bytes> {
     let context = &event.context;
     let (level, number) = severity(event.level);
     let mut data = serde_json::to_value(&event.data).map_err(io::Error::other)?;
-    if detailed && let Data::RouteSelected { destination, .. } = &event.data {
+    let (span_id, parent_span_id) = event.span();
+    if detailed
+        && let Data::RouteSelected { destination, .. } | Data::DialFailed { destination, .. } =
+            &event.data
+    {
         data["destination"] = json!(destination);
     }
     json_bytes(&json!({
         "channel":"traffic", "time":event.time.to_rfc3339(), "elapsed_ms":event.elapsed_ms,
         "level":level, "severity_number":number, "generation":context.generation,
         "identity":context.identity, "trace_id":context.trace_id,
-        "span_id":context.trace_id.get(16..), "data":data,
+        "span_id":span_id, "parent_span_id":parent_span_id, "data":data,
     }))
 }
 
@@ -238,7 +265,7 @@ fn gap(channel: &str, error: RecvError) -> io::Result<Bytes> {
     };
     json_bytes(&json!({
         "channel":channel, "event":"lagged", "level":"warning", "severity_number":13,
-        "time":chrono::Utc::now().to_rfc3339(), "skipped_before_filter":count,
+        "time":chrono::Utc::now().to_rfc3339(), "skipped":count, "skipped_before_filter":count,
     }))
 }
 

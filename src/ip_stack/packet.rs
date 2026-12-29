@@ -9,9 +9,40 @@ const BUFFER_POOL_MAX_SIZE: usize = 64;
 const BUFFER_POOL_MAX_CAPACITY: usize = 65_535 + 16;
 static BUFFER_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PeerBinding(pub Option<std::sync::Arc<PeerLease>>);
+
+#[derive(Debug, Default)]
+pub(crate) struct PeerLease {
+    pub dimensions: crate::traffic::query::Dimensions,
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+    pub retired: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+impl PeerBinding {
+    pub(crate) fn retired(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|peer| peer.retired.is_cancelled())
+    }
+
+    /// A replacement may reuse both the address and every public label.
+    pub(crate) fn same_peer(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Owns packet storage independently of the visible IP packet or UDP payload range.
 #[derive(Debug)]
 pub struct PacketBuffer {
+    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+    pub(crate) peer: PeerBinding,
     storage: Vec<u8>,
     range: Range<usize>,
     pooled: bool,
@@ -30,6 +61,8 @@ impl PacketBuffer {
             storage,
             range: 0..0,
             pooled: true,
+            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+            peer: PeerBinding::default(),
             reservation: None,
         }
     }
@@ -39,6 +72,8 @@ impl PacketBuffer {
             storage: data.to_vec(),
             range: 0..data.len(),
             pooled: false,
+            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+            peer: PeerBinding::default(),
             reservation: None,
         }
     }

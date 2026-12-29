@@ -55,6 +55,7 @@ pub(crate) async fn setup(
 
     let result = ingress::finish(&mut wire, acquired)
         .await
+        .inspect_err(|failure| wire.attempt.fail(failure.error.kind()))
         .map_err(|failure| reply.setup_error(destination, failure))?;
     Ok(result.map(|route| wire.establish(route)))
 }
@@ -65,6 +66,7 @@ impl Wire {
             reply,
             established: false,
             final_prelude_sent: false,
+            attempt: Default::default(),
         }
     }
     fn establish(self, routed: RoutedTcp) -> Established {
@@ -188,10 +190,12 @@ impl<'a> Context for Routing<'a, '_> {
 
     fn prepare(&mut self) -> Result<PreparedTcp, SetupFailure> {
         let target = self.destination.clone();
-        Ok(self
+        let prepared = self
             .service
             .prepare(target, std::mem::take(&mut self.prefix))?
-            .with_source(self.wire.stream.peer_addr()))
+            .with_source(self.wire.stream.peer_addr());
+        self.wire.attempt = prepared.attempt.clone();
+        Ok(prepared)
     }
 
     fn needs_early_ack(&self, prepared: &PreparedTcp) -> bool {
@@ -268,6 +272,7 @@ struct Wire {
     reply: Reply,
     established: bool,
     final_prelude_sent: bool,
+    attempt: super::Attempt,
 }
 
 impl Responses for Wire {
@@ -281,7 +286,8 @@ impl Responses for Wire {
                 routed.setup.as_mut().unwrap(),
                 Some(status),
             )
-            .await?;
+            .await
+            .inspect_err(|error| routed.setup_failed(&self.attempt, "final_ack", error))?;
             self.final_prelude_sent = true;
         }
         Ok(())
@@ -289,16 +295,20 @@ impl Responses for Wire {
 
     async fn initial_data(&mut self, routed: &mut RoutedTcp) -> Result<(), SetupFailure> {
         let setup = routed.setup.as_mut().unwrap();
-        match self.reply {
+        let result = match self.reply {
             Reply::Hysteria2(_) if !self.final_prelude_sent => {
-                hysteria_prelude(&mut self.stream, setup, None).await?;
+                hysteria_prelude(&mut self.stream, setup, None).await
             }
-            Reply::Hysteria2(_) => {}
+            Reply::Hysteria2(_) => Ok(()),
             Reply::Tuic => {
-                tuic_prelude(&mut self.stream, setup, &routed.prefix).await?;
-                drop(std::mem::take(&mut routed.prefix));
+                let sent = tuic_prelude(&mut self.stream, setup, &routed.prefix).await;
+                if sent.is_ok() {
+                    drop(std::mem::take(&mut routed.prefix));
+                }
+                sent
             }
-        }
+        };
+        result.inspect_err(|error| routed.setup_failed(&self.attempt, "initial_data", error))?;
         Ok(())
     }
 
@@ -311,6 +321,7 @@ impl Responses for Wire {
                 Failure::Blocked => io::ErrorKind::PermissionDenied,
                 Failure::Error { error, .. } => error.kind(),
             };
+            self.attempt.fail(kind);
             hysteria_failure(&mut self.stream, status, kind).await;
         }
         Ok(())

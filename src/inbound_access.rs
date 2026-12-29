@@ -86,8 +86,6 @@ struct Lease {
 
 pub struct AccessSession {
     accounting: Arc<Attribution>,
-    deadline: watch::Receiver<Instant>,
-    revoked: CancellationToken,
     _permit: OwnedSemaphorePermit,
     _subject_permit: OwnedSemaphorePermit,
 }
@@ -114,13 +112,13 @@ impl AccessSession {
         &self,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        let mut deadline = self.deadline.clone();
+        let mut deadline = self.accounting.deadline.clone();
         tokio::pin!(work);
         loop {
             let current = *deadline.borrow_and_update();
             tokio::select! {
                 biased;
-                _ = self.revoked.cancelled() => return Err(access_ended()),
+                _ = self.accounting.revoked.cancelled() => return Err(access_ended()),
                 _changed = deadline.changed() => { _changed.map_err(|_| access_ended())?; }
                 _ = tokio::time::sleep_until(current) => return Err(access_ended()),
                 _result = &mut work => return _result,
@@ -212,9 +210,9 @@ impl InboundAccess {
             accounting: Arc::new(Attribution {
                 totals: account.accounting.clone(),
                 identity: account.identities.get(&credential).cloned(),
+                deadline: lease.deadline.subscribe(),
+                revoked: lease.revoked.clone(),
             }),
-            deadline: lease.deadline.subscribe(),
-            revoked: lease.revoked.clone(),
             _permit: account.permits.clone().try_acquire_owned().ok()?,
             _subject_permit: account.subject_permits.clone().try_acquire_owned().ok()?,
         })

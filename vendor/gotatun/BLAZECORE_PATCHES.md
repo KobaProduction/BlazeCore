@@ -20,3 +20,10 @@ queue retains the original length until successful encapsulation. Receive
 accounting follows decoding and the source ownership check. Each increment
 also updates the epoch totals so that retiring a peer needs no final poll.
 Peers without a sink retain the upstream diagnostic counters.
+
+The buffered IP sender carries the authenticated peer's optional `PeerTraffic`
+handle to the inner packet sink after source validation. Pending packets retain
+their original attribution across live peer changes.
+Buffered replies carry the originating peer's cancellation token. The device
+checks it under the routing read lock so a retired owner's queued packet
+cannot be encrypted for a new owner of the same address.

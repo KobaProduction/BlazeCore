@@ -9,10 +9,21 @@ impl std::fmt::Debug for ClientChainGroup {
 }
 
 impl ClientChainGroup {
-    pub(super) fn report_dial_error(&self, network: &'static str, error: &std::io::Error) {
-        if let Some((_, context)) = self.tracking() {
-            context.dial_failed(network, error);
+    pub(super) fn begin_dial(
+        &self,
+        info: &mut FlowInfo,
+        network: &'static str,
+        target: &ResolvedLocation,
+    ) -> crate::control::flows::attempt::Attempt {
+        use crate::control::flows::attempt::Attempt;
+        if !info.attempt.active()
+            && let Some((_, flow)) = self.tracking()
+        {
+            info.attempt = Attempt::start(flow, network, target.location());
+            info.attempt.routed(target, info.sniff_host.as_deref());
         }
+        info.attempt.phase("selection");
+        info.attempt.clone()
     }
 
     pub(crate) fn tracking(&self) -> Option<(&RuleDescription, &FlowContext)> {
@@ -20,9 +31,6 @@ impl ClientChainGroup {
         Some((description, description.context.as_deref()?))
     }
 
-    pub(crate) fn tracks_flows(&self) -> bool {
-        self.tracking().is_some()
-    }
     pub(crate) fn with_description(mut self, description: Option<Arc<RuleDescription>>) -> Self {
         self.description = description;
         self
@@ -236,7 +244,11 @@ impl<'chains> blazecore_application::group_selection::PathEffects for GroupPaths
         if let Some(notes) = self.info.and_then(|info| info.notes.as_ref()) {
             notes.event(Phase::Dial, format_args!("begin outbound setup"));
         }
-        self.chains[index].select(require_udp)
+        let path = self.chains[index].select(require_udp)?;
+        if let Some(info) = self.info {
+            info.attempt.path(|| path.route_names());
+        }
+        Ok(path)
     }
     fn touch_automatic(&mut self, path: &Self::Path) {
         path.touch_automatic(false);

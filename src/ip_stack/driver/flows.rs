@@ -3,7 +3,7 @@
 use super::{AcceptedTcp, Command, FlowCounts, device::QueueDevice, frame::PacketInfo, now};
 use crate::{
     ip_stack::{
-        packet::PacketBuffer,
+        packet::{PacketBuffer, PeerBinding},
         tcp_conn::{
             TcpConnection, TcpConnectionControl,
             stack::{
@@ -41,6 +41,7 @@ pub(super) fn tcp_socket(buffer_size: usize) -> TcpSocket<'static> {
 type PendingConnect = (oneshot::Sender<io::Result<TcpConnection>>, TcpConnection);
 
 pub(super) struct TcpEntry {
+    pub(super) peer: PeerBinding,
     pub(super) control: Arc<TcpConnectionControl>,
     pub(super) remote: SocketAddr,
     pub(super) local: SocketAddr,
@@ -100,7 +101,9 @@ pub(super) fn reconcile_tcp(
     let mut local_work = false;
     tcp.retain(|handle, entry| {
         let socket = sockets.get::<TcpSocket>(*handle);
-        if socket.state() == State::Closed && socket.remote_endpoint().is_none() {
+        if entry.peer.retired()
+            || socket.state() == State::Closed && socket.remote_endpoint().is_none()
+        {
             sockets.remove(*handle);
             return false;
         }
@@ -254,6 +257,7 @@ impl FlowTable {
                 control,
                 remote: target,
                 local,
+                peer: PeerBinding::default(),
                 outbound: true,
                 established: false,
                 pending_connect: Some((result, connection)),
@@ -345,18 +349,21 @@ impl FlowTable {
         let known = self.tcp.iter().find_map(|(handle, entry)| {
             (entry.remote == info.source && entry.local == info.target).then_some(*handle)
         });
-        match known {
-            Some(handle) => {
+        if let Some(handle) = known {
+            let entry = &self.tcp[&handle];
+            if entry.outbound || entry.peer.same_peer(&packet.peer) {
                 self.poll_ingress(iface, device, packet);
                 self.remove_reset_open(handle);
+                return;
             }
-            // Let smoltcp reset stale flows without admitting new flows.
-            None if !info.syn => self.poll_ingress(iface, device, packet),
-            None => {
-                if let Some(accepted) = accepted {
-                    self.accept_tcp(packet, info, iface, device, accepted);
-                }
-            }
+            // A new authenticated peer must not inherit an existing inner stream.
+            self.sockets.remove(handle);
+            self.tcp.remove(&handle);
+        }
+        if !info.syn {
+            self.poll_ingress(iface, device, packet);
+        } else if let Some(accepted) = accepted {
+            self.accept_tcp(packet, info, iface, device, accepted);
         }
     }
 
@@ -379,13 +386,14 @@ impl FlowTable {
             return;
         }
         let handle = self.sockets.add(socket);
+        let peer = packet.peer.clone();
         self.poll_ingress(iface, device, packet);
-        // Admit the flow once smoltcp accepts the SYN.
         if self.sockets.get::<TcpSocket>(handle).state() != State::SynReceived {
             self.sockets.remove(handle);
             return;
         }
-        self.track_accept(handle, info, permit);
+        device.track_owner(handle, &info, &peer);
+        self.track_accept(handle, info, permit, peer);
     }
     fn in_use(&self, target: SocketAddr) -> bool {
         self.tcp
@@ -397,9 +405,11 @@ impl FlowTable {
         handle: SocketHandle,
         info: PacketInfo,
         permit: mpsc::OwnedPermit<AcceptedTcp>,
+        peer: PeerBinding,
     ) {
         let (control, connection) = self.new_tcp_connection();
         let accepted = AcceptedTcp {
+            peer: peer.clone(),
             connection,
             source: info.source,
             target: info.target,
@@ -410,6 +420,7 @@ impl FlowTable {
                 control,
                 remote: info.source,
                 local: info.target,
+                peer,
                 outbound: false,
                 established: false,
                 pending_connect: None,
@@ -440,7 +451,8 @@ impl FlowTable {
         }
     }
 
-    pub(super) fn pump(&mut self, device: &QueueDevice) {
+    pub(super) fn pump(&mut self, device: &mut QueueDevice) {
+        device.retain_owners(&self.tcp);
         for (&handle, entry) in &mut self.tcp {
             entry.pump(handle, self.sockets.get_mut::<TcpSocket>(handle), now());
         }

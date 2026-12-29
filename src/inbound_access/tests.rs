@@ -181,7 +181,7 @@ async fn check_local_expiry(a: &InboundAccess, b: &InboundAccess, credential: Cr
     assert!(revoked.await.unwrap().is_err());
     assert!(b.active_snapshot().subjects.is_empty());
     assert_eq!(b.snapshot().subjects.len(), 1);
-    assert!(!unaffected.revoked.is_cancelled());
+    assert!(!unaffected.accounting.revoked.is_cancelled());
     assert!(a.login(credential).is_some());
 }
 
@@ -202,7 +202,7 @@ async fn scoped_inbound_access_retirement_cannot_replay_a_removed_tag() {
         "unpublished preparation changed live access"
     );
     old.retire_replaced_by(&current);
-    assert!(session.revoked.is_cancelled());
+    assert!(session.accounting.revoked.is_cancelled());
     check_readded_tag(&legacy, &current, removed, credential);
 }
 

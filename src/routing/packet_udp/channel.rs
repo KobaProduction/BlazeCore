@@ -65,7 +65,8 @@ impl UdpWriter {
     /// Applies bounded backpressure until the stack thread accepts the packet.
     pub async fn send(&self, message: UdpMessage) -> io::Result<()> {
         let (payload, src_addr, dst_addr) = message;
-        let packet = build_udp_packet(&payload, src_addr, dst_addr)?;
+        let mut packet = build_udp_packet(&payload, src_addr, dst_addr)?;
+        packet.peer = payload.peer.clone();
         self.to_stack_tx
             .send(packet)
             .await

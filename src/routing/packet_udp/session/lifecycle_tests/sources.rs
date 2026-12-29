@@ -81,6 +81,7 @@ impl Burst {
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
         let handle = tokio::spawn(session_task(endpoints().peer, rx, tasks, route, limits));
         Session {
+            peer: Default::default(),
             tx,
             backlog: Arc::new(Semaphore::new(CHANNEL_SIZE)),
             handle,

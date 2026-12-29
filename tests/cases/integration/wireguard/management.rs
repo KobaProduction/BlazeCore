@@ -227,15 +227,24 @@ impl Flow {
         Ok(())
     }
 
+    async fn assert_server_closed(&mut self) -> io::Result<()> {
+        let read = timeout(Duration::from_secs(3), self.destination.read(&mut [0])).await?;
+        match read {
+            Ok(0) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => panic!("a retired TCP stream still forwarded client data"),
+        }
+    }
+
     async fn denied(&mut self) -> io::Result<()> {
         self.send_datagram(91).await?;
         self.source.write_all(b"after revoke").await?;
-        self.destination.write_all(b"reverse").await?;
+        self.assert_server_closed().await?;
         let mut bytes = [0; 8];
         let result = timeout(Duration::from_millis(800), async {
             tokio::select! {
                 _packet = self.sink.recv_from(&mut bytes) => _packet.map(|_| 91),
-                _packet = self.destination.read_u8() => _packet,
                 _packet = self.source.read_u8() => _packet,
             }
         })

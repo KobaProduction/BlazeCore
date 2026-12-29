@@ -80,15 +80,49 @@ pub(super) async fn proxy(stream: &mut Stream) {
     assert_eq!(end["data"]["event"], "flow_closed");
     assert_eq!(end["data"]["uplink_bytes"], 5);
     assert_eq!(end["data"]["downlink_bytes"], 3);
+    assert_eq!(end["data"]["close_reason"], "access_revoked");
+    assert_eq!(end["data"]["cancelled"], true);
+}
+
+pub(super) async fn subscribe(path: &Path, server: &Value, peer: &str, level: &str) -> Stream {
+    let id = server["server_id"].as_str().unwrap();
+    let uri = format!("/logs?channel=traffic&level={level}&peer_id={peer}&server_id={id}");
+    Stream::start(path, &uri).await
+}
+
+fn identity(event: &Value, server: &Value, peer: &str, device: &str) {
+    let key = &event["identity"];
+    assert_eq!(key["server_id"], server["server_id"]);
+    assert_eq!(key["protocol"], server["protocol"]);
+    assert_eq!(key["inbound_tag"], server["tag"]);
+    assert_eq!(key["subject_id"], "family");
+    assert_eq!(key["device_id"], device);
+    assert_eq!(key["peer_id"], peer);
+}
+
+pub(super) async fn tcp(stream: &mut Stream, server: &Value) {
+    let route = stream.read().await;
+    identity(&route, server, "p2", "tablet");
+    assert_eq!(route["data"]["event"], "route_selected");
+    assert_eq!(route["data"]["network"], "tcp");
 }
 
 pub(super) async fn peer(stream: &mut Stream, server: &Value) {
-    let first = stream.read().await;
-    assert_eq!(first["data"]["event"], "peer_transfer");
-    assert_eq!(first["identity"]["server_id"], server["server_id"]);
-    assert_eq!(first["identity"]["device_id"], "phone");
-    assert_eq!(first["data"]["uplink_bytes"], 31);
-    let second = stream.read().await;
-    assert_eq!(second["trace_id"], first["trace_id"]);
-    assert_eq!(second["data"]["downlink_bytes"], 32);
+    let mut transfers = Vec::new();
+    let mut routed = false;
+    while !routed || transfers.len() < 2 {
+        let event = stream.read().await;
+        identity(&event, server, "p3", "phone");
+        match event["data"]["event"].as_str().unwrap() {
+            "peer_transfer" => transfers.push(event),
+            "route_selected" => {
+                assert_eq!(event["data"]["network"], "udp");
+                routed = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(transfers[0]["data"]["uplink_bytes"], 31);
+    assert_eq!(transfers[1]["trace_id"], transfers[0]["trace_id"]);
+    assert_eq!(transfers[1]["data"]["downlink_bytes"], 32);
 }

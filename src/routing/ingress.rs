@@ -21,6 +21,7 @@ use crate::client_proxy_selector::{
     ClientProxySelector, ConnectDecision, IngressTarget, PreparedDestination,
 };
 use crate::control::connection_notes::{self, Phase};
+use crate::control::flows::attempt::Attempt;
 use crate::dns::DnsContext;
 use crate::resolver::{Resolver, resolve_single_address};
 use crate::sniff::udp::{self, AutoAuthority, Hint as DatagramHint};
@@ -37,9 +38,18 @@ type AddressedBufferedTarget =
 pub(crate) struct DatagramTarget {
     buffered: AddressedBufferedTarget,
     first: Option<UdpFirstProtocol>,
+    attempt: Attempt,
 }
 
 impl DatagramTarget {
+    #[cfg(all(
+        any(unix, windows),
+        any(test, feature = "flow-stack", not(target_os = "linux"))
+    ))]
+    pub(super) fn attempt(&self) -> Attempt {
+        self.attempt.clone()
+    }
+
     pub(super) fn hint_mut(&mut self) -> Option<&mut DatagramHint> {
         self.buffered.hint_mut()
     }
@@ -64,6 +74,7 @@ impl<'a> DatagramCapability<'a> {
             retain_partial_quic: false,
             auto_authority: None,
             first: None,
+            attempt: Attempt::default(),
         }
     }
 
@@ -96,7 +107,11 @@ impl<'a> DatagramCapability<'a> {
         let first = (self.selector.can_reject_buffered_udp()
             && matches!(buffered.prepared(), Prepared::Forward(_)))
         .then(|| UdpFirstProtocol::detect(packet));
-        Ok(DatagramTarget { buffered, first })
+        Ok(DatagramTarget {
+            buffered,
+            first,
+            attempt: context.attempt,
+        })
     }
     pub(crate) fn block_cache(&self, target: &DatagramTarget) -> BlockCache {
         let (route, auto_authority) = match target.buffered.prepared() {
@@ -121,13 +136,15 @@ impl<'a> DatagramCapability<'a> {
     ) -> io::Result<UdpSetup> {
         let mut context = self.context(source);
         context.first = target.first;
+        context.attempt = target.attempt;
         let completed = datagram_setup::setup_buffered(
             &mut context,
             target.buffered,
             self.selector.udp_reply_format(require_ip_reply),
         )
         .await
-        .map_err(fixed::into_io_error)?;
+        .map_err(fixed::into_io_error)
+        .inspect_err(|e| context.attempt.fail(e.kind()))?;
         Ok(UdpSetup {
             stream: completed.outbound,
             reply_identity: completed.reply_identity,
@@ -186,6 +203,7 @@ struct AddressedContext<'a> {
     retain_partial_quic: bool,
     auto_authority: Option<AutoAuthority>,
     first: Option<UdpFirstProtocol>,
+    attempt: Attempt,
 }
 
 impl<'a> Context for AddressedContext<'a> {
@@ -200,7 +218,9 @@ impl<'a> Context for AddressedContext<'a> {
     type Error = io::Error;
 
     fn prepare(&mut self, requested: NetLocation) -> io::Result<Preparation<Self>> {
-        let prepared = split_target(self.selector.prepare(requested.into())?);
+        let (target, attempt) = self.selector.prepare_ingress("udp", requested)?;
+        self.attempt = attempt;
+        let prepared = split_target(target);
         self.retain_partial_quic &= matches!(
             &prepared,
             Prepared::Forward(target) if self.selector.should_sniff(target)
@@ -240,11 +260,14 @@ impl<'a> Context for AddressedContext<'a> {
         prepared: PreparedDestination,
         hint: Option<Self::Hint>,
     ) -> SelectionResult<Self> {
-        select_udp_target(self.selector, self.resolver, prepared, hint).await
+        select_udp_target(self.selector, self.resolver, prepared, hint, &self.attempt).await
     }
 
     fn reject_buffered(&mut self, route: &Self::Route) -> Option<Self::Connected> {
-        route.chain.reject_buffered_udp(self.first.take()?)
+        let rejected = route.chain.reject_buffered_udp(self.first.take()?)?;
+        self.attempt.phase("inspect");
+        self.attempt.fail(io::ErrorKind::PermissionDenied);
+        Some(rejected)
     }
 
     async fn resolve_local_reply(&mut self, wire: &NetLocation) -> io::Result<SocketAddr> {
@@ -264,6 +287,7 @@ impl<'a> Context for AddressedContext<'a> {
         target: &mut ResolvedEndpoint<NetLocation>,
     ) -> io::Result<SocketAddr> {
         let selection = route.chain.select_udp(&route.info)?;
+        self.attempt.phase("dns");
         let (resolver, peer) = selection
             .reply_target(&route.routing_resolver, target.clone().into(), &route.info)
             .await?;
@@ -349,6 +373,7 @@ async fn select_udp_target<'a>(
     resolver: &Arc<dyn Resolver>,
     mut target: PreparedDestination,
     hint: Option<DatagramHint>,
+    attempt: &Attempt,
 ) -> io::Result<Option<Forward<NetLocation, ForwardRoute<'a>>>> {
     target.traffic.network = crate::rules::Network::Udp;
     target.traffic.protocol = hint.as_ref().map(|hint| hint.protocol);
@@ -356,12 +381,15 @@ async fn select_udp_target<'a>(
         .as_ref()
         .and_then(|hint| hint.hostname.as_deref())
         .filter(|_| selector.should_sniff(&target));
-    let info = flow_info(selector, &target, hostname);
+    let mut info = flow_info(selector, &target, hostname);
+    attempt.phase("routing");
+    info.attempt = attempt.clone();
     let routing_resolver =
         connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
     let routed = selector
         .judge_prepared_with_notes(target, hostname, &routing_resolver, info.notes.as_deref())
         .await?;
+    routed.decision.observe(attempt, hostname);
     forward_route(routed, hint, info, routing_resolver)
 }
 
@@ -397,6 +425,7 @@ fn forward_route<'a>(
     else {
         return Ok(None);
     };
+    info.attempt.phase("inspect");
     verify_initial(chain_group, hint)?;
     Ok(Some(Forward {
         wire: routed.wire_destination,

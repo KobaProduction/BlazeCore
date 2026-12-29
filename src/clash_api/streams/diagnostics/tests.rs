@@ -1,4 +1,5 @@
 use super::*;
+mod isolation;
 use crate::control::flows::{FlowContext, FlowGuard, FlowInfo, FlowRegistry};
 use crate::control::tracked_stream::TrackedStream;
 use crate::traffic::Registry;
@@ -83,13 +84,20 @@ async fn check_detail(detail: &mut Traffic, id: &str) {
     let route = read(detail).await;
     assert_eq!(route["data"]["destination"]["sniff_host"], "example.test");
     assert_eq!(route["data"]["chain"][0], "DIRECT");
+    assert_eq!(route["data"]["destination"]["process"], Value::Null);
+    assert_ne!(route["span_id"], route["parent_span_id"]);
     assert_eq!(route["trace_id"], id);
     assert!(!route.to_string().contains("private-rule"));
+    check_transfers(detail, id, &route["parent_span_id"]).await;
+}
+
+async fn check_transfers(detail: &mut Traffic, id: &str, parent: &Value) {
     loop {
         let next = read(detail).await;
         assert_eq!(next["trace_id"], id);
         assert!(!next.to_string().contains("private"));
         if next["data"]["event"] == "flow_closed" {
+            assert_eq!(&next["span_id"], parent);
             assert_eq!(next["data"]["uplink_bytes"], 7);
             assert_eq!(next["data"]["downlink_bytes"], 1);
             break;
@@ -105,20 +113,16 @@ async fn filter_is_exact_and_disconnect_disables_sampling() {
     let query = Query::from([("device_id".into(), "absent".into())]);
     let mut feed = Traffic::new(&hub, &query, LevelFilter::Trace).unwrap();
     drop(register(&flow));
-    let event = feed.feed.rx.try_recv().unwrap();
-    assert!(!feed.accepts(&event));
+    assert!(matches!(
+        feed.feed.rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     assert!(hub.sampling());
     drop(feed);
     assert!(!hub.enabled(Level::Info));
     assert!(!hub.sampling());
-    assert!(
-        Traffic::new(
-            &hub,
-            &Query::from([("deivce".into(), "x".into())]),
-            LevelFilter::Trace
-        )
-        .is_err()
-    );
+    let invalid = Query::from([("deivce".into(), "x".into())]);
+    assert!(Traffic::new(&hub, &invalid, LevelFilter::Trace).is_err());
 }
 
 #[tokio::test]
@@ -127,8 +131,10 @@ async fn lag_is_explicit_and_reader_recovers() {
     let mut feed = Traffic::new(&hub, &Query::new(), LevelFilter::Warn).unwrap();
     assert!(!hub.enabled(Level::Info));
     assert!(hub.enabled(Level::Warn));
+    let target = crate::address::NetLocation::from_str("fixture.test:443", None).unwrap();
     for _ in 0..513 {
-        flow.dial_failed("udp", &io::ErrorKind::TimedOut.into());
+        let attempt = crate::control::flows::attempt::Attempt::start(&flow, "udp", &target);
+        attempt.fail(io::ErrorKind::TimedOut);
     }
     assert_eq!(read(&mut feed).await["skipped_before_filter"], 1);
     let failure = read(&mut feed).await;
@@ -155,6 +161,8 @@ fn critical_records_carry_component_and_source() {
         message: "runtime.failed".into(),
         critical: true,
         component: "blazecore::process",
+        trace_id: None,
+        span_id: None,
         line: Some(5),
     };
     let frame: Value = serde_json::from_slice(&core_frame(&event).unwrap()).unwrap();

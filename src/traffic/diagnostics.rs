@@ -2,66 +2,13 @@
 //! Only the consumer formats JSON. No packet data or credential material is retained.
 use super::query::Dimensions;
 use log::Level;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::broadcast;
 
-#[derive(Debug)]
-pub(crate) struct Hub {
-    tx: broadcast::Sender<Arc<Event>>,
-    interest: [AtomicUsize; 6],
-    detailed: AtomicUsize,
-}
-
-impl Default for Hub {
-    fn default() -> Self {
-        Self {
-            tx: broadcast::channel(512).0,
-            interest: Default::default(),
-            detailed: AtomicUsize::new(0),
-        }
-    }
-}
-
-pub(crate) struct Feed {
-    pub rx: broadcast::Receiver<Arc<Event>>,
-    hub: Arc<Hub>,
-    level: log::LevelFilter,
-    detailed: bool,
-}
+mod subscribers;
+pub(crate) use subscribers::{Feed, Hub, SampleGate};
 
 impl Hub {
-    pub fn subscribe(self: &Arc<Self>, level: log::LevelFilter, detailed: bool) -> Feed {
-        let rx = self.tx.subscribe();
-        for count in &self.interest[..=level as usize] {
-            count.fetch_add(1, Ordering::Release);
-        }
-        self.detailed
-            .fetch_add(usize::from(detailed), Ordering::Relaxed);
-
-        Feed {
-            rx,
-            hub: self.clone(),
-            level,
-            detailed,
-        }
-    }
-
-    pub fn enabled(&self, level: Level) -> bool {
-        self.interest[level as usize].load(Ordering::Acquire) != 0
-    }
-
-    pub fn sampling(&self) -> bool {
-        self.enabled(Level::Trace)
-    }
-
-    pub fn detailed(&self) -> bool {
-        self.detailed.load(Ordering::Relaxed) != 0
-    }
-
     pub fn emit(&self, context: Arc<Context>, level: Level, data: Data) {
         let event = Event {
             time: chrono::Utc::now(),
@@ -70,18 +17,7 @@ impl Hub {
             level,
             data,
         };
-        let _ = self.tx.send(Arc::new(event));
-    }
-}
-
-impl Drop for Feed {
-    fn drop(&mut self) {
-        for count in &self.hub.interest[..=self.level as usize] {
-            count.fetch_sub(1, Ordering::Release);
-        }
-        self.hub
-            .detailed
-            .fetch_sub(usize::from(self.detailed), Ordering::Relaxed);
+        self.distribute(Arc::new(event));
     }
 }
 
@@ -94,6 +30,24 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    pub fn registered(
+        attempt: Option<Arc<Self>>,
+        id: &str,
+        key: &Dimensions,
+        generation: u64,
+    ) -> Arc<Self> {
+        match attempt {
+            Some(original) if original.identity == *key => original,
+            Some(original) => Arc::new(Self {
+                start: original.start,
+                identity: key.clone(),
+                generation: Some(generation),
+                trace_id: original.trace_id.clone(),
+            }),
+            None => Self::new(id, key.clone(), Some(generation)),
+        }
+    }
+
     pub fn new(id: &str, identity: Dimensions, generation: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             identity,
@@ -111,6 +65,23 @@ pub(crate) struct Event {
     pub context: Arc<Context>,
     pub level: Level,
     pub data: Data,
+}
+
+impl Event {
+    // UUID v4 has the variant bit set in its low half. Reserve the low
+    // three bits within a trace to distinguish its child spans.
+    pub fn span(&self) -> (String, Option<&str>) {
+        let root = &self.context.trace_id[16..];
+        let child = match &self.data {
+            Data::RouteSelected { .. } => 1,
+            Data::SetupTimings { .. } => 2,
+            Data::DialFailed { .. } => 3,
+            Data::Transfer { .. } => 4,
+            Data::PeerTransfer { .. } | Data::FlowClosed { .. } => return (root.to_owned(), None),
+        };
+        let number = u64::from_str_radix(root, 16).expect("internal UUID");
+        (format!("{:016x}", number ^ child), Some(root))
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -141,10 +112,15 @@ pub(crate) enum Data {
         uplink_bytes: u64,
         downlink_bytes: u64,
         cancelled: bool,
+        close_reason: &'static str,
     },
     DialFailed {
         network: &'static str,
         error_kind: String,
+        phase: &'static str,
+        chain: Vec<String>,
+        #[serde(skip)]
+        destination: Option<Box<Destination>>,
     },
 }
 
@@ -160,7 +136,7 @@ pub(crate) struct Destination {
     pub port: String,
     pub host: String,
     pub sniff_host: String,
-    pub process: String,
+    pub process: Option<String>,
 }
 
 pub(crate) fn label(value: &str) -> String {

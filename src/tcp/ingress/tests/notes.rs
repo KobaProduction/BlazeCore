@@ -117,7 +117,7 @@ fn slots(registry: &FlowRegistry) -> Vec<Arc<ConnectionNotes>> {
         .map(|_| registry.start_notes().unwrap())
         .collect()
 }
-async fn connect(
+pub(super) async fn connect(
     udp: bool,
     mode: &str,
     selector: &ClientProxySelector,

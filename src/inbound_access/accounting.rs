@@ -32,9 +32,21 @@ impl Accounting {
 pub(crate) struct Attribution {
     pub totals: Arc<Accounting>,
     pub(super) identity: Option<Identity>,
+    pub(super) deadline: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    pub(super) revoked: tokio_util::sync::CancellationToken,
 }
 
 impl Attribution {
+    pub(crate) fn termination(&self) -> Option<&'static str> {
+        if tokio::time::Instant::now() >= *self.deadline.borrow() {
+            Some("access_expired")
+        } else if self.revoked.is_cancelled() {
+            Some("access_revoked")
+        } else {
+            None
+        }
+    }
+
     pub fn dimensions(&self, key: &mut crate::traffic::query::Dimensions) {
         if let Some(identity) = &self.identity {
             key.subject_id = Some(identity.subject_id.clone());

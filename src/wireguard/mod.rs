@@ -32,6 +32,35 @@ pub(crate) mod test_support;
 mod traffic;
 
 use ipnetwork::IpNetwork;
+
+tokio::task_local! {
+    static FLOW_PEER: std::sync::Arc<crate::ip_stack::packet::PeerLease>;
+}
+
+pub(crate) fn flow_dimensions() -> Option<crate::traffic::query::Dimensions> {
+    FLOW_PEER.try_with(|peer| peer.dimensions.clone()).ok()
+}
+
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+pub(crate) fn flow_peer() -> crate::ip_stack::packet::PeerBinding {
+    crate::ip_stack::packet::PeerBinding(FLOW_PEER.try_with(std::sync::Arc::clone).ok())
+}
+
+#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
+pub(crate) async fn with_peer<F: std::future::Future>(
+    binding: crate::ip_stack::packet::PeerBinding,
+    future: F,
+) {
+    if let Some(peer) = binding.0 {
+        tokio::select! {
+            biased;
+            () = peer.retired.cancelled() => {}
+            _ = FLOW_PEER.scope(peer.clone(), future) => {}
+        }
+    } else {
+        let _ = future.await;
+    }
+}
 use std::io as stdio;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 use std::net::SocketAddr;

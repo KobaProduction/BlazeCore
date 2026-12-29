@@ -209,10 +209,10 @@ fn fatal_lookup_error(error: &std::io::Error) -> bool {
 }
 
 impl ConnectRule {
-    pub(super) fn tracks_flows(&self) -> bool {
+    pub(super) fn flow_context(&self) -> Option<Arc<FlowContext>> {
         match &self.action {
-            ConnectAction::Allow { chain_group, .. } => chain_group.tracks_flows(),
-            ConnectAction::Block => false,
+            ConnectAction::Allow { chain_group, .. } => chain_group.tracking()?.0.context.clone(),
+            ConnectAction::Block => None,
         }
     }
     pub(super) fn notes_registry(&self) -> Option<Arc<FlowRegistry>> {

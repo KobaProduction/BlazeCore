@@ -98,6 +98,7 @@ impl StackHandle {
 }
 
 pub(crate) struct AcceptedTcp {
+    pub peer: crate::ip_stack::packet::PeerBinding,
     pub connection: TcpConnection,
     pub source: SocketAddr,
     pub target: SocketAddr,
@@ -237,6 +238,7 @@ impl Worker {
 
     fn device(output_tx: mpsc::Sender<PacketBuffer>, stack: &PacketStack, mtu: u16) -> QueueDevice {
         QueueDevice {
+            owners: Default::default(),
             packet: None,
             output: output_tx,
             probes: stack.handle.probes.clone(),

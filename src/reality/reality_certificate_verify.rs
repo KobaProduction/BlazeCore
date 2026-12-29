@@ -21,6 +21,13 @@ pub fn verify_certificate_mldsa(
             "Trailing certificate bytes",
         ));
     }
+    let signature = mldsa_signature(&cert)?;
+    let public = ed25519_public_key(&cert)?;
+    let message = super::reality_mldsa::certificate_message(auth_key, &public, &[hellos]);
+    super::reality_mldsa::verify(verify_key, &message, signature)
+}
+
+fn mldsa_signature<'a>(cert: &X509Certificate<'a>) -> io::Result<&'a [u8]> {
     // OID 0.0 encodes as one zero byte; the parser displays it as "0".
     let mut signatures = cert
         .extensions()
@@ -38,9 +45,7 @@ pub fn verify_certificate_mldsa(
             "Invalid REALITY ML-DSA-65 extension",
         ));
     }
-    let public = ed25519_public_key(&cert)?;
-    let message = super::reality_mldsa::certificate_message(auth_key, &public, &[hellos]);
-    super::reality_mldsa::verify(verify_key, &message, ext.value)
+    Ok(ext.value)
 }
 
 /// Verifies the certificate HMAC and returns the authenticated Ed25519 public key.
@@ -64,18 +69,13 @@ pub fn verify_certificate_hmac(cert_der: &[u8], auth_key: &[u8; 32]) -> io::Resu
             "Trailing certificate bytes",
         ));
     }
-    let spki = cert.public_key();
-    let pubkey_data: &[u8] = &spki.subject_public_key.data;
-    let signature: &[u8] = &cert.signature_value.data;
-
-    log::debug!(
-        "REALITY CLIENT: Parsed certificate - pubkey len={}, sig len={}",
-        pubkey_data.len(),
-        signature.len()
-    );
-
     let public_key = ed25519_public_key(&cert)?;
+    check_signature(&cert.signature_value.data, &public_key, auth_key)?;
+    log::debug!("REALITY CLIENT: Certificate HMAC verified successfully");
+    Ok(public_key)
+}
 
+fn check_signature(signature: &[u8], public_key: &[u8; 32], auth_key: &[u8; 32]) -> io::Result<()> {
     // Verify signature is exactly 64 bytes (HMAC-SHA512 output)
     if signature.len() != 64 {
         return Err(io::Error::new(
@@ -87,21 +87,13 @@ pub fn verify_certificate_hmac(cert_der: &[u8], auth_key: &[u8; 32]) -> io::Resu
         ));
     }
 
-    // Compute expected HMAC: HMAC-SHA512(auth_key, ed25519_public_key)
-    // Reference: sing-box reality_client.go lines 273-275
     let hmac_key = hmac::Key::new(hmac::HMAC_SHA512, auth_key);
-    let hmac_tag = hmac::sign(&hmac_key, pubkey_data);
-    let expected_signature = hmac_tag.as_ref(); // Full 64 bytes
+    let hmac_tag = hmac::sign(&hmac_key, public_key);
+    let expected_signature = hmac_tag.as_ref();
+    verify_signature(expected_signature, signature)
+}
 
-    log::debug!(
-        "REALITY CLIENT: HMAC verification - ed25519_pubkey={:02x?}",
-        pubkey_data
-    );
-    log::debug!(
-        "REALITY CLIENT: HMAC verification - actual_sig={:02x?}",
-        signature
-    );
-
+fn verify_signature(expected_signature: &[u8], signature: &[u8]) -> io::Result<()> {
     // Compare full 64-byte signature with expected HMAC using constant-time comparison
     // to prevent timing attacks that could leak information about the expected signature
     if expected_signature.ct_eq(signature).unwrap_u8() == 0 {
@@ -121,8 +113,7 @@ pub fn verify_certificate_hmac(cert_der: &[u8], auth_key: &[u8; 32]) -> io::Resu
         ));
     }
 
-    log::debug!("REALITY CLIENT: Certificate HMAC verified successfully");
-    Ok(public_key)
+    Ok(())
 }
 
 /// Extract the Ed25519 public key from a DER-encoded certificate
@@ -164,10 +155,7 @@ mod tests {
     use super::*;
     use aws_lc_rs::signature::KeyPair;
 
-    /// Test HMAC verification with a real Ed25519 certificate
-    #[test]
-    fn test_verify_certificate_hmac_with_real_cert() {
-        // Generate a real Ed25519 certificate using rcgen
+    fn certificate() -> (Vec<u8>, Vec<u8>) {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
             .expect("Failed to generate Ed25519 key pair");
 
@@ -178,48 +166,40 @@ mod tests {
             .self_signed(&key_pair)
             .expect("Failed to create self-signed certificate");
 
-        let mut cert_der = cert.der().to_vec();
-
-        // Get the public key
         let signing_key =
             aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(key_pair.serialized_der())
                 .expect("Failed to parse key");
-        let public_key_bytes = signing_key.public_key().as_ref();
+        (
+            cert.der().to_vec(),
+            signing_key.public_key().as_ref().to_vec(),
+        )
+    }
 
+    #[test]
+    fn test_verify_certificate_hmac_with_real_cert() {
+        let (mut cert_der, public_key_bytes) = certificate();
         // Parse the certificate to find where the signature actually is
         let (_, parsed_cert) =
             X509Certificate::from_der(&cert_der).expect("Failed to parse certificate");
         let sig_offset =
             parsed_cert.signature_value.data.as_ptr() as usize - cert_der.as_ptr() as usize;
 
-        // Create auth_key and compute HMAC
         let auth_key = [0x42u8; 32];
         let hmac_key = hmac::Key::new(hmac::HMAC_SHA512, &auth_key);
-        let hmac_tag = hmac::sign(&hmac_key, public_key_bytes);
-
-        // Replace the signature bytes at the correct offset
+        let hmac_tag = hmac::sign(&hmac_key, &public_key_bytes);
         cert_der[sig_offset..sig_offset + 64].copy_from_slice(hmac_tag.as_ref());
-
-        // Now verify
+        let capture = crate::logging::test_capture::Capture::new();
         let authenticated_key = verify_certificate_hmac(&cert_der, &auth_key).unwrap();
-        assert_eq!(authenticated_key, public_key_bytes);
+        assert_eq!(authenticated_key.as_slice(), public_key_bytes);
+        let logs = capture.finish();
+        assert!(!logs.contains(&format!("{:02x?}", hmac_tag.as_ref())));
+        assert!(!logs.contains(&format!("{public_key_bytes:02x?}")));
     }
 
     /// Test HMAC verification with invalid signature
     #[test]
     fn test_verify_certificate_hmac_invalid_signature() {
-        // Generate a real Ed25519 certificate but don't modify the signature
-        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .expect("Failed to generate Ed25519 key pair");
-
-        let params = rcgen::CertificateParams::new(vec!["test.example.com".to_string()])
-            .expect("Failed to create certificate params");
-
-        let cert = params
-            .self_signed(&key_pair)
-            .expect("Failed to create self-signed certificate");
-
-        let cert_der = cert.der().to_vec();
+        let (cert_der, _) = certificate();
         let auth_key = [0x42u8; 32];
 
         // This should fail because the signature is a real Ed25519 signature, not HMAC
@@ -242,29 +222,8 @@ mod tests {
     /// Test extracting Ed25519 public key from certificate
     #[test]
     fn test_extract_ed25519_public_key() {
-        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .expect("Failed to generate Ed25519 key pair");
-
-        let params = rcgen::CertificateParams::new(vec!["test.example.com".to_string()])
-            .expect("Failed to create certificate params");
-
-        let cert = params
-            .self_signed(&key_pair)
-            .expect("Failed to create self-signed certificate");
-
-        let cert_der = cert.der().to_vec();
-
-        // Extract the public key
-        let result = extract_ed25519_public_key(&cert_der);
-        assert!(result.is_ok());
-
-        let public_key = result.unwrap();
-        assert_eq!(public_key.len(), 32);
-
-        // Verify it matches the original key
-        let signing_key =
-            aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(key_pair.serialized_der())
-                .expect("Failed to parse key");
-        assert_eq!(public_key, signing_key.public_key().as_ref());
+        let (cert_der, expected) = certificate();
+        let public_key = extract_ed25519_public_key(&cert_der).unwrap();
+        assert_eq!(public_key.as_slice(), expected);
     }
 }

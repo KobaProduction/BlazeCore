@@ -1,5 +1,12 @@
 //! Preserve pending input and debounce deadlines during network reconciliation.
 use super::*;
+
+fn network_failure(error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    io::Error::other(format!(
+        "managed network changed: {error}; shutdown: {cleanup:?}"
+    ))
+}
+
 impl Supervisor<'_> {
     pub(super) async fn wait_to_reload(
         &mut self,
@@ -29,7 +36,7 @@ impl Supervisor<'_> {
                 biased;
                 _ = self.reload.recv() => ReloadTrigger::Signal,
                 Some(_request) = self.api_requests.recv() => ReloadTrigger::Api(_request),
-                _ = remote_rule_change(prepared) => ReloadTrigger::Signal,
+                _ = remote_rule_change(prepared) => ReloadTrigger::RemoteRules,
                 _ = self.watches.changed(&mut self.changes) => ReloadTrigger::Watch,
                 _epoch = self.recovery.pending(reconnect) => ReloadTrigger::NetworkRecovery(_epoch),
             }
@@ -56,19 +63,20 @@ impl Supervisor<'_> {
     ) -> io::Result<Option<T>> {
         match outcome {
             Ok(WaitOutcome::Shutdown) => {
+                log::info!("runtime.stopping reason=signal");
                 self.cleanup(running, prepared).await?;
                 Ok(None)
             }
             Ok(WaitOutcome::TunFailure(error)) => {
+                log::error!("runtime.tun_failed error_kind={:?}", error.kind());
                 let _ = self.cleanup(running, prepared).await;
                 Err(error)
             }
             Ok(WaitOutcome::Ready(result)) => Ok(Some(result)),
             Err(error) => {
+                log::error!("runtime.network_failed error_kind={:?}", error.kind());
                 let cleanup = self.cleanup(running, prepared).await;
-                Err(io::Error::other(format!(
-                    "managed network changed: {error}; shutdown: {cleanup:?}"
-                )))
+                Err(network_failure(error, cleanup))
             }
         }
     }

@@ -8,8 +8,12 @@ impl FlowContext {
         rule_payload: &str,
         info: FlowInfo,
     ) -> FlowGuard {
-        let mut entry = self.entry(network, target, chains, rule_payload, info);
-        entry.counters = accounting_counters(self, &entry);
+        let (id, attempt) = match info.attempt.finish() {
+            Some((id, ctx)) => (id, Some(ctx)),
+            None => (crate::uuid_util::generate_uuid(), None),
+        };
+        let mut entry = self.entry(network, target, chains, rule_payload, (id, info));
+        entry.counters = accounting_counters(self, &entry, attempt);
         let entry = Arc::new(entry);
         self.registry
             .state
@@ -29,7 +33,7 @@ impl FlowContext {
         target: &ResolvedLocation,
         chains: Vec<String>,
         rule_payload: &str,
-        mut info: FlowInfo,
+        (id, mut info): (String, FlowInfo),
     ) -> FlowEntry {
         let policy = self
             .registry
@@ -40,7 +44,7 @@ impl FlowContext {
         FlowEntry {
             scope: self.scope.clone(),
             policy,
-            id: crate::uuid_util::generate_uuid(),
+            id,
             generation: self.generation,
             start: chrono::Utc::now().to_rfc3339(),
             metadata,
@@ -92,7 +96,11 @@ fn restored_host(info: &mut FlowInfo, destination: &NetLocation) -> String {
         .take()
         .unwrap_or_else(|| hostname.unwrap_or("").to_owned())
 }
-fn accounting_counters(context: &FlowContext, entry: &FlowEntry) -> FlowCounters {
+fn accounting_counters(
+    context: &FlowContext,
+    entry: &FlowEntry,
+    attempt: Option<Arc<crate::traffic::diagnostics::Context>>,
+) -> FlowCounters {
     let access = crate::inbound_access::accounting();
     let mut counters = FlowCounters {
         subject: access.as_ref().map(|session| session.totals.clone()),
@@ -102,7 +110,7 @@ fn accounting_counters(context: &FlowContext, entry: &FlowEntry) -> FlowCounters
         let hub = &registry.diagnostics;
         if context.scope != "wireguard" || hub.enabled(log::Level::Info) {
             let key = dimensions(context, access.as_deref(), registry);
-            counters.span = diagnostics::Span::open(hub, entry, &key);
+            counters.span = diagnostics::Span::open(hub, entry, &key, attempt, access);
             counters.traffic = register_traffic(context, registry, key);
         }
     }
@@ -127,6 +135,12 @@ pub(super) fn dimensions(
     access: Option<&crate::inbound_access::Attribution>,
     registry: &crate::traffic::Registry,
 ) -> crate::traffic::query::Dimensions {
+    #[cfg(any(unix, windows))]
+    if context.scope == "wireguard"
+        && let Some(key) = crate::wireguard::flow_dimensions()
+    {
+        return key;
+    }
     let mut key = crate::traffic::query::Dimensions {
         inbound_tag: Some(context.inbound.clone()),
         protocol: Some(context.protocol.to_ascii_lowercase()),

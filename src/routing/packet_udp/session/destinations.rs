@@ -275,12 +275,14 @@ async fn connect(
     prepared: DatagramTarget,
     peer_addr: SocketAddr,
 ) -> io::Result<crate::routing::ingress::UdpSetup> {
+    let attempt = prepared.attempt();
     tokio::time::timeout(
         WRITE_TIMEOUT,
         datagrams.connect(prepared, false, Some(peer_addr)),
     )
     .await
     .unwrap_or_else(|_| {
+        attempt.fail(io::ErrorKind::TimedOut);
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "TUN UDP setup timed out",
@@ -298,13 +300,9 @@ fn spawn(
     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
     // Queue the initial packet before making the destination visible to the session.
     assert!(write_tx.try_send(first.packet).is_ok());
-    let handle = tasks.tracker.spawn(destination_task(
-        endpoints,
-        stream,
-        write_rx,
-        tasks.responses.clone(),
-        permit,
-    ));
+    let task = destination_task(endpoints, stream, write_rx, tasks.responses.clone(), permit);
+    let peer = crate::wireguard::flow_peer();
+    let handle = tasks.tracker.spawn(crate::wireguard::with_peer(peer, task));
     debug!(
         "[TunUdpSession {}] Created destination task for {}",
         endpoints.peer, endpoints.source

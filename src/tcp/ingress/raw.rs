@@ -29,7 +29,10 @@ pub(crate) async fn setup(
     match blazecore_application::ingress::setup(&mut context).await {
         Ok(Some(routed)) => Ok(Some((context.stream.take().unwrap(), routed))),
         Ok(None) => Ok(None),
-        Err(error) => Err(context.request.setup_error(error.stage, error.error)),
+        Err(error) => {
+            context.attempt.fail(error.error.kind());
+            Err(context.request.setup_error(error.stage, error.error))
+        }
     }
 }
 impl Request {
@@ -56,6 +59,7 @@ struct Raw<'a> {
     connect_deadline: Option<Deadline>,
     prelude_deadline: Option<Deadline>,
     cleanup_deadline: Option<Deadline>,
+    attempt: super::Attempt,
     ready: bool,
     flow: Option<Arc<FlowEntry>>,
     deferred_profile: Option<Box<DeferredProfile<'a>>>,
@@ -121,6 +125,7 @@ impl<'a> Raw<'a> {
             connect_deadline: None,
             prelude_deadline: None,
             cleanup_deadline: None,
+            attempt: Default::default(),
             ready: false,
             flow: None,
             deferred_profile: None,
@@ -171,6 +176,29 @@ impl<'a> Raw<'a> {
         Ok(())
     }
 }
+async fn acknowledge(
+    stream: &mut Option<Box<dyn AsyncStream>>,
+    response: Option<Box<[u8]>>,
+    flush_pending: Option<&mut bool>,
+) -> io::Result<()> {
+    if let Some(response) = response {
+        let stream = stream.as_mut().unwrap();
+        crate::util::write_all(stream, &response).await?;
+        if let Some(need_flush) = flush_pending {
+            stream.flush().await?;
+            *need_flush = false;
+        }
+    }
+    Ok(())
+}
+
+fn rejection_kind(failure: Failure<'_, io::Error>) -> io::ErrorKind {
+    match failure {
+        Failure::Blocked => io::ErrorKind::PermissionDenied,
+        Failure::Error { error, .. } => error.kind(),
+    }
+}
+
 async fn send_initial(
     stream: &mut Box<dyn AsyncStream>,
     routed: &mut RoutedTcp,
@@ -216,6 +244,7 @@ impl<'a> Context for Raw<'a> {
                 std::mem::take(&mut self.request.prefix),
             )
             .map(|prepared| prepared.with_source(self.request.source))?;
+        self.attempt = prepared.attempt.clone();
         // SOCKS CONNECT supplies both a success reply and a dialect-specific
         // failure reply. Its selected profile can wait until after that reply.
         if self.request.success.is_some() && self.request.failure.is_some() {
@@ -268,6 +297,7 @@ impl<'a> Context for Raw<'a> {
         let routed = if let Some(profile) = &mut self.deferred_profile {
             let (wire_destination, outbound) =
                 deadline.run(route.dial_for_profile(resolver)).await?;
+            self.attempt.phase("inspect");
             profile.connected(wire_destination, outbound)
         } else {
             deadline.run(route.connect(resolver)).await?
@@ -283,19 +313,14 @@ impl<'a> Context for Raw<'a> {
         let response = self.success(routed);
         crate::control::tracked_stream::during_flow(
             self.flow.as_deref(),
-            deadline.run(async {
-                if let Some(response) = response {
-                    let stream = self.stream.as_mut().unwrap();
-                    crate::util::write_all(stream, &response).await?;
-                    if flush {
-                        stream.flush().await?;
-                        self.request.need_flush = false;
-                    }
-                }
-                Ok(())
-            }),
+            deadline.run(acknowledge(
+                &mut self.stream,
+                response,
+                flush.then_some(&mut self.request.need_flush),
+            )),
         )
         .await
+        .inspect_err(|error| routed.setup_failed(&self.attempt, "final_ack", error))
     }
     async fn initial_data(&mut self, routed: &mut RoutedTcp) -> io::Result<()> {
         let deadline = self.prelude();
@@ -305,15 +330,14 @@ impl<'a> Context for Raw<'a> {
             self.flow.as_deref(),
             deadline.run(send_initial(stream, routed, self.request.need_flush)),
         )
-        .await?;
+        .await
+        .inspect_err(|error| routed.setup_failed(&self.attempt, "initial_data", error))?;
         self.restore_dns_prefix(routed);
         Ok(())
     }
     async fn failure_reply(&mut self, failure: Failure<'_, io::Error>) -> io::Result<()> {
-        let kind = match failure {
-            Failure::Blocked => io::ErrorKind::PermissionDenied,
-            Failure::Error { error, .. } => error.kind(),
-        };
+        let kind = rejection_kind(failure);
+        self.attempt.fail(kind);
         let deadline = Deadline::after(crate::util::SHUTDOWN_TIMEOUT, "shutdown timed out");
         self.cleanup_deadline = Some(deadline);
         let _ = deadline

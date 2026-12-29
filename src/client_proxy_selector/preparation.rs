@@ -1,6 +1,45 @@
 use super::*;
 
+impl ConnectDecision<'_> {
+    pub(crate) fn observe(&self, attempt: &Attempt, hostname: Option<&str>) {
+        match self {
+            Self::Block => attempt.fail(std::io::ErrorKind::PermissionDenied),
+            Self::Allow {
+                remote_location, ..
+            } => attempt.routed(remote_location, hostname),
+        }
+    }
+}
+
 impl ClientProxySelector {
+    // All-block configurations have no outbound chain to carry the inbound identity.
+    pub(crate) fn with_flow_context(mut self, context: Option<Arc<FlowContext>>) -> Self {
+        self.flow_context = context;
+        self
+    }
+
+    pub(crate) fn prepare_ingress(
+        &self,
+        network: &'static str,
+        target: NetLocation,
+    ) -> std::io::Result<(IngressTarget, Attempt)> {
+        let attempt = self
+            .flow_context
+            .as_ref()
+            .map_or_else(Attempt::default, |flow| {
+                Attempt::start(flow, network, &target)
+            });
+        let target = self
+            .prepare(target.into())
+            .inspect_err(|err| attempt.fail(err.kind()))?;
+        if matches!(&target, IngressTarget::LocalDns { .. }) {
+            attempt.finish();
+            return Ok((target, Attempt::default()));
+        }
+        attempt.phase("inspect");
+        Ok((target, attempt))
+    }
+
     pub(crate) fn prepare(&self, location: ResolvedLocation) -> std::io::Result<IngressTarget> {
         let effects = SelectorEffects {
             selector: self,

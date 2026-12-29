@@ -154,7 +154,7 @@ fn receive_packet(
     flows: &mut FlowTable,
     device: &mut QueueDevice,
 ) {
-    if packet.len() <= device.mtu && device.probes.receive(&packet) {
+    if packet.peer.retired() || packet.len() <= device.mtu && device.probes.receive(&packet) {
         return;
     }
     let Some(info) = packet_info(&packet).filter(|_| packet.len() <= device.mtu) else {

@@ -183,6 +183,7 @@ pub struct FlowContext {
 
 #[derive(Debug, Default)]
 pub struct FlowInfo {
+    pub(crate) attempt: attempt::Attempt,
     pub(crate) route_input: Option<Box<crate::client_proxy_selector::PreparedDestination>>,
     pub(crate) policy_target: Option<String>,
     pub source: Option<std::net::SocketAddr>,
@@ -326,6 +327,7 @@ pub struct FlowGuard {
     pub entry: Arc<FlowEntry>,
 }
 
+pub(crate) mod attempt;
 mod diagnostics;
 mod registration;
 mod retirement;

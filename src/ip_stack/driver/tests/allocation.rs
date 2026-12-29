@@ -22,6 +22,7 @@ pub(super) fn check() {
 }
 fn tcp_entry(ipv4: IpAddr, target: SocketAddr) -> TcpEntry {
     TcpEntry {
+        peer: Default::default(),
         control: Arc::new(TcpConnectionControl::new(4096, 4096)),
         remote: target,
         local: SocketAddr::new(ipv4, LAST_EPHEMERAL_PORT),

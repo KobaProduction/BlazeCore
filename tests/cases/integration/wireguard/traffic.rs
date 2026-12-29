@@ -1,6 +1,10 @@
 use super::*;
+#[path = "diagnostic_failures.rs"]
+mod diagnostic_failures;
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "reassignment.rs"]
+mod reassignment;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 async fn bind_shared(path: &Path) {
@@ -175,20 +179,26 @@ async fn check_datagram(path: &Path, state: &Value) {
     assert_eq!(page["rows"][0]["downlink_bytes"], "32", "{page}");
 }
 
+async fn datagram_logs(path: &Path, server: &Value, port: u16, awg: bool) -> io::Result<()> {
+    let mut logs = diagnostics::subscribe(path, server, "p3", "trace").await;
+    one_datagram(port, awg).await?;
+    diagnostics::peer(&mut logs, server).await;
+    Ok(())
+}
+
 async fn check_server(path: &Path, server: &Value, port: u16) -> io::Result<()> {
     let awg = server["protocol"] == "amneziawg";
     let uri = format!("{ROOT}/{}", server["server_id"].as_str().unwrap());
     let state = provision_peers(path, &uri).await;
-    let mut logs =
-        diagnostics::Stream::start(path, "/logs?channel=traffic&level=trace&peer_id=p3").await;
-    one_datagram(port, awg).await?;
-    diagnostics::peer(&mut logs, server).await;
-    drop(logs);
+    datagram_logs(path, server, port, awg).await?;
     check_datagram(path, &state).await;
+    let mut logs = diagnostics::subscribe(path, server, "p2", "info").await;
     let mut first = Flow::start(port, awg, 42, 2).await?;
     let mut second = Flow::start(port, awg, 44, 4).await?;
     first.round_trip(14).await?;
     second.round_trip(23).await?;
+    diagnostics::tcp(&mut logs, server).await;
+    drop(logs);
     let state = reload_live(path, &uri, &state, first, port, awg).await?;
     let row = rotate(path, &uri, &state, port, awg).await?;
     assert_eq!(row["inbound_tag"], server["tag"]);

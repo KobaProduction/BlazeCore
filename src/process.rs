@@ -413,23 +413,27 @@ pub(crate) async fn run_with_inherited_tun(
     run_supervisor(options).await
 }
 async fn run_supervisor(options: supervisor::RunOptions) -> io::Result<()> {
-    let mut shutdown = ShutdownSignals::new()?;
-    let mut reload = ReloadSignal::new()?;
+    let started = std::time::Instant::now();
+    supervisor::start(&options);
     let mut network = crate::desktop::NetworkSession::default();
     let mut control = None;
     let mut api = None;
-    let result = supervisor::run(
-        options,
-        &mut control,
-        &mut api,
-        &mut network,
-        &mut shutdown,
-        &mut reload,
-    )
-    .await;
-    let cleanup = network.close().await;
+    let result = serve(options, &mut control, &mut api, &mut network).await;
+    let result = supervisor::finish(result, network.close().await, started.elapsed());
+    supervisor::allow_log_delivery(control.as_ref()).await;
     stop_control(api, control).await;
-    finish_process(result, cleanup)
+    result
+}
+
+async fn serve(
+    options: supervisor::RunOptions,
+    control: &mut Option<crate::control::runtime::ControlService>,
+    api: &mut Option<crate::clash_api::ApiService>,
+    network: &mut crate::desktop::NetworkSession,
+) -> io::Result<()> {
+    let mut shutdown = ShutdownSignals::new()?;
+    let mut reload = ReloadSignal::new()?;
+    supervisor::run(options, control, api, network, &mut shutdown, &mut reload).await
 }
 
 async fn stop_control(
