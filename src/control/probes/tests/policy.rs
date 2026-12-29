@@ -96,6 +96,15 @@ async fn check_status(runtime: &ControlRuntime, generation: &Generation, listene
     );
     assert_eq!(groups["other"].health("path"), "dead");
     assert_eq!(groups["auto"].health("path"), "unprobed");
+    check_manual_status(runtime, generation, listener).await;
+}
+
+async fn check_manual_status(
+    runtime: &ControlRuntime,
+    generation: &Generation,
+    listener: &TcpListener,
+) {
+    let groups = &generation.catalog.selection.automatic.0;
     let mut query = query();
     query.url = url::Url::parse("http://192.0.2.1/").unwrap();
     query.expected = vec![(204, 204)];

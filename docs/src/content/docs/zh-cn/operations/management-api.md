@@ -371,8 +371,8 @@ HTTP 422。响应不包含配置值。若响应超时，请先调用 `GET /v1/ru
 `testUrl` 和生效的 `expectedStatus`。`members` 按配置顺序列出每个成员的
 `name` 和 `health`。`least-load` 还通过 `activeLoad` 返回活跃连接和正在建立的连接总数。
 `now` 和 `udpNow` 分别表示 TCP 和 UDP 的选择结果。
-如果没有可选的 TCP 成员，仍可查询该组，此时 `now` 为 `null`，
-`health` 为 `"unavailable"`，`alive` 为 `false`，`history` 为空数组。
+如果没有可选的 TCP 成员，仍可查询该组，此时 `now: null`、
+`health: "unavailable"`、`alive: false`，`history` 为空数组。
 
 自动检查默认接受 HTTP 200–299。可将 `expected_status` 设置为
 `"200-204,301"` 等状态码列表，或用 `"*"` 接受任意响应。

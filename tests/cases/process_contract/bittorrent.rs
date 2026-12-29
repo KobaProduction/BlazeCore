@@ -65,6 +65,12 @@ async fn check(reject: bool) {
 }
 
 async fn exercise(proxy: SocketAddr, reject: bool) -> io::Result<()> {
+    streams(proxy, reject).await?;
+    let (blocked_udp, allowed_udp) = payloads(UDP, reject);
+    datagrams(proxy, blocked_udp, allowed_udp).await
+}
+
+async fn streams(proxy: SocketAddr, reject: bool) -> io::Result<()> {
     let (blocked_tcp, allowed_tcp) = payloads(TCP, reject);
     let listener = TcpListener::bind(LOCAL).await?;
     let target = listener.local_addr()?;
@@ -82,8 +88,7 @@ async fn exercise(proxy: SocketAddr, reject: bool) -> io::Result<()> {
     let mut reply = [0; 2];
     allowed.read_exact(&mut reply).await?;
     assert_eq!(&reply, b"ok");
-    let (blocked_udp, allowed_udp) = payloads(UDP, reject);
-    datagrams(proxy, blocked_udp, allowed_udp).await
+    Ok(())
 }
 
 fn payloads(bytes: &[u8], reject: bool) -> (&[u8], &[u8]) {
