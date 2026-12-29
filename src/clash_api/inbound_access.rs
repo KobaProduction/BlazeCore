@@ -127,7 +127,7 @@ fn scoped_change_supported(change: &MutationKind) -> bool {
             grant
                 .credentials
                 .iter()
-                .all(|item| matches!(item, CredentialFields::Vless { .. }))
+                .all(|item| matches!(item, CredentialInput::Vless { .. }))
         }),
         MutationKind::Upsert { .. } => false,
     }
@@ -144,65 +144,17 @@ struct Mutation {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum MutationKind {
-    Upsert { grant: GrantFields },
+    Upsert { grant: GrantInput },
     Revoke { subject: String },
-    Replace { grants: Vec<GrantFields> },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrantFields {
-    subject: String,
-    credentials: Vec<CredentialFields>,
-    expires_at: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "protocol", rename_all = "snake_case", deny_unknown_fields)]
-enum CredentialFields {
-    Vless { uuid: String },
-    Trojan { password: String },
-    Vmess { uuid: String },
-    Anytls { password: String },
-    Naiveproxy { username: String, password: String },
-    Hysteria2 { password: String },
-    Tuic { uuid: String, password: String },
-}
-
-impl From<CredentialFields> for CredentialInput {
-    fn from(fields: CredentialFields) -> Self {
-        match fields {
-            CredentialFields::Vless { uuid } => Self::Vless { uuid },
-            CredentialFields::Trojan { password } => Self::Trojan { password },
-            CredentialFields::Vmess { uuid } => Self::Vmess { uuid },
-            CredentialFields::Anytls { password } => Self::Anytls { password },
-            CredentialFields::Naiveproxy { username, password } => {
-                Self::Naiveproxy { username, password }
-            }
-            CredentialFields::Hysteria2 { password } => Self::Hysteria2 { password },
-            CredentialFields::Tuic { uuid, password } => Self::Tuic { uuid, password },
-        }
-    }
-}
-
-impl From<GrantFields> for GrantInput {
-    fn from(fields: GrantFields) -> Self {
-        Self {
-            subject: fields.subject,
-            credentials: fields.credentials.into_iter().map(Into::into).collect(),
-            expires_at: fields.expires_at,
-        }
-    }
+    Replace { grants: Vec<GrantInput> },
 }
 
 impl From<MutationKind> for GrantChange {
     fn from(kind: MutationKind) -> Self {
         match kind {
-            MutationKind::Upsert { grant } => Self::Upsert(grant.into()),
+            MutationKind::Upsert { grant } => Self::Upsert(grant),
             MutationKind::Revoke { subject } => Self::Revoke(subject),
-            MutationKind::Replace { grants } => {
-                Self::Replace(grants.into_iter().map(Into::into).collect())
-            }
+            MutationKind::Replace { grants } => Self::Replace(grants),
         }
     }
 }

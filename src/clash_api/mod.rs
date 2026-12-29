@@ -6,6 +6,7 @@ mod management;
 pub(crate) mod probes;
 mod router;
 mod streams;
+mod traffic;
 #[cfg(all(
     any(unix, windows),
     any(feature = "flow-stack", not(target_os = "linux")),

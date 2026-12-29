@@ -10,6 +10,9 @@ are not used by BlazeCore.
 
 Local changes:
 
+- Expose the existing inner IP byte counts without the loss calculation for
+  live management accounting.
+
 - Adjust the README path for the standalone vendored library directory.
 - Pin parking_lot to 0.12.5, matching BlazeCore' retained Android futex compatibility
   constraint. No cryptographic implementation is changed by this manifest patch.

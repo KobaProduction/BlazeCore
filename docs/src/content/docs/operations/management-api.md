@@ -76,7 +76,8 @@ inside the container because the host maps these IDs to different values.
 Admission belongs to the inner proxy protocol. TLS, REALITY, and XHTTP carry its
 authenticated session. XHTTP over QUIC uses the same grants as XHTTP over TCP.
 [WireGuard and AmneziaWG](/protocols/wireguard/) use a separate live peer
-directory. The subject counters below cover managed proxy sessions only.
+directory. Use [unified traffic statistics](#unified-traffic-statistics) across
+both directories.
 
 ## WireGuard and AmneziaWG peers for WayLane Node
 
@@ -109,6 +110,7 @@ configuration.
   "server_id": "server:name:ZWRnZQ",
   "revision": 12,
   "upsert": [{
+    "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
     "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
   }],
@@ -125,6 +127,7 @@ A successful POST returns HTTP 200 with the same shape as the scoped GET.
   "server_id": "server:name:ZWRnZQ",
   "revision": 13,
   "peers": [{
+    "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
     "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
     "has_pre_shared_key": false,
@@ -192,8 +195,7 @@ array. A subject reports `subject`, `expires_at`, `active_sessions`, `upload`, a
 `download`. Byte counts are cumulative across live and closed flows. They use the
 Clash controller relay accounting points, saturate at the unsigned 64-bit maximum,
 and are encoded as decimal strings for exact parsing. The snapshot omits credentials.
-Read totals from this endpoint and keep the last collected values per epoch if you
-need durable accounting. The active-flow view contains current connections only.
+These totals cover managed proxy sessions in the selected directory only. The active-flow view contains current connections only.
 The `subjects` array is sorted by subject UUID. For H2Mux, AnyTLS, Hysteria2, and TUIC,
 the authenticated carrier counts as one session and its child flows contribute
 to the byte totals.
@@ -212,8 +214,9 @@ An already-cancelled relay may still be winding down when a snapshot is taken.
     "op": "upsert",
     "grant": {
       "subject": "5b9726bc-f1b4-411f-b5ab-be64d13e599f",
+      "subject_id": "family",
       "credentials": [
-        {"protocol": "vless", "uuid": "b7ffbaab-0f38-47c7-bbe3-3be37facbf1b"}
+        {"protocol": "vless", "device_id": "phone", "uuid": "b7ffbaab-0f38-47c7-bbe3-3be37facbf1b"}
       ],
       "expires_at": 1800000000
     }
@@ -246,7 +249,7 @@ at request time.
 
 Duplicate subjects or credentials within a replacement are rejected. Revoking,
 changes to a subject's credential set, and expiry cancel its sessions.
-Renewing a still-valid lease with the same credential set preserves its sessions.
+Renewing a still-valid lease with the same credential set and labels preserves its sessions.
 The server converts an accepted expiry into a monotonic deadline for new logins
 and live sessions. Wall-clock corrections do not change that deadline.
 
@@ -272,6 +275,172 @@ Credentials authenticate protocol sessions as a subject. Device enrollment
 requires separate proof that a device controls its own key. Issuing distinct
 credentials per device allows rotation, but a copied credential can open another
 session with the same authority.
+
+## Unified traffic statistics
+
+Use `GET /v1/runtime/capabilities` on the same protected management connection.
+`traffic_stats: 1` advertises the query contract and external labels on grants.
+`traffic_max_page` is 1024 and `traffic_max_series` is 262144.
+`shared_inbound_subject: 1` enables the Shadowsocks binding below. Check
+`wireguard_peers: 1` for live tunnel servers and `scoped_inbound_access: 1`
+for tagged grant directories. These last two depend on the running configuration.
+Send JSON without an Origin header. Traffic responses carry `Cache-Control: no-store`.
+
+### Provisioning identities
+
+Use opaque, non-secret labels of 1–128 ASCII letters, digits, dots, underscores or
+hyphens. Keep credentials, keys, personal information and endpoint addresses out
+of labels and inbound names. Supply all labels again on each complete replacement.
+
+* A grant accepts optional `subject_id` for the subscription. The admission
+  identifier `subject` remains a UUIDv4 and is used for revocation. When only
+  `subject` is supplied, its canonical UUID becomes the traffic subject. When
+  only `subject_id` is supplied, it must itself be a UUIDv4. Node can map several
+  grants to one subscription. Each credential accepts optional `device_id`.
+  Omit it for a shared credential. The server cannot tell which device used a
+  copy. Changing labels cancels sessions under the old grant. A renewal with
+  unchanged credentials and labels preserves them. For scoped VLESS directories
+  use `POST /v1/inbound-access/{tag}` with the same grant fields, the current
+  `epoch`, `generation` and scope `revision`, and `replace` or `revoke`.
+* Each peer upsert accepts optional `subject_id`, `device_id` and `peer_id`.
+  A device requires a subject. Use one stable peer ID per logical peer, unique
+  within the server. One device may have many peers. Without an explicit ID,
+  BlazeCore derives a pseudonym from the server ID and public key. It changes
+  on key rotation. To retain continuity, send the same explicit ID and labels on
+  the new key and revoke the previous key in the same batch. Read the labels
+  back in the server snapshot. Pin server names and inbound tags across reloads.
+* For a named direct Shadowsocks inbound dedicated to one subscription, send
+  `PUT /v1/inbound-access/{tag}/subject` with
+  `{"epoch":"c1369869-878f-4835-91ae-7ca430616cbb","generation":7,"subject_id":"family"}`.
+  HTTP 200 echoes the binding. Send explicit `null` for `subject_id` to clear it.
+  This labels newly registered flows for the current generation. Reapply after
+  reload. It leaves access and the shared password unchanged. Use configuration
+  changes to revoke that password. When several subscriptions share the same
+  password, leave the inbound unbound. Unattributed traffic stays visible with
+  null subject and device. Traffic before binding cannot be reassigned.
+
+### Query and response schema
+
+The [JSON Schema for traffic v1](/schemas/traffic-v1.schema.json) defines the
+query, result page and shared inbound binding.
+
+`GET /v1/traffic` with no body and read-only `POST /v1/traffic` with `{}`
+both return one total. POST accepts the following optional fields. Unknown
+fields are rejected. Reading never clears counters.
+
+| Field | JSON type and meaning |
+| --- | --- |
+| `group_by` | String. Default `total`. Also accepts `detail`, `subject`, `device`, `peer`, `protocol`, `inbound`, `server`. |
+| `filter` | Object with any subset of `subject_id`, `device_id`, `peer_id`, `inbound_tag`, `protocol`, `server_id`. Exact case-sensitive strings combined with AND before grouping. Omitted or null dimensions impose no condition. |
+| `limit` | Integer 1–1024. Default 256. |
+| `after` | Nonnegative integer cursor. Default 0. For later pages copy `next_after` and include both version fields. |
+| `epoch`, `generation` | Instance UUID string and unsigned 64-bit configuration number. Each supplied value must match the running instance. |
+
+For example, fetch the first page of a subscription's counters.
+
+```json
+{"group_by":"detail","filter":{"subject_id":"family"},"limit":1}
+```
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "group_by": "detail",
+  "complete": true,
+  "next_after": 15,
+  "rows": [{
+    "id": 15,
+    "subject_id": "family",
+    "device_id": "phone",
+    "peer_id": "mobile-1",
+    "inbound_tag": "edge",
+    "protocol": "wireguard",
+    "server_id": "server:name:ZWRnZQ",
+    "byte_basis": "inner_ip",
+    "uplink_bytes": "1300",
+    "downlink_bytes": "6192",
+    "active_connections": null,
+    "last_activity_ms": 1800000000123,
+    "rate": {"uplink_bytes_per_second":"120","downlink_bytes_per_second":"320"}
+  }]
+}
+```
+
+Continue with the same grouping and filter until `next_after` is null.
+
+```json
+{
+  "epoch":"c1369869-878f-4835-91ae-7ca430616cbb","generation":7,
+  "group_by":"detail","filter":{"subject_id":"family"},"limit":1,"after":15
+}
+```
+
+Each detail row has a positive integer `id` and the six nullable string dimensions
+above. One row represents one distinct combination within the epoch. An observed
+proxy flow registers a row at open. A peer first appears when it transfers inner
+data. Use the access or peer directories for the inventory of idle identities.
+`device` groups by subject and device, `peer` by server and peer. Other groupings
+retain only the named dimension. Null includes missing labels and dimensions
+omitted by grouping. An unlabelled bucket preserves the sum. Group IDs indicate
+the first matching row and serve only for paging. An empty total has zero bytes.
+Each view counts each matching row once. Never add views together or add the
+Clash or grant counters to this API.
+
+### Counters and availability
+
+* `uplink_bytes` counts plaintext received from the inbound client. `downlink_bytes`
+  counts plaintext sent toward it. Both are cumulative, saturating unsigned 64-bit
+  values encoded as decimal strings. They measure traffic at the protocol boundary.
+  They exclude transport encryption, outer framing, handshakes and keepalives.
+  They do not prove delivery to an application.
+* `byte_basis` is `relay_payload` for the existing TCP and UDP relay counters
+  (including managed VLESS, VMess, Trojan, Hysteria2, AnyTLS, NaiveProxy and TUIC,
+  and static Shadowsocks). For live WireGuard and AmneziaWG servers it is
+  `inner_ip`. Provider peer counters measure accepted decapsulated packets and
+  encapsulated packets before padding, including inner IP and transport headers,
+  ACKs and retransmissions. Relays inside those tunnels contribute no second copy.
+  `mixed` marks a sum across both bases. Core totals cover instrumented inbound
+  traffic. Raw-IP forwarding outside managed servers, transport overhead,
+  management requests and outbound interface totals are outside this scope.
+* `active_connections` counts currently registered relay flows (including child
+  streams and UDP flows). It is null for peers and groups containing peers.
+  `last_activity_ms` is the maximum observed Unix millisecond timestamp for
+  nonzero bytes, or null until known. Idle and revoked rows remain readable.
+* `rate` is null until two recent samples are available for every included row.
+  Both fields are decimal strings in bytes per second. Reads sample cumulative
+  counters using a monotonic clock, reuse the previous estimate within one
+  second and discard intervals over 30 seconds. Aggregates sum the most recent
+  estimates, whose windows may differ. Use counter deltas for precise intervals.
+
+### WayLane Node collection
+
+1. Poll `detail` in pages. It scans forward from the cursor. Grouped requests
+   scan all matching data and are intended for summaries. Up to two queries
+   can collect concurrently. Each page observes live counters. A full walk is
+   not an atomic snapshot. Start subsequent walks at zero to see older rows grow.
+2. Persist each pair of byte totals and the corresponding delta atomically,
+   keyed by Node's local instance reference, `epoch` and detail `id`. Parse
+   counters as exact integers. Serialize pollers or reject stale updates.
+   Retrying a page with the same totals contributes zero. Keep Node IDs,
+   configuration references, subscription policy, quotas and billing in WayLane.
+3. `generation` identifies the configuration at read time. Reload, reconnect,
+   key rotation with identical dimensions and peer directory revisions preserve
+   cumulative counters. A file reload can restart a tunnel provider. Clients
+   may need a fresh handshake even when the directory and counters survive.
+   Changed dimensions create a distinct row. After revoke
+   or removal, reread to include flows finishing cancellation. A restart changes
+   `epoch` and discards all in-memory rows. Start fresh checkpoints and reconcile
+   grants, peers and bindings. Collect before shutdown. A crash can lose the
+   interval after the last poll.
+4. `complete` indicates coverage independently of pagination. Once a new series
+   exceeds the epoch limit, existing rows continue and `complete` stays false
+   until restart. Alert and flag a collection gap. Never assume a missing row
+   means zero or subtract across epochs. Treat unexpected decreases or saturation
+   as accounting anomalies.
+5. On HTTP 409 refresh runtime state and restart the walk. On 503 back off and
+   retry. Correct invalid queries (400), authentication or Origin (401/403),
+   missing routes or tags (404), unsupported methods (405) and large bodies (413).
 
 ## Configuration and readiness
 

@@ -37,6 +37,8 @@ pub(super) enum Update {
 }
 
 struct Session {
+    meter: Option<Arc<super::traffic::PeerMeter>>,
+    observed: (usize, usize),
     index: u32,
     public_key: [u8; 32],
     allowed_ips: Vec<IpNetwork>,
@@ -45,6 +47,16 @@ struct Session {
 }
 
 impl Session {
+    fn observe(&mut self, allowed: bool) {
+        if let Some(meter) = &self.meter {
+            let (tx, rx) = self.tunnel.data_bytes();
+            let (old_tx, old_rx) = self.observed;
+            self.observed = (tx, rx);
+            let accepted = if allowed { rx.wrapping_sub(old_rx) } else { 0 };
+            meter.record(accepted, tx.wrapping_sub(old_tx));
+        }
+    }
+
     fn allows(&self, address: IpAddr) -> bool {
         self.allowed_ips
             .iter()
@@ -118,6 +130,8 @@ impl Device {
             let index = self.session_index(&mut allocated);
             let tunnel = self.tunnel(&peer, index)?;
             sessions.push(Session {
+                meter: peer.meter,
+                observed: (0, 0),
                 index,
                 public_key: peer.public_key.0,
                 allowed_ips: peer.allowed_ips,
@@ -362,7 +376,9 @@ impl Session {
         // A cookie reply is not proof of the peer's static identity or session key.
         let cookie = matches!(packet, Packet::PacketCookieReply(_));
         let result = self.tunnel.handle_verified_packet(packet, output);
-        if self.accept(result, cookie, address, outputs).await? {
+        let accepted = self.accept(result, cookie, address, outputs).await?;
+        self.observe(accepted);
+        if accepted {
             self.update_endpoint(address);
             self.flush(output, address, &outputs.sender, &outputs.sink.drops)
                 .await;
@@ -421,6 +437,7 @@ impl Session {
         sender: &UdpSender,
         drops: &AtomicU64,
     ) {
+        self.observe(true);
         match result {
             TunnResult::WriteToNetwork(packet) => {
                 while let Some(prelude) = self.tunnel.poll_outgoing_packet() {

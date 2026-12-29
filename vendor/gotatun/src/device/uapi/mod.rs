@@ -647,6 +647,7 @@ async fn on_api_set(
                     },
                     #[cfg(feature = "daita")]
                     daita_settings: peer.daita_settings().cloned(),
+                    traffic: peer.tunnel.traffic.clone(),
                     danger_timer_params: Some(peer.tunnel.timer_params().clone()),
                 }
             }

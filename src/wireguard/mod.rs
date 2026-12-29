@@ -28,6 +28,8 @@ mod peer_refresh;
 #[cfg(all(test, feature = "wireguard"))]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+mod traffic;
 
 use ipnetwork::IpNetwork;
 use std::io as stdio;
@@ -59,6 +61,7 @@ pub(crate) const MAX_DATAGRAM: usize = 2048;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 #[derive(Clone, Debug)]
 struct PeerSettings {
+    meter: Option<std::sync::Arc<traffic::PeerMeter>>,
     public_key: WireguardKey,
     preshared_key: Option<WireguardKey>,
     allowed_ips: Vec<IpNetwork>,

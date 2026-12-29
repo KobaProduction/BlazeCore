@@ -49,9 +49,31 @@ pub(super) fn generation_for(
         }
         return Ok(None);
     };
-    let generation = assemble(control, catalog, parts, factory, access);
+    let shared = shared_inbounds(validated);
+    let generation = assemble(control, catalog, parts, factory, access, shared);
     crate::clash_api::json_bytes(&crate::clash_api::dto::proxies(&generation))?;
     Ok(Some(generation))
+}
+
+fn shared_inbounds(validated: &ValidatedConfigs) -> std::collections::HashSet<String> {
+    use crate::config::{ResolvedConfig, ResolvedServerProxyConfig};
+    validated
+        .configs
+        .iter()
+        .filter_map(|config| {
+            let ResolvedConfig::Server(server) = config else {
+                return None;
+            };
+            if matches!(
+                server.protocol,
+                ResolvedServerProxyConfig::Shadowsocks { .. }
+            ) {
+                server.name.clone()
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn assemble(
@@ -60,11 +82,13 @@ fn assemble(
     parts: &mut Components<'_, '_>,
     factory: &ClientTransportFactory<'_>,
     managed_inbounds: Access,
+    shared_inbounds: std::collections::HashSet<String>,
 ) -> Arc<Generation> {
     let leaf_udp_support = crate::clash_api::dto::leaf_udp_support(&catalog);
     Arc::new(Generation {
         id,
         managed_inbounds,
+        shared_inbounds,
         #[cfg(all(
             any(unix, windows),
             any(feature = "flow-stack", not(target_os = "linux")),

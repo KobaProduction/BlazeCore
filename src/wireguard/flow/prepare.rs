@@ -20,7 +20,7 @@ impl Pending {
         backend: WireguardBackendPlan,
         resolver: &Arc<dyn Resolver>,
         previous: Option<&Prepared>,
-        managed: bool,
+        managed: Option<&Arc<crate::traffic::Registry>>,
     ) -> stdio::Result<Self> {
         let mut peers = Vec::new();
         for peer_config in &config.peers {
@@ -80,7 +80,7 @@ fn make_connector(
     config: &WireguardDeviceConfig,
     peers: &[PreparedPeer],
     previous: Option<&Prepared>,
-    managed: bool,
+    managed: Option<&Arc<crate::traffic::Registry>>,
 ) -> stdio::Result<Arc<Connector>> {
     let addresses = local_addresses(config)?;
     if let Some(connector) = previous.and_then(|previous| previous.reusable_connector(config)) {
@@ -91,11 +91,8 @@ fn make_connector(
         .flat_map(|peer| peer.config.allowed_ips.iter().copied())
         .collect();
     Ok(Arc::new(Connector {
-        server: if managed {
-            Server::new(config, peers, &addresses)
-        } else {
-            None
-        },
+        server: managed
+            .and_then(|registry| Server::new(config, peers, &addresses, registry.clone())),
         name: config.id.clone(),
         active: Mutex::new(None),
         addresses,
@@ -107,7 +104,7 @@ async fn resolve_endpoints(
     validated: &ValidatedConfigs,
     resolver: &Arc<dyn Resolver>,
     previous: Option<&Prepared>,
-    managed: bool,
+    managed: Option<&Arc<crate::traffic::Registry>>,
 ) -> stdio::Result<(Vec<Pending>, Connectors)> {
     let plans = flow_endpoints(validated)
         .map(WireguardDeviceConfig::prepare_backend)
@@ -198,6 +195,7 @@ impl Prepared {
                 .listeners
                 .iter()
                 .any(|listener| listener.management_api);
+        let managed = managed.then(|| &transport.resources().inbound_access().traffic);
         let (pending, connectors) =
             resolve_endpoints(validated, &resolver, previous, managed).await?;
         bind_clients(validated, &connectors)?;

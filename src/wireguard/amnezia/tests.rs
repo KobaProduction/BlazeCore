@@ -69,6 +69,7 @@ fn server(profile: Amnezia3Config) -> Device {
     let client_public = PublicKey::from(&client_secret);
     let preshared_key = [4; 32];
     let peer = PeerSettings {
+        meter: None,
         public_key: WireguardKey(*client_public.as_bytes()),
         preshared_key: Some(WireguardKey(preshared_key)),
         allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],

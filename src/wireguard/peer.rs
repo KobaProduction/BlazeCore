@@ -202,6 +202,7 @@ impl PreparedPeer {
         };
         Ok(Self {
             config: PeerSettings {
+                meter: None,
                 public_key: peer.public_key.clone(),
                 preshared_key: peer.pre_shared_key.clone(),
                 allowed_ips,

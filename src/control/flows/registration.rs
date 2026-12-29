@@ -44,7 +44,7 @@ impl FlowContext {
             metadata,
             chains: normalize(chains),
             rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
-            counters: accounting_counters(),
+            counters: accounting_counters(self),
             cancel: CancellationToken::new(),
             notes: info.notes,
             auto_selection: info.auto_selection,
@@ -90,11 +90,37 @@ fn restored_host(info: &mut FlowInfo, destination: &NetLocation) -> String {
         .take()
         .unwrap_or_else(|| hostname.unwrap_or("").to_owned())
 }
-fn accounting_counters() -> FlowCounters {
+fn accounting_counters(context: &FlowContext) -> FlowCounters {
+    let access = crate::inbound_access::accounting();
+    let traffic = register_traffic(context, access.as_deref());
     FlowCounters {
-        subject: crate::inbound_access::accounting(),
+        subject: access.map(|session| session.totals.clone()),
+        traffic,
         ..FlowCounters::default()
     }
+}
+
+fn register_traffic(
+    context: &FlowContext,
+    access: Option<&crate::inbound_access::Attribution>,
+) -> Option<Arc<crate::traffic::Counters>> {
+    let registry = context.registry.traffic.get()?;
+    if context.scope == "wireguard" {
+        return None;
+    }
+    let mut key = crate::traffic::query::Dimensions {
+        inbound_tag: Some(context.inbound.clone()),
+        protocol: Some(context.protocol.to_ascii_lowercase()),
+        ..Default::default()
+    };
+    if let Some(session) = access {
+        session.dimensions(&mut key);
+    } else if context.protocol == "Shadowsocks" {
+        key.subject_id = registry.shared_subject(context.generation, &context.inbound);
+    }
+    let row = registry.counters(key)?;
+    row.connect();
+    Some(row)
 }
 fn normalize(chains: Vec<String>) -> Vec<String> {
     if chains.is_empty() {

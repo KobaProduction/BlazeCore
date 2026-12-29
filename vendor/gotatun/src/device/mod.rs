@@ -513,6 +513,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             rate_limiter,
         );
 
+        tunn.traffic = peer_builder.traffic;
         if let Some(timer_params) = peer_builder.danger_timer_params {
             tunn.dangerously_set_timer_params(timer_params);
         }
@@ -824,6 +825,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                         continue;
                     }
 
+                    tunnel.record_inner(zerocopy::IntoBytes::as_bytes(&*packet).len(), 0);
                     if let Err(e) = tun_tx.send(packet).await {
                         tracing::trace!("buffered_tun_send.send failed");
                         return Err(Error::IoError(e));

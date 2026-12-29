@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json as value;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{ApiState, Body, error, json};
+use super::{ApiState, Body, error, inbound_access::scoped_route, json};
 use crate::config::{BindLocation, ClashApiConfig};
 use crate::inbound_access::InboundAccess;
 use crate::process::reload_requests::{Change, Mode, Operation, Outcome, Request as ReloadRequest};
@@ -18,6 +18,8 @@ pub(super) struct Management {
 }
 
 pub(super) enum AccessEndpoint {
+    Traffic,
+    Shared(String),
     Inbound(Option<String>),
     #[cfg(all(
         any(unix, windows),
@@ -189,10 +191,17 @@ impl Endpoint {
 
 impl AccessEndpoint {
     fn from_path(name: &str, tail: &[String]) -> Option<Self> {
+        if let [tag, action] = tail
+            && name == "inbound-access"
+            && action == "subject"
+        {
+            return Some(Self::Shared(tag.clone()));
+        }
         if tail.len() > 1 {
             return None;
         }
         match name {
+            "traffic" if tail.is_empty() => Some(Self::Traffic),
             "inbound-access" => Some(Self::Inbound(tail.first().cloned())),
             #[cfg(all(
                 any(unix, windows),
@@ -206,6 +215,7 @@ impl AccessEndpoint {
 
     fn supports_mutation(&self) -> bool {
         match self {
+            Self::Traffic | Self::Shared(_) => false,
             Self::Inbound(_) => true,
             #[cfg(all(
                 any(unix, windows),
@@ -224,18 +234,19 @@ impl AccessEndpoint {
         body: &[u8],
     ) -> Response<Body> {
         let runtime = &state.runtime;
+        let access = &management.access;
         match self {
-            Self::Inbound(None) => super::inbound_access::route(method, &management.access, body),
-            Self::Inbound(Some(tag)) => {
-                super::inbound_access::scoped_route(method, &tag, runtime, body)
-            }
+            Self::Shared(tag) => super::traffic::shared(method, &tag, runtime, access, body),
+            Self::Traffic => super::traffic::route(method, runtime, access, body).await,
+            Self::Inbound(None) => super::inbound_access::route(method, access, body),
+            Self::Inbound(Some(tag)) => scoped_route(method, &tag, runtime, body),
             #[cfg(all(
                 any(unix, windows),
                 any(feature = "flow-stack", not(target_os = "linux")),
                 any(feature = "wireguard", feature = "amneziawg")
             ))]
             Self::Wireguard(id) => {
-                let epoch = management.access.epoch();
+                let epoch = access.epoch();
                 super::wireguard::route(method, id.as_deref(), runtime, epoch, body).await
             }
         }
@@ -253,6 +264,10 @@ fn config_capabilities() -> serde_json::Value {
 
 fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> serde_json::Value {
     let mut capabilities = config_capabilities();
+    capabilities["traffic_stats"] = value!(1);
+    capabilities["shared_inbound_subject"] = value!(1);
+    capabilities["traffic_max_series"] = value!(crate::traffic::MAX_SERIES);
+    capabilities["traffic_max_page"] = value!(super::traffic::MAX_PAGE);
     if runtime
         .with_ready_generation(None, |active| active.has_scoped_inbound_access())
         .unwrap_or(false)

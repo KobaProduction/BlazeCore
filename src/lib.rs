@@ -116,6 +116,7 @@ mod tls_client_handler;
 #[cfg(test)]
 mod tls_fingerprint_tests;
 mod tls_server_handler;
+mod traffic;
 mod trojan_handler;
 mod tuic_packet;
 mod tuic_server;

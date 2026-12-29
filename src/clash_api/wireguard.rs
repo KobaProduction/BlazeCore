@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use super::{Body, error, json};
 use crate::{
-    config::wireguard::{WireguardKey, WireguardPeer},
+    config::wireguard::WireguardKey,
     control::runtime::ControlRuntime,
-    wireguard::live::{Directory, Error, Server, Snapshot},
+    wireguard::live::{Directory, Error, Server, Snapshot, Upsert},
 };
 
 #[derive(Deserialize)]
@@ -20,7 +20,7 @@ struct Mutation {
     server_id: String,
     revision: u64,
     #[serde(default)]
-    upsert: Vec<WireguardPeer>,
+    upsert: Vec<Upsert>,
     #[serde(default)]
     revoke: Vec<WireguardKey>,
 }
@@ -41,25 +41,29 @@ fn failure(reason: Error) -> Response<Body> {
 }
 
 fn snapshot(id: &str, epoch: &str, generation: u64, state: &Snapshot) -> Response<Body> {
-    let peers: Vec<_> = state
+    let peers = peer_list(state);
+    json(
+        StatusCode::OK,
+        &value!({ "server_id":id, "epoch":epoch, "generation":generation, "revision":state.revision, "peers":peers }),
+    )
+}
+
+fn peer_list(state: &Snapshot) -> Vec<serde_json::Value> {
+    state
         .peers()
-        .map(|peer| {
+        .map(|(peer, identity)| {
             value!({
                 "public_key": peer.public_key,
+                "subject_id": identity.subject_id,
+                "device_id": identity.device_id,
+                "peer_id": identity.peer_id,
                 "allowed_ips": peer.allowed_ips,
                 "has_pre_shared_key": peer.pre_shared_key.is_some(),
                 "persistent_keepalive": peer.persistent_keepalive,
                 "endpoint": peer.endpoint,
             })
         })
-        .collect();
-    json(
-        StatusCode::OK,
-        &value!({
-            "server_id":id, "epoch":epoch, "generation":generation,
-            "revision":state.revision, "peers":peers
-        }),
-    )
+        .collect()
 }
 
 pub(super) fn available(runtime: &ControlRuntime) -> bool {

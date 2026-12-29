@@ -318,7 +318,10 @@ impl PreparationServices<'_> {
         apply_managed_tun_defaults(&mut validated.configs);
         initialize_controller(control, validated, previous.is_some())?;
         let control_generation = match control {
-            Some(control) => Some(control.runtime.prepare(validated).await?),
+            Some(control) => {
+                control.runtime.flows.attach_traffic(self.resources);
+                Some(control.runtime.prepare(validated).await?)
+            }
             None => None,
         };
         if let Some(previous) = previous {

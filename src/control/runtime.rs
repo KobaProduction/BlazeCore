@@ -16,6 +16,7 @@ use super::selection::{SelectionOwner, SelectionView};
 use crate::config::{ControlConfig, ValidatedConfigs};
 
 pub struct Generation {
+    pub(crate) shared_inbounds: std::collections::HashSet<String>,
     #[cfg(all(
         any(unix, windows),
         any(feature = "flow-stack", not(target_os = "linux")),
@@ -50,6 +51,7 @@ impl Generation {
             rules: Vec::new(),
             probes,
             leaf_udp_support: Default::default(),
+            shared_inbounds: Default::default(),
         })
     }
 

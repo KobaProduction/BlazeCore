@@ -65,6 +65,13 @@ impl From<WireGuardError> for TunnResult {
     }
 }
 
+/// Plaintext projection of the peer counters for userspace management.
+/// Implementations must not block or retain packet buffers.
+pub trait PeerTraffic: Send + Sync + std::fmt::Debug {
+    /// Report inner IP lengths without wire framing, padding or control messages.
+    fn record(&self, received: usize, sent: usize);
+}
+
 /// Tunnel represents a point-to-point WireGuard connection.
 pub struct Tunn<R: RngCore + Send = StdRng> {
     /// The handshake currently in progress.
@@ -77,7 +84,8 @@ pub struct Tunn<R: RngCore + Send = StdRng> {
     /// Used to find the next index in `sessions` with `session_counter % N_SESSIONS`.
     session_counter: usize,
     /// Queue to store blocked packets.
-    packet_queue: VecDeque<Packet>,
+    packet_queue: VecDeque<(Packet, usize)>,
+    pub(crate) traffic: Option<Arc<dyn PeerTraffic>>,
 
     /// Keeps tabs on the expiring timers.
     timers: timers::Timers,
@@ -138,10 +146,28 @@ impl<R: RngCore + Send> Tunn<R> {
             rx_bytes: Default::default(),
 
             packet_queue: VecDeque::new(),
+            traffic: None,
             timers: Timers::new(persistent_keepalive),
 
             rate_limiter,
             jitter_rng,
+        }
+    }
+
+    // Default devices retain the upstream diagnostic semantics. Managed
+    // peers project the same counters onto accepted inner IP traffic.
+    fn record_wire(&mut self, received: usize, sent: usize) {
+        if self.traffic.is_none() {
+            self.rx_bytes = self.rx_bytes.wrapping_add(received);
+            self.tx_bytes = self.tx_bytes.wrapping_add(sent);
+        }
+    }
+
+    pub(crate) fn record_inner(&mut self, received: usize, sent: usize) {
+        if let Some(traffic) = &self.traffic {
+            self.rx_bytes = self.rx_bytes.wrapping_add(received);
+            self.tx_bytes = self.tx_bytes.wrapping_add(sent);
+            traffic.record(received, sent);
         }
     }
 
@@ -201,7 +227,17 @@ impl<R: RngCore + Send> Tunn<R> {
     /// clamped to not exceed MTU.
     pub fn handle_outgoing_packet(
         &mut self,
+        packet: Packet,
+        tun_mtu: Option<&mut MtuWatcher>,
+    ) -> Option<WgKind> {
+        let inner_len = packet.len();
+        self.send_inner(packet, inner_len, tun_mtu)
+    }
+
+    fn send_inner(
+        &mut self,
         mut packet: Packet,
+        inner_len: usize,
         tun_mtu: Option<&mut MtuWatcher>,
     ) -> Option<WgKind> {
         if let Some(tun_mtu) = tun_mtu {
@@ -209,10 +245,13 @@ impl<R: RngCore + Send> Tunn<R> {
         }
 
         match self.encapsulate_with_session(packet) {
-            Ok(encapsulated_packet) => Some(encapsulated_packet.into()),
+            Ok(encapsulated_packet) => {
+                self.record_inner(0, inner_len);
+                Some(encapsulated_packet.into())
+            }
             Err(packet) => {
                 // If there is no session, queue the packet for future retry
-                self.queue_packet(packet);
+                self.queue_packet(packet, inner_len);
                 // Initiate a new handshake if none is in progress
                 self.format_handshake_initiation(false).map(Into::into)
             }
@@ -233,7 +272,7 @@ impl<R: RngCore + Send> Tunn<R> {
             if !packet.is_keepalive() {
                 self.timer_tick(TimerName::TimeLastDataPacketSent);
             }
-            self.tx_bytes += packet.as_bytes().len();
+            self.record_wire(0, packet.as_bytes().len());
             Ok(packet)
         } else {
             Err(packet)
@@ -261,7 +300,7 @@ impl<R: RngCore + Send> Tunn<R> {
 
         let n_bytes = p.as_bytes().len();
         let (packet, session) = self.handshake.receive_handshake_initialization(p)?;
-        self.rx_bytes += n_bytes;
+        self.record_wire(n_bytes, 0);
 
         // Store new session in next slot
         let slot = self.next_session_slot();
@@ -271,7 +310,7 @@ impl<R: RngCore + Send> Tunn<R> {
         self.timer_tick(TimerName::TimeLastPacketSent);
         self.timer_tick_session_established(false, slot); // New session established, we are not the initiator
 
-        self.tx_bytes += packet.as_bytes().len();
+        self.record_wire(0, packet.as_bytes().len());
 
         Ok(TunnResult::WriteToNetwork(packet.into()))
     }
@@ -287,7 +326,7 @@ impl<R: RngCore + Send> Tunn<R> {
         );
 
         let session = self.handshake.receive_handshake_response(&p)?;
-        self.rx_bytes += p.as_bytes().len();
+        self.record_wire(p.as_bytes().len(), 0);
 
         let mut p = p.into_bytes();
         p.truncate(0);
@@ -304,7 +343,7 @@ impl<R: RngCore + Send> Tunn<R> {
         self.set_current_session(slot);
 
         tracing::debug!("Sending keepalive");
-        self.tx_bytes += keepalive_packet.as_bytes().len();
+        self.record_wire(0, keepalive_packet.as_bytes().len());
 
         Ok(TunnResult::WriteToNetwork(keepalive_packet.into())) // Send a keepalive as a response
     }
@@ -390,7 +429,7 @@ impl<R: RngCore + Send> Tunn<R> {
         self.set_current_session(slot);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
-        self.rx_bytes += decapsulated_packet.as_bytes().len();
+        self.record_wire(decapsulated_packet.as_bytes().len(), 0);
 
         Ok(decapsulated_packet)
     }
@@ -422,7 +461,7 @@ impl<R: RngCore + Send> Tunn<R> {
         self.timer_tick(TimerName::TimeLastPacketSent);
         self.update_rekey_timeout();
 
-        self.tx_bytes += packet.as_bytes().len();
+        self.record_wire(0, packet.as_bytes().len());
 
         Some(packet)
     }
@@ -436,19 +475,19 @@ impl<R: RngCore + Send> Tunn<R> {
     pub fn get_queued_packets(&mut self, tun_mtu: &mut MtuWatcher) -> impl Iterator<Item = WgKind> {
         std::iter::from_fn(|| {
             self.dequeue_packet()
-                .and_then(|packet| self.handle_outgoing_packet(packet, Some(tun_mtu)))
+                .and_then(|(packet, len)| self.send_inner(packet, len, Some(tun_mtu)))
         })
     }
 
     /// Push packet to the back of the queue.
-    fn queue_packet(&mut self, packet: Packet) {
+    fn queue_packet(&mut self, packet: Packet, inner_len: usize) {
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
             // Drop if too many are already in queue
-            self.packet_queue.push_back(packet);
+            self.packet_queue.push_back((packet, inner_len));
         }
     }
 
-    fn dequeue_packet(&mut self) -> Option<Packet> {
+    fn dequeue_packet(&mut self) -> Option<(Packet, usize)> {
         self.packet_queue.pop_front()
     }
 

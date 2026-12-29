@@ -1433,12 +1433,16 @@ impl Tunn {
     /// * Data bytes received
     pub fn stats(&self) -> (Option<Duration>, usize, usize, f32, Option<u32>) {
         let time = self.time_since_last_handshake();
-        let tx_bytes = self.tx_bytes;
-        let rx_bytes = self.rx_bytes;
+        let (tx_bytes, rx_bytes) = self.data_bytes();
         let loss = self.estimate_loss();
         let rtt = self.handshake.last_rtt;
 
         (time, tx_bytes, rx_bytes, loss, rtt)
+    }
+
+    /// The same inner IP counters as stats(), without computing loss or handshake age.
+    pub fn data_bytes(&self) -> (usize, usize) {
+        (self.tx_bytes, self.rx_bytes)
     }
 }
 

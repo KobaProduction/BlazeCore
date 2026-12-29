@@ -62,7 +62,7 @@ TUIC 入站应选择 `managed_users: true` 或一组静态的 `uuid` 和 `passwo
 
 OCI 镜像使用 UID 和 GID `65532` 运行。若将套接字放在卷中，请在容器内将套接字目录的所有权授予该 UID，并将权限设为 `0700`。共享套接字的控制器需要对应的用户身份，并且必须提供 bearer 令牌。使用 rootless Docker 时，请在容器内检查所有权，因为宿主机会将这些 ID 映射为其他值。
 
-访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 使用独立的动态对等端目录。下文的主体流量统计仅涵盖受管代理会话。
+访问授权由内层代理协议决定。TLS、REALITY 和 XHTTP 承载已认证的会话。基于 QUIC 的 XHTTP 与基于 TCP 的 XHTTP 使用同一授权目录。[WireGuard 和 AmneziaWG](/zh-cn/protocols/wireguard/) 使用独立的动态对等端目录。跨目录查询请使用下文的统一流量统计。
 
 ## WayLane Node 的 WireGuard 和 AmneziaWG 对等端
 
@@ -80,6 +80,7 @@ OCI 镜像使用 UID 和 GID `65532` 运行。若将套接字放在卷中，请�
   "server_id": "server:name:ZWRnZQ",
   "revision": 12,
   "upsert": [{
+    "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
     "allowed_ips": ["10.77.0.2/32", "fd77::2/128"]
   }],
@@ -96,6 +97,7 @@ POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
   "server_id": "server:name:ZWRnZQ",
   "revision": 13,
   "peers": [{
+    "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
     "allowed_ips": ["10.77.0.2/32", "fd77::2/128"],
     "has_pre_shared_key": false,
@@ -132,7 +134,7 @@ POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
 字节计数累计当前及已关闭的流量，采用与 Clash 控制器相同的统计位置。计数达到无符号 64 位上限后停止增加，
 以十进制字符串表示，便于精确解析。快照省略协议凭据。`subjects` 数组按主体 UUID 排序。对于 H2Mux、AnyTLS、Hysteria2 和 TUIC，已认证的承载连接计为一个会话，其子流量计入累计字节。NaiveProxy 独立验证每个 HTTP/2 CONNECT，会话数表示已准入的 CONNECT 隧道数。撤销会影响该主体的隧道，即使其他主体共用该 HTTP/2 连接。生成快照时，刚被取消的转发仍可能正在收尾。
 
-需要持久统计时，从此接口读取累计值，并按进程代保留最近一次采集的数值。活跃流视图仅包含当前连接。
+此处只统计所选目录的受管代理会话。活跃流视图仅包含当前连接。
 
 `POST /v1/inbound-access` 按给定的进程代和修订号应用一次原子变更：
 
@@ -144,8 +146,9 @@ POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
     "op": "upsert",
     "grant": {
       "subject": "5b9726bc-f1b4-411f-b5ab-be64d13e599f",
+      "subject_id": "family",
       "credentials": [
-        {"protocol": "vless", "uuid": "b7ffbaab-0f38-47c7-bbe3-3be37facbf1b"}
+        {"protocol": "vless", "device_id": "phone", "uuid": "b7ffbaab-0f38-47c7-bbe3-3be37facbf1b"}
       ],
       "expires_at": 1800000000
     }
@@ -165,7 +168,7 @@ VLESS 和 VMess 凭据使用 `protocol: vless` 或 `protocol: vmess`，以及 `u
 | `replace` | `grants` | 验证并原子替换全部授权。空数组将撤销全部访问权限。 |
 
 替换操作拒绝重复的主体或凭据。撤销、改变主体的凭据集合或到期会取消相应会话。
-原授权仍有效且凭据集合不变时，续期会保留现有会话。
+原授权仍有效且凭据集合及标识不变时，续期会保留现有会话。
 服务器将接受的到期时间转换为单调时钟上的截止时间，用于检查新连接和现有会话。
 系统时钟的校正不会改变该截止时间。
 
@@ -183,6 +186,95 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 协议凭据以主体的身份认证会话。注册设备需要另外证明设备持有自己的密钥。为每台设备分配独立的凭据可以分别轮换，但复制的凭据仍可用同等权限打开另一个会话。
 
 <a id="configuration-and-readiness"></a>
+## 统一流量统计
+
+通过同一个受保护的本地管理连接调用 `GET /v1/runtime/capabilities`。
+`traffic_stats: 1` 表示支持流量查询和授权中的外部标识。
+`traffic_max_page` 为 1024，`traffic_max_series` 为 262144。
+`shared_inbound_subject: 1` 表示支持下述 Shadowsocks 绑定。
+根据当前配置，`wireguard_peers: 1` 表示可管理隧道服务器，
+`scoped_inbound_access: 1` 表示可按入站标签管理授权目录。
+请求使用 JSON，不带 Origin 头。流量响应带有 `Cache-Control: no-store`。
+
+### 分配标识
+
+标识应使用 1–128 个 ASCII 字母、数字、点、下划线或连字符。标识和入站名中禁止放入凭据、密钥、个人信息或端点地址。完整替换时重新提交所有标识。
+
+* 授权可以用 `subject_id` 表示订阅。`subject` 是用于准入和撤销的 UUIDv4。只提供 `subject` 时，统计使用其规范化的 UUID。只提供 `subject_id` 时，该值必须是 UUIDv4。多个授权可以指向同一订阅。每条凭据可附带 `device_id`。共用凭据时请省略它，服务器无法识别使用副本的设备。修改标识会取消旧会话。按标签管理 VLESS 时使用 `POST /v1/inbound-access/{tag}`，附上 `epoch`、`generation`、该目录的 `revision`，并选择 `replace` 或 `revoke`。
+* 更新对等端时可提供 `subject_id`、`device_id` 和 `peer_id`。指定设备必须同时指定订阅。每台服务器内的对等端 ID 必须唯一，允许同一设备拥有多个对等端。省略 ID 时将从服务器 ID 和公钥生成匿名标识，轮换密钥会改变它。为保持连续性，请在同一批次撤销旧公钥并为新公钥提供相同的显式标识。可在服务器快照中核对。保持服务器名和入站标签稳定。
+* 对于单个订阅独占的具名直连 Shadowsocks 入站，调用 `PUT /v1/inbound-access/{tag}/subject`，请求体为 `{"epoch":"c1369869-878f-4835-91ae-7ca430616cbb","generation":7,"subject_id":"family"}`。HTTP 200 返回绑定。将 `subject_id` 显式设为 `null` 可以解除绑定。仅影响当前配置代中新注册的流，重载后需重新绑定。准入和密码保持不变，撤销密码需要修改配置。多个订阅共用密码时不要绑定，订阅和设备维度将为空。历史数据不会重新分配。
+
+### 查询和响应格式
+
+[流量 v1 的 JSON Schema](/schemas/traffic-v1.schema.json) 定义了查询、响应页及共用入站绑定。
+
+不带请求体的 `GET /v1/traffic` 和以 `{}` 为请求体的只读 `POST /v1/traffic` 都返回一个总计。POST 可使用以下可选字段。未知字段会被拒绝，读取不会清零。
+
+| 字段 | JSON 类型及含义 |
+| --- | --- |
+| `group_by` | 字符串，默认为 `total`。还支持 `detail`、`subject`、`device`、`peer`、`protocol`、`inbound`、`server`。 |
+| `filter` | 对象，可包含 `subject_id`、`device_id`、`peer_id`、`inbound_tag`、`protocol`、`server_id`。分组前对全部条件做区分大小写的字符串精确匹配。缺失或为空表示不限。 |
+| `limit` | 1–1024 的整数，默认 256。 |
+| `after` | 非负整数，默认 0。后续页使用 `next_after` 并提供两个版本字段。 |
+| `epoch`、`generation` | 实例 UUID 字符串和无符号 64 位配置代号。提供的值必须与运行中实例一致。 |
+
+以下示例查询某订阅的第一页明细。
+
+```json
+{"group_by":"detail","filter":{"subject_id":"family"},"limit":1}
+```
+
+```json
+{
+  "epoch": "c1369869-878f-4835-91ae-7ca430616cbb",
+  "generation": 7,
+  "group_by": "detail",
+  "complete": true,
+  "next_after": 15,
+  "rows": [{
+    "id": 15,
+    "subject_id": "family",
+    "device_id": "phone",
+    "peer_id": "mobile-1",
+    "inbound_tag": "edge",
+    "protocol": "wireguard",
+    "server_id": "server:name:ZWRnZQ",
+    "byte_basis": "inner_ip",
+    "uplink_bytes": "1300",
+    "downlink_bytes": "6192",
+    "active_connections": null,
+    "last_activity_ms": 1800000000123,
+    "rate": {"uplink_bytes_per_second":"120","downlink_bytes_per_second":"320"}
+  }]
+}
+```
+
+保持分组和筛选条件不变，直到 `next_after` 为空。
+
+```json
+{
+  "epoch":"c1369869-878f-4835-91ae-7ca430616cbb","generation":7,
+  "group_by":"detail","filter":{"subject_id":"family"},"limit":1,"after":15
+}
+```
+
+每条明细有正整数 `id` 及上述六个可空字符串维度，一个实例内每种组合对应一行。代理建立流时登记，隧道对等端首次传送内部数据时登记。空闲身份清单请查看授权或对等端目录。`device` 按订阅和设备分组，`peer` 按服务器和对等端分组。其余分组仅保留指定维度。缺失标识及被合并的维度为空，未归属流量也计入总数。分组 ID 只表示第一个匹配行的位置。空总计字节数为零。每个视图内每行仅计一次，请勿叠加多个视图或另外加上 Clash 和授权计数。
+
+### 计数含义和可用性
+
+* `uplink_bytes` 为收到的客户端明文，`downlink_bytes` 为发往客户端的明文。两者都是以十进制字符串表示的无符号 64 位累计值，达到上限后停止增长。计量点位于协议边界，排除外层加密、封装、握手和保活，无法证明应用已收到数据。
+* 代理的 `byte_basis` 为 `relay_payload`，沿用 TCP 和 UDP 转发计数，包括受管 VLESS、VMess、Trojan、Hysteria2、AnyTLS、NaiveProxy、TUIC 以及静态 Shadowsocks。受管 WireGuard 和 AmneziaWG 的计量方式是 `inner_ip`。使用对等端内部计数，接收方向统计解封装后通过检查的包，发送方向统计封装时填充前的包，包括内部 IP 和传输层头部、确认及重传。隧道内的转发流不会重复计数。`mixed` 表示合并两种口径。总量覆盖已接入计数的入站，范围以外的原始 IP 转发、管理请求、出站接口和外层开销均不在内。
+* `active_connections` 为已登记的活跃转发流数，包括子流和 UDP 流。对等端及包含对等端的分组返回空值。`last_activity_ms` 是最近非零流量的 Unix 毫秒时间戳，未知时为空。空闲和撤销后的记录仍可读取。
+* `rate` 要求所有成员都具备两次近期采样，否则为空。每秒速率为十进制字符串。读取时用单调时钟采样，一秒内使用缓存，超过 30 秒则放弃该间隔。聚合速率相加的各采样窗口可能不同。需要精确区间时请使用累计值之差。
+
+### WayLane Node 采集建议
+
+1. 分页查询 `detail`，从游标向后扫描。汇总请求会扫描整个集合。最多同时进行两个查询。分页不是原子快照，每轮从零开始读取已有行的变化。
+2. 以 Node 本地实例引用、`epoch` 和明细 `id` 为键，原子保存两个精确整数及其增量。串行采集或拒绝过期更新，相同读数重复提交的增量为零。Node 标识、配置引用、订阅策略、配额和计费由 WayLane 管理。
+3. `generation` 表示读取时的配置代。重载、重连、保持维度不变的密钥轮换和对等端目录修订均保留累计值。重新加载文件可能重启隧道提供程序。即使目录和累计值保留，客户端也可能需要重新握手。维度变化时另建记录。撤销后请再次读取收尾流量。重启会改变 `epoch` 并清空内存记录，需重新建立检查点并同步授权、对等端和绑定。停机前请采集一次。崩溃可能造成上次采集后的数据丢失。
+4. `complete` 表示统计覆盖情况，与分页无关。超过实例上限时已有行继续计数，`complete` 保持为 false 直到重启。请报警并标记缺口。不要将缺失行当作零或跨实例相减。遇到计数下降或饱和时请检查。
+5. HTTP 409 时刷新运行状态并重新分页。503 时退避重试。其余错误请检查请求格式（400）、认证或 Origin（401/403）、路径和标签（404）、方法（405）及请求大小（413）。
+
 ## 配置和就绪状态
 
 `GET /v1/runtime` 返回进程代 `epoch`，以及包含已发布配置代 `generation` 和就绪状态 `ready` 的一致快照。运行时在启动、激活配置或停止期间会返回 HTTP 503。首次发布配置前，配置代为 `null`。就绪表示运行时的服务图已经激活。路由健康状态需单独观测。

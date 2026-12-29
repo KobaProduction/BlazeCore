@@ -86,6 +86,7 @@ fn peer_config(provider: WireguardProvider, private: u8) -> WireguardDeviceConfi
 }
 fn peer_settings(remote: u8, endpoint: Option<SocketAddr>) -> PeerSettings {
     PeerSettings {
+        meter: None,
         public_key: serde_json::from_value(serde_json::json!(public(remote))).unwrap(),
         preshared_key: Some(WireguardKey([43; 32])),
         allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],

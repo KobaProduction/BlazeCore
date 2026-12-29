@@ -1,9 +1,10 @@
 //! Process-local adapter for managed inbound grants and traffic accounting.
+mod accounting;
+pub(crate) use accounting::{Accounting, Attribution};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA256};
@@ -32,6 +33,7 @@ pub(crate) type VmessKeys = Vec<(Credential, Arc<InboundKey>)>;
 
 #[derive(Default)]
 struct ProtocolKeys {
+    identities: BTreeMap<Subject, Identities>,
     vmess: VmessKeys,
     tuic: Vec<TuicCredential>,
 }
@@ -42,6 +44,7 @@ pub(crate) struct PreparedChange {
 }
 
 pub(crate) struct InboundAccess {
+    pub(crate) traffic: Arc<crate::traffic::Registry>,
     epoch: Arc<str>,
     state: Mutex<State>,
     limits: Arc<AccessLimits>,
@@ -58,7 +61,17 @@ struct State {
     retired: bool,
 }
 
+type Identities = BTreeMap<Credential, Identity>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    subject_id: String,
+    protocol: &'static str,
+    device_id: Option<String>,
+}
+
 struct Account {
+    identities: Identities,
     accounting: Arc<Accounting>,
     permits: Arc<Semaphore>,
     subject_permits: Arc<Semaphore>,
@@ -71,46 +84,8 @@ struct Lease {
     revoked: CancellationToken,
 }
 
-pub(crate) struct Accounting {
-    subject: Subject,
-    upload: AtomicU64,
-    download: AtomicU64,
-}
-
-impl std::fmt::Debug for Accounting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Accounting").finish_non_exhaustive()
-    }
-}
-
-impl Accounting {
-    pub(crate) fn subject(&self) -> Subject {
-        self.subject
-    }
-
-    pub(crate) fn upload(&self, bytes: usize) {
-        accumulate(&self.upload, bytes);
-    }
-
-    pub(crate) fn download(&self, bytes: usize) {
-        accumulate(&self.download, bytes);
-    }
-}
-
-fn accumulate(counter: &AtomicU64, bytes: usize) {
-    let mut previous = counter.load(Ordering::Relaxed);
-    while let Err(current) = counter.compare_exchange_weak(
-        previous,
-        previous.saturating_add(bytes as u64),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        previous = current;
-    }
-}
-
 pub struct AccessSession {
-    accounting: Arc<Accounting>,
+    accounting: Arc<Attribution>,
     deadline: watch::Receiver<Instant>,
     revoked: CancellationToken,
     _permit: OwnedSemaphorePermit,
@@ -118,10 +93,10 @@ pub struct AccessSession {
 }
 
 tokio::task_local! {
-    static ACCOUNTING: Option<Arc<Accounting>>;
+    static ACCOUNTING: Option<Arc<Attribution>>;
 }
 
-pub(crate) fn accounting() -> Option<Arc<Accounting>> {
+pub(crate) fn accounting() -> Option<Arc<Attribution>> {
     ACCOUNTING.try_with(Clone::clone).ok().flatten()
 }
 
@@ -205,6 +180,7 @@ impl Default for InboundAccess {
     fn default() -> Self {
         Self {
             epoch: crate::uuid_util::generate_uuid().into(),
+            traffic: Arc::default(),
             state: Mutex::new(State::default()),
             limits: Arc::new(AccessLimits::default()),
             vmess_probes: Arc::new(Semaphore::new(16)),
@@ -233,7 +209,10 @@ impl InboundAccess {
             return None;
         }
         Some(AccessSession {
-            accounting: account.accounting.clone(),
+            accounting: Arc::new(Attribution {
+                totals: account.accounting.clone(),
+                identity: account.identities.get(&credential).cloned(),
+            }),
             deadline: lease.deadline.subscribe(),
             revoked: lease.revoked.clone(),
             _permit: account.permits.clone().try_acquire_owned().ok()?,
@@ -323,7 +302,7 @@ impl State {
         self.vmess_keys = vmess;
         self.tuic_keys = tuic;
         self.revoke(&applied.invalidated);
-        self.refresh_accounts(subjects, clock, limits, slots);
+        self.refresh_accounts(subjects, keys.identities, clock, limits, slots);
         Ok(applied)
     }
     fn revoke(&mut self, invalidated: &[Subject]) {
@@ -340,6 +319,7 @@ impl State {
     fn refresh_accounts(
         &mut self,
         subjects: BTreeSet<Subject>,
+        mut identities: BTreeMap<Subject, Identities>,
         clock: Clock,
         limits: &AccessLimits,
         slots: OwnedSemaphorePermit,
@@ -351,6 +331,7 @@ impl State {
                 .accounts
                 .entry(subject)
                 .or_insert_with(|| Account::new(subject, limits));
+            account.identify(identities.remove(&subject).unwrap_or_default());
             account.refresh_lease(grant.expires_at, clock);
         }
     }
@@ -399,6 +380,7 @@ fn granted_subjects(change: &Change) -> BTreeSet<Subject> {
 impl Account {
     fn new(subject: Subject, limits: &AccessLimits) -> Self {
         Self {
+            identities: Identities::default(),
             accounting: Arc::new(Accounting {
                 subject,
                 upload: AtomicU64::new(0),
@@ -407,6 +389,15 @@ impl Account {
             permits: Arc::new(Semaphore::new(SESSION_LIMIT)),
             subject_permits: limits.subject_sessions(subject),
             lease: None,
+        }
+    }
+
+    fn identify(&mut self, identities: Identities) {
+        if self.identities != identities {
+            if let Some(old) = self.lease.take() {
+                old.revoked.cancel();
+            }
+            self.identities = identities;
         }
     }
 

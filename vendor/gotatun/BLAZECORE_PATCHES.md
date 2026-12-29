@@ -13,3 +13,10 @@ most-specific AllowedIPs source-to-peer check still runs on every packet.
 Cryptography, handshake, key handling, replay protection and peer selection
 are unchanged. Real encrypted WG/AWG regression tests live in
 `src/wireguard/packet_wire_tests.rs`.
+
+Managed peers opt into inner IP length accounting through `PeerTraffic`.
+Their existing peer counters exclude handshake, keepalive and padding. The
+queue retains the original length until successful encapsulation. Receive
+accounting follows decoding and the source ownership check. Each increment
+also updates the epoch totals so that retiring a peer needs no final poll.
+Peers without a sink retain the upstream diagnostic counters.

@@ -272,6 +272,7 @@ fn generation_with_resources(
         catalog,
         rules: Vec::new(),
         probes: ProbeState::new(resolver, Vec::new(), resources),
+        shared_inbounds: Default::default(),
         leaf_udp_support: HashMap::new(),
     }
 }

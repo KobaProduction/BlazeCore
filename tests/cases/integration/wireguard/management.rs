@@ -22,6 +22,9 @@ use tokio_util::task::AbortOnDropHandle;
 const SECRET: &str = "local-wireguard-peer-test-secret-only-for-fixtures";
 const ROOT: &str = "/v1/wireguard-peers";
 
+#[path = "traffic.rs"]
+mod traffic;
+
 fn control_path(_directory: &Path) -> PathBuf {
     #[cfg(windows)]
     return format!(r"\\.\pipe\blazecore-{:032x}", rand::random::<u128>()).into();
@@ -64,12 +67,15 @@ async fn control_stream(path: &Path) -> ControlStream {
 }
 
 async fn request(path: &Path, uri: &str, body: Option<Value>) -> (u16, Value) {
+    send_control(path, control_request(uri, body)).await
+}
+
+async fn send_control(path: &Path, req: hyper::Request<Full<Bytes>>) -> (u16, Value) {
     let stream = control_stream(path).await;
     let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
     let _task = AbortOnDropHandle::new(tokio::spawn(connection));
-    let req = control_request(uri, body);
     let response = client.send_request(req).await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

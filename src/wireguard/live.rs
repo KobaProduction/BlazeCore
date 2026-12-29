@@ -25,7 +25,60 @@ pub(crate) type Directory = BTreeMap<String, Arc<Server>>;
 type Key = [u8; 32];
 type Entries = BTreeMap<Key, Arc<Entry>>;
 
+use super::traffic::PeerMeter;
+use crate::traffic::{Registry, query::Dimensions};
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Upsert {
+    pub subject_id: Option<String>,
+    pub device_id: Option<String>,
+    pub peer_id: Option<String>,
+    #[serde(flatten)]
+    pub peer: WireguardPeer,
+}
+
+fn default_peer_id(server: &str, key: &Key) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"blazecore:peer:v1:");
+    hash.update(server.as_bytes());
+    hash.update(key);
+    format!("key-{}", hash.finalize().to_hex())
+}
+
+impl Upsert {
+    fn validate(&self) -> Result<(), Error> {
+        let ids = [&self.subject_id, &self.device_id, &self.peer_id];
+        if ids
+            .into_iter()
+            .flatten()
+            .any(|id| !crate::traffic::valid_id(id))
+            || self.device_id.is_some() && self.subject_id.is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    fn dimensions(&self, server: &Server) -> Result<Dimensions, Error> {
+        self.validate()?;
+        let peer_id = self
+            .peer_id
+            .clone()
+            .unwrap_or_else(|| default_peer_id(&server.id, &self.peer.public_key.0));
+        Ok(Dimensions {
+            subject_id: self.subject_id.clone(),
+            device_id: self.device_id.clone(),
+            peer_id: Some(peer_id),
+            inbound_tag: server.tag.clone(),
+            protocol: Some(server.protocol.into()),
+            server_id: Some(server.id.clone()),
+        })
+    }
+}
+
 pub(crate) struct Server {
+    id: String,
+    registry: Arc<Registry>,
     pub tag: Option<String>,
     pub protocol: &'static str,
     private: WireguardKey,
@@ -45,8 +98,52 @@ struct Entry {
     prepared: PreparedPeer,
 }
 
+impl Entry {
+    fn identity(&self) -> &Dimensions {
+        &self
+            .prepared
+            .config
+            .meter
+            .as_ref()
+            .expect("managed peer")
+            .key
+    }
+}
+
+fn protocol(config: &WireguardDeviceConfig) -> &'static str {
+    if config.amnezia.is_some() {
+        "amneziawg"
+    } else {
+        "wireguard"
+    }
+}
+
+fn initial_peer(
+    config: &WireguardDeviceConfig,
+    prepared: &PreparedPeer,
+    registry: &Arc<Registry>,
+) -> PreparedPeer {
+    let mut prepared = prepared.clone();
+    let key = Dimensions {
+        peer_id: Some(default_peer_id(&config.id, &prepared.config.public_key.0)),
+        server_id: Some(config.id.clone()),
+        inbound_tag: config
+            .inbound
+            .as_ref()
+            .and_then(|inbound| inbound.name.clone()),
+        protocol: Some(protocol(config).into()),
+        ..Default::default()
+    };
+    prepared.config.meter = Some(PeerMeter::new(registry.clone(), key));
+    prepared
+}
+
 impl Snapshot {
-    fn initial(config: &WireguardDeviceConfig, peers: &[PreparedPeer]) -> Arc<Self> {
+    fn initial(
+        config: &WireguardDeviceConfig,
+        peers: &[PreparedPeer],
+        registry: &Arc<Registry>,
+    ) -> Arc<Self> {
         let entries = config
             .peers
             .iter()
@@ -56,7 +153,7 @@ impl Snapshot {
                     peer.public_key.0,
                     Arc::new(Entry {
                         peer: peer.clone(),
-                        prepared: prepared.clone(),
+                        prepared: initial_peer(config, prepared, registry),
                     }),
                 )
             })
@@ -67,8 +164,10 @@ impl Snapshot {
         })
     }
 
-    pub fn peers(&self) -> impl Iterator<Item = &WireguardPeer> {
-        self.entries.values().map(|item| &item.peer)
+    pub fn peers(&self) -> impl Iterator<Item = (&WireguardPeer, &Dimensions)> {
+        self.entries
+            .values()
+            .map(|item| (&item.peer, item.identity()))
     }
 
     pub(super) fn prepared(&self) -> Vec<PreparedPeer> {
@@ -98,20 +197,19 @@ impl Server {
         config: &WireguardDeviceConfig,
         peers: &[PreparedPeer],
         local: &[IpAddr],
+        registry: Arc<Registry>,
     ) -> Option<Arc<Self>> {
         let inbound = config.inbound.as_ref()?;
         let listen = config.listen?;
         Some(Arc::new(Self {
             tag: inbound.name.clone(),
-            protocol: if config.amnezia.is_some() {
-                "amneziawg"
-            } else {
-                "wireguard"
-            },
+            protocol: protocol(config),
+            id: config.id.clone(),
             private: config.private_key.clone(),
             local: local.to_vec(),
             listen,
-            state: RwLock::new(Snapshot::initial(config, peers)),
+            state: RwLock::new(Snapshot::initial(config, peers, &registry)),
+            registry,
             commands: Mutex::new(None),
         }))
     }
@@ -143,7 +241,7 @@ impl Server {
     pub async fn apply(
         self: Arc<Self>,
         revision: u64,
-        upsert: Vec<WireguardPeer>,
+        upsert: Vec<Upsert>,
         revoke: Vec<WireguardKey>,
         valid: Box<dyn FnOnce() -> bool + Send>,
     ) -> Result<Arc<Snapshot>, Error> {
@@ -161,7 +259,7 @@ impl Server {
     fn prepare(
         &self,
         revision: u64,
-        upsert: Vec<WireguardPeer>,
+        upsert: Vec<Upsert>,
         revoke: Vec<WireguardKey>,
         valid: Box<dyn FnOnce() -> bool + Send>,
         reply: oneshot::Sender<Result<Arc<Snapshot>, Error>>,
@@ -185,7 +283,7 @@ impl Server {
     fn stage_entries(
         &self,
         base: &Snapshot,
-        upsert: Vec<WireguardPeer>,
+        upsert: Vec<Upsert>,
         revoke: Vec<WireguardKey>,
         delta: &mut Delta,
     ) -> Result<Entries, Error> {
@@ -198,24 +296,29 @@ impl Server {
             self.upsert(&mut entries, peer, delta)?;
         }
         check_ranges(&entries, &self.local)?;
+        let mut ids = HashSet::new();
+        if entries
+            .values()
+            .any(|entry| !ids.insert(&entry.identity().peer_id))
+        {
+            return Err(Error::Conflict);
+        }
         Ok(entries)
     }
 
-    fn upsert(
-        &self,
-        entries: &mut Entries,
-        peer: WireguardPeer,
-        delta: &mut Delta,
-    ) -> Result<(), Error> {
+    fn upsert(&self, entries: &mut Entries, item: Upsert, delta: &mut Delta) -> Result<(), Error> {
+        let identity = item.dimensions(self)?;
+        let peer = item.peer;
         let key = peer.public_key.0;
-        if entries.get(&key).is_some_and(|old| old.peer == peer) {
+        if entries
+            .get(&key)
+            .is_some_and(|old| old.peer == peer && old.identity() == &identity)
+        {
             return Ok(());
         }
-        let prepared = self.prepare_peer(&peer)?;
-        let settings = prepared
-            .for_socket(Some(self.listen))
-            .map_err(|_| Error::Invalid)?;
-        delta.add.push(settings);
+        let prepared = self.prepare_peer(&peer, identity)?;
+        let settings = prepared.for_socket(Some(self.listen));
+        delta.add.push(settings.map_err(|_| Error::Invalid)?);
         if entries
             .insert(key, Arc::new(Entry { peer, prepared }))
             .is_some()
@@ -225,7 +328,11 @@ impl Server {
         Ok(())
     }
 
-    fn prepare_peer(&self, peer: &WireguardPeer) -> Result<PreparedPeer, Error> {
+    fn prepare_peer(
+        &self,
+        peer: &WireguardPeer,
+        identity: Dimensions,
+    ) -> Result<PreparedPeer, Error> {
         let secret = StaticSecret::from(self.private.0);
         validate_peer_key(&secret, &PublicKey::from(&secret), &peer.public_key)
             .map_err(|_| Error::Invalid)?;
@@ -233,6 +340,7 @@ impl Server {
         let endpoint = peer_endpoint(peer)?;
         Ok(PreparedPeer {
             config: PeerSettings {
+                meter: Some(PeerMeter::new(self.registry.clone(), identity)),
                 public_key: peer.public_key.clone(),
                 preshared_key: peer.pre_shared_key.clone(),
                 allowed_ips,
@@ -259,11 +367,11 @@ impl Server {
     }
 }
 
-fn validate_batch(upsert: &[WireguardPeer], revoke: &[WireguardKey]) -> Result<(), Error> {
+fn validate_batch(upsert: &[Upsert], revoke: &[WireguardKey]) -> Result<(), Error> {
     let count = upsert.len() + revoke.len();
     let touched: HashSet<_> = upsert
         .iter()
-        .map(|peer| peer.public_key.0)
+        .map(|item| item.peer.public_key.0)
         .chain(revoke.iter().map(|key| key.0))
         .collect();
     if count == 0 || count > 8192 || touched.len() != count {

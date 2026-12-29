@@ -1,4 +1,5 @@
 //! Validates managed credentials and prepares protocol-specific authentication material.
+use super::Identity;
 use std::sync::Arc;
 
 use blazecore_domain::inbound_access::{Change, Credential, Grant, MAX_CREDENTIALS, Subject};
@@ -15,7 +16,11 @@ pub(crate) enum GrantChange {
     Replace(Vec<GrantInput>),
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GrantInput {
+    pub subject_id: Option<String>,
+    #[serde(default)]
     pub subject: String,
     pub credentials: Vec<CredentialInput>,
     pub expires_at: u64,
@@ -27,35 +32,114 @@ pub(crate) enum PrepareError {
     InvalidCredential,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "protocol", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CredentialInput {
-    Vless { uuid: String },
-    Trojan { password: String },
-    Vmess { uuid: String },
-    Anytls { password: String },
-    Naiveproxy { username: String, password: String },
-    Hysteria2 { password: String },
-    Tuic { uuid: String, password: String },
+    Vless {
+        device_id: Option<String>,
+        uuid: String,
+    },
+    Trojan {
+        device_id: Option<String>,
+        password: String,
+    },
+    Vmess {
+        device_id: Option<String>,
+        uuid: String,
+    },
+    Anytls {
+        device_id: Option<String>,
+        password: String,
+    },
+    Naiveproxy {
+        device_id: Option<String>,
+        username: String,
+        password: String,
+    },
+    Hysteria2 {
+        device_id: Option<String>,
+        password: String,
+    },
+    Tuic {
+        device_id: Option<String>,
+        uuid: String,
+        password: String,
+    },
 }
 
 impl CredentialInput {
+    fn identity(&mut self, subject_id: &str) -> Option<Identity> {
+        let (protocol, device) = match self {
+            Self::Vless { device_id, .. } => ("vless", device_id),
+            Self::Vmess { device_id, .. } => ("vmess", device_id),
+            Self::Trojan { device_id, .. } => ("trojan", device_id),
+            Self::Anytls { device_id, .. } => ("anytls", device_id),
+            Self::Naiveproxy { device_id, .. } => ("naiveproxy", device_id),
+            Self::Hysteria2 { device_id, .. } => ("hysteria2", device_id),
+            Self::Tuic { device_id, .. } => ("tuic", device_id),
+        };
+        let device_id = device.take();
+        if !device_id.as_deref().is_none_or(crate::traffic::valid_id) {
+            return None;
+        }
+        Some(Identity {
+            subject_id: subject_id.into(),
+            protocol,
+            device_id,
+        })
+    }
+
+    fn exposes(&self, id: &str) -> bool {
+        let matches =
+            |value: &str| value == id || uuid_v4(id).is_some_and(|v| uuid_v4(value) == Some(v));
+        match self {
+            Self::Vless { uuid, .. } | Self::Vmess { uuid, .. } => matches(uuid),
+            Self::Trojan { password, .. }
+            | Self::Anytls { password, .. }
+            | Self::Hysteria2 { password, .. } => matches(password),
+            Self::Naiveproxy {
+                username, password, ..
+            } => matches(username) || matches(password),
+            Self::Tuic { uuid, password, .. } => matches(uuid) || matches(password),
+        }
+    }
+
+    fn bind(mut self, label: &str, subject: Uuid, keys: &mut ProtocolKeys) -> Option<Credential> {
+        let identity = self.identity(label)?;
+        if self.exposes(label)
+            || identity
+                .device_id
+                .as_deref()
+                .is_some_and(|id| self.exposes(id))
+        {
+            return None;
+        }
+        let key = self.into_key(subject, keys)?;
+        keys.identities
+            .entry(Subject(*subject.as_bytes()))
+            .or_default()
+            .insert(key, identity);
+        Some(key)
+    }
+
     fn into_key(self, subject: Uuid, keys: &mut ProtocolKeys) -> Option<Credential> {
         match self {
-            Self::Vless { uuid } => {
+            Self::Vless { uuid, .. } => {
                 let credential = uuid_v4(&uuid)?;
                 (credential != subject).then(|| vless_key(credential.as_bytes()))
             }
-            Self::Trojan { password } => managed_password(&password, subject)
+            Self::Trojan { password, .. } => managed_password(&password, subject)
                 .then(|| trojan_key(&crate::trojan_handler::create_password_hash(&password))),
-            Self::Anytls { password } => managed_password(&password, subject)
+            Self::Anytls { password, .. } => managed_password(&password, subject)
                 .then(|| anytls_key(&crate::anytls::password_hash(&password))),
-            Self::Hysteria2 { password } => {
+            Self::Hysteria2 { password, .. } => {
                 managed_password(&password, subject).then(|| hysteria2_key(password.as_bytes()))
             }
-            Self::Naiveproxy { username, password } => {
-                naive_credentials(&username, &password, subject)
-            }
-            Self::Vmess { uuid } => keys.add_vmess(&uuid, subject),
-            Self::Tuic { uuid, password } => keys.add_tuic(&uuid, password, subject),
+            Self::Naiveproxy {
+                username, password, ..
+            } => naive_credentials(&username, &password, subject),
+            Self::Vmess { uuid, .. } => keys.add_vmess(&uuid, subject),
+            Self::Tuic { uuid, password, .. } => keys.add_tuic(&uuid, password, subject),
         }
     }
 }
@@ -109,15 +193,28 @@ impl GrantInput {
             .count()
     }
 
+    fn labels(&self) -> Option<(Uuid, String)> {
+        let subject = uuid_v4(if self.subject.is_empty() {
+            self.subject_id.as_deref()?
+        } else {
+            &self.subject
+        })?;
+        let label = self
+            .subject_id
+            .clone()
+            .unwrap_or_else(|| subject.to_string());
+        crate::traffic::valid_id(&label).then_some((subject, label))
+    }
+
     fn into_grant(self, keys: &mut ProtocolKeys) -> Option<Grant> {
         if !(1..=MAX_CREDENTIALS).contains(&self.credentials.len()) {
             return None;
         }
-        let subject = uuid_v4(&self.subject)?;
+        let (subject, label) = self.labels()?;
         let credentials = self
             .credentials
             .into_iter()
-            .map(|credential| credential.into_key(subject, keys))
+            .map(|credential| credential.bind(&label, subject, keys))
             .collect::<Option<_>>()?;
         Some(Grant {
             subject: Subject(*subject.as_bytes()),

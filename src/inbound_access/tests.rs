@@ -278,9 +278,11 @@ fn capacity_grant(credential: Credential) -> Grant {
 #[test]
 fn vmess_capacity_is_checked_before_preparing_credentials() {
     let grant = GrantInput {
+        subject_id: None,
         subject: String::new(),
         credentials: (0..=MAX_VMESS_KEYS)
             .map(|_| CredentialInput::Vmess {
+                device_id: None,
                 uuid: String::new(),
             })
             .collect(),

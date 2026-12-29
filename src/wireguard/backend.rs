@@ -35,6 +35,9 @@ fn gotatun_peer(settings: PeerSettings) -> Peer {
     peer.endpoint = settings.endpoint;
     peer.preshared_key = settings.preshared_key.map(|key| key.0);
     peer.keepalive = settings.keepalive;
+    if let Some(meter) = settings.meter {
+        peer.traffic = Some(meter);
+    }
     peer
 }
 

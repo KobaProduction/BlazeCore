@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlazeCore Management API v1 traffic",
+  "description": "Select $defs/query, $defs/page or $defs/binding to validate a specific request or response.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/query"
+    },
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "#/$defs/binding"
+    }
+  ],
+  "$defs": {
+    "uint64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "counter": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$",
+      "description": "Unsigned 64-bit decimal value, at most 18446744073709551615."
+    },
+    "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "group_by": {
+          "enum": [
+            "total",
+            "detail",
+            "subject",
+            "device",
+            "peer",
+            "inbound",
+            "protocol",
+            "server"
+          ],
+          "default": "total"
+        },
+        "filter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "subject_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "device_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "peer_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "inbound_tag": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "protocol": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": []
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 256
+        }
+      },
+      "required": [],
+      "if": {
+        "required": [
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "minimum": 1
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "epoch",
+          "generation"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "string"
+          },
+          "generation": {
+            "$ref": "#/$defs/uint64"
+          }
+        }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "generation": {
+          "$ref": "#/$defs/uint64"
+        },
+        "subject_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        }
+      },
+      "required": [
+        "epoch",
+        "generation",
+        "subject_id"
+      ]
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "generation": {
+          "$ref": "#/$defs/uint64"
+        },
+        "group_by": {
+          "enum": [
+            "total",
+            "detail",
+            "subject",
+            "device",
+            "peer",
+            "inbound",
+            "protocol",
+            "server"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "next_after": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "$ref": "#/$defs/row"
+          }
+        }
+      },
+      "required": [
+        "epoch",
+        "generation",
+        "group_by",
+        "complete",
+        "next_after",
+        "rows"
+      ]
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "subject_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inbound_tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "byte_basis": {
+          "enum": [
+            "relay_payload",
+            "inner_ip",
+            "mixed"
+          ]
+        },
+        "uplink_bytes": {
+          "$ref": "#/$defs/counter"
+        },
+        "downlink_bytes": {
+          "$ref": "#/$defs/counter"
+        },
+        "active_connections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_activity_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rate": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "uplink_bytes_per_second": {
+                  "$ref": "#/$defs/counter"
+                },
+                "downlink_bytes_per_second": {
+                  "$ref": "#/$defs/counter"
+                }
+              },
+              "required": [
+                "uplink_bytes_per_second",
+                "downlink_bytes_per_second"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "subject_id",
+        "device_id",
+        "peer_id",
+        "inbound_tag",
+        "protocol",
+        "server_id",
+        "byte_basis",
+        "uplink_bytes",
+        "downlink_bytes",
+        "active_connections",
+        "last_activity_ms",
+        "rate"
+      ]
+    }
+  }
+}

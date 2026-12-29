@@ -46,6 +46,8 @@ pub struct Peer {
     ///
     /// See [TimerParams].
     pub danger_timer_params: Option<TimerParams>,
+    /// Optional inner IP accounting for this peer, separate from wire diagnostics.
+    pub traffic: Option<std::sync::Arc<dyn crate::noise::PeerTraffic>>,
 }
 
 impl Peer {
@@ -62,6 +64,7 @@ impl Peer {
             #[cfg(feature = "daita")]
             daita_settings: None,
             danger_timer_params: None,
+            traffic: None,
         }
     }
 

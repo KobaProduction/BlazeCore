@@ -16,6 +16,7 @@ pub struct FlowCounters {
     upload: AtomicU64,
     download: AtomicU64,
     subject: Option<Arc<crate::inbound_access::Accounting>>,
+    traffic: Option<Arc<crate::traffic::Counters>>,
     udp_repeats: OnceLock<Box<Mutex<UdpRepeatCounts>>>,
     // A single write plan has at most eight boundaries per flow.
     tcp_write_reached: AtomicU8,
@@ -28,11 +29,17 @@ impl FlowCounters {
         if let Some(subject) = &self.subject {
             subject.upload(bytes);
         }
+        if let Some(row) = &self.traffic {
+            row.record(bytes, 0);
+        }
     }
     pub fn download(&self, bytes: usize) {
         self.download.fetch_add(bytes as u64, Ordering::Relaxed);
         if let Some(subject) = &self.subject {
             subject.download(bytes);
+        }
+        if let Some(row) = &self.traffic {
+            row.record(0, bytes);
         }
     }
     pub fn totals(&self) -> (u64, u64) {
@@ -298,6 +305,7 @@ struct RegistryState {
 
 #[derive(Debug, Default)]
 pub struct FlowRegistry {
+    pub(crate) traffic: OnceLock<Arc<crate::traffic::Registry>>,
     pub(crate) close_on_selection: bool,
     track_live_policy: bool,
     state: Mutex<RegistryState>,
@@ -316,6 +324,13 @@ mod retirement;
 mod snapshot;
 
 impl FlowRegistry {
+    pub(crate) fn attach_traffic(&self, resources: &crate::resources::ResourceScope) {
+        if self.close_on_selection {
+            self.traffic
+                .get_or_init(|| resources.inbound_access().traffic.clone());
+        }
+    }
+
     pub(crate) fn managed(connection_notes: bool) -> Self {
         Self {
             close_on_selection: true,
@@ -393,6 +408,9 @@ impl Drop for FlowGuard {
     fn drop(&mut self) {
         let mut state = self.registry.state.lock();
         if state.entries.remove(&self.entry.id).is_some() {
+            if let Some(row) = &self.entry.counters.traffic {
+                row.disconnect();
+            }
             let (upload, download, repeats, boundaries) = self.entry.counters.snapshot();
             state.closed_upload += upload;
             state.closed_download += download;

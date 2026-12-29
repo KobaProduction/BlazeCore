@@ -135,6 +135,7 @@ impl InboundAccess {
     fn partition(&self) -> Self {
         Self {
             epoch: self.epoch.clone(),
+            traffic: self.traffic.clone(),
             state: Mutex::new(State::default()),
             limits: self.limits.clone(),
             vmess_probes: self.vmess_probes.clone(),
