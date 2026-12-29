@@ -98,13 +98,17 @@ impl Fixture {
         } else {
             patch(&mut peer_config);
         }
+        Self::apply_stream_limit(case, &mut blazecore_config);
+        Ok((serde_json::to_string(&blazecore_config)?, peer_config))
+    }
+
+    fn apply_stream_limit(case: &Case<'_>, config: &mut Value) {
         if case.version == "h3" && case.mode == "stream-one" {
-            blazecore_config.as_array_mut().unwrap().insert(
+            config.as_array_mut().unwrap().insert(
                 0,
                 json!({"global_settings":{"max_streams_per_connection":1}}),
             );
         }
-        Ok((serde_json::to_string(&blazecore_config)?, peer_config))
     }
 }
 
