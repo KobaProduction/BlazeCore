@@ -1,10 +1,26 @@
 #requires -Version 7.0
-[CmdletBinding()]
-param([string]$RemoteName)
+[CmdletBinding(DefaultParameterSetName = 'Git')]
+param(
+    [Parameter(ParameterSetName = 'Git')][string]$RemoteName,
+    [Parameter(ParameterSetName = 'Local', Mandatory)][switch]$FullLocal
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot 'git-checks.ps1')
+
+# Only Git runs on push. The optional local reproduction below is never selected by the hook.
+if (!$FullLocal) {
+    Push-Location (Join-Path $PSScriptRoot '../..')
+    try {
+        Assert-GitWhitespace -RemoteName $RemoteName
+        Write-Output 'Git checks passed. GitHub Actions handles builds and tests for master.'
+    } finally { Pop-Location }
+    return
+}
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot 'build-storage.ps1')
-. (Join-Path $PSScriptRoot 'git-checks.ps1')
 
 function Invoke-PushGit {
     param([string[]]$Arguments)
@@ -123,15 +139,7 @@ try {
     foreach ($variable in (Invoke-PushGit @('rev-parse', '--local-env-vars'))) {
         Remove-Item -LiteralPath "Env:$variable" -ErrorAction SilentlyContinue
     }
-    [string[]]$pushUpdates = @(if ($RemoteName) { [Console]::In.ReadToEnd() -split '\r?\n' | Where-Object { $_.Trim() } })
-    Assert-GitWhitespace -RemoteName $RemoteName -PushUpdates $pushUpdates
-    $updates = @(if ($RemoteName) {
-        foreach ($line in $pushUpdates) {
-            $fields = $line -split ' ', 4
-            if ($fields[1] -notmatch '^0+$') { [pscustomobject]@{ Ref = $fields[0]; Object = $fields[1] } }
-        }
-    } else { [pscustomobject]@{ Ref = 'HEAD'; Object = 'HEAD' } })
-    if ($updates.Count -eq 0) { return }
+    Assert-GitWhitespace
 
     $tools = Join-Path $repository 'target/tools/bin'
     if (Test-Path -LiteralPath $tools -PathType Container) {
@@ -160,30 +168,25 @@ try {
     [void](New-Item -ItemType Directory -Path $cache -Force)
     $lease = [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
-        $tested = [Collections.Generic.HashSet[string]]::new()
         $failed = [Collections.Generic.List[string]]::new()
-        foreach ($update in $updates) {
-            $ref = $update.Ref
-            $revision = Invoke-PushGit @('rev-parse', '--verify', ($update.Object + '^{commit}'))
-            if (!$tested.Add($revision)) { continue }
-            & (Join-Path $PSScriptRoot 'prepare-push-checkout.ps1') -Cache $cache -Source $repository -Revision $revision
-            Write-Host "Verifying $ref at $revision"
+        $revision = Invoke-PushGit @('rev-parse', '--verify', 'HEAD^{commit}')
+        & (Join-Path $PSScriptRoot 'prepare-push-checkout.ps1') -Cache $cache -Source $repository -Revision $revision
+        Write-Host "Verifying HEAD at $revision"
 
-            # Windows and WSL build from separate Git trees and Cargo targets.
-            $linux = $null
-            if ($wsl) {
-                try { $linux = Start-WslVerification -Wsl $wsl -Snapshot $snapshot -Revision $revision }
-                catch { $failed.Add("WSL launch for $revision - $($_.Exception.Message)") }
-            }
-            try { Invoke-NativeVerification -Snapshot $snapshot -Revision $revision -HostTarget $hostTarget }
-            catch { $failed.Add("Native checks for $revision - $($_.Exception.Message)") }
-            finally {
-                if ($linux) {
-                    try {
-                        $linux.WaitForExit()
-                        if ($linux.ExitCode -ne 0) { $failed.Add("WSL Linux checks failed for $revision.") }
-                    } finally { $linux.Dispose() }
-                }
+        # Windows and WSL build from separate Git trees and Cargo targets.
+        $linux = $null
+        if ($wsl) {
+            try { $linux = Start-WslVerification -Wsl $wsl -Snapshot $snapshot -Revision $revision }
+            catch { $failed.Add("WSL launch for $revision - $($_.Exception.Message)") }
+        }
+        try { Invoke-NativeVerification -Snapshot $snapshot -Revision $revision -HostTarget $hostTarget }
+        catch { $failed.Add("Native checks for $revision - $($_.Exception.Message)") }
+        finally {
+            if ($linux) {
+                try {
+                    $linux.WaitForExit()
+                    if ($linux.ExitCode -ne 0) { $failed.Add("WSL Linux checks failed for $revision.") }
+                } finally { $linux.Dispose() }
             }
         }
         if ($failed.Count -gt 0) { throw ($failed -join [Environment]::NewLine) }

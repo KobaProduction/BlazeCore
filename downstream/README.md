@@ -12,7 +12,7 @@ BlazeCore — самостоятельное VPN-ядро на Rust в [KobaProd
     Set-Location blazecore
     pwsh -NoProfile -File downstream/scripts/initialize.ps1 -InstallToolchain
 
-Инициализация включает tracked pre-push. Во время разработки запускать проверки затронутой области; полный gate перед финальной передачей выполняется один раз через реальный hook. Точные команды, границы тестов и fail-closed поведение описаны в [development](../docs/development.md).
+Инициализация включает pre-push с проверками Git. Сборки и полный набор тестов запускает GitHub Actions для `master` и PR. Команды для адресной диагностики и условия запуска описаны в [development](../docs/development.md).
 
 Для сборки native debug-артефактов:
 

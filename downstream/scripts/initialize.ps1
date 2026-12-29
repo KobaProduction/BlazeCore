@@ -23,5 +23,5 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Could not mark the hook executable.' }
     }
     Write-Output "Initialized Rust $script:Toolchain ($hostTarget); pre-push uses .githooks/pre-push."
-    Write-Output 'Run the pre-push hook once after finishing the change to validate the complete gate.'
+    Write-Output 'Pre-push checks Git whitespace and outgoing commits. Builds and tests run in GitHub Actions on master and pull requests.'
 } finally { Pop-Location }
