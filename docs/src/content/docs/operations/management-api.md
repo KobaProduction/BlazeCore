@@ -464,7 +464,7 @@ Each traffic frame includes time, identity, generation, trace_id, span_id, paren
 {"channel":"traffic","time":"2026-01-01T00:00:00Z","elapsed_ms":4,"generation":2,"level":"info","severity_number":9,"trace_id":"415e79c12bf744d88f90120cd7abcdee","span_id":"8f90120cd7abcdee","parent_span_id":null,"identity":{"subject_id":"family","device_id":"phone","peer_id":null,"inbound_tag":"entry","protocol":"vless","server_id":null},"data":{"event":"flow_closed","uplink_bytes":5,"downlink_bytes":3,"cancelled":false,"close_reason":"closed"}}
 ```
 
-- `dial_failed` reports a TCP or UDP setup failure at warning level with phase, error_kind and available chain. The core channel independently emits a matching `blazecore::routing` warning when its subscription allows it, even if the process logger filters warnings. Join by trace_id and span_id. After registration, a failed TCP final acknowledgement or initial write can still produce `dial_failed` followed by `flow_closed` with `setup_failed`. A successful registration emits `route_selected` with network, detected protocol, DNS mode and chain. `flow_closed` provides final relay totals, cancelled and close_reason (for example `access_revoked` or `peer_retired` when a tunnel binding is removed or replaced).
+- `dial_failed` reports a TCP or UDP setup failure at warning level with phase, error_kind and available chain. When classification succeeds, `detected_protocol` identifies the observed protocol even on a rejected route. The core channel independently emits a matching `blazecore::routing` warning when its subscription allows it, even if the process logger filters warnings. Join by trace_id and span_id. After registration, a failed TCP final acknowledgement or initial write can still produce `dial_failed` followed by `flow_closed` with `setup_failed`. A successful registration emits `route_selected` with network, detected protocol, DNS mode and chain. `flow_closed` provides final relay totals, cancelled and close_reason (for example `access_revoked` or `peer_retired` when a tunnel binding is removed or replaced).
 - Debug adds `setup_timings` when connection notes are enabled and available. Elapsed microseconds are relative to setup start. Trace samples `transfer` operations and `peer_transfer` inner IP traffic in the same directions as statistics. Sampling covers the first four nonempty operations, then powers of two and every 1024th per active span. WireGuard and AmneziaWG inner routes carry the authenticated peer identity. Match by peer_id and server_id. The peer meter has a separate trace with null generation.
 - Subscribe before setup. No replay is available. Each subscription queues up to 512 matching traffic events or 1024 matching core records, with a separate 512-event queue for routing warnings. A `lagged` frame reports dropped matching events as `skipped`. The compatibility field `skipped_before_filter` carries the same count. Use `/v1/traffic` for accounting. Never sum samples or combine inner relays with tunnel totals.
 
@@ -545,6 +545,23 @@ Save requires one writable regular file matching the accepted source.
 It rejects changes that cannot be represented faithfully in the original
 preset document. Edits remain in memory until save. An explicit file reload
 or process restart discards unsaved edits.
+
+### Automatic group health
+
+`GET /proxies/{group}` returns the configured `strategy`, `fallback`,
+`testUrl` and effective `expectedStatus` for groups with automatic checks.
+`members` lists each member's `name` and `health` in configuration order.
+For `least-load`, `activeLoad` counts active flows and pending dials.
+`now` and `udpNow` show the TCP and UDP choices independently.
+If there is no eligible TCP choice, the group remains visible with
+`now: null`, `health: "unavailable"`, `alive: false` and an empty `history`.
+
+Automatic checks accept HTTP 200–299 by default. A group can specify
+`expected_status` as a list such as `"200-204,301"` or use `"*"` for any response.
+An unfiltered manual delay check for the same member and URL applies each
+group's own status policy. A manual check with an explicit status range
+updates delay history only. Local resource errors and cancelled checks
+leave automatic health unchanged.
 
 ### Switching between configured exits
 

@@ -74,10 +74,10 @@ identities. Labels do not introduce another routing-reference namespace.
 The controller exposes named paths as `Relay` nodes, with whole-path delay probes
 and final-hop UDP capability.
 
-Round-robin selects immediate alternatives before their descendants, with independent
+Plain round-robin selects immediate alternatives before their descendants, with independent
 TCP and UDP counters per occurrence, including nonterminal choices.
-Duplicate round-robin entries provide extra tickets;
-selector and URL-test members must be distinct. A nested group with ten
+Duplicate entries provide extra tickets in plain round-robin.
+Selectors and [health-checked groups](/routing/clash-controller/) require distinct members. A nested group with ten
 members has the same outer weight as one inline client, not ten times its weight.
 Each new flow snapshots manual choices once and pins the complete selected path.
 Selecting a TCP-only path for UDP fails rather than choosing another selector member.

@@ -2,6 +2,7 @@ use super::{
     BTreeMap, Config, Lowerer, Map, Value, child, decode, insert_field, object, rename_field,
     take_fields,
 };
+use crate::config::types::groups::deserialize_present as present;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -37,8 +38,10 @@ struct Probe {
     interval: u64,
     #[serde(default = "probe_timeout")]
     timeout: u64,
-    #[serde(default = "probe_tolerance")]
-    tolerance: u16,
+    #[serde(default, deserialize_with = "present")]
+    tolerance: Option<u16>,
+    #[serde(default, deserialize_with = "present")]
+    expected_status: Option<String>,
     #[serde(default = "probe_lazy")]
     lazy: bool,
 }
@@ -48,9 +51,6 @@ fn probe_interval() -> u64 {
 }
 fn probe_timeout() -> u64 {
     5000
-}
-fn probe_tolerance() -> u16 {
-    50
 }
 fn probe_lazy() -> bool {
     true
@@ -115,21 +115,31 @@ impl Lowerer<'_> {
     }
 }
 
+impl Probe {
+    fn validate(&self) -> std::io::Result<()> {
+        crate::config::UrlTestConfig {
+            url: self.url.clone(),
+            interval: self.interval,
+            timeout: self.timeout,
+            tolerance: self.tolerance.unwrap_or(50),
+            lazy: self.lazy,
+            strategy: Default::default(),
+            expected_status: self.expected_status.clone(),
+            fallback: None,
+        }
+        .validate()
+    }
+}
+
 fn parse_probes(entries: BTreeMap<String, Value>) -> Result<BTreeMap<String, Probe>, String> {
     entries
         .into_iter()
         .map(|(name, value)| {
             let path = child("/probes", &name);
             let probe: Probe = decode(value, &path)?;
-            crate::config::UrlTestConfig {
-                url: probe.url.clone(),
-                interval: probe.interval,
-                timeout: probe.timeout,
-                tolerance: probe.tolerance,
-                lazy: probe.lazy,
-            }
-            .validate()
-            .map_err(|_| format!("invalid_probe at {path}"))?;
+            probe
+                .validate()
+                .map_err(|_| format!("invalid_probe at {path}"))?;
             Ok((name, probe))
         })
         .collect()
@@ -148,7 +158,12 @@ fn apply_probe(
         .as_str()
         .and_then(|name| probes.get(name))
         .ok_or_else(|| format!("unknown_probe at {probe_path}"))?;
-    if fields.get("type").and_then(Value::as_str) != Some("url-test") {
+    if let Some(kind) = fields.get("type")
+        && !matches!(
+            kind.as_str(),
+            Some("url-test" | "round-robin" | "least-load" | "fallback")
+        )
+    {
         return Err(format!("unexpected_probe at {probe_path}"));
     }
     insert_probe(fields, probe, path)
@@ -159,10 +174,15 @@ fn insert_probe(fields: &mut Map<String, Value>, probe: &Probe, path: &str) -> R
         ("url", json!(probe.url)),
         ("interval", json!(probe.interval)),
         ("timeout", json!(probe.timeout)),
-        ("tolerance", json!(probe.tolerance)),
         ("lazy", json!(probe.lazy)),
     ] {
         insert_field(fields, key, value, path)?;
+    }
+    if let Some(tolerance) = probe.tolerance {
+        insert_field(fields, "tolerance", json!(tolerance), path)?;
+    }
+    if let Some(expected) = &probe.expected_status {
+        insert_field(fields, "expected_status", json!(expected), path)?;
     }
     Ok(())
 }
@@ -213,4 +233,66 @@ fn single_chain(name: String, member: crate::config::ClientGroupMember) -> Confi
         default: None,
         client_chains: crate::option_util::OneOrSome::One(member),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GroupType;
+
+    fn group_with_probe(kind: &str, probe: Value) -> Result<Value, String> {
+        let group = json!({"type":kind, "probe":"main", "client_chains":["direct"]});
+        compile_group(group, probe)
+    }
+
+    fn compile_group(group: Value, probe: Value) -> Result<Value, String> {
+        let doc = json!({"version":1,"probes":{"main":probe},"groups":{"g":group}});
+        let mut batch = super::super::Batch::default();
+        batch.add(&doc.to_string(), None)?;
+        let configs = batch.compile()?;
+        let Config::ClientConfigGroup(group) = &configs[0] else {
+            panic!()
+        };
+        let GroupType::UrlTest(config) = &group.group_type else {
+            panic!()
+        };
+        assert_eq!(
+            config.status_ranges().unwrap(),
+            vec![(200, 204), (301, 301)]
+        );
+        Ok(serde_json::to_value(group).unwrap())
+    }
+
+    #[test]
+    fn omitted_type_uses_round_robin_and_named_status_is_bounded_before_expansion() {
+        let group = json!({"probe":"main","client_chains":["direct"]});
+        let status = format!("{:<512}", "200-204,301");
+        let mut probe = json!({"url":"https://probe.invalid/", "expected_status":status});
+        let encoded = compile_group(group.clone(), probe.clone()).unwrap();
+        assert_eq!(encoded["type"], "round-robin");
+        assert_eq!(encoded["expected_status"], status);
+        probe["expected_status"] = json!(format!("{status} "));
+        let error = compile_group(group, probe).unwrap_err();
+        assert!(
+            error.contains("invalid_probe at") && error.contains("/probes/main"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn named_probes_keep_strategy_and_explicit_tolerance() {
+        let mut probe = json!({"url":"https://probe.invalid/", "expected_status":"200-204,301"});
+        for kind in ["url-test", "fallback", "round-robin", "least-load"] {
+            let group = group_with_probe(kind, probe.clone()).unwrap();
+            assert_eq!(group["type"], kind);
+            assert_eq!(group["expected_status"], "200-204,301");
+        }
+        assert!(group_with_probe("selector", probe.clone()).is_err());
+        probe["tolerance"] = json!(12);
+        assert!(group_with_probe("least-load", probe.clone()).is_err());
+        assert_eq!(
+            group_with_probe("url-test", probe).unwrap()["tolerance"],
+            12
+        );
+    }
 }

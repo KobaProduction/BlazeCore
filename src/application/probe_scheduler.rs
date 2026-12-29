@@ -426,7 +426,7 @@ impl<T> RecentUrls<T> {
 }
 
 mod history;
-pub use history::{History, HistorySample, MemberHistory, UrlHistory};
+pub use history::{History, HistorySample, MemberHistory, UrlHistory, push_sample};
 
 #[cfg(test)]
 mod tests;

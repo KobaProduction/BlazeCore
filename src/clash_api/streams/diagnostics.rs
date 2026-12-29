@@ -137,11 +137,19 @@ fn failure_message(event: &Event) -> String {
             network,
             phase,
             error_kind,
+            detected_protocol,
             ..
-        } => format!(
-            "routing.failed network={network} phase={phase} error_kind={error_kind} elapsed_ms={}",
-            event.elapsed_ms
-        ),
+        } => {
+            let mut message = format!(
+                "routing.failed network={network} phase={phase} error_kind={error_kind} elapsed_ms={}",
+                event.elapsed_ms
+            );
+            if let Some(protocol) = detected_protocol {
+                message.push_str(" detected_protocol=");
+                message.push_str(protocol);
+            }
+            message
+        }
         _ => "routing.failed".to_owned(),
     }
 }

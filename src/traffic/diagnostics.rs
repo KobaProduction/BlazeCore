@@ -116,6 +116,8 @@ pub(crate) enum Data {
     },
     DialFailed {
         network: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detected_protocol: Option<&'static str>,
         error_kind: String,
         phase: &'static str,
         chain: Vec<String>,

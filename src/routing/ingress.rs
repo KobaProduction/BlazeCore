@@ -382,7 +382,7 @@ async fn select_udp_target<'a>(
         .and_then(|hint| hint.hostname.as_deref())
         .filter(|_| selector.should_sniff(&target));
     let mut info = flow_info(selector, &target, hostname);
-    attempt.phase("routing");
+    attempt.routing(target.traffic.protocol);
     info.attempt = attempt.clone();
     let routing_resolver =
         connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);

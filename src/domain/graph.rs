@@ -114,17 +114,17 @@ impl Choice {
     fn required_input(
         &self,
         require_udp: bool,
-        manual_member: &impl Fn(&Self, usize) -> bool,
+        member_allowed: &impl Fn(&Self, usize) -> bool,
     ) -> Option<bool> {
         if self.static_eligible.is_some() {
             return self.static_requirement(require_udp);
         }
         let mut required = None;
         for (index, member) in self.members.iter().enumerate() {
-            if self.kind == ChoiceKind::Manual && !manual_member(self, index) {
+            if self.kind != ChoiceKind::RoundRobin && !member_allowed(self, index) {
                 continue;
             }
-            let candidate = member.required_input(require_udp, manual_member);
+            let candidate = member.required_input(require_udp, member_allowed);
             if candidate == Some(false) {
                 return candidate;
             }
@@ -178,7 +178,7 @@ impl Node {
     pub fn required_input(
         &self,
         require_udp: bool,
-        manual_member: &impl Fn(&Choice, usize) -> bool,
+        member_allowed: &impl Fn(&Choice, usize) -> bool,
     ) -> Option<bool> {
         match self {
             Self::Leaf(_) if !require_udp => Some(false),
@@ -188,9 +188,9 @@ impl Node {
                 DatagramSupport::RequiresPrefix => Some(true),
             },
             Self::Sequence(nodes) => nodes.iter().rev().try_fold(require_udp, |required, node| {
-                node.required_input(required, manual_member)
+                node.required_input(required, member_allowed)
             }),
-            Self::Choice(choice) => choice.required_input(require_udp, manual_member),
+            Self::Choice(choice) => choice.required_input(require_udp, member_allowed),
         }
     }
 
@@ -210,13 +210,13 @@ impl Node {
         }
     }
 
-    fn contains_manual(&self) -> bool {
+    fn needs_runtime_selection(&self) -> bool {
         match self {
             Self::Leaf(_) => false,
-            Self::Sequence(nodes) => nodes.iter().any(Self::contains_manual),
+            Self::Sequence(nodes) => nodes.iter().any(Self::needs_runtime_selection),
             Self::Choice(choice) => {
-                choice.kind == ChoiceKind::Manual
-                    || choice.members.iter().any(Self::contains_manual)
+                choice.kind != ChoiceKind::RoundRobin
+                    || choice.members.iter().any(Self::needs_runtime_selection)
             }
         }
     }
@@ -385,7 +385,9 @@ fn bind_capabilities<T: Into<DatagramSupport> + Copy>(node: &mut Node, udp: &[T]
 }
 
 fn static_eligible(choice: &Choice) -> Option<[Vec<usize>; 3]> {
-    if choice.kind != ChoiceKind::RoundRobin || choice.members.iter().any(Node::contains_manual) {
+    if choice.kind != ChoiceKind::RoundRobin
+        || choice.members.iter().any(Node::needs_runtime_selection)
+    {
         return None;
     }
     let mut without_udp_prefix = Vec::new();

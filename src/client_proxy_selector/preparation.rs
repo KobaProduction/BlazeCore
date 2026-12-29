@@ -150,6 +150,13 @@ impl ClientProxySelector {
         if self.has_protocol_rules() && target.traffic.network == crate::rules::Network::Udp {
             let protocol = target.traffic.protocol.map_or("unknown", |p| p.as_str());
             notes.event(Phase::Routing, format_args!("UDP protocol {protocol}"));
+        } else if target.traffic.network == crate::rules::Network::Tcp
+            && let Some(protocol) = target.traffic.protocol
+        {
+            notes.event(
+                Phase::Routing,
+                format_args!("TCP protocol {}", protocol.as_str()),
+            );
         }
     }
 }

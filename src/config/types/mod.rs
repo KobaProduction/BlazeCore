@@ -45,7 +45,7 @@ pub use dns::{DnsConfig, DnsConfigGroup, DnsServerSpec, ExpandedDnsGroup, Expand
 pub use global::{GlobalLimits, GlobalSettings};
 pub use groups::{
     ClientConfigGroup, ClientGroupMember, Config, DirectOutboundConfig, GroupType, NamedPem,
-    PemSource, RuleSourceGroup, UrlTestConfig,
+    PemSource, ProbeStrategy, RuleSourceGroup, UrlTestConfig,
 };
 pub use ntp::NtpConfig;
 pub use rules::{ClientChain, ClientChainHop, RuleActionConfig, RuleConfig};

@@ -53,7 +53,6 @@ impl ProbeExecutor for HttpProbe<'_> {
         crate::control::url_test::BACKGROUND
             .scope((), super::request(self.generation, self.name, self.query))
             .await
-            .map(|(delay, satisfied)| Observation { delay, satisfied })
             .map_err(|error| Failure {
                 scope: if local_failure(&error) {
                     FailureScope::Local
@@ -70,7 +69,7 @@ pub(super) async fn request_with_tls_config(
     name: &str,
     query: &ProbeQuery,
     tls_config: impl FnOnce() -> rustls::ClientConfig,
-) -> io::Result<(u16, bool)> {
+) -> io::Result<Observation> {
     let resolver = resolve_probe(generation, query)?;
     let chain = generation.probes.connector(&generation.catalog, name)?;
     let started = Instant::now();
@@ -87,9 +86,15 @@ pub(super) async fn request_with_tls_config(
         |_| {},
     )
     .await?;
-    let satisfied = StatusPolicy::new(&query.expected).accepts(response.status);
-    let millis = started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
-    Ok((millis, satisfied))
+    Ok(measurement(started, query, response.status))
+}
+
+fn measurement(started: Instant, query: &ProbeQuery, status: u16) -> Observation {
+    Observation {
+        delay: started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16,
+        satisfied: StatusPolicy::new(&query.expected).accepts(status),
+        status: Some(status),
+    }
 }
 fn resolve_probe(generation: &Generation, query: &ProbeQuery) -> io::Result<ProbeResolver> {
     ProbeResolver::for_query(

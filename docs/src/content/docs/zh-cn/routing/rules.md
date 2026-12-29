@@ -825,11 +825,30 @@ UDP 映射检查每个活跃目的地的第一个数据报。QUIC 分支识别�
 
 `protocol: tls` 匹配能解析的 TLS ClientHello。`protocol: http` 匹配完整的明文 HTTP/1.x 原始形式请求头部、`OPTIONS *`，或通过验证且 `Host` 一致的绝对形式请求。这些规则只在流开始时进行有界读取。服务端先发送数据或未识别的连接在检查后继续按普通规则处理。`sniff: false` 仍然禁用按 SNI 或 Host 选路。显式协议规则可以独立于这些主机名提示识别流量。
 
+<a id="bittorrent-and-utp"></a>
+
+### BitTorrent 和 uTP
+
+以下规则同时拒绝 TCP 上的明文 BitTorrent 握手和 UDP 上的 uTP 握手。请将它放在同一 `rules` 数组中更宽泛的允许规则之前。
+
+```json
+{
+  "match": { "protocol": "bittorrent" },
+  "action": { "type": "reject" }
+}
+```
+
+只匹配 uTP 时使用 `{"protocol":"utp"}`。只匹配 TCP 时使用 `{"all":[{"network":"tcp"},{"protocol":"bittorrent"}]}`。这些规则适用于任意目的端口，在 `sniff: false` 时仍然生效。
+
+TCP 检测在规定的读取范围和时间内等待首字节 `0x13` 及其后的 `BitTorrent protocol`，支持分次读取。UDP 检测要求首个数据报为 uTP v1 SYN，时间戳差为零，无有效载荷。如有扩展，扩展链必须完整且仅含选择性确认或扩展位。允许的流量会原样转发。连接元数据和路由诊断使用具体的协议标签，TCP 为 `bittorrent`，UDP 为 `utp`。
+
+这些特征可以伪造。加密的 TCP 握手、DHT、Tracker 和握手后才观察到的流量可能无法命中此规则。检查超时时仍不完整的前缀按普通规则处理。
+
 <a id="udp-protocol-routing"></a>
 
 ### UDP 协议路由
 
-`network` 匹配逻辑传输协议（`tcp` 或 `udp`），与外层代理使用的传输协议无关。`protocol` 根据首个内部 UDP 数据报匹配 `stun`、`dtls`、`quic`、`wireguard` 或 `discord`。QUIC 识别检查版本 1 或 2 的客户端 Initial 结构。WireGuard 识别检查 v1 握手发起、握手响应或 Cookie 回复的公开报文格式。`discord` 匹配 [Discord 语音 IP Discovery 请求](https://docs.discord.com/developers/topics/voice-connections#ip-discovery)。如果流中首次观察到的是 RTP 媒体报文，则按普通规则处理。识别过程保留原始数据报的有效载荷，不验证对端身份。
+`network` 匹配逻辑传输协议（`tcp` 或 `udp`），与外层代理使用的传输协议无关。`protocol` 根据首个内部 UDP 数据报匹配 `stun`、`dtls`、`quic`、`wireguard`、`discord` 或 `utp`。QUIC 识别检查版本 1 或 2 的客户端 Initial 结构。WireGuard 识别检查 v1 握手发起、握手响应或 Cookie 回复的公开报文格式。`discord` 匹配 [Discord 语音 IP Discovery 请求](https://docs.discord.com/developers/topics/voice-connections#ip-discovery)。如果流中首次观察到的是 RTP 媒体报文，则按普通规则处理。识别过程保留原始数据报的有效载荷，不验证对端身份。
 两者均接受单个值或备选值列表，未知值会导致配置校验失败。它们可通过 `all`、`any` 和 `not` 与其他谓词组合。
 
 如果规则同时使用 `protocol: quic` 和域名谓词，`sniff: true` 会让发往 IP 地址的流通过可见 ClientHello SNI 匹配域名谓词。SOCKS 和 XUDP 使用的共享 UDP 路由器，以及 TUN 和 WireGuard 使用的报文路径，都能从同一 QUIC 连接的前四个数据报中收集最多 4 KiB 的 ClientHello。最多等待 300 毫秒，选定路由后，按到达顺序原样转发保留的数据报。固定目的地 UDP 模式只检查首个数据报。由客户端提供的主机名仍按通常规则优先。没有可用 SNI 时，按原目的地匹配。

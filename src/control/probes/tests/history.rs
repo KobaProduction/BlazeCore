@@ -76,7 +76,9 @@ fn statuses(valid: &Input) {
     invalid_statuses(valid);
 }
 fn invalid_statuses(valid: &Input) {
-    for expected in ["204-200", "invalid", "200-", "65536"] {
+    for expected in [
+        "204-200", "invalid", "200-", "65536", "99", "600", "200-600",
+    ] {
         let mut query = valid.clone();
         query.insert("expected".into(), expected.into());
         assert_eq!(
@@ -166,6 +168,9 @@ fn configure(state: &ProbeState, automatic: &mut AutomaticGroups, probe: &mut Pr
             .insert(
                 format!("group-{index}"),
                 crate::config::UrlTestConfig {
+                    strategy: Default::default(),
+                    fallback: None,
+                    expected_status: None,
                     url: probe.url.to_string(),
                     interval: 10,
                     timeout: 1000,

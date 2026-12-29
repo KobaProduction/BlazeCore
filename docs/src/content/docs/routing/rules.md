@@ -1384,10 +1384,36 @@ connections continue through the normal rules after inspection. Setting
 `sniff: false` still disables routing by SNI or Host. An explicit protocol
 rule can classify traffic independently of those hostname hints.
 
+### BitTorrent and uTP
+
+Use one rule to reject both cleartext BitTorrent over TCP and uTP over UDP.
+Place it before broader allow rules in the same `rules` array.
+
+```json
+{
+  "match": { "protocol": "bittorrent" },
+  "action": { "type": "reject" }
+}
+```
+
+Use `{"protocol":"utp"}` to match only uTP. For TCP alone, use
+`{"all":[{"network":"tcp"},{"protocol":"bittorrent"}]}`.
+These rules work with `sniff: false` on any destination port.
+The TCP probe waits within its inspection budget for the byte `0x13` followed
+by `BitTorrent protocol`, even across multiple reads. The UDP probe recognizes
+a uTP v1 SYN with a zero timestamp difference, a complete chain of supported
+extensions (selective ACK and extension bits), and no payload. An allowed
+flow retains the original bytes. The detected label is `bittorrent` on TCP
+and `utp` on UDP, including in connection metadata and routing diagnostics.
+
+These signatures can be imitated. Encrypted TCP handshakes, DHT, trackers,
+and flows first observed after the handshake can miss this rule. An
+incomplete prefix at the inspection deadline follows ordinary routing.
+
 ### UDP Protocol Routing
 
 `network` matches the logical transport (`tcp` or `udp`), not the outer proxy
-carrier. `protocol` matches `stun`, `dtls`, `quic`, `wireguard`, or `discord`
+carrier. `protocol` matches `stun`, `dtls`, `quic`, `wireguard`, `discord`, or `utp`
 in the first inner UDP datagram. QUIC recognition checks the structure of a
 client Initial for version 1 or 2. WireGuard recognition checks the public
 framing of a v1 handshake initiation, response, or cookie reply. `discord`

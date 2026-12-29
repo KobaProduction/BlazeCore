@@ -6,6 +6,8 @@ use blazecore_domain::graph::{
 use blazecore_domain::manual_selection::Choices;
 
 pub trait ChoiceEffects {
+    /// Inspect a nested candidate without advancing selection or reserving load.
+    fn member_available(&self, choice: &Choice, index: usize) -> bool;
     fn next(&mut self, key: ChoiceKey, udp_flow: bool) -> u32;
     fn automatic(&mut self, choice: &Choice, eligible: &[usize], udp_flow: bool) -> Option<usize>;
 }
@@ -30,7 +32,9 @@ pub fn select(
         required: udp_flow,
         prefix_available: true,
     };
-    if !eligible(graph.root(), path, choices) {
+    if !eligible(graph.root(), path, &|choice, index| {
+        member_allowed(choice, index, choices)
+    }) {
         return Err(SelectionUnavailable);
     }
     let mut selection = Selection {
@@ -42,11 +46,9 @@ pub fn select(
     selection.select_node(graph.root(), path).map(|_| ())
 }
 
-fn eligible(node: &Node, path: DatagramPath, choices: &Choices) -> bool {
-    node.required_input(path.required, &|choice, index| {
-        member_allowed(choice, index, choices)
-    })
-    .is_some_and(|required| !required || path.prefix_available)
+fn eligible(node: &Node, path: DatagramPath, allowed: &impl Fn(&Choice, usize) -> bool) -> bool {
+    node.required_input(path.required, allowed)
+        .is_some_and(|required| !required || path.prefix_available)
 }
 
 fn member_allowed(choice: &Choice, index: usize, choices: &Choices) -> bool {
@@ -83,15 +85,24 @@ impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
         round_robin(choice.key, &indices, self.udp_flow, self.effects)
     }
 
+    fn nested_available(&self, choice: &Choice, index: usize) -> bool {
+        match choice.kind {
+            ChoiceKind::Automatic => self.effects.member_available(choice, index),
+            _ => member_allowed(choice, index, self.choices),
+        }
+    }
+
     fn eligible_members(&self, choice: &Choice, path: DatagramPath) -> Vec<usize> {
+        // Only inspect health below this choice. Its own policy must see the
+        // complete set of usable paths so it can schedule a recheck on failure.
+        let available = |nested: &Choice, index| self.nested_available(nested, index);
         choice
             .members
             .iter()
             .enumerate()
             .filter_map(|(index, member)| {
-                (member_allowed(choice, index, self.choices)
-                    && eligible(member, path, self.choices))
-                .then_some(index)
+                (member_allowed(choice, index, self.choices) && eligible(member, path, &available))
+                    .then_some(index)
             })
             .collect()
     }
@@ -139,6 +150,20 @@ impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
         Ok(udp)
     }
 
+    fn prefix_required(&self, node: &Node, udp: bool) -> Result<bool, SelectionUnavailable> {
+        if !udp {
+            return Ok(false);
+        }
+        node.required_input(true, &|choice, index| self.nested_available(choice, index))
+            // Let the actual selection handle an outage, including rechecks.
+            .or_else(|| {
+                node.required_input(true, &|choice, index| {
+                    member_allowed(choice, index, self.choices)
+                })
+            })
+            .ok_or(SelectionUnavailable)
+    }
+
     fn select_sequence(
         &mut self,
         nodes: &[Node],
@@ -147,12 +172,9 @@ impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
         // Propagate the required carrier backwards before selecting branches forwards.
         let mut required_after = [false; MAX_PATH_HOPS];
         let requirements = &mut required_after[..nodes.len()];
-        let manual_member = |choice: &Choice, index| member_allowed(choice, index, self.choices);
         for (node, required) in nodes.iter().zip(requirements.iter_mut()).rev() {
             *required = path.required;
-            path.required = node
-                .required_input(path.required, &manual_member)
-                .ok_or(SelectionUnavailable)?;
+            path.required = self.prefix_required(node, path.required)?;
         }
         for (node, &required) in nodes.iter().zip(requirements.iter()) {
             path.required = required;

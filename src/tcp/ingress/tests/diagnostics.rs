@@ -33,15 +33,22 @@ async fn tcp_udp_report_setup_failures_once() {
 
 fn assert_failure(feed: &mut Feed, expected: &str, at: &str, kind: &str) {
     let event = feed.rx.try_recv().unwrap();
+    assert_eq!(event.context.generation, Some(11));
+    assert!(feed.rx.try_recv().is_err());
+    assert_failure_data(&event.data, expected, at, kind);
+}
+
+fn assert_failure_data(data: &Data, expected: &str, at: &str, kind: &str) {
     let Data::DialFailed {
         network,
         phase,
         error_kind,
         chain,
         destination,
-    } = &event.data
+        ..
+    } = data
     else {
-        panic!("expected failed setup, got {event:?}")
+        panic!("expected failed setup, got {data:?}")
     };
     assert_eq!(*network, expected);
     assert_eq!(*phase, at);
@@ -50,8 +57,6 @@ fn assert_failure(feed: &mut Feed, expected: &str, at: &str, kind: &str) {
         assert_eq!(chain, &["DIRECT"]);
     }
     assert_eq!(destination.as_ref().unwrap().host, "fixture.test");
-    assert_eq!(event.context.generation, Some(11));
-    assert!(feed.rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -132,6 +137,89 @@ async fn block_only_selector_retains_inbound_context_without_a_chain() {
             "PermissionDenied",
         );
     }
+}
+
+#[tokio::test]
+async fn rejected_bittorrent_reports_transport_specific_protocols() {
+    let registry = Arc::new(FlowRegistry::default());
+    let mut feed = watch(&registry, false);
+    let selector = blocking_selector(&registry);
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let prefix = b"\x13BitTorrent protocol".to_vec();
+    let prepared = PreparedTcp::new(&selector, request().target, prefix).unwrap();
+    let setup = prepared
+        .connect(&mut tokio::io::empty(), &selector, &resolver)
+        .await
+        .unwrap();
+    assert!(setup.setup.is_none());
+    assert_detected(&mut feed, "bittorrent");
+    check_utp_block(&selector, &resolver).await;
+    assert_detected(&mut feed, "utp");
+}
+
+#[tokio::test]
+async fn late_inspection_updates_the_protocol_without_resetting_the_failure_phase() {
+    let registry = Arc::new(FlowRegistry::default());
+    let mut feed = watch(&registry, false);
+    let description = all_block(&registry).criteria.description.unwrap();
+    let flow = description.context.as_ref().unwrap();
+    let attempt = crate::control::flows::attempt::Attempt::start(flow, "tcp", &request().target);
+    attempt.routing(None);
+    attempt.phase("inspect");
+    attempt.detected(Some(crate::rules::Protocol::BitTorrent));
+    attempt.fail(io::ErrorKind::BrokenPipe);
+    let event = feed.rx.try_recv().unwrap();
+    assert!(matches!(
+        &event.data,
+        Data::DialFailed {
+            phase: "inspect",
+            detected_protocol: Some("bittorrent"),
+            ..
+        }
+    ));
+}
+
+fn blocking_selector(registry: &Arc<FlowRegistry>) -> ClientProxySelector {
+    use crate::rules::{Compiler, Expression, Protocol};
+    let description = all_block(registry).criteria.description.unwrap();
+    let predicate = Compiler::default()
+        .compile(Expression::Protocol(vec![Protocol::BitTorrent]))
+        .unwrap();
+    ClientProxySelector::new(vec![
+        ConnectRule::compiled(predicate, false, ConnectAction::Block),
+        ConnectRule::new(
+            vec![NetLocationMask::ANY],
+            failed_action(io::ErrorKind::ConnectionRefused),
+        ),
+    ])
+    .with_flow_context(description.context.clone())
+}
+
+async fn check_utp_block(selector: &ClientProxySelector, resolver: &Arc<dyn Resolver>) {
+    use crate::routing::ingress::{DatagramCapability, is_policy_block};
+    let mut syn = [0; 20];
+    syn[0] = 0x41;
+    let result = DatagramCapability::new(selector, resolver)
+        .connect_packet(request().target, None, &syn)
+        .await;
+    assert!(matches!(result,Err(error) if is_policy_block(&error)));
+}
+
+fn assert_detected(feed: &mut Feed, label: &str) {
+    let event = feed.rx.try_recv().unwrap();
+    let Data::DialFailed {
+        detected_protocol,
+        phase,
+        destination,
+        ..
+    } = &event.data
+    else {
+        panic!("missing rejection for {label}");
+    };
+    assert_eq!(*detected_protocol, Some(label));
+    assert_eq!(*phase, "routing");
+    assert!(destination.is_none());
+    assert!(feed.rx.try_recv().is_err());
 }
 
 fn prelude() -> (IngressService, Feed) {

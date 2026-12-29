@@ -68,7 +68,7 @@ pub(super) async fn run_automatic_round(
     let query = ProbeQuery {
         url: url::Url::parse(&group.config.url).expect("validated url-test URL"),
         timeout: Duration::from_millis(group.config.timeout),
-        expected: Vec::new(),
+        expected: group.expected.clone(),
     };
     let effects = scheduler::TokioRound {
         runtime,

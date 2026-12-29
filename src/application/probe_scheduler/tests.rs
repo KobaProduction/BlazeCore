@@ -290,6 +290,7 @@ fn history_with_mismatched_status() -> History<u32> {
     }
     let mismatched = Observation {
         delay: 7,
+        status: Some(404),
         satisfied: false,
     };
     for tick in 1..=12 {

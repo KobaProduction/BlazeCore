@@ -76,6 +76,9 @@ fn groups() -> AutomaticGroups {
         .insert(
             "carrier".into(),
             crate::config::UrlTestConfig {
+                strategy: Default::default(),
+                expected_status: None,
+                fallback: None,
                 url: "http://probe.invalid/".into(),
                 interval: 10,
                 timeout: 1000,

@@ -37,13 +37,18 @@ async fn serve_request(stream: &mut tokio::net::TcpStream) {
         .await
         .unwrap();
 }
+async fn assert_success(generation: &Generation) {
+    let observation = request(generation, "outbound", &query()).await.unwrap();
+    assert!(observation.delay > 0);
+}
+
 async fn check_member(generation: Generation, listener: tokio::net::TcpListener) {
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
     owner
         .activate(generation.catalog.selection.clone())
         .unwrap();
     let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve(listener)));
-    assert!(request(&generation, "outbound", &query()).await.unwrap().0 > 0);
+    assert_success(&generation).await;
     owner.select("outbound", "wg").unwrap();
     let error = request(&generation, "outbound", &query())
         .await
@@ -51,7 +56,7 @@ async fn check_member(generation: Generation, listener: tokio::net::TcpListener)
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     assert!(error.to_string().contains("not active"));
     owner.select("outbound", "http").unwrap();
-    assert!(request(&generation, "outbound", &query()).await.unwrap().0 > 0);
+    assert_success(&generation).await;
     server.await.unwrap();
 }
 pub(super) async fn probe_selected() {

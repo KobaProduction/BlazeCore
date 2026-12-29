@@ -297,7 +297,7 @@ GET /logs?channel=traffic&device_id=phone&level=trace&details=destination HTTP/1
 {"channel":"traffic","time":"2026-01-01T00:00:00Z","elapsed_ms":4,"generation":2,"level":"info","severity_number":9,"trace_id":"415e79c12bf744d88f90120cd7abcdee","span_id":"8f90120cd7abcdee","parent_span_id":null,"identity":{"subject_id":"family","device_id":"phone","peer_id":null,"inbound_tag":"entry","protocol":"vless","server_id":null},"data":{"event":"flow_closed","uplink_bytes":5,"downlink_bytes":3,"cancelled":false,"close_reason":"closed"}}
 ```
 
-- `dial_failed` 以警告级别报告 TCP 或 UDP 建立失败的阶段 phase、错误类型 error_kind 和已知链路。即使进程日志过滤了警告，允许此类消息的核心订阅仍会收到对应的 `blazecore::routing` 警告。通过 trace_id 和 span_id 关联。注册后，TCP 最终确认或初始写入失败仍会产生 `dial_failed`，随后是带有 `setup_failed` 的 `flow_closed`。成功注册时，`route_selected` 提供网络、识别的协议、DNS 模式和链路。`flow_closed` 提供中继总字节数、取消标志和关闭原因 close_reason（例如 `access_revoked`，或隧道绑定移除或替换时的 `peer_retired`）。
+- `dial_failed` 以警告级别报告 TCP 或 UDP 建立失败的阶段 phase、错误类型 error_kind 和已知链路。识别出协议时，即使路由被拒绝，`detected_protocol` 也会显示检测到的协议。即使进程日志过滤了警告，允许此类消息的核心订阅仍会收到对应的 `blazecore::routing` 警告。通过 trace_id 和 span_id 关联。注册后，TCP 最终确认或初始写入失败仍会产生 `dial_failed`，随后是带有 `setup_failed` 的 `flow_closed`。成功注册时，`route_selected` 提供网络、识别的协议、DNS 模式和链路。`flow_closed` 提供中继总字节数、取消标志和关闭原因 close_reason（例如 `access_revoked`，或隧道绑定移除或替换时的 `peer_retired`）。
 - 启用连接注释且存在记录时，调试级别提供 `setup_timings`，以微秒表示从建立过程开始经过的时间。追踪级别采样 `transfer` 操作和 `peer_transfer` 内部 IP 流量，方向与统计一致。每个活动跨度采样前四次非空操作、此后的二次幂和每第 1024 次操作。WireGuard 和 AmneziaWG 内层路由携带已认证的对等端身份。通过 peer_id 和 server_id 匹配。对等端计量器使用独立追踪，配置代次为 null。
 - 请先订阅再建立连接。没有历史回放。每个订阅可缓冲 512 条匹配的流量事件或 1024 条匹配的核心记录。路由警告另有 512 条缓冲。`lagged` 帧中的 `skipped` 表示丢弃的匹配事件数。兼容字段 `skipped_before_filter` 数值相同。计量使用 `/v1/traffic`。请勿累加采样值或将内层中继与隧道总量相加。
 
@@ -364,6 +364,21 @@ HTTP 422。响应不包含配置值。若响应超时，请先调用 `GET /v1/ru
 
 保存要求源文件是单个可写的普通文件，且与上一次接受的源文件匹配。
 无法在原始预设文档中准确表示的变更会被拒绝。保存前变更只存在于内存中；显式重载文件或重启进程会丢弃未保存的变更。
+
+### 自动检查组的健康状态
+
+对于启用自动检查的组，`GET /proxies/{group}` 返回 `strategy`、`fallback`、
+`testUrl` 和生效的 `expectedStatus`。`members` 按配置顺序列出每个成员的
+`name` 和 `health`。`least-load` 还通过 `activeLoad` 返回活跃连接和正在建立的连接总数。
+`now` 和 `udpNow` 分别表示 TCP 和 UDP 的选择结果。
+如果没有可选的 TCP 成员，仍可查询该组，此时 `now` 为 `null`，
+`health` 为 `"unavailable"`，`alive` 为 `false`，`history` 为空数组。
+
+自动检查默认接受 HTTP 200–299。可将 `expected_status` 设置为
+`"200-204,301"` 等状态码列表，或用 `"*"` 接受任意响应。
+对同一成员和 URL 执行手动延迟检查时，如果未指定状态码范围，
+每个组都按自己的状态码规则判断结果。指定范围的手动检查只更新延迟记录。
+本地资源错误和已取消的检查不会改变自动检查的健康状态。
 
 ### 切换已配置的出口
 

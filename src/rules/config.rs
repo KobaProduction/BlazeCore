@@ -155,6 +155,8 @@ enum ProtocolValue {
     Http,
     Wireguard,
     Discord,
+    Bittorrent,
+    Utp,
 }
 
 impl From<ProtocolValue> for Protocol {
@@ -167,6 +169,8 @@ impl From<ProtocolValue> for Protocol {
             ProtocolValue::Http => Self::Http,
             ProtocolValue::Wireguard => Self::Wireguard,
             ProtocolValue::Discord => Self::Discord,
+            ProtocolValue::Bittorrent => Self::BitTorrent,
+            ProtocolValue::Utp => Self::Utp,
         }
     }
 }
@@ -360,6 +364,25 @@ mod tests {
                 "rule nesting exceeds 100 levels",
                 "{form}"
             );
+        }
+    }
+
+    #[test]
+    fn bittorrent_includes_utp_but_utp_alone_never_requires_tcp_inspection() {
+        let tcp = Traffic {
+            network: Network::Tcp,
+            protocol: Some(Protocol::BitTorrent),
+        };
+        for (name, includes_tcp) in [("bittorrent", true), ("utp", false)] {
+            let rule = Expression::from_config(json!({"protocol":name})).unwrap();
+            let predicate = Compiler::default().compile(rule).unwrap();
+            assert_eq!(predicate.dependencies.tcp_protocol, includes_tcp);
+            assert!(predicate.dependencies.udp_protocol);
+            assert_eq!(predicate.may_match_traffic(tcp), includes_tcp);
+            assert!(predicate.may_match_traffic(udp(Protocol::Utp)));
+            assert!(!predicate.may_match_traffic(udp(Protocol::Stun)));
+            assert!(!predicate.may_match_traffic(Traffic::TCP));
+            assert!(!predicate.may_match_traffic(Traffic::UDP));
         }
     }
 

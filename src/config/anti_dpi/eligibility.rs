@@ -207,6 +207,7 @@ fn tcp_protocol_match(strategies: &ProfileStrategies, predicate: &Predicate) -> 
     let classes = [
         (Some(Protocol::Tls), Some(TcpProtocol::Tls)),
         (Some(Protocol::Http), Some(TcpProtocol::Http)),
+        (Some(Protocol::BitTorrent), None),
         (None, None),
     ];
     let decisions = classes.into_iter().map(|(protocol, profile)| {
@@ -223,7 +224,7 @@ fn udp_protocol_match(map: UdpProtocolProfiles, predicate: &Predicate) -> Protoc
     }
     classify(predicate, Network::Udp, udp_classes(map))
 }
-fn udp_classes(map: UdpProtocolProfiles) -> [(Option<Protocol>, bool); 5] {
+fn udp_classes(map: UdpProtocolProfiles) -> [(Option<Protocol>, bool); 6] {
     let admit_unmatched = map.unmatched() == UnmatchedProtocol::Pass;
     let admitted = |branch: Option<ProtocolBranch<DatagramStrategy>>| {
         branch.map_or(admit_unmatched, |branch| {
@@ -236,5 +237,6 @@ fn udp_classes(map: UdpProtocolProfiles) -> [(Option<Protocol>, bool); 5] {
         (Some(Protocol::Stun), admitted(map.stun_branch())),
         (Some(Protocol::Dtls), admitted(map.dtls_branch())),
         (Some(Protocol::Wireguard), admitted(map.wireguard_branch())),
+        (Some(Protocol::Utp), admit_unmatched),
     ]
 }

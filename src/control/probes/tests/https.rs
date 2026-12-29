@@ -117,13 +117,14 @@ fn status_query(expected: &str) -> ProbeQuery {
     .unwrap()
 }
 async fn check_statuses(generation: Generation, tls: rustls::ClientConfig, cases: [Case; 4]) {
-    for (_, expected, satisfied) in cases {
+    for (status, expected, satisfied) in cases {
         let query = status_query(expected);
-        let (delay, actual) = request_with_tls_config(&generation, "http", &query, || tls.clone())
+        let observed = request_with_tls_config(&generation, "http", &query, || tls.clone())
             .await
             .unwrap();
-        assert!(delay > 0);
-        assert_eq!(actual, satisfied, "expected={expected}");
+        assert!(observed.delay > 0);
+        assert_eq!(observed.status, Some(status));
+        assert_eq!(observed.satisfied, satisfied, "expected={expected}");
     }
 }
 pub(super) async fn trusted() {

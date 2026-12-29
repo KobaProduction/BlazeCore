@@ -73,10 +73,12 @@ pub struct Publication {
 }
 
 impl Publication {
-    fn new(observation: Observation, statuses: StatusPolicy<'_>) -> Self {
+    fn new(observation: Observation, request: AttemptRequest<'_>) -> Self {
         Self {
             observation,
-            automatic: if statuses.is_unrestricted() {
+            automatic: if request.kind == AttemptKind::Automatic
+                || request.statuses.is_unrestricted()
+            {
                 AutomaticSample::Replace(observation.automatic_sample())
             } else {
                 AutomaticSample::Unchanged
@@ -124,7 +126,7 @@ where
         }),
         ExecutionOutcome::Cancelled(error) => return Err(error),
     };
-    let publication = recordable(&result).map(|value| Publication::new(value, request.statuses));
+    let publication = recordable(&result).map(|value| Publication::new(value, request));
     recorder.publish(publication, tickets)?;
     result
         .map(|observation| observation.delay)

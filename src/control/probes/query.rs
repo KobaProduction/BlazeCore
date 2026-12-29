@@ -39,7 +39,7 @@ fn expected(query: &HashMap<String, String>) -> io::Result<Vec<(u16, u16)>> {
             let (start, end) = part.split_once('-').unwrap_or((part, part));
             let start: u16 = start.trim().parse().map_err(|_| bad())?;
             let end: u16 = end.trim().parse().map_err(|_| bad())?;
-            if start > end {
+            if start < 100 || end > 599 || start > end {
                 return Err(bad());
             }
             expected.push((start, end));
@@ -48,6 +48,10 @@ fn expected(query: &HashMap<String, String>) -> io::Result<Vec<(u16, u16)>> {
     Ok(expected)
 }
 impl ProbeQuery {
+    pub(crate) fn into_ranges(self) -> Vec<(u16, u16)> {
+        self.expected
+    }
+
     pub(super) fn key(&self) -> ProbeKey<'_> {
         ProbeKey {
             url: self.url.as_str(),
@@ -64,7 +68,7 @@ impl ProbeQuery {
         if denied {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "url-test URL is denied by probe destination policy",
+                "automatic probe URL is denied by probe destination policy",
             ));
         }
         Ok(())

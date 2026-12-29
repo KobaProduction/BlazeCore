@@ -1,12 +1,19 @@
+use super::probes::{ProbeMoment, history_json};
+use blazecore_application::probe_scheduler::{HistorySample, push_sample};
 use blazecore_domain::{Candidates, Health, Policy, SelectionState};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+type GroupHistory = HashMap<String, VecDeque<HistorySample<ProbeMoment>>>;
 use std::io;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use crate::config::UrlTestConfig;
+use crate::config::{ProbeStrategy, UrlTestConfig};
+
+mod balancing;
+pub(crate) use balancing::LoadLease;
 
 tokio::task_local! {
     pub static BACKGROUND: ();
@@ -40,7 +47,10 @@ pub fn remote_failure(error: &io::Error) -> bool {
 pub struct AutomaticGroup {
     pub config: UrlTestConfig,
     pub members: Vec<String>,
+    pub(crate) expected: Vec<(u16, u16)>,
+    loads: balancing::Loads,
     state: Mutex<SelectionState>,
+    history: Mutex<GroupHistory>,
 }
 
 #[derive(Debug, Default)]
@@ -54,23 +64,12 @@ impl AutomaticGroups {
         members: Vec<String>,
     ) -> io::Result<()> {
         config.validate()?;
-        if members.is_empty() || members.iter().collect::<HashSet<_>>().len() != members.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "url-test requires nonempty, distinct members",
-            ));
-        }
+        balancing::validate_members(&config, &members)?;
         config.url = url::Url::parse(&config.url)
             .map_err(io::Error::other)?
             .to_string();
-        self.0.insert(
-            name,
-            AutomaticGroup {
-                config,
-                members,
-                state: Mutex::default(),
-            },
-        );
+        let group = AutomaticGroup::new(config, members)?;
+        self.0.insert(name, group);
         Ok(())
     }
 
@@ -97,7 +96,9 @@ impl AutomaticGroups {
 
     pub(crate) fn choices_changed(&self) {
         for group in self.0.values() {
-            group.state.lock().choices_changed();
+            let mut state = group.state.lock();
+            state.choices_changed();
+            group.history.lock().clear();
         }
     }
 
@@ -125,33 +126,27 @@ impl AutomaticGroup {
     }
 
     pub(crate) fn record_if_current(&self, member: &str, revision: u64, delay: Option<u16>) {
-        self.state
+        let mut state = self.state.lock();
+        if state.revision() != revision {
+            return;
+        }
+        state.record_if_current(member, revision, delay, Instant::now().into_std());
+        let sample = HistorySample {
+            at: chrono::Utc::now(),
+            delay: delay.unwrap_or_default(),
+        };
+        push_sample(
+            self.history.lock().entry(member.to_owned()).or_default(),
+            sample,
+        );
+    }
+
+    pub(crate) fn history(&self, member: &str) -> serde_json::Value {
+        self.history
             .lock()
-            .record_if_current(member, revision, delay, Instant::now().into_std());
-    }
-
-    pub fn choose(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
-        self.state.lock().choose(
-            self.policy(),
-            Candidates {
-                members: &self.members,
-                eligible,
-            },
-            udp,
-            Instant::now().into_std(),
-        )
-    }
-
-    pub(crate) fn peek(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
-        self.state.lock().peek(
-            self.policy(),
-            Candidates {
-                members: &self.members,
-                eligible,
-            },
-            udp,
-            Instant::now().into_std(),
-        )
+            .get(member)
+            .map(history_json)
+            .unwrap_or_else(|| serde_json::json!([]))
     }
 
     pub fn health(&self, member: &str) -> &'static str {
@@ -183,6 +178,19 @@ impl AutomaticGroup {
 mod tests {
     use super::*;
 
+    fn test_config(url: &str) -> UrlTestConfig {
+        UrlTestConfig {
+            strategy: ProbeStrategy::UrlTest,
+            fallback: None,
+            expected_status: None,
+            url: url.into(),
+            interval: 10,
+            timeout: 1000,
+            tolerance: 50,
+            lazy: true,
+        }
+    }
+
     fn groups() -> AutomaticGroups {
         let mut groups = AutomaticGroups::default();
         for (name, url) in [
@@ -190,20 +198,26 @@ mod tests {
             ("two", "http://two.invalid/"),
         ] {
             groups
-                .insert(
-                    name.into(),
-                    UrlTestConfig {
-                        url: url.into(),
-                        interval: 10,
-                        timeout: 1000,
-                        tolerance: 50,
-                        lazy: true,
-                    },
-                    vec!["a".into(), "b".into()],
-                )
+                .insert(name.into(), test_config(url), vec!["a".into(), "b".into()])
                 .unwrap();
         }
         groups
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_dns_selection_wakes_a_lazy_check_without_reserving_load() {
+        let mut groups = groups();
+        let group = groups.0.get_mut("one").unwrap();
+        group.config.strategy = ProbeStrategy::RoundRobin;
+        let eligible = HashSet::from(["a"]);
+        assert!(group.due_members(Instant::now()).is_some());
+        group.record_if_current("a", group.revision(), Some(5));
+        tokio::time::advance(Duration::from_secs(22)).await;
+        assert!(group.due_members(Instant::now()).is_none());
+        assert_eq!(group.choose(&eligible, true), None);
+        assert!(group.due_members(Instant::now()).is_some());
+        group.record_if_current("a", group.revision(), Some(8));
+        assert_eq!(group.choose(&eligible, true).as_deref(), Some("a"));
     }
 
     fn start_checks_with_healthy_member(groups: &AutomaticGroups, eligible: &HashSet<&str>) {

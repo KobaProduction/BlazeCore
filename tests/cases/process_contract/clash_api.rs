@@ -334,6 +334,9 @@ mod exhaustion;
 #[path = "clash_api/reload.rs"]
 mod reload;
 
+#[path = "clash_api/balancing.rs"]
+mod balancing;
+
 #[path = "clash_api/selectors.rs"]
 mod selectors;
 

@@ -99,7 +99,7 @@ impl<T: Copy> MemberHistory<T> {
     }
 }
 
-fn push_sample<T>(samples: &mut VecDeque<HistorySample<T>>, sample: HistorySample<T>) {
+pub fn push_sample<T>(samples: &mut VecDeque<HistorySample<T>>, sample: HistorySample<T>) {
     if samples.len() == SAMPLE_LIMIT {
         samples.pop_front();
     }

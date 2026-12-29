@@ -98,7 +98,7 @@ fn ffi_group_support_preserves_selectors_and_controller_error_precedence() {
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     assert_eq!(
         error.to_string(),
-        "url-test groups require the process runtime and are not supported by FFI"
+        "automatic probe groups require the process runtime and are not supported by FFI"
     );
     check_controller_error(automatic);
 }

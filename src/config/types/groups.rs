@@ -18,6 +18,8 @@ mod decode;
 #[cfg(test)]
 mod group_type_tests;
 mod named_pem;
+mod probe;
+pub use probe::ProbeStrategy;
 mod rule_groups;
 use rule_groups::{policy_rules, serialize_source_rules, source_rules};
 
@@ -205,8 +207,7 @@ impl Serialize for ClientGroupMember {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum GroupType {
     #[default]
     RoundRobin,
@@ -214,8 +215,11 @@ pub enum GroupType {
     UrlTest(UrlTestConfig),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlTestConfig {
+    pub strategy: ProbeStrategy,
+    pub fallback: Option<String>,
+    pub expected_status: Option<String>,
     pub url: String,
     pub interval: u64,
     pub timeout: u64,
@@ -242,14 +246,22 @@ struct RawClientGroup {
         deserialize_with = "deserialize_present"
     )]
     client_proxies: Option<OneOrSome<ConfigSelection<ClientConfig>>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    fallback: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    expected_status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     url: Option<String>,
     interval: Option<u64>,
     timeout: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     tolerance: Option<u16>,
     lazy: Option<bool>,
 }
 
-fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(in crate::config) fn deserialize_present<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -293,27 +305,48 @@ impl RawClientGroup {
         if kind != "selector" && self.default.is_some() {
             return Err("default is only valid for selector groups".into());
         }
-        if kind != "url-test" && self.has_probe_settings() {
-            return Err("url, interval, timeout, tolerance and lazy require type: url-test".into());
+        if !self.has_probe_settings() {
+            match kind {
+                "round-robin" => return Ok(GroupType::RoundRobin),
+                "selector" => return Ok(GroupType::Selector),
+                _ => {}
+            }
         }
-        let group_type = match kind {
-            "round-robin" => GroupType::RoundRobin,
-            "selector" => GroupType::Selector,
-            "url-test" => GroupType::UrlTest(self.url_test()?),
+        let strategy = Self::probe_strategy(kind)?;
+        self.url_test(strategy).map(GroupType::UrlTest)
+    }
+
+    fn probe_strategy(kind: &str) -> Result<ProbeStrategy, String> {
+        Ok(match kind {
+            "selector" => return Err("selector does not support probe settings".into()),
+            "round-robin" => ProbeStrategy::RoundRobin,
+            "fallback" => ProbeStrategy::Fallback,
+            "least-load" => ProbeStrategy::LeastLoad,
+            "url-test" => ProbeStrategy::UrlTest,
             _ => return Err(format!("unknown client group type: {kind}")),
-        };
-        Ok(group_type)
+        })
     }
     fn has_probe_settings(&self) -> bool {
         self.url.is_some()
+            || self.fallback.is_some()
+            || self.expected_status.is_some()
             || self.interval.is_some()
             || self.timeout.is_some()
             || self.tolerance.is_some()
             || self.lazy.is_some()
     }
-    fn url_test(&mut self) -> Result<UrlTestConfig, String> {
+    fn url_test(&mut self, strategy: ProbeStrategy) -> Result<UrlTestConfig, String> {
+        if strategy != ProbeStrategy::UrlTest && self.tolerance.is_some() {
+            return Err("tolerance requires type: url-test".into());
+        }
         let config = UrlTestConfig {
-            url: self.url.take().ok_or("url-test requires url")?,
+            strategy,
+            fallback: self.fallback.take(),
+            expected_status: self.expected_status.take(),
+            url: self
+                .url
+                .take()
+                .ok_or_else(|| format!("{} requires url", self.kind))?,
             interval: self.interval.unwrap_or(300),
             timeout: self.timeout.unwrap_or(5000),
             tolerance: self.tolerance.unwrap_or(50),
@@ -348,17 +381,10 @@ impl UrlTestConfig {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "url-test interval must be 1..86400 seconds; timeout 1..60000 ms and no longer than interval",
+                "probe interval must be 1..86400 seconds; timeout 1..60000 ms and no longer than interval",
             ));
         }
-        crate::control::probes::ProbeQuery::parse(
-            &std::collections::HashMap::from([
-                ("url".into(), self.url.clone()),
-                ("timeout".into(), self.timeout.to_string()),
-            ]),
-            true,
-        )?
-        .validate_automatic_target()
+        self.probe_query()?.validate_automatic_target()
     }
 }
 

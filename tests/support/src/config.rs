@@ -128,7 +128,10 @@ impl Document {
     }
 
     fn add_client(&mut self, name: String, mut record: Fields) {
-        if record.contains_key("type") || record.contains_key("default") {
+        if ["type", "default", "url", "probe"]
+            .iter()
+            .any(|key| record.contains_key(*key))
+        {
             self.set("groups", name, Value::Object(record));
             return;
         }
@@ -354,5 +357,21 @@ fn list(value: Option<Value>) -> Vec<Value> {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(entries)) => entries,
         Some(entry) => vec![entry],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_fixtures_without_type_stay_in_groups() {
+        for (key, value) in [("url", "https://probe.invalid/"), ("probe", "main")] {
+            let fixture = json!({"client_group":"out", key:value, "client_chains":["direct"]});
+            let doc = document(&fixture);
+            assert_eq!(doc["groups"]["out"][key], value);
+            assert_eq!(doc["groups"]["out"]["client_chains"], json!(["direct"]));
+            assert!(doc["outbounds"].get("out").is_none());
+        }
     }
 }

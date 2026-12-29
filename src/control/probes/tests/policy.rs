@@ -10,7 +10,7 @@ fn declared_catalog(address: String) -> Catalog {
         {"client_group":"auto","type":"url-test","url":"http://192.0.2.1/",
          "timeout":1000,"client_chains":["path"]},
         {"client_group":"other","type":"url-test","url":"http://192.0.2.1/",
-         "timeout":10,"client_chains":["path"]},
+         "timeout":2000,"expected_status":"500-503","client_chains":["path"]},
         {"client_group":"route","client_chains":[{"chain":[
             {"address":"caller.invalid:80","protocol":{"type":"http"}},"auto",
             {"address":"suffix.invalid:80","protocol":{"type":"http"}}
@@ -57,13 +57,56 @@ async fn exercise(
     let group = &generation.catalog.selection.automatic.0["auto"];
     let round = automatic_round_fixture(group);
     let epoch = service.runtime.probe_epoch();
-    let serve = serve(listener);
+    let serve = serve(&listener);
     tokio::join!(
         serve,
         run_automatic_round(round, &service.runtime, &generation, &epoch)
     );
     check_health(&generation);
     service.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_target_keeps_automatic_and_manual_status_policies_separate() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let catalog = declared_catalog(listener.local_addr().unwrap().to_string());
+        let generation = Arc::new(generation(catalog, Arc::new(Answers(Vec::new()))));
+        let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
+        publish_for_api_probes(&service.runtime, &generation).await;
+        check_status(&service.runtime, &generation, &listener).await;
+        let groups = &generation.catalog.selection.automatic.0;
+        assert!(groups["auto"].history("path")[0]["delay"].as_u64().unwrap() > 0);
+        let rejected = groups["other"].history("path");
+        assert_eq!(rejected.as_array().unwrap().len(), 2);
+        assert!(rejected.as_array().unwrap().iter().all(|v| v["delay"] == 0));
+        service.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn check_status(runtime: &ControlRuntime, generation: &Generation, listener: &TcpListener) {
+    let groups = &generation.catalog.selection.automatic.0;
+    let round = automatic_round_fixture(&groups["other"]);
+    let epoch = runtime.probe_epoch();
+    tokio::join!(
+        serve(listener),
+        run_automatic_round(round, runtime, generation, &epoch)
+    );
+    assert_eq!(groups["other"].health("path"), "dead");
+    assert_eq!(groups["auto"].health("path"), "unprobed");
+    let mut query = query();
+    query.url = url::Url::parse("http://192.0.2.1/").unwrap();
+    query.expected = vec![(204, 204)];
+    let (_, filtered) = tokio::join!(serve(listener), probe(runtime, generation, "path", &query));
+    assert!(filtered.is_ok());
+    assert_eq!(groups["auto"].health("path"), "unprobed");
+    query.expected.clear();
+    let (_, result) = tokio::join!(serve(listener), probe(runtime, generation, "path", &query));
+    assert!(result.is_ok());
+    assert_eq!(groups["auto"].health("path"), "healthy");
+    assert_eq!(groups["other"].health("path"), "dead");
 }
 
 fn check_health(generation: &Generation) {
@@ -74,7 +117,7 @@ fn check_health(generation: &Generation) {
         "unprobed"
     );
 }
-async fn serve(listener: TcpListener) {
+async fn serve(listener: &TcpListener) {
     let (mut stream, _) = listener.accept().await.unwrap();
     for target in ["exit.invalid:80", "192.0.2.1:80"] {
         let header = read(&mut stream).await;

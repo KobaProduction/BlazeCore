@@ -196,6 +196,7 @@ impl ClientChainGroup {
         };
         let mut paths = GroupPaths {
             chains: &self.chains,
+            interface_only: matches!(purpose, Purpose::DnsDirectInterface),
             info,
         };
         blazecore_application::group_selection::select(
@@ -235,6 +236,7 @@ impl blazecore_application::group_selection::CursorEffects for GroupCursors<'_> 
 }
 struct GroupPaths<'chains, 'info> {
     chains: &'chains [ClientProxyChain],
+    interface_only: bool,
     info: Option<&'info FlowInfo>,
 }
 impl<'chains> blazecore_application::group_selection::PathEffects for GroupPaths<'chains, '_> {
@@ -244,7 +246,13 @@ impl<'chains> blazecore_application::group_selection::PathEffects for GroupPaths
         if let Some(notes) = self.info.and_then(|info| info.notes.as_ref()) {
             notes.event(Phase::Dial, format_args!("begin outbound setup"));
         }
-        let path = self.chains[index].select(require_udp)?;
+        let chain = &self.chains[index];
+        let path = match &chain.plan {
+            ChainPlan::Composed(tree) if self.interface_only => {
+                std::borrow::Cow::Owned(tree.choose(require_udp, None)?)
+            }
+            _ => chain.select(require_udp)?,
+        };
         if let Some(info) = self.info {
             info.attempt.path(|| path.route_names());
         }

@@ -108,6 +108,8 @@ pub(crate) fn inspect(
         return Some(hint);
     } else if wireguard_control(packet) {
         Protocol::Wireguard
+    } else if super::bittorrent::utp_syn(packet) {
+        Protocol::Utp
     } else {
         return None;
     };

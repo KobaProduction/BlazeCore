@@ -210,18 +210,16 @@ impl CompileBudget {
         match form {
             Form::AnyDestination(value) => compile_any_destination(value),
             Form::Never => Ok(Kind::Constant(false)),
-            Form::Network(values) => self.mask(values, |n| n as u8).map(Kind::Networks),
-            Form::Protocol(values) => self.mask(values, |p| p as u8).map(Kind::Protocols),
+            Form::Network(values) => self.mask(values, |n| 1 << n as u8).map(Kind::Networks),
+            Form::Protocol(values) => self.mask(values, Protocol::rule_mask).map(Kind::Protocols),
             Form::DestinationPortRange(values) => self.compile_port_ranges(values),
             _ => unreachable!("non-scalar expression entered scalar compiler"),
         }
     }
 
-    fn mask<T>(&mut self, values: Vec<T>, bit: fn(T) -> u8) -> Result<u8, CompileError> {
+    fn mask<T>(&mut self, values: Vec<T>, bits: fn(T) -> u16) -> Result<u16, CompileError> {
         self.charge(values.len(), values.len())?;
-        Ok(values
-            .into_iter()
-            .fold(0, |mask, value| mask | (1 << bit(value))))
+        Ok(values.into_iter().fold(0, |mask, value| mask | bits(value)))
     }
 
     fn compile_ports(&mut self, values: Vec<u16>) -> Result<Kind, CompileError> {

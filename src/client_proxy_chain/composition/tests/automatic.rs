@@ -48,7 +48,7 @@ fn schedule(catalog: &Catalog) -> Instant {
     }
     now
 }
-async fn fail_handshake(listener: TcpListener, chain: &ClientProxyChain) {
+pub(super) async fn fail_handshake(listener: TcpListener, chain: &ClientProxyChain) {
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let target = NetLocation::from_str("192.0.2.1:80", None).unwrap();
     let peer = async {
@@ -134,6 +134,46 @@ async fn wake(activity: &str) {
         failed_demand(&chain, &catalog, target, due).await;
     }
 }
+fn nested_fallback() -> (ClientProxyChain, Catalog) {
+    build(
+        json!([
+            {"client_group":"inner", "type":"round-robin", "url":"http://inner.invalid/",
+             "client_chains":[
+                {"name":"tcp", "address":"192.0.2.1:8080", "protocol":{"type":"http"}},
+                {"name":"udp", "protocol":{"type":"direct"}}
+             ]},
+            {"client_group":"outer", "type":"fallback", "url":"http://outer.invalid/",
+             "fallback":"reserve", "client_chains":[
+                {"chain":["inner"]}, {"name":"reserve", "protocol":{"type":"direct"}}
+             ]}
+        ]),
+        json!("outer"),
+    )
+}
+
+#[test]
+fn healthy_tcp_probe_cannot_hide_a_nested_udp_outage_from_fallback() {
+    let (chain, catalog) = nested_fallback();
+    let groups = &catalog.selection.automatic;
+    groups.record("tcp", "http://inner.invalid/", Some(1));
+    groups.record("udp", "http://inner.invalid/", None);
+    groups.record("inner", "http://outer.invalid/", Some(1));
+    groups.record("reserve", "http://outer.invalid/", Some(2));
+    let selected = |udp| {
+        chain
+            .select(udp)
+            .unwrap()
+            .origin(0)
+            .unwrap()
+            .name
+            .to_string()
+    };
+    assert_eq!(selected(false), "tcp");
+    assert_eq!(selected(true), "reserve");
+    groups.record("udp", "http://inner.invalid/", Some(1));
+    assert_eq!(selected(true), "udp");
+}
+
 fn lazy_groups() -> (ClientProxyChain, Catalog) {
     build(
         json!([

@@ -40,9 +40,11 @@ pub(crate) use executor::{
 };
 pub(crate) use probe_scheduler::PROBE_CONCURRENCY;
 
-type ProbeMoment = chrono::DateTime<chrono::Utc>;
+pub(super) type ProbeMoment = chrono::DateTime<chrono::Utc>;
 
-fn history_json(samples: &std::collections::VecDeque<HistorySample<ProbeMoment>>) -> Value {
+pub(super) fn history_json(
+    samples: &std::collections::VecDeque<HistorySample<ProbeMoment>>,
+) -> Value {
     Value::Array(
         samples
             .iter()
@@ -64,6 +66,7 @@ pub struct ProbeState {
 }
 
 impl ProbeState {
+    #[cfg(test)]
     pub fn url_history(&self, name: &str, url: &str) -> Value {
         self.history
             .lock()
@@ -127,13 +130,23 @@ impl ProbeState {
         object["extra"] = Value::Object(extra);
     }
 
+    #[cfg(test)]
     fn record(&self, name: &str, url: &str, delay: u16, satisfied: bool) {
-        self.history.lock().record(
+        self.record_observation(
             name,
             url,
-            chrono::Utc::now(),
-            Observation { delay, satisfied },
+            Observation {
+                delay,
+                satisfied,
+                status: None,
+            },
         );
+    }
+
+    fn record_observation(&self, name: &str, url: &str, observation: Observation) {
+        self.history
+            .lock()
+            .record(name, url, chrono::Utc::now(), observation);
     }
 
     #[cfg(test)]
@@ -439,7 +452,7 @@ pub(crate) async fn request(
     generation: &Generation,
     name: &str,
     query: &ProbeQuery,
-) -> io::Result<(u16, bool)> {
+) -> io::Result<Observation> {
     request_with_tls_config(generation, name, query, || {
         crate::rustls_config_util::create_dns_client_config_at(
             generation.probes.clock.time_provider(),

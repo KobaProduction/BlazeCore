@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anti_dpi;
+pub mod balance;
 pub mod data_plane;
 pub mod datagram_association;
 pub mod datagram_setup;
@@ -53,6 +54,7 @@ pub struct SelectionState {
     revision: u64,
     samples: HashMap<String, Sample>,
     incumbent: [Option<String>; 2],
+    next: [usize; 2],
     last_touch: Option<Instant>,
     last_check: Option<Instant>,
     recheck: bool,
@@ -94,6 +96,7 @@ impl SelectionState {
         self.revision = self.revision.wrapping_add(1);
         self.samples.clear();
         self.incumbent = [None, None];
+        self.next = [0; 2];
         self.last_check = None;
     }
 

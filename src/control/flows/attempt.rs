@@ -22,6 +22,7 @@ struct Pending {
 #[derive(Debug)]
 struct State {
     registered: bool,
+    detected_protocol: Option<&'static str>,
     phase: &'static str,
     chain: Vec<String>,
     destination: Option<Box<Destination>>,
@@ -69,6 +70,17 @@ impl Attempt {
 
     pub(crate) fn phase(&self, phase: &'static str) {
         self.update(|state| state.phase = phase);
+    }
+
+    pub(crate) fn detected(&self, protocol: Option<crate::rules::Protocol>) {
+        self.update(|state| state.detected_protocol = protocol.map(|p| p.as_str()));
+    }
+
+    pub(crate) fn routing(&self, protocol: Option<crate::rules::Protocol>) {
+        self.update(|state| {
+            state.phase = "routing";
+            state.detected_protocol = protocol.map(|p| p.as_str());
+        });
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -134,6 +146,7 @@ impl State {
         });
         Self {
             registered: false,
+            detected_protocol: None,
             phase: "prepare",
             chain: Vec::new(),
             destination,
@@ -160,6 +173,7 @@ impl Pending {
             Data::DialFailed {
                 network: self.network,
                 phase: state.phase,
+                detected_protocol: state.detected_protocol,
                 error_kind: format!("{kind:?}"),
                 chain: state.chain,
                 destination: state.destination,

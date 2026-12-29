@@ -105,8 +105,8 @@ impl ConnectRule {
         if !self.predicate.dependencies.tcp_protocol {
             return Some(step);
         }
-        // The stream probe can produce TLS, HTTP, or no classification.
-        [Protocol::Tls, Protocol::Http]
+        // Check every classification the stream probe can produce against the unknown case.
+        [Protocol::Tls, Protocol::Http, Protocol::BitTorrent]
             .into_iter()
             .all(|protocol| {
                 let traffic = Traffic {

@@ -3,12 +3,15 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
     pub delay: u16,
+    /// Kept for groups sharing a target but accepting different HTTP responses.
+    pub status: Option<u16>,
     pub satisfied: bool,
 }
 
 impl Observation {
     pub const FAILED: Self = Self {
         delay: 0,
+        status: None,
         satisfied: false,
     };
 
@@ -60,7 +63,14 @@ mod tests {
 
     #[test]
     fn only_satisfied_nonzero_delays_are_automatic_samples() {
-        let sample = |delay, satisfied| Observation { delay, satisfied }.automatic_sample();
+        let sample = |delay, satisfied| {
+            Observation {
+                delay,
+                satisfied,
+                status: Some(200),
+            }
+            .automatic_sample()
+        };
         assert_eq!(sample(5, true), Some(5));
         assert_eq!(sample(5, false), None);
         assert_eq!(sample(0, true), None);

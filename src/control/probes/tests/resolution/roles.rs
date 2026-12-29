@@ -89,7 +89,7 @@ async fn probe_routes_target_and_bootstraps_proxy_separately() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let probe = request(&generation, "http", &query);
         let (result, ()) = tokio::join!(probe, serve_proxy(listener));
-        assert!(result.unwrap().0 > 0);
+        assert!(result.unwrap().delay > 0);
     })
     .await
     .unwrap();

@@ -215,11 +215,14 @@ impl Capture {
                     .insert(group.client_group.clone(), selector(group, members));
             }
             GroupType::UrlTest(config) => {
-                self.automatic.insert(
-                    group.client_group.clone(),
-                    config.clone(),
-                    members.to_vec(),
-                )?;
+                let mut config = config.clone();
+                if let Some(fallback) = &mut config.fallback
+                    && !members.contains(fallback)
+                {
+                    *fallback = api_group(fallback).to_owned();
+                }
+                self.automatic
+                    .insert(group.client_group.clone(), config, members.to_vec())?;
             }
             GroupType::RoundRobin => {}
         }

@@ -187,7 +187,7 @@ async fn reuse_connection() {
     let answers = Arc::new(Mutex::new(vec!["192.0.2.1:80".parse().unwrap()]));
     let generation = changing_generation(local, answers.clone());
     for _ in 0..2 {
-        assert!(request(&generation, "http", &query()).await.unwrap().0 > 0);
+        assert!(request(&generation, "http", &query()).await.unwrap().delay > 0);
     }
     assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 2);
     answers.lock().push("127.0.0.1:80".parse().unwrap());

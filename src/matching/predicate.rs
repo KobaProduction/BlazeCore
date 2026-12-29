@@ -20,9 +20,22 @@ pub enum Protocol {
     Http,
     Wireguard,
     Discord,
+    BitTorrent,
+    Utp,
 }
 
 impl Protocol {
+    // Preserve the concrete transport label in flow metadata while one rule
+    // can match both BitTorrent handshakes.
+    pub(crate) fn rule_mask(self) -> u16 {
+        let bit = 1 << self as u8;
+        if self == Self::BitTorrent {
+            bit | (1 << Self::Utp as u8)
+        } else {
+            bit
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stun => "stun",
@@ -32,16 +45,20 @@ impl Protocol {
             Self::Http => "http",
             Self::Wireguard => "wireguard",
             Self::Discord => "discord",
+            Self::BitTorrent => "bittorrent",
+            Self::Utp => "utp",
         }
     }
 }
 
-const TCP_PROTOCOLS: u8 = (1 << Protocol::Tls as u8) | (1 << Protocol::Http as u8);
-const UDP_PROTOCOLS: u8 = (1 << Protocol::Stun as u8)
+const TCP_PROTOCOLS: u16 =
+    (1 << Protocol::Tls as u8) | (1 << Protocol::Http as u8) | (1 << Protocol::BitTorrent as u8);
+const UDP_PROTOCOLS: u16 = (1 << Protocol::Stun as u8)
     | (1 << Protocol::Dtls as u8)
     | (1 << Protocol::Quic as u8)
     | (1 << Protocol::Wireguard as u8)
-    | (1 << Protocol::Discord as u8);
+    | (1 << Protocol::Discord as u8)
+    | (1 << Protocol::Utp as u8);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Traffic {
@@ -100,8 +117,8 @@ pub(crate) enum Kind {
     Regex(regex_automata::meta::Regex),
     Ips(IpRanges, bool),
     Ports(Box<[(u16, u16)]>),
-    Networks(u8),
-    Protocols(u8),
+    Networks(u16),
+    Protocols(u16),
     ByPort(Box<[PortCase]>),
     Any(Box<[Arc<Predicate>]>),
     All(Box<[Arc<Predicate>]>),
@@ -190,7 +207,7 @@ impl TrafficProjection {
         }
     }
 
-    fn protocols(self, mask: u8) -> Outcome {
+    fn protocols(self, mask: u16) -> Outcome {
         let possible = match self {
             Self::Network(Network::Tcp) => TCP_PROTOCOLS,
             Self::Network(Network::Udp) => UDP_PROTOCOLS,

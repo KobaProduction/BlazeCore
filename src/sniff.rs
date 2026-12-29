@@ -13,6 +13,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::rules::Protocol;
 
+mod bittorrent;
 mod http;
 pub(crate) use http::HttpHeadFields;
 mod quic;
@@ -107,7 +108,7 @@ impl StreamProbe {
         }
         let limit = self.prefix.len().min(self.max_bytes);
         if self.prefix[0] != 0x16 {
-            self.inspect_http(limit);
+            self.inspect_plain(limit);
             return;
         }
         if limit < TLS_RECORD_VERSION_END || (limit < TLS_RECORD_HEADER && limit == self.max_bytes)
@@ -143,6 +144,20 @@ impl StreamProbe {
             break;
         }
     }
+    fn inspect_plain(&mut self, limit: usize) {
+        let bytes = &self.prefix[..limit];
+        if bytes[0] != bittorrent::HANDSHAKE[0] {
+            self.inspect_http(limit);
+            return;
+        }
+        if bytes.starts_with(bittorrent::HANDSHAKE) {
+            self.protocol = Some(Protocol::BitTorrent);
+            self.finished = true;
+        } else {
+            self.finished = !bittorrent::HANDSHAKE.starts_with(bytes) || limit == self.max_bytes;
+        }
+    }
+
     fn inspect_http(&mut self, limit: usize) {
         if let http::Inspection::Finished(head) = self.http.inspect(&self.prefix[..limit]) {
             if let Some(head) = head {

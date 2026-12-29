@@ -311,7 +311,7 @@ impl InspectedTcp {
         }
         info.notes = self.notes.take();
         info.attempt = std::mem::take(&mut self.attempt);
-        info.attempt.phase("routing");
+        info.attempt.routing(info.sniff_protocol);
         info
     }
     fn protocol(&self) -> Option<TcpProtocol> {

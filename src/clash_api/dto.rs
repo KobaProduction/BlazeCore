@@ -1,8 +1,10 @@
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+mod reachability;
+use reachability::{Target, reachable};
 
-use crate::config::{ConfigSelection, GroupType};
-use crate::control::catalog::{Catalog, CatalogNode, api_group, protocol_type};
+use crate::config::{GroupType, ProbeStrategy};
+use crate::control::catalog::{Catalog, CatalogNode, protocol_type};
 use crate::control::runtime::Generation;
 use crate::control::selection::Choices;
 use crate::control::url_test::AutomaticGroup;
@@ -22,21 +24,52 @@ pub fn leaf_udp_support(catalog: &Catalog) -> HashMap<String, bool> {
 
 pub fn proxy(generation: &Generation, choices: &Choices, name: &str) -> Option<Value> {
     let node = generation.catalog.nodes.get(name)?;
-    let udp = supports_udp(generation, choices, name);
+    let udp = reachable(generation, choices, name, Target::UdpCapability);
     let mut value = describe(node, choices, name, udp);
     generation.probes.decorate(name, &mut value);
     if let Some(group) = generation.catalog.selection.automatic.0.get(name) {
-        let selected = automatic_member(generation, choices, group, false)?;
-        let health = group.health(&selected);
-        value["now"] = json!(selected);
-        value["udpNow"] = json!(automatic_member(generation, choices, group, true));
-        value["testUrl"] = json!(group.config.url);
-        value["health"] = json!(health);
-        value["alive"] = json!(health == "healthy");
-        value["history"] = generation.probes.url_history(&selected, &group.config.url);
+        describe_automatic(generation, choices, group, &mut value);
     }
     Some(value)
 }
+fn describe_automatic(
+    generation: &Generation,
+    choices: &Choices,
+    group: &AutomaticGroup,
+    value: &mut Value,
+) {
+    let selected = automatic_member(generation, choices, group, false);
+    let health = selected
+        .as_deref()
+        .map_or("unavailable", |name| group.health(name));
+    value["now"] = json!(selected);
+    value["udpNow"] = json!(automatic_member(generation, choices, group, true));
+    value["testUrl"] = json!(group.config.url);
+    value["health"] = json!(health);
+    value["alive"] = json!(health == "healthy");
+    value["history"] = selected.map_or_else(|| json!([]), |name| group.history(&name));
+    value["strategy"] = json!(group.config.strategy);
+    value["fallback"] = json!(group.config.fallback);
+    value["expectedStatus"] = json!(group.config.expected());
+    value["members"] = member_states(group);
+}
+
+fn member_states(group: &AutomaticGroup) -> Value {
+    Value::Array(
+        group
+            .members
+            .iter()
+            .map(|name| {
+                let mut member = json!({"name": name, "health": group.health(name)});
+                if group.config.strategy == ProbeStrategy::LeastLoad {
+                    member["activeLoad"] = json!(group.active_load(name));
+                }
+                member
+            })
+            .collect(),
+    )
+}
+
 fn describe(node: &CatalogNode, choices: &Choices, name: &str, udp: bool) -> Value {
     match node {
         CatalogNode::Leaf(client) => {
@@ -67,7 +100,11 @@ fn describe_group(
     let proxy_type = match group_type {
         GroupType::Selector => "Selector",
         GroupType::RoundRobin => "LoadBalance",
-        GroupType::UrlTest(_) => "URLTest",
+        GroupType::UrlTest(config) => match config.strategy {
+            ProbeStrategy::UrlTest => "URLTest",
+            ProbeStrategy::Fallback => "Fallback",
+            ProbeStrategy::RoundRobin | ProbeStrategy::LeastLoad => "LoadBalance",
+        },
     };
     let mut value = json!({
         "name": name,
@@ -86,65 +123,16 @@ fn automatic_member(
     group: &AutomaticGroup,
     udp: bool,
 ) -> Option<String> {
+    let target = if udp { Target::Udp } else { Target::Tcp };
     let eligible = group
         .members
         .iter()
-        .filter(|name| !udp || supports_udp(generation, choices, name))
+        .filter(|name| reachable(generation, choices, name, target))
         .map(String::as_str)
         .collect();
     group.peek(&eligible, udp)
 }
 
-fn supports_udp(generation: &Generation, choices: &Choices, name: &str) -> bool {
-    let mut pending = vec![name];
-    let mut visited = HashSet::new();
-    while let Some(name) = pending.pop() {
-        if !visited.insert(name) {
-            continue;
-        }
-        if udp_branch(generation, choices, name, &mut pending) {
-            return true;
-        }
-    }
-    false
-}
-fn udp_branch<'a>(
-    generation: &'a Generation,
-    choices: &'a Choices,
-    name: &str,
-    pending: &mut Vec<&'a str>,
-) -> bool {
-    match generation.catalog.nodes.get(name) {
-        Some(CatalogNode::Chain(chain)) => append_terminal(chain, pending),
-        Some(CatalogNode::Group {
-            group_type: GroupType::Selector,
-            ..
-        }) => {
-            if let Some(selected) = choices.get(name) {
-                pending.push(selected);
-            }
-        }
-        Some(CatalogNode::Group { members, .. }) => {
-            pending.extend(members.iter().map(String::as_str))
-        }
-        _ => return generation.leaf_udp_support.get(name) == Some(&true),
-    }
-    false
-}
-fn append_terminal<'a>(chain: &'a crate::config::ClientChain, pending: &mut Vec<&'a str>) {
-    let Some(hop) = chain.hops.iter().last() else {
-        return;
-    };
-    pending.extend(hop.selections().iter().map(|selection| {
-        match selection {
-            ConfigSelection::GroupName(name) => api_group(name),
-            ConfigSelection::Config(client) => client
-                .control
-                .as_ref()
-                .map_or("DIRECT", |origin| origin.name.as_ref()),
-        }
-    }));
-}
 pub fn proxies(generation: &Generation) -> Value {
     let choices = generation.catalog.selection.snapshot();
     let nodes: serde_json::Map<_, _> = generation
@@ -298,6 +286,68 @@ mod tests {
         owner.select("manual", "DIRECT").unwrap();
         assert_eq!(proxies(&generation)["proxies"]["auto"]["udpNow"], "manual");
     }
+    #[test]
+    fn unavailable_automatic_group_remains_visible_with_member_load() {
+        let mut config = automatic_config();
+        config[1]["type"] = json!("least-load");
+        config[1]["fallback"] = json!("udp");
+        let (generation, _owner) = fixture(config);
+        let automatic = &generation.catalog.selection.automatic;
+        for member in ["manual", "udp"] {
+            automatic.record(member, "http://probe.invalid/", None);
+        }
+        let node = proxies(&generation)["proxies"]["auto"].clone();
+        assert_eq!(node["strategy"], "least-load");
+        assert_eq!(node["fallback"], "udp");
+        assert_eq!(node["expectedStatus"], "200-299");
+        assert_eq!(
+            node["members"][0],
+            json!({"name":"manual","health":"dead","activeLoad":0})
+        );
+        assert_eq!(node["now"], Value::Null);
+        assert_eq!(node["health"], "unavailable");
+        assert_eq!(node["alive"], false);
+        assert_eq!(node["history"], json!([]));
+    }
+
+    #[test]
+    fn unavailable_inner_udp_uses_outer_backup_without_hiding_udp_capability() {
+        let mut config = automatic_config();
+        config[1]["type"] = json!("round-robin");
+        config.as_array_mut().unwrap().push(json!({
+            "client_group":"outer", "type":"fallback", "url":"http://outer.invalid/",
+            "client_chains":[{"chain":["auto"]}, {"chain":["direct"]}]
+        }));
+        let (generation, _owner) = fixture(config);
+        let groups = &generation.catalog.selection.automatic;
+        groups.record("udp", "http://probe.invalid/", None);
+        let nodes = proxies(&generation);
+        assert_eq!(nodes["proxies"]["auto"]["udp"], true);
+        assert_eq!(nodes["proxies"]["outer"]["now"], "auto");
+        assert_eq!(nodes["proxies"]["outer"]["udpNow"], "DIRECT");
+    }
+
+    #[test]
+    fn unavailable_chain_prefix_excludes_a_healthy_final_hop() {
+        let mut config = automatic_config();
+        config[1]["type"] = json!("round-robin");
+        config.as_array_mut().unwrap().push(json!({
+            "client_group":"outer", "type":"fallback", "url":"http://outer.invalid/",
+            "client_chains":[{"name":"via-auto","chain":["auto",{"name":"final-hop","address":"192.0.2.1:443","protocol":{
+                "type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"
+            }}]}, {"chain":["direct"]}]
+        }));
+        let (generation, _owner) = fixture(config);
+        let groups = &generation.catalog.selection.automatic;
+        assert_eq!(proxies(&generation)["proxies"]["outer"]["now"], "via-auto");
+        for name in ["manual", "udp"] {
+            groups.record(name, "http://probe.invalid/", None);
+        }
+        let nodes = proxies(&generation);
+        assert_eq!(nodes["proxies"]["outer"]["now"], "DIRECT");
+        assert_eq!(nodes["proxies"]["outer"]["udpNow"], "DIRECT");
+    }
+
     fn automatic_config() -> Value {
         json!([            {"client_group":"manual", "type":"selector", "default":"tcp", "client_chains":[
             {"chain": ["direct"]}, {"chain": [{"name":"tcp", "address":"proxy.invalid:80", "protocol":{"type":"http"}}]}

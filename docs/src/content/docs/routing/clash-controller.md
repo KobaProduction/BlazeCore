@@ -92,7 +92,7 @@ named member or referenced group; inline clients, pool wrappers, and multi-hop
 members require `name`. See [whole-path groups](/routing/groups/#client-group) for naming,
 `Relay` nodes, and alternatives with different hop counts.
 The group discriminant is `type`: `round-robin` (the default), `selector`,
-or `url-test`. The removed `strategy` field and unknown types are errors.
+`fallback`, `least-load`, or `url-test`. The removed `strategy` field and unknown types are errors.
 Round-robin weights immediate alternatives rather than flattened leaves;
 duplicate membership and existing UDP filtering are preserved. A selected
 branch without UDP support fails new UDP flows instead of silently falling back.
@@ -155,16 +155,73 @@ see the [URL-test example](/examples/url_test/) for a complete file.
 }
 ```
 
-Only `url` is required for `url-test`; the values above are the other defaults.
+### Health checks and failover
+
+A plain `round-robin` group keeps rotating without probes. Add `url` directly or
+reference a named `probe` to skip unhealthy exits. Probes use `interval` in seconds
+and `timeout` in milliseconds. Use `lazy: false` for continuous monitoring.
+The manual `selector` keeps the operator's choice.
+
+```json
+{
+  "version": 1,
+  "probes": {
+    "upstream": {
+      "url": "https://probe.example.com/generate_204",
+      "expected_status": "204",
+      "interval": 30,
+      "timeout": 3000,
+      "lazy": false
+    }
+  },
+  "groups": {
+    "bridges": {
+      "type": "round-robin",
+      "probe": "upstream",
+      "fallback": "reserve",
+      "client_chains": [
+        {"chain": [{"name": "east", "address": "east.example.com:1080", "protocol": {"type": "socks"}}]},
+        {"chain": [{"name": "west", "address": "west.example.com:1080", "protocol": {"type": "socks"}}]},
+        {"chain": [{"name": "reserve", "address": "reserve.example.com:1080", "protocol": {"type": "socks"}}]}
+      ]
+    }
+  }
+}
+```
+
+- `round-robin` rotates over eligible healthy members. With two primaries and
+  one failed check, all new connections use the remaining healthy primary.
+- `fallback` uses the first healthy member in configuration order and switches
+  back when a higher-priority member recovers.
+- `least-load` selects the lowest combined count of in-flight dials, TCP streams
+  and UDP sessions for each immediate member in this group. Equal counts rotate.
+  This measures local use. Remote CPU, bandwidth and unrelated clients are unknown.
+- `url-test` compares delays with `tolerance` in milliseconds.
+
+The optional `fallback` field names a distinct member of `client_chains`. Keep at
+least one other member. A healthy reserve is used only when no eligible primary
+is healthy. Before the first result, unprobed members can carry traffic, primary
+first. Failed and stale results are excluded. If all options are unavailable,
+new connections fail and request a recheck. The exception is `url-test` without
+an explicit reserve, which retains its previous best-effort behavior.
+
+**Status policy change.** Automatic probes default to HTTP `200-299`. Set
+`expected_status` to a string such as `204`, `200-204,301` or `*` (any status,
+including 503). The field accepts up to 512 UTF-8 bytes including whitespace.
+An unexpected status is a failed check even if it arrived quickly.
+Use an endpoint you control. A named probe shares settings across groups.
+Each group maintains its own health samples and independent TCP and UDP cursors.
+
+For `url-test`, the first example shows the default timing and tolerance values.
 Literal URL addresses denied by probe policy (including loopback, link-local,
 multicast, unspecified, and synthetic benchmark addresses) are configuration errors.
 Locally resolved hostnames are subject to the same destination policy at probe time.
 Literal URLs overlapping configured or retained fake-IP ranges are also rejected.
-`default` is selector-only. `url`, `interval`, `timeout`, `tolerance`, and `lazy`
-are url-test-only. Members must be nonempty and distinct; references to nested
+`default` applies to selectors and `tolerance` applies to `url-test`.
+Checked groups require distinct members. References to nested
 groups are supported. Explicit names are recommended for automatic inline members.
 
-Selection uses the fastest fresh healthy result for the configured URL, among
+`url-test` uses the fastest fresh healthy result for the configured URL, among
 members eligible for that hop and transport. A healthy incumbent stays selected
 unless another member improves its delay by more than `tolerance`. TCP and UDP
 have separate incumbents; an automatic group can choose a UDP-capable alternative
@@ -182,9 +239,8 @@ New outbound connections through a WireGuard endpoint wake its carrier groups,
 including nested carriers, without changing their existing associations. Inbound-only
 endpoints and long-lived flows need `lazy: false` for continuous checks. `lazy: false` checks idle
 groups too. Samples older than `2 * interval + timeout` are stale and cannot win
-on delay. Without fresh healthy results (startup, all dead, stale, or locally
-unavailable probes), retain the eligible incumbent, or choose the first eligible
-member in configuration order. This is best-effort routing, not fail-closed routing.
+on delay. Without fresh healthy results, `url-test` with no reserve retains the eligible
+incumbent or selects the first eligible member in configuration order.
 
 Unambiguous remote connection errors request a rate-limited recheck (at most once
 per second); they do not mark the configured URL dead based on a different user
@@ -193,8 +249,8 @@ HTTP/2 adapters preserve matching transport-error causes for this classification
 This is best effort when a protocol replaces a failure with a generic cancellation:
 for example, XHTTP upload cancellation can lose the original cause and count as a
 remote failure.
-User payloads are never retried across candidates. Probes use HTTP HEAD and accept
-any HTTP response status, without redirects; HTTPS certificates are verified.
+User payloads are never retried across candidates. Probes use HTTP HEAD, apply the group's status policy, verify HTTPS certificates
+and do not follow redirects.
 Checks use the generation's guarded system probe resolver and each member's
 declared chain, not a caller's surrounding route or DNS bootstrap.
 Background results update only the group performing the check. API probes with
@@ -221,10 +277,13 @@ such attempts; automatic rounds do not track or use these priorities.
 Long automatic rounds can keep capacity busy across multiple member timeouts,
 causing single-node API probes to report busy or API group probes to time out.
 
-The controller reports `type: URLTest`, group TCP `now`, optional `udpNow`,
+The controller reports `type: URLTest`, `Fallback` or `LoadBalance`, group TCP `now`, optional `udpNow`,
 `testUrl`, and selected-member `health` (`unprobed`, `healthy`, `dead`, or `stale`).
-Its `alive` is true only for fresh healthy results. Manual selection PUTs for
+`GET /proxies/{name}` also returns `strategy`, `expectedStatus`, `fallback` and `members` with `name`, `health` and, for `least-load`, `activeLoad`. If no TCP candidate can be selected, `now` is null and group health is `unavailable`. `alive` is true only for fresh healthy results. Manual selection PUTs for
 automatic groups are rejected; automatic choices are neither pinned nor persisted.
+Group history contains the last ten results for the selected member under this
+group's status policy. A rejected status has delay zero. Changing a selector
+clears the affected generation's automatic histories.
 Leaf histories remain bounded to ten samples per URL and eight URLs. Automatic
 selection retains its configured-URL samples independently of API eviction.
 API full-budget attempt timestamps for configured URLs also survive eviction;
@@ -458,7 +517,7 @@ are exempt from header idle expiry and have bounded queues/write deadlines.
 Responses are limited to 32 MiB. An oversized connection snapshot closes its
 WebSocket with code 1009 and reason `response exceeds 32 MiB`; tracking continues
 without truncating the connection list.
-Configuring a controller, `cache_file_path`, or any selector/url-test group enables the
+Configuring a controller, `cache_file_path`, or any selector or checked group enables the
 catalog and its 16,384-node limit. Names must be nonempty, unique, at most 256
 bytes, and contain no control characters. `DIRECT`, `REJECT`, and
 `GLOBAL` are reserved. Configuration preparation rejects `/rules` or base

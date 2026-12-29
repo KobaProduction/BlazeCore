@@ -53,6 +53,9 @@ mod clash_api;
 #[path = "cases/process_contract/config_tooling.rs"]
 mod config_tooling;
 
+#[path = "cases/process_contract/bittorrent.rs"]
+mod bittorrent;
+
 #[path = "cases/process_contract/socks_udp_empty.rs"]
 mod socks_udp_empty;
 

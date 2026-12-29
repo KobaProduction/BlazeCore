@@ -40,7 +40,7 @@ impl SelectedPath {
         }
     }
 
-    pub(super) async fn with_route_activity<T>(
+    pub(super) async fn with_route_activity<T: load::RetainLoad>(
         &self,
         connect: impl Future<Output = std::io::Result<T>>,
     ) -> std::io::Result<T> {
@@ -55,7 +55,7 @@ impl SelectedPath {
         {
             self.touch_automatic(true);
         }
-        result
+        result.map(|stream| stream.retain_load(&self.loads))
     }
 
     pub(super) fn manual_origins(&self) -> Vec<MemberOrigin> {

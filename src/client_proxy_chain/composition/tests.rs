@@ -4,6 +4,7 @@ use serde_json::json;
 use crate::control::{catalog::Catalog, selection::SelectionOwner};
 use serde_json::Value;
 mod automatic;
+mod least_load;
 mod names;
 mod rotation;
 fn build(

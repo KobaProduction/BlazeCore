@@ -2,8 +2,11 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn automatic_policy_errors_name_url_test() {
+fn automatic_policy_errors_name_probe() {
     let automatic = UrlTestConfig {
+        strategy: ProbeStrategy::UrlTest,
+        expected_status: None,
+        fallback: None,
         url: "http://127.0.0.1/".into(),
         interval: 30,
         timeout: 1000,
@@ -14,20 +17,20 @@ fn automatic_policy_errors_name_url_test() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         error.to_string(),
-        "url-test URL is denied by probe destination policy"
+        "automatic probe URL is denied by probe destination policy"
     );
 }
 
 #[test]
-fn removed_fallback_type_and_health_check_are_rejected() {
-    let base = json!({"client_group":"out", "type":"fallback", "client_proxies":["direct"]});
-    let error = serde_json::from_value::<ClientConfigGroup>(base.clone()).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unknown client group type: fallback")
-    );
-    for kind in ["fallback", "round-robin", "selector", "url-test"] {
+fn removed_health_check_is_rejected() {
+    let base = json!({"client_group":"out", "client_chains":["direct"]});
+    for kind in [
+        "fallback",
+        "least-load",
+        "round-robin",
+        "selector",
+        "url-test",
+    ] {
         for check in [
             None,
             Some(json!(null)),
@@ -42,10 +45,10 @@ fn removed_fallback_type_and_health_check_are_rejected() {
 
 fn assert_health_setting(mut raw: serde_json::Value, kind: &str, check: Option<serde_json::Value>) {
     raw["type"] = json!(kind);
-    if kind == "url-test" {
+    if kind != "selector" {
         raw["url"] = json!("https://probe.invalid/");
     }
-    let rejected = kind == "fallback" || check.is_some();
+    let rejected = check.is_some();
     if let Some(check) = check {
         raw["health_check"] = check;
     }
@@ -71,6 +74,9 @@ fn url_test_defaults_and_serialization_use_only_type() {
     assert_eq!(
         group.group_type,
         GroupType::UrlTest(UrlTestConfig {
+            strategy: ProbeStrategy::UrlTest,
+            fallback: None,
+            expected_status: None,
             url: "http://probe.invalid/".into(),
             interval: 300,
             timeout: 5000,
@@ -79,9 +85,75 @@ fn url_test_defaults_and_serialization_use_only_type() {
         })
     );
     assert_canonical(&group);
-    let group: ClientConfigGroup =
-        serde_json::from_value(json!({"client_group":"rr", "client_chains":["direct"]})).unwrap();
-    assert_eq!(group.group_type, GroupType::RoundRobin);
+}
+
+#[test]
+fn probe_strategy_roundtrip_preserves_status_and_reserve() {
+    for kind in ["fallback", "round-robin", "least-load", "url-test"] {
+        let raw = json!({"client_group":"out", "type":kind, "url":"https://probe.invalid/",
+            "fallback":"reserve", "expected_status":"200-204,301",
+            "client_chains":[{"chain":["main"]},{"chain":["reserve"]}]});
+        let group: ClientConfigGroup = serde_json::from_value(raw).unwrap();
+        let encoded = serde_json::to_value(&group).unwrap();
+        assert_eq!(encoded["type"], kind);
+        assert_eq!(encoded["fallback"], "reserve");
+        assert_eq!(encoded["expected_status"], "200-204,301");
+        assert!(encoded.get("strategy").is_none());
+        assert_eq!(encoded.get("tolerance").is_some(), kind == "url-test");
+        let decoded: ClientConfigGroup = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.group_type, group.group_type);
+    }
+}
+
+#[test]
+fn automatic_groups_require_valid_settings() {
+    for kind in ["fallback", "least-load", "url-test"] {
+        assert_group_rejected(
+            json!({"type":kind, "client_group":"a","client_chains":["direct"]}),
+            true,
+        );
+    }
+    for kind in ["fallback", "least-load", "round-robin"] {
+        let base = json!({"type":kind, "client_group":"a", "client_chains":["direct"],
+            "url":"https://probe.invalid/"});
+        reject_field(&base, "tolerance", json!(0));
+        for expected in ["", " ", "99", "200-600", "301-200"] {
+            reject_field(&base, "expected_status", json!(expected));
+        }
+    }
+}
+
+#[test]
+fn inline_status_limit_includes_whitespace_in_utf8_bytes() {
+    let mut group = json!({"client_group":"out","url":"https://probe.invalid/",
+        "client_chains":["direct"]});
+    let status = format!("{}200", "\u{3000}".repeat(169));
+    assert_eq!(status.len(), 510);
+    group["expected_status"] = json!(format!("{status}  "));
+    assert_group_rejected(group.clone(), false);
+    group["expected_status"] = json!(format!("{status}   "));
+    assert_group_rejected(group, true);
+}
+
+#[test]
+fn fallback_must_be_a_distinct_member_alongside_a_primary() {
+    for (backup, valid) in [("direct", true), ("missing", false)] {
+        let configs = serde_json::from_value(json!([{
+            "client_group":"g", "type":"fallback", "url":"https://probe.invalid/",
+            "fallback":backup, "expected_status":"*", "client_chains":[
+                {"chain":[{"name":"first", "protocol":{"type":"direct"}}]},
+                {"chain":["direct"]}
+            ]
+        }]))
+        .unwrap();
+        assert_eq!(crate::config::create_server_configs(configs).is_ok(), valid);
+    }
+    let configs = serde_json::from_value(json!([{
+        "client_group":"g","type":"url-test","fallback":"direct",
+        "url":"https://probe.invalid/","client_chains":["direct"]
+    }]))
+    .unwrap();
+    assert!(crate::config::create_server_configs(configs).is_err());
 }
 
 fn assert_canonical(group: &ClientConfigGroup) {
@@ -155,7 +227,7 @@ fn reject_probe_settings(base: &serde_json::Value) {
         ("strategy", json!("url-test")),
         ("type", json!("urltest")),
         ("type", json!(null)),
-        ("type", json!("fallback")),
+        ("type", json!("unsupported")),
         ("default", json!("DIRECT")),
         ("interval", json!(0)),
         ("interval", json!(86401)),
@@ -204,10 +276,7 @@ fn reject_non_probe_settings() {
         ] {
             let mut raw = json!({"client_group":"test", "type":kind, "client_chains":["direct"]});
             raw[field] = value;
-            assert!(
-                serde_json::from_value::<ClientConfigGroup>(raw.clone()).is_err(),
-                "{raw}"
-            );
+            assert_group_rejected(raw, kind != "round-robin" || field != "url");
         }
     }
 }

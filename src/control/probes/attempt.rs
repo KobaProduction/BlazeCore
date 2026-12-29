@@ -6,7 +6,7 @@ use std::time::Instant;
 use blazecore_application::probe::{
     AttemptBoundary, AttemptRecorder, AutomaticSample, ExecutionOutcome, Failure, Publication,
 };
-use blazecore_domain::probe::Observation;
+use blazecore_domain::probe::{Observation, StatusPolicy};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -40,6 +40,11 @@ impl AttemptBoundary<io::Error> for TokioBoundary<'_> {
             }
         }
     }
+}
+
+fn accepted_delay(delay: Option<u16>, status: Option<u16>, expected: &[(u16, u16)]) -> Option<u16> {
+    let status = status?;
+    delay.filter(|_| StatusPolicy::new(expected).accepts(status))
 }
 
 pub(super) struct GenerationRecorder<'a> {
@@ -82,15 +87,15 @@ impl<'a> AttemptRecorder<io::Error> for GenerationRecorder<'a> {
         with_probe_epoch(self.runtime, self.generation, self.epoch, || {
             if let Some(publication) = publication {
                 let observation = publication.observation;
-                self.generation.probes.record(
+                self.generation.probes.record_observation(
                     self.name,
                     self.query.url.as_str(),
-                    observation.delay,
-                    observation.satisfied,
+                    observation,
                 );
                 if let AutomaticSample::Replace(delay) = publication.automatic {
                     for (group, revision) in tickets {
-                        group.record_if_current(self.name, revision, delay);
+                        let accepted = accepted_delay(delay, observation.status, &group.expected);
+                        group.record_if_current(self.name, revision, accepted);
                     }
                 }
             }

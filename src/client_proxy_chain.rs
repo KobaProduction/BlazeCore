@@ -43,6 +43,7 @@ pub(crate) mod composition;
 
 mod carrier;
 mod group;
+mod load;
 mod path;
 mod stream;
 mod target;
@@ -119,6 +120,7 @@ enum ChainPlan {
 /// Connector identities and origins selected before any transport is opened.
 #[derive(Clone, Debug)]
 struct SelectedPath {
+    loads: load::Reservations,
     initial: Arc<InitialHopEntry>,
     subsequent: Vec<Arc<dyn ProxyConnector>>,
     origins: Vec<Option<MemberOrigin>>,
@@ -220,6 +222,7 @@ impl ClientProxyChain {
     ) -> Self {
         Self {
             plan: ChainPlan::Fixed(SelectedPath {
+                loads: Vec::new(),
                 initial: Arc::new(initial),
                 subsequent: subsequent.into_iter().map(Arc::from).collect(),
                 shared_groups: vec![0; origins.len()],

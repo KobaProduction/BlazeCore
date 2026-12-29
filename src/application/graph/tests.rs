@@ -25,8 +25,12 @@ fn choice(key: usize, name: &str, kind: ChoiceKind, members: Vec<Node>) -> Node 
 struct Effects {
     counters: Vec<(ChoiceKey, bool)>,
     automatic: Vec<bool>,
+    unavailable: Option<(ChoiceKey, usize)>,
 }
 impl ChoiceEffects for Effects {
+    fn member_available(&self, choice: &Choice, index: usize) -> bool {
+        self.unavailable != Some((choice.key, index))
+    }
     fn next(&mut self, key: ChoiceKey, udp: bool) -> u32 {
         let count = self
             .counters
@@ -36,9 +40,13 @@ impl ChoiceEffects for Effects {
         self.counters.push((key, udp));
         count as u32
     }
-    fn automatic(&mut self, _: &Choice, eligible: &[usize], udp: bool) -> Option<usize> {
+    fn automatic(&mut self, choice: &Choice, eligible: &[usize], udp: bool) -> Option<usize> {
         self.automatic.push(udp);
-        eligible.last().copied()
+        eligible
+            .iter()
+            .rev()
+            .copied()
+            .find(|&index| self.member_available(choice, index))
     }
 }
 #[derive(Default)]
@@ -161,6 +169,60 @@ fn manual_selection_pins_an_entire_unequal_alternative() {
         Err(SelectionUnavailable)
     );
 }
+fn unavailable(index: usize) -> Effects {
+    Effects {
+        unavailable: Some((ChoiceKey(1), index)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn static_round_robin_skips_unavailable_nested_choices_without_selecting_them() {
+    let inner = choice(1, "inner", ChoiceKind::Automatic, vec![leaf(0)]);
+    let root = choice(0, "", ChoiceKind::RoundRobin, vec![inner, leaf(1)]);
+    let graph = Layout::new(root).unwrap().finalize(&[true; 2]).unwrap();
+    let mut effects = unavailable(0);
+    let mut sink = Sink::default();
+    select(&graph, &Choices::new(), &mut effects, &mut sink, true).unwrap();
+    assert_eq!(sink.keys, [LeafKey(1)]);
+    assert!(effects.automatic.is_empty());
+    assert_eq!(effects.counters, [(ChoiceKey(0), true)]);
+}
+
+#[test]
+fn dead_independent_exit_requires_a_datagram_prefix_for_the_live_relay() {
+    let root = Node::sequence(vec![
+        choice(0, "", ChoiceKind::RoundRobin, vec![leaf(0), leaf(1)]),
+        choice(1, "auto", ChoiceKind::Automatic, vec![leaf(2), leaf(3)]),
+    ]);
+    let graph = Layout::new(root)
+        .unwrap()
+        .finalize(&[Unavailable, Independent, RequiresPrefix, Independent])
+        .unwrap();
+    let mut effects = unavailable(1);
+    let mut sink = Sink::default();
+    select(&graph, &Choices::new(), &mut effects, &mut sink, true).unwrap();
+    assert_eq!(sink.keys, [LeafKey(1), LeafKey(2)]);
+    assert_eq!(effects.automatic, [true]);
+}
+
+#[test]
+fn total_outage_still_reaches_the_direct_automatic_selection() {
+    let root = Node::sequence(vec![
+        leaf(0),
+        choice(0, "auto", ChoiceKind::Automatic, vec![leaf(1)]),
+    ]);
+    let graph = Layout::new(root).unwrap().finalize(&[true; 2]).unwrap();
+    let mut effects = Effects {
+        unavailable: Some((ChoiceKey(0), 0)),
+        ..Default::default()
+    };
+    let mut sink = Sink::default();
+    let result = select(&graph, &Choices::new(), &mut effects, &mut sink, true);
+    assert_eq!(result, Err(SelectionUnavailable));
+    assert_eq!(effects.automatic, [true]);
+}
+
 #[test]
 fn automatic_health_uses_flow_network_even_on_nonterminal_branch() {
     let root = Node::sequence(vec![

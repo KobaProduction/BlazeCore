@@ -96,11 +96,13 @@ impl<'a> DeferredProfile<'a> {
         stream: &mut Box<dyn AsyncStream>,
         routed: &mut RoutedTcp,
         deadline: Deadline,
+        attempt: &super::Attempt,
     ) -> io::Result<()> {
         let outbound = self.outbound.expect("deferred profile dial completed");
         let result = deadline
             .run(self.probe.finish(stream, self.budget.as_duration()))
             .await?;
+        attempt.detected(result.protocol);
         let tls = result.validated_tls();
         routed.prefix = result.prefix;
         routed.setup = Some(outbound.finish_profile(
@@ -170,7 +172,12 @@ impl<'a> Raw<'a> {
             return Ok(());
         };
         profile
-            .finish(self.stream.as_mut().unwrap(), routed, deadline)
+            .finish(
+                self.stream.as_mut().unwrap(),
+                routed,
+                deadline,
+                &self.attempt,
+            )
             .await?;
         self.track(routed);
         Ok(())

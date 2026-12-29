@@ -54,8 +54,15 @@ fn counters(count: usize) -> Vec<[AtomicU32; 2]> {
 struct Effects<'a> {
     next: &'a [[AtomicU32; 2]],
     view: Option<&'a SelectionView>,
+    loads: Option<load::Reservations>,
 }
 impl ChoiceEffects for Effects<'_> {
+    fn member_available(&self, choice: &Choice, index: usize) -> bool {
+        self.view
+            .and_then(|view| view.automatic.0.get(&choice.name))
+            .is_some_and(|group| group.member_available(&choice.labels[index]))
+    }
+
     fn next(&mut self, key: ChoiceKey, udp_flow: bool) -> u32 {
         self.next[key.0][usize::from(udp_flow)].fetch_add(1, Ordering::Relaxed)
     }
@@ -64,12 +71,14 @@ impl ChoiceEffects for Effects<'_> {
             .iter()
             .map(|index| choice.labels[*index].as_str())
             .collect();
-        let selected = self
-            .view?
-            .automatic
-            .0
-            .get(&choice.name)?
-            .choose(&names, udp_flow)?;
+        let group = self.view?.automatic.0.get(&choice.name)?;
+        let selected = if let Some(loads) = &mut self.loads {
+            let (selected, lease) = group.select_for_flow(&names, udp_flow)?;
+            loads.extend(lease);
+            selected
+        } else {
+            group.choose(&names, udp_flow)?
+        };
         eligible
             .iter()
             .copied()
@@ -151,12 +160,20 @@ impl Composition {
         }))
     }
     pub(super) fn select(&self, udp: bool) -> io::Result<SelectedPath> {
+        self.choose(udp, Some(Vec::new()))
+    }
+    pub(super) fn choose(
+        &self,
+        udp: bool,
+        loads: Option<load::Reservations>,
+    ) -> io::Result<SelectedPath> {
         let choices = self
             .selection
             .as_ref()
             .map(|view| view.snapshot())
             .unwrap_or_default();
         let mut effects = Effects {
+            loads,
             next: &self.next,
             view: self.selection.as_deref(),
         };
@@ -166,7 +183,7 @@ impl Composition {
         };
         blazecore_application::graph::select(&self.graph, &choices, &mut effects, &mut sink, udp)
             .map_err(|_| unsupported())?;
-        Ok(pinned(&sink.selected))
+        Ok(pinned(&sink.selected, effects.loads.unwrap_or_default()))
     }
     pub(super) fn supports_udp(&self) -> bool {
         self.graph.root().supports_udp()
@@ -341,7 +358,7 @@ fn initial(
     )?);
     Ok(entry)
 }
-fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
+fn pinned(leaves: &[SelectedLeaf<'_>], loads: load::Reservations) -> SelectedPath {
     let (origins, shared_groups) = leaves
         .iter()
         .map(|selected| (selected.leaf.origin.clone(), selected.shared_groups))
@@ -352,6 +369,7 @@ fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
         .map(|selected| selected.leaf.proxy.as_ref().unwrap().clone())
         .collect();
     SelectedPath {
+        loads,
         origins,
         shared_groups,
         subsequent,

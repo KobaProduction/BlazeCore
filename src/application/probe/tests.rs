@@ -150,6 +150,7 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
 fn healthy() -> Observation {
     Observation {
         delay: 7,
+        status: Some(204),
         satisfied: true,
     }
 }
@@ -223,6 +224,7 @@ fn explicit_status_mismatch_updates_history_without_automatic_samples() {
     let memory = Arc::new(Mutex::new(Memory::default()));
     let mismatch = Observation {
         delay: 9,
+        status: Some(500),
         satisfied: false,
     };
     let executor = executor(&memory, Ok(mismatch));
