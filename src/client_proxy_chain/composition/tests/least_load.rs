@@ -8,8 +8,8 @@ fn nested() -> (ClientChainGroup, Catalog) {
         json!([
             {"client_group":"inner", "type":"least-load", "url":"https://probe.invalid/",
              "client_chains":[
-                {"name":"a", "protocol":{"type":"direct"}},
-                {"name":"b", "protocol":{"type":"direct"}}
+                {"chain":[{"name":"a", "protocol":{"type":"direct"}}]},
+                {"chain":[{"name":"b", "protocol":{"type":"direct"}}]}
              ]},
             {"client_group":"outer", "type":"least-load", "url":"https://probe.invalid/",
              "client_chain":"inner"}
@@ -44,15 +44,29 @@ async fn nested_load_follows_tcp_and_udp_without_tracking() {
         .unwrap();
     assert_load(&catalog, 1);
     check_socket(&tcp, &listener);
-    let udp = group
-        .connect_udp_with_info(&resolver, target(&listener), Default::default())
+    for _ in 0..2 {
+        timeout(
+            Duration::from_secs(5),
+            check_udp(&group, &catalog, &resolver),
+        )
         .await
         .unwrap();
-    assert_load(&catalog, 2);
+        assert_load(&catalog, 1);
+    }
     drop(tcp);
-    assert_load(&catalog, 1);
-    drop(udp);
     assert_load(&catalog, 0);
+}
+
+async fn check_udp(group: &ClientChainGroup, catalog: &Catalog, resolver: &Arc<dyn Resolver>) {
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = peer.local_addr().unwrap();
+    let target = NetLocation::from_ip_addr(addr.ip(), addr.port()).into();
+    let mut udp = group
+        .connect_udp_with_info(resolver, target, Default::default())
+        .await
+        .unwrap();
+    assert_load(catalog, 2);
+    super::automatic::exchange(&mut udp, &peer).await;
 }
 
 fn check_socket(tcp: &TcpClientSetupResult, listener: &TcpListener) {

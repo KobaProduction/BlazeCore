@@ -139,12 +139,12 @@ fn nested_fallback() -> (ClientProxyChain, Catalog) {
         json!([
             {"client_group":"inner", "type":"round-robin", "url":"http://inner.invalid/",
              "client_chains":[
-                {"name":"tcp", "address":"192.0.2.1:8080", "protocol":{"type":"http"}},
-                {"name":"udp", "protocol":{"type":"direct"}}
+                {"chain":[{"name":"tcp", "address":"192.0.2.1:8080", "protocol":{"type":"http"}}]},
+                {"chain":[{"name":"udp", "protocol":{"type":"direct"}}]}
              ]},
             {"client_group":"outer", "type":"fallback", "url":"http://outer.invalid/",
              "fallback":"reserve", "client_chains":[
-                {"chain":["inner"]}, {"name":"reserve", "protocol":{"type":"direct"}}
+                {"chain":["inner"]}, {"chain":[{"name":"reserve", "protocol":{"type":"direct"}}]}
              ]}
         ]),
         json!("outer"),
@@ -202,20 +202,26 @@ async fn demand(
     }
 }
 async fn udp_demand(chain: &ClientProxyChain, resolver: &Arc<dyn Resolver>) {
-    use crate::async_stream::AsyncReadMessage;
     let peer = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let udp_target = loopback(peer.local_addr().unwrap().port());
     let mut stream = chain
         .connect_udp_bidirectional(resolver, udp_target)
         .await
         .unwrap();
-    write_demand(&mut stream).await;
+    exchange(&mut stream, &peer).await;
+}
+pub(super) async fn exchange(
+    stream: &mut Box<dyn AsyncMessageStream>,
+    peer: &tokio::net::UdpSocket,
+) {
+    use crate::async_stream::AsyncReadMessage;
+    write_demand(stream).await;
     let mut bytes = [0; 32];
     let (size, source) = peer.recv_from(&mut bytes).await.unwrap();
     assert_eq!(&bytes[..size], b"demand");
     peer.send_to(b"reply", source).await.unwrap();
     let mut buf = tokio::io::ReadBuf::new(&mut bytes);
-    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_read_message(cx, &mut buf))
         .await
         .unwrap();
     assert_eq!(buf.filled(), b"reply");

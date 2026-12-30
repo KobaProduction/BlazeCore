@@ -129,16 +129,8 @@ fn decode_group(
     Group {
         annotate_origin: name != "direct",
         key: GroupKey(name),
-        kind: choice_kind(kind),
+        kind: kind.choice_kind(),
         labels,
         members,
-    }
-}
-
-fn choice_kind(kind: &GroupType) -> ChoiceKind {
-    match kind {
-        GroupType::RoundRobin => ChoiceKind::RoundRobin,
-        GroupType::Selector => ChoiceKind::Manual,
-        GroupType::UrlTest(_) => ChoiceKind::Automatic,
     }
 }

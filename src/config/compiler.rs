@@ -7,7 +7,6 @@ use super::{
 use crate::option_util::OneOrSome;
 use crate::xhttp::browser::Dialer;
 use blazecore_application::compile_plan::{self, CompileError, LeafCompiler};
-use blazecore_domain::graph::ChoiceKind;
 use blazecore_domain::source_plan::{
     Chain, ExpandedGroups, Group, GroupKey, Leaf, MAX_NAMED_GROUP_NODES, Node, NodeBudget,
     PlanError, Program, Selection, SourceLeaf, SourceLeafId, Stage,

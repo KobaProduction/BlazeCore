@@ -1,15 +1,15 @@
 use super::*;
-use crate::config::{GlobalLimits, GroupType, ResolvedClientConfig, ResolvedClientHop};
+use crate::config::{GlobalLimits, ResolvedClientConfig, ResolvedClientHop};
 use crate::control::selection::SelectionView;
 use crate::option_util::OneOrSome;
 use crate::tcp::proxy_connector_impl::ProxyConnectorImpl;
 use blazecore_application::graph::{ChoiceEffects, LeafSink};
-#[cfg(test)]
-use blazecore_domain::graph::LeafRestrictions;
 use blazecore_domain::graph::{
-    Choice, ChoiceKey, ChoiceKind, DatagramSupport, GraphError, Layout, LeafCapabilities, LeafKey,
-    Node, PathCapabilities, RuntimeGraph,
+    Choice, ChoiceKey, DatagramSupport, GraphError, Layout, LeafCapabilities, LeafKey, Node,
+    PathCapabilities, RuntimeGraph,
 };
+#[cfg(test)]
+use blazecore_domain::graph::{ChoiceKind, LeafRestrictions};
 use std::io;
 
 struct Leaf {
@@ -299,11 +299,7 @@ impl Draft {
         for member in choice.members {
             members.push(self.sequence(member.hops, first)?);
         }
-        let kind = match choice.group_type {
-            GroupType::RoundRobin => ChoiceKind::RoundRobin,
-            GroupType::Selector => ChoiceKind::Manual,
-            GroupType::UrlTest(_) => ChoiceKind::Automatic,
-        };
+        let kind = choice.group_type.choice_kind();
         Ok(Node::Choice(Choice {
             key,
             name: choice.name,

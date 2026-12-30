@@ -13,6 +13,22 @@ pub enum ProbeStrategy {
     LeastLoad,
 }
 
+impl GroupType {
+    pub(crate) fn choice_kind(&self) -> blazecore_domain::graph::ChoiceKind {
+        use blazecore_domain::graph::ChoiceKind;
+        match self {
+            Self::RoundRobin => ChoiceKind::RoundRobin,
+            Self::Selector => ChoiceKind::Manual,
+            Self::UrlTest(config)
+                if config.strategy == ProbeStrategy::UrlTest && config.fallback.is_none() =>
+            {
+                ChoiceKind::BestEffort
+            }
+            Self::UrlTest(_) => ChoiceKind::Automatic,
+        }
+    }
+}
+
 impl Serialize for GroupType {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let kind = match self {

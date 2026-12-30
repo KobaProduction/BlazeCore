@@ -75,7 +75,7 @@ impl<E: ChoiceEffects, S: LeafSink> Selection<'_, E, S> {
         if indices.is_empty() {
             return Err(SelectionUnavailable);
         }
-        if choice.kind == ChoiceKind::Automatic {
+        if matches!(choice.kind, ChoiceKind::Automatic | ChoiceKind::BestEffort) {
             return self
                 .effects
                 .automatic(choice, &indices, self.udp_flow)

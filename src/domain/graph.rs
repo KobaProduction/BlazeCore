@@ -9,6 +9,8 @@ pub enum ChoiceKind {
     RoundRobin,
     Manual,
     Automatic,
+    /// Health changes preference, but can never remove the last usable member.
+    BestEffort,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,7 +217,7 @@ impl Node {
             Self::Leaf(_) => false,
             Self::Sequence(nodes) => nodes.iter().any(Self::needs_runtime_selection),
             Self::Choice(choice) => {
-                choice.kind != ChoiceKind::RoundRobin
+                matches!(choice.kind, ChoiceKind::Manual | ChoiceKind::Automatic)
                     || choice.members.iter().any(Self::needs_runtime_selection)
             }
         }

@@ -101,7 +101,7 @@ async fn url_test_configuration_is_rejected_without_a_process_supervisor() {
     let (_shutdown, shutdown) = oneshot::channel();
     let error = start_from_config(config, shutdown).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(error.to_string().contains("url-test groups"));
+    assert!(error.to_string().contains("automatic probe groups"));
 }
 
 #[test]
