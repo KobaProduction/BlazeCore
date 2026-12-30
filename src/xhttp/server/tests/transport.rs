@@ -52,14 +52,18 @@ async fn check_cookie_packet(packet: Request<()>, limit: usize, expected: Status
     let (response, _) = sender.send_request(packet, true).unwrap();
     assert_eq!(response.await.unwrap().status(), expected);
     if expected == StatusCode::OK {
-        let mut reader = attached_reader(&state, "a");
-        let mut bytes = vec![0; 6144];
-        reader.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(bytes, vec![0xff; 6144]);
+        assert_cookie_payload(&state).await;
     } else {
         assert!(state.sessions.lock().is_empty());
         assert_eq!(state.memory.snapshot().peak, 0);
     }
+}
+
+async fn assert_cookie_payload(state: &Arc<State>) {
+    let mut reader = attached_reader(state, "a");
+    let mut bytes = vec![0; 6144];
+    reader.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(bytes, vec![0xff; 6144]);
 }
 
 #[tokio::test]
