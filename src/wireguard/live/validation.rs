@@ -112,7 +112,9 @@ pub(super) fn check_ranges(entries: &Entries, local: &[IpAddr]) -> Result<(), Er
     check_owners(ranges)
 }
 
-fn check_owners(ranges: Vec<(IpAddr, std::cmp::Reverse<IpAddr>, usize)>) -> Result<(), Error> {
+type OwnedRange = (IpAddr, std::cmp::Reverse<IpAddr>, usize);
+
+fn check_owners(ranges: Vec<OwnedRange>) -> Result<(), Error> {
     // At a shared start address the broader prefix comes first. Keep it
     // across redundant subnets so the next peer cannot claim its tail.
     let mut covering = None;

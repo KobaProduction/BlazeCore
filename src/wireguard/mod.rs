@@ -188,6 +188,20 @@ impl Prepared {
         servers
     }
 
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    async fn prepare_resolved(
+        validated: &mut ValidatedConfigs,
+        ranges: &[IpNetwork],
+        transport: &ClientTransportFactory<'_>,
+        previous: Option<&Self>,
+    ) -> stdio::Result<(Self, std::sync::Arc<dyn crate::resolver::Resolver>)> {
+        let resolver =
+            crate::dns::wireguard_endpoint_resolver(validated, ranges, transport).await?;
+        let prepared =
+            Self::prepare_endpoints(validated, resolver.clone(), transport, previous).await?;
+        Ok((prepared, resolver))
+    }
+
     pub(crate) async fn for_reload(
         validated: &mut ValidatedConfigs,
         inherited: &[IpNetwork],
@@ -196,11 +210,8 @@ impl Prepared {
     ) -> stdio::Result<Self> {
         let ranges = validated_ranges(validated, inherited)?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
-        let resolver =
-            crate::dns::wireguard_endpoint_resolver(validated, &ranges, transport).await?;
-        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
-        let mut prepared =
-            Self::prepare_endpoints(validated, resolver.clone(), transport, previous).await?;
+        let (mut prepared, resolver) =
+            Self::prepare_resolved(validated, &ranges, transport, previous).await?;
         #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
         let mut prepared = Self::prepare_endpoints(validated, transport, previous).await?;
         prepared.packet = crate::packet_router::Prepared::new(

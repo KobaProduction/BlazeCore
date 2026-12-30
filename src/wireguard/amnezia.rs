@@ -150,11 +150,10 @@ impl Device {
         mut self,
         name: &str,
         udp: Factory,
-        ip: super::backend::IpPair,
+        mut ip: super::backend::IpPair,
         mut updates: tokio::sync::mpsc::Receiver<Update>,
     ) -> io::Result<()> {
         let (sender, mut receiver) = udp.into_pair();
-        let mut source = ip.source;
         let outputs = Outputs::new(sender, ip.sink);
         let (mut input, mut output) = ([0; MAX_DATAGRAM + 1], [0; MAX_DATAGRAM]);
         let mut work = staging::Work::new();
@@ -162,10 +161,9 @@ impl Device {
         let mut report = periodic(Duration::from_secs(60));
         loop {
             tokio::select! {
-                received = receiver.recv_datagram(&mut input) => {
-                    self.handle_datagram(received?, &mut input, &mut output, &outputs).await?;
-                }
-                packet = source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
+                received = receiver.recv_datagram(&mut input) =>
+                    self.handle_datagram(received?, &mut input, &mut output, &outputs).await?,
+                packet = ip.source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
                 Some(update) = updates.recv(), if work.is_empty() => self.apply_update(update,&mut work),
                 Some(done) = work.join_next(), if !work.is_empty() => self.finish_update(done),
                 _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,

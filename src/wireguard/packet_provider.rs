@@ -140,6 +140,18 @@ impl Prepared {
         Ok(server)
     }
 
+    async fn prepare_transport(
+        config: &WireguardDeviceConfig,
+        resolver: &Arc<dyn Resolver>,
+        transport: &ClientTransportFactory<'_>,
+        validated: &ValidatedConfigs,
+    ) -> io::Result<(WireguardBackendPlan, Vec<PreparedPeer>)> {
+        let backend = config.prepare_raw_backend()?;
+        build_outer_chain(config, resolver.clone(), validated.global_limits, transport)?;
+        let peers = resolve_peers(config, resolver, validated).await?;
+        Ok((backend, peers))
+    }
+
     pub(crate) async fn new(
         config: WireguardDeviceConfig,
         resolver: Arc<dyn Resolver>,
@@ -148,10 +160,8 @@ impl Prepared {
         local: &[std::net::IpAddr],
         previous: Option<&Self>,
     ) -> io::Result<Self> {
-        let limits = validated.global_limits;
-        let backend = config.prepare_raw_backend()?;
-        build_outer_chain(&config, resolver.clone(), limits, transport)?;
-        let peers = resolve_peers(&config, &resolver, validated).await?;
+        let (backend, peers) =
+            Self::prepare_transport(&config, &resolver, transport, validated).await?;
         let server = Self::managed(&config, &peers, validated, transport, local, previous)?;
         Ok(Self {
             server,
@@ -161,7 +171,7 @@ impl Prepared {
             backend,
             peers,
             resolver,
-            limits,
+            limits: validated.global_limits,
             resources: transport.resources().clone(),
             workers: transport.workers(),
             clock: transport.clock().clone(),
@@ -277,34 +287,45 @@ impl Management {
                 .await;
         }
     }
+
+    async fn serve(
+        &mut self,
+        name: &str,
+        device: &mut Backend,
+        mut refresh: Option<PeerRefresh>,
+        shutdown: &CancellationToken,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = device.wait() => {
+                    log::error!("raw IP tunnel endpoint {name} stopped unexpectedly");
+                    return;
+                }
+                Some(command) = live::receive(&mut self.commands) => self.execute(device, command).await,
+                updates = next_updates(&mut refresh) => {
+                    if !apply_updates(name, device, updates).await {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn supervise(
     name: String,
     mut management: Management,
     mut device: Backend,
-    mut refresh: Option<PeerRefresh>,
+    refresh: Option<PeerRefresh>,
     released: oneshot::Receiver<()>,
     shutdown: CancellationToken,
 ) {
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            _ = device.wait() => log::error!("raw IP tunnel endpoint {name} stopped unexpectedly"),
-            Some(command) = live::receive(&mut management.commands) => {
-                management.execute(&mut device, command).await;
-                continue;
-            }
-            updates = next_updates(&mut refresh) => {
-                if apply_updates(&name, &mut device, updates).await {
-                    continue;
-                }
-            }
-        }
-        shutdown.cancel();
-        break;
-    }
+    management
+        .serve(&name, &mut device, refresh, &shutdown)
+        .await;
+    shutdown.cancel();
     device.stop().await;
     let _ = released.await;
 }

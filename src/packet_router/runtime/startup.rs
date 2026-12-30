@@ -52,12 +52,11 @@ impl Prepared {
             .find(|p| p.id() == name)
     }
 
-    pub(crate) async fn start(&self) -> io::Result<Running> {
-        let generation = Arc::new(());
+    fn open_ports(&self, generation: &Arc<()>) -> io::Result<(Arc<Router>, Channels)> {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let drops = Arc::new(AtomicU64::default());
         let routes = self.routes()?;
-        let mut channels = Channels::new(&self.plan, &budget, &drops, &generation)?;
+        let mut channels = Channels::new(&self.plan, &budget, &drops, generation)?;
         let core = Arc::new(Router {
             routes,
             plan: self.plan.clone(),
@@ -66,6 +65,12 @@ impl Prepared {
             drops,
             control: Mutex::new(ControlLimit::new()),
         });
+        Ok((core, channels))
+    }
+
+    pub(crate) async fn start(&self) -> io::Result<Running> {
+        let generation = Arc::new(());
+        let (core, mut channels) = self.open_ports(&generation)?;
         let mut running = Running::new(core.clone(), generation, CancellationToken::new());
         running.spawn_ports(&core, std::mem::take(&mut channels.ingress));
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]

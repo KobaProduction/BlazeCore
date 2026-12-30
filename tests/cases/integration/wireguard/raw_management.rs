@@ -67,23 +67,24 @@ impl Site {
         self.socket.send(frame).await.unwrap();
     }
 
+    fn decode<'a>(&mut self, data: &[u8], out: &'a mut [u8]) -> TunnResult<'a> {
+        let addr = self.socket.peer_addr().unwrap();
+        self.tunnel.decapsulate(Some(addr.ip()), data, out)
+    }
+
     async fn receive(&mut self) -> Vec<u8> {
-        let mut input = [0; 4096];
-        let mut out = [0; 4096];
+        let (mut input, mut out) = ([0; 4096], [0; 4096]);
         loop {
             let count = self.socket.recv(&mut input).await.unwrap();
-            let addr = self.socket.peer_addr().unwrap();
-            let response = self
-                .tunnel
-                .decapsulate(Some(addr.ip()), &input[..count], &mut out);
-            match response {
-                TunnResult::WriteToTunnelV6(ip, _) => return ip.to_vec(),
+            match self.decode(&input[..count], &mut out) {
+                TunnResult::WriteToTunnelV6(ip, _) | TunnResult::WriteToTunnelV4(ip, _) => {
+                    return ip.to_vec();
+                }
                 TunnResult::WriteToNetwork(frame) => {
                     self.socket.send(frame).await.unwrap();
                 }
                 TunnResult::Done => (),
                 TunnResult::Err(err) => panic!("decapsulation failed: {err:?}"),
-                TunnResult::WriteToTunnelV4(ip, _) => return ip.to_vec(),
             }
             self.flush(&mut out).await;
         }
@@ -254,15 +255,25 @@ async fn revoke(path: &Path, port: u16, peer: &mut Site) {
     }
 }
 
-async fn scenario(path: &Path, ports: [u16; 4]) {
+async fn verify_capabilities(path: &Path) {
     let listing = discover(path).await;
     assert_eq!(listing["servers"].as_array().unwrap().len(), 4);
     let caps = get(path, "/v1/runtime/capabilities").await;
     assert_eq!(caps["wireguard_peers_raw_ip"], 1);
-    let mut a = install(path, ports[0], 1).await;
-    let mut b = install(path, ports[1], 2).await;
-    let mut c = install(path, ports[2], 3).await;
-    let mut d = install(path, ports[3], 4).await;
+}
+
+async fn install_sites(path: &Path, ports: [u16; 4]) -> [Site; 4] {
+    verify_capabilities(path).await;
+    [
+        install(path, ports[0], 1).await,
+        install(path, ports[1], 2).await,
+        install(path, ports[2], 3).await,
+        install(path, ports[3], 4).await,
+    ]
+}
+
+async fn scenario(path: &Path, ports: [u16; 4]) {
+    let [mut a, mut b, mut c, mut d] = install_sites(path, ports).await;
     guards::accounting(path, ports, &mut a, &mut c).await;
     guards::validate(path, ports).await;
     conflict(path, ports[1], &a).await;

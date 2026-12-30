@@ -96,6 +96,7 @@ POST 成功后返回 HTTP 200，响应结构与单台服务器的 GET 相同。
   "generation": 7,
   "server_id": "server:name:ZWRnZQ",
   "revision": 13,
+  "traffic": "tcp_udp",
   "peers": [{
     "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
