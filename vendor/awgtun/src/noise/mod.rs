@@ -62,6 +62,14 @@ impl<'a> From<WireGuardError> for TunnResult<'a> {
     }
 }
 
+/// Validity check retained only for plaintext waiting for a handshake.
+pub type PacketGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct QueuedPacket {
+    data: Vec<u8>,
+    valid: Option<PacketGuard>,
+}
+
 /// Tunnel represents a point-to-point WireGuard connection
 pub struct Tunn {
     /// The handshake currently in progress
@@ -71,7 +79,7 @@ pub struct Tunn {
     /// Index of most recently used session
     current: usize,
     /// Queue to store blocked packets
-    packet_queue: VecDeque<Vec<u8>>,
+    packet_queue: VecDeque<QueuedPacket>,
     /// Keeps tabs on the expiring timers
     timers: timers::Timers,
     tx_bytes: usize,
@@ -644,6 +652,16 @@ impl Tunn {
     /// bound in appended zero bytes.
     /// When AmneziaWG is disabled (default config), S1 and S4 are both 0.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
+        self.encapsulate_bound(src, dst, || None)
+    }
+
+    /// Build a guard lazily, only when this packet must wait for a session.
+    pub fn encapsulate_bound<'a>(
+        &mut self,
+        src: &[u8],
+        dst: &'a mut [u8],
+        guard: impl FnOnce() -> Option<PacketGuard>,
+    ) -> TunnResult<'a> {
         let current = self.current;
         // Tested with `is_some` rather than bound with `if let`: widening the
         // AWG 3.1 UDP window below needs `&mut self`, which a live borrow of
@@ -683,7 +701,7 @@ impl Tunn {
         }
 
         // If there is no session, queue the packet for future retry
-        self.queue_packet(src);
+        self.queue_packet(src, guard);
         // Initiate a new handshake if none is in progress
         self.format_handshake_initiation(dst, false)
     }
@@ -1351,7 +1369,7 @@ impl Tunn {
     /// Get a packet from the queue, and try to encapsulate it
     fn send_queued_packet<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {
         if let Some(packet) = self.dequeue_packet() {
-            match self.encapsulate(&packet, dst) {
+            match self.encapsulate_bound(&packet.data, dst, || packet.valid.clone()) {
                 TunnResult::Err(_) => {
                     // On error, return packet to the queue
                     self.requeue_packet(packet);
@@ -1363,23 +1381,34 @@ impl Tunn {
     }
 
     /// Push packet to the back of the queue
-    fn queue_packet(&mut self, packet: &[u8]) {
+    fn queue_packet(&mut self, packet: &[u8], guard: impl FnOnce() -> Option<PacketGuard>) {
+        if self.packet_queue.len() == MAX_QUEUE_DEPTH {
+            self.packet_queue
+                .retain(|packet| packet.valid.as_ref().is_none_or(|valid| valid()));
+        }
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
-            // Drop if too many are already in queue
-            self.packet_queue.push_back(packet.to_vec());
+            self.packet_queue.push_back(QueuedPacket {
+                data: packet.to_vec(),
+                valid: guard(),
+            });
         }
     }
 
     /// Push packet to the front of the queue
-    fn requeue_packet(&mut self, packet: Vec<u8>) {
+    fn requeue_packet(&mut self, packet: QueuedPacket) {
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
             // Drop if too many are already in queue
             self.packet_queue.push_front(packet);
         }
     }
 
-    fn dequeue_packet(&mut self) -> Option<Vec<u8>> {
-        self.packet_queue.pop_front()
+    fn dequeue_packet(&mut self) -> Option<QueuedPacket> {
+        while let Some(packet) = self.packet_queue.pop_front() {
+            if packet.valid.as_ref().is_none_or(|valid| valid()) {
+                return Some(packet);
+            }
+        }
+        None
     }
 
     /// A classifier over this tunnel's AmneziaWG configuration.

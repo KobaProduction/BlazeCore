@@ -82,17 +82,18 @@ both directories.
 ## WireGuard and AmneziaWG peers for WayLane Node
 
 Use the authenticated local listener described above. A direct userspace
-WireGuard inbound with `traffic: "tcp_udp"` (the default) and a UDP listen
-socket can start with `peers: []`. The same contract applies with an AmneziaWG
-profile. Give every server a distinct `wireguard_name` when sharing a server
-key. Raw IP routing tables, native interfaces, clients and proxy-carried
-tunnels are outside this API. Their topology still belongs to the runtime
-configuration.
+WireGuard or AmneziaWG inbound listening on UDP can start with `peers: []`
+in `tcp_udp` (default) or `raw_ip` mode. Give every server a distinct
+`wireguard_name`. Empty raw IP servers require management. Native interfaces,
+clients, proxy-carried tunnels, protected transports and raw IP servers
+using system routes alongside native WireGuard are outside live management.
 
 1. Check `GET /v1/runtime/capabilities` for `wireguard_peers: 1`. When absent,
    keep the peer sync pending and check server configuration and readiness.
 2. Call `GET /v1/wireguard-peers`. Match the WayLane `inbound` to an exact,
    unique `tag`. Use the returned opaque `server_id` as one URL path segment.
+   For raw IP require `wireguard_peers_raw_ip: 1` and check `traffic` on
+   the server entry and snapshot. Its value is `tcp_udp` or `raw_ip`.
    The list includes `protocol` (`wireguard` or `amneziawg`) and a per-server
    `revision` (null if offline). A missing or ambiguous tag requires explicit
    operator mapping.
@@ -126,6 +127,7 @@ A successful POST returns HTTP 200 with the same shape as the scoped GET.
   "generation": 7,
   "server_id": "server:name:ZWRnZQ",
   "revision": 13,
+  "traffic": "tcp_udp",
   "peers": [{
     "subject_id": "family", "device_id": "phone", "peer_id": "mobile-1",
     "public_key": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
@@ -144,8 +146,9 @@ address, omitted for roaming) and `persistent_keepalive` (seconds, default
 zero). Snapshots show configured endpoints only and never return PSKs. Keep
 PSKs in a secret store and resupply them on updates. Each key may occur once
 across both arrays. Provide canonical IPv4 or IPv6 networks. The final set
-must be disjoint and exclude local addresses. Different servers may use
-identical keys and networks. Each batch accepts 1–8192 combined entries,
+must exclude local addresses. Networks belonging to different peers must be
+disjoint. A more specific prefix can repeat the same owner. Servers may reuse keys. Only independent
+flow servers can freely reuse networks. Each batch accepts 1–8192 combined entries,
 up to 256 prefixes per submitted peer and 65536 total prefixes per server.
 The request limit is 4 MiB.
 
@@ -164,6 +167,39 @@ runtime generation change is involved. Atomicity covers one server per POST.
 | 409 | Fetch a fresh snapshot. Check epoch, generation, ID, revision, unknown revocations and IP conflicts. Recompute the diff before retrying. |
 | 413 | Reduce the request size without splitting an atomic transfer. |
 | 503 | Wait for readiness or write capacity, then read the current state. |
+
+### Raw IP sites
+
+For a site router send all its prefixes in one upsert, for example
+`"allowed_ips": ["10.77.0.2/32", "192.168.10.0/24", "fd20:10::/64"]`,
+`"endpoint": "203.0.113.8:51820"` and `"persistent_keepalive": 25`.
+Use the same labels on a key rotation and send the old key in `revoke`.
+Keep the return route on the remote site. Packet rules, OS routes and
+firewall settings remain operator configuration.
+
+A site prefix cannot cover a router port's local address, including addresses
+on other servers and TUNs. Link-local addresses are scoped to their port.
+Use an endpoint reachable from the listening socket's address family and
+outside the active and inherited Fake-IP pools. An incompatible endpoint
+returns 400. A reload that would invalidate the retained peers is rejected.
+
+Each batch updates source checks, egress permissions and the shared forwarding
+table together. The router supports 256 ports and 4096 prefixes across all
+ports, including static clients and TUNs. Conflicting site ownership or a
+routing capacity violation returns 409. Releasing a subnet on one server and
+claiming it on another requires two requests. Reconcile both after failure.
+A 503 can also mean the traffic registry has no room for another identity.
+Repeated retries cannot free historical rows. Collect final totals before
+planning a restart.
+
+Read `/v1/traffic` with `group_by: "detail"`. A 1000-byte inner IP packet
+forwarded from A to B contributes 1000 uplink bytes on A and 1000 downlink
+bytes on B. No third copy is added by forwarding. The sum measures both
+peer boundaries, including when both peers belong to one subscription.
+If A is revoked or replaced while its packet waits for B's handshake, the
+accepted uplink remains on A. The queued packet is discarded before
+encapsulation and contributes no downlink on B.
+Track deltas once per detail row. Never add grouped results to the same rows.
 
 ### Node reconciliation
 

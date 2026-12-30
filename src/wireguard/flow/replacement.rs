@@ -6,29 +6,7 @@ fn binding(config: &WireguardDeviceConfig) -> bool {
     config.inbound.is_some() || config.listen.is_some()
 }
 
-fn equivalent(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
-    a.peer_client_chain.is_none()
-        && b.peer_client_chain.is_none()
-        && a.listen == b.listen
-        && a.inbound.as_ref().map(|inbound| &inbound.name)
-            == b.inbound.as_ref().map(|inbound| &inbound.name)
-        && same_device(a, b)
-}
-fn same_device(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
-    a.id == b.id
-        && a.traffic == b.traffic
-        && a.backend == b.backend
-        && a.private_key == b.private_key
-        && same_network(a, b)
-}
-fn same_network(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
-    a.addresses == b.addresses
-        && a.peers == b.peers
-        && a.bind_interface == b.bind_interface
-        && a.mtu == b.mtu
-        && a.resource_limits == b.resource_limits
-        && a.amnezia == b.amnezia
-}
+use super::live::equivalent;
 
 impl Running {
     fn needs_start(&mut self, active: &Running, endpoint: &super::PreparedEndpoint) -> bool {

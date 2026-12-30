@@ -2,6 +2,9 @@
 
 mod config;
 mod icmp;
+mod live;
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+pub(crate) use live::Routes;
 mod packet;
 mod runtime;
 pub(crate) mod tun;

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use crate::ip_stack::packet::PacketBuffer;
 use awgtun::{
     amnezia::Amnezia3Config,
     noise::{
@@ -15,6 +16,7 @@ use awgtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use blazecore_domain::packet_routing::{Prefix, PrefixIndex};
 use ipnetwork::IpNetwork;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -29,7 +31,6 @@ const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
 pub(super) enum Update {
     Endpoints(Vec<PeerEndpointUpdate>),
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
     Peers(
         super::backend::Delta,
         tokio::sync::oneshot::Sender<Result<(), super::live::Error>>,
@@ -78,7 +79,22 @@ pub(super) struct Device {
     limiter: Arc<RateLimiter>,
     by_key: HashMap<[u8; 32], usize>,
     by_index: HashMap<u32, usize>,
+    routes: PrefixIndex<usize>,
     sessions: Vec<Session>,
+}
+
+fn index_routes<'a>(
+    sessions: impl Iterator<Item = &'a Vec<IpNetwork>>,
+) -> io::Result<PrefixIndex<usize>> {
+    let mut entries = Vec::new();
+    for (index, session) in sessions.enumerate() {
+        for net in session {
+            let prefix = Prefix::new(net.ip(), net.prefix())
+                .ok_or_else(|| io::Error::other("invalid AmneziaWG route"))?;
+            entries.push((prefix, index));
+        }
+    }
+    PrefixIndex::new(entries).map_err(|_| io::Error::other("conflicting AmneziaWG routes"))
 }
 
 struct Outputs {
@@ -112,43 +128,13 @@ impl Device {
             limiter,
             by_key: HashMap::with_capacity(peers.len()),
             by_index: HashMap::with_capacity(peers.len()),
+            routes: PrefixIndex::new(Vec::new()).expect("empty index"),
             sessions: Vec::new(),
         };
-        device.sessions = device.prepare_sessions(peers)?;
+        device.sessions = device.initial_sessions(peers)?;
+        device.routes = index_routes(device.sessions.iter().map(|s| &s.allowed_ips))?;
         device.reindex();
         Ok(device)
-    }
-
-    fn prepare_sessions(&self, peers: Vec<PeerSettings>) -> io::Result<Vec<Session>> {
-        // The provider reserves the low eight bits for per-peer session indices.
-        if self.by_index.len() + peers.len() >= 1 << 24 {
-            return Err(io::Error::other("too many AmneziaWG peers"));
-        }
-        let mut allocated = HashSet::new();
-        let mut sessions = Vec::with_capacity(peers.len());
-        for peer in peers {
-            let index = self.session_index(&mut allocated);
-            let tunnel = self.tunnel(&peer, index)?;
-            sessions.push(Session {
-                meter: peer.meter,
-                observed: (0, 0),
-                index,
-                public_key: peer.public_key.0,
-                allowed_ips: peer.allowed_ips,
-                endpoint: peer.endpoint,
-                tunnel,
-            });
-        }
-        Ok(sessions)
-    }
-
-    fn session_index(&self, allocated: &mut HashSet<u32>) -> u32 {
-        loop {
-            let index = rand::random::<u32>() >> 8;
-            if !self.by_index.contains_key(&index) && allocated.insert(index) {
-                return index;
-            }
-        }
     }
 
     fn reindex(&mut self) {
@@ -158,37 +144,6 @@ impl Device {
             self.by_key.insert(session.public_key, position);
             self.by_index.insert(session.index, position);
         }
-    }
-
-    #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
-    fn change_peers(&mut self, delta: super::backend::Delta) -> Result<(), super::live::Error> {
-        use super::live::Error;
-        let staged = self
-            .prepare_sessions(delta.add)
-            .map_err(|_| Error::Invalid)?;
-        if !(delta.valid)() {
-            return Err(Error::Stale);
-        }
-        // No await or fallible work between removing old sessions and publishing
-        // both indexes. Kept sessions retain their indices and roaming state.
-        self.sessions
-            .retain(|session| !delta.remove.contains(&session.public_key));
-        self.sessions.extend(staged);
-        self.reindex();
-        Ok(())
-    }
-
-    fn tunnel(&self, peer: &PeerSettings, index: u32) -> io::Result<Tunn> {
-        Tunn::new_with_amnezia3(
-            self.secret.clone(),
-            PublicKey::from(peer.public_key.0),
-            peer.preshared_key.as_ref().map(|key| key.0),
-            peer.keepalive,
-            index,
-            Some(self.limiter.clone()),
-            self.config.clone(),
-        )
-        .map_err(|_| io::Error::other("invalid AmneziaWG provider configuration"))
     }
 
     pub async fn run(
@@ -201,9 +156,8 @@ impl Device {
         let (sender, mut receiver) = udp.into_pair();
         let mut source = ip.source;
         let outputs = Outputs::new(sender, ip.sink);
-        // An additional byte lets the direct socket detect oversized datagrams.
-        let mut input = [0; MAX_DATAGRAM + 1];
-        let mut output = [0; MAX_DATAGRAM];
+        let (mut input, mut output) = ([0; MAX_DATAGRAM + 1], [0; MAX_DATAGRAM]);
+        let mut work = staging::Work::new();
         let mut ticks = periodic(Duration::from_millis(250));
         let mut report = periodic(Duration::from_secs(60));
         loop {
@@ -212,37 +166,35 @@ impl Device {
                     self.handle_datagram(received?, &mut input, &mut output, &outputs).await?;
                 }
                 packet = source.receiver.recv() => self.send_packet(packet, &mut output, &outputs).await?,
-                Some(update) = updates.recv() => self.apply_update(update),
+                Some(update) = updates.recv(), if work.is_empty() => self.apply_update(update,&mut work),
+                Some(done) = work.join_next(), if !work.is_empty() => self.finish_update(done),
                 _ = ticks.tick() => self.tick(&mut output, &outputs.sender, &outputs.sink.drops).await,
                 _ = report.tick() => self.report(name),
             }
         }
     }
-    fn apply_update(&mut self, update: Update) {
+    fn apply_update(&mut self, update: Update, work: &mut staging::Work) {
         match update {
             Update::Endpoints(items) => self.update_endpoints(items),
-            #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
             Update::Peers(delta, reply) => {
-                let _ = reply.send(self.change_peers(delta));
+                self.stage(delta, reply, work);
             }
         }
     }
 
     async fn send_packet(
         &mut self,
-        packet: Option<crate::ip_stack::packet::PacketBuffer>,
+        packet: Option<PacketBuffer>,
         output: &mut [u8],
         outputs: &Outputs,
     ) -> io::Result<()> {
         let packet = packet.ok_or(io::ErrorKind::BrokenPipe)?;
         // Peer changes and route selection run on this same device task.
-        #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
-        if packet.peer.retired() {
+        if packet.retired() {
             outputs.sink.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        self.send(&packet, output, &outputs.sender, &outputs.sink)
-            .await;
+        self.send(&packet, output, outputs).await;
         Ok(())
     }
     async fn handle_datagram(
@@ -321,12 +273,16 @@ impl Device {
         }
         session.receive(packet, address, output, outputs).await
     }
-    async fn send(&mut self, packet: &[u8], output: &mut [u8], sender: &UdpSender, sink: &IpSink) {
+    async fn send(&mut self, packet: &PacketBuffer, output: &mut [u8], outputs: &Outputs) {
+        let Outputs { sender, sink, .. } = outputs;
         let Some((session, address)) = self.route(packet, sink.mtu) else {
             sink.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let result = session.tunnel.encapsulate(packet, output);
+        let result = session.tunnel.encapsulate_bound(packet, output, || {
+            let (source, target) = (packet.peer.clone(), packet.recipient.clone());
+            Some(Arc::new(move || !source.retired() && !target.retired()))
+        });
         session
             .send_result(result, address, sender, &sink.drops)
             .await;
@@ -337,10 +293,7 @@ impl Device {
             return None;
         }
         let destination = Tunn::dst_address(packet)?;
-        let session = self
-            .sessions
-            .iter_mut()
-            .find(|session| session.allows(destination))?;
+        let session = self.sessions.get_mut(self.routes.route(destination)?)?;
         let address = session.endpoint?;
         Some((session, address))
     }
@@ -383,7 +336,6 @@ impl Session {
         let cookie = matches!(packet, Packet::PacketCookieReply(_));
         let result = self.tunnel.handle_verified_packet(packet, output);
         let accepted = self.accept(result, cookie, address, outputs).await?;
-        self.observe(accepted);
         if accepted {
             self.update_endpoint(address);
             self.flush(output, address, &outputs.sender, &outputs.sink.drops)
@@ -414,8 +366,11 @@ impl Session {
             }
         })
     }
-    fn deliver(&self, packet: &[u8], source: IpAddr, sink: &IpSink) -> io::Result<bool> {
-        if !self.allows(source) {
+    fn deliver(&mut self, packet: &[u8], source: IpAddr, sink: &IpSink) -> io::Result<bool> {
+        let allowed = self.allows(source);
+        // Meter the authenticated inner packet even if shutdown closes the router queue.
+        self.observe(allowed);
+        if !allowed {
             sink.drops.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
@@ -466,5 +421,6 @@ async fn send_datagram(sender: &UdpSender, packet: &[u8], address: SocketAddr, d
     }
 }
 
+mod staging;
 #[cfg(test)]
 mod tests;

@@ -185,6 +185,42 @@ fn roaming_server(original: &UdpSocket, roaming: &UdpSocket, outputs: Outputs) -
     }
 }
 #[tokio::test]
+async fn accepted_bytes_survive_a_closed_router_queue() {
+    let original = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let roaming = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (wake, _reader) = Wake::new().unwrap();
+    let (incoming, receiver) = mpsc::channel(1);
+    let mut fixture = roaming_server(&original, &roaming, outputs(wake, incoming));
+    let registry = Arc::new(crate::traffic::Registry::default());
+    let meter = super::super::traffic::PeerMeter::new(registry.clone(), Default::default());
+    fixture.server.sessions[0].meter = Some(meter);
+    let keepalive = fixture.handshake(&original).await;
+    fixture.reject_unauthenticated(&keepalive).await;
+    let initial = registry.query(&Default::default());
+    assert_eq!(initial.rows[0].metrics.uplink_bytes, 0);
+    drop(receiver);
+    check_last_packet(&mut fixture, &registry).await;
+}
+
+async fn check_last_packet(fixture: &mut Roaming, registry: &crate::traffic::Registry) {
+    let mut data = fixture.payload(2);
+    let mut scratch = [0; MAX_DATAGRAM];
+    let error = fixture
+        .server
+        .receive(&mut data, fixture.original, &mut scratch, &fixture.outputs)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    for _ in 0..2 {
+        let page = registry.query(&Default::default());
+        assert_eq!(
+            page.rows[0].metrics.uplink_bytes,
+            inner_packet(2).len() as u64
+        );
+    }
+}
+
+#[tokio::test]
 async fn direct_roaming_requires_authentication_and_allowed_source() {
     let original = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let roaming = UdpSocket::bind("127.0.0.1:0").await.unwrap();

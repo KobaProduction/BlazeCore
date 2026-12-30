@@ -1,4 +1,4 @@
-//! Control for a direct flow server. The connector survives route-only reloads.
+//! Control for a direct flow or raw IP server. The connector survives route-only reloads.
 //! Validation builds an immutable candidate off the packet path. Only the
 //! endpoint task may install it, including if the HTTP caller disconnects.
 use std::{
@@ -20,6 +20,43 @@ use super::{
 use crate::config::wireguard::{
     WireguardDeviceConfig, WireguardKey, WireguardPeer, validate_peer_key,
 };
+
+pub(super) fn management<'a>(
+    validated: &crate::config::ValidatedConfigs,
+    transport: &'a crate::tcp::chain_builder::ClientTransportFactory<'_>,
+) -> Option<&'a Arc<Registry>> {
+    let enabled = !transport.egress().requires_protection()
+        && validated
+            .control
+            .listeners
+            .iter()
+            .any(|listener| listener.management_api);
+    enabled.then(|| &transport.resources().inbound_access().traffic)
+}
+
+pub(super) fn equivalent(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
+    a.peer_client_chain.is_none()
+        && b.peer_client_chain.is_none()
+        && a.listen == b.listen
+        && a.inbound.as_ref().map(|inbound| &inbound.name)
+            == b.inbound.as_ref().map(|inbound| &inbound.name)
+        && same_device(a, b)
+}
+fn same_device(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
+    a.id == b.id
+        && a.traffic == b.traffic
+        && a.backend == b.backend
+        && a.private_key == b.private_key
+        && same_network(a, b)
+}
+fn same_network(a: &WireguardDeviceConfig, b: &WireguardDeviceConfig) -> bool {
+    a.addresses == b.addresses
+        && a.peers == b.peers
+        && a.bind_interface == b.bind_interface
+        && a.mtu == b.mtu
+        && a.resource_limits == b.resource_limits
+        && a.amnezia == b.amnezia
+}
 
 pub(crate) type Directory = BTreeMap<String, Arc<Server>>;
 type Key = [u8; 32];
@@ -80,6 +117,7 @@ pub(crate) struct Server {
     id: String,
     registry: Arc<Registry>,
     pub tag: Option<String>,
+    pub traffic: &'static str,
     pub protocol: &'static str,
     private: WireguardKey,
     local: Vec<IpAddr>,
@@ -94,11 +132,16 @@ pub(crate) struct Snapshot {
 }
 
 struct Entry {
+    from_file: bool,
     peer: WireguardPeer,
     prepared: PreparedPeer,
 }
 
 impl Entry {
+    fn matches(&self, peer: &WireguardPeer, identity: &Dimensions) -> bool {
+        self.peer == *peer && self.identity() == identity
+    }
+
     fn identity(&self) -> &Dimensions {
         &self.lease().dimensions
     }
@@ -156,6 +199,7 @@ impl Snapshot {
                 (
                     peer.public_key.0,
                     Arc::new(Entry {
+                        from_file: true,
                         peer: peer.clone(),
                         prepared: initial_peer(config, prepared, registry),
                     }),
@@ -174,11 +218,31 @@ impl Snapshot {
             .map(|item| (&item.peer, item.identity()))
     }
 
-    pub(super) fn prepared(&self) -> Vec<PreparedPeer> {
-        self.entries
+    pub(crate) fn routes(
+        &self,
+    ) -> impl Iterator<Item = (IpNetwork, Arc<crate::ip_stack::packet::PeerLease>)> + '_ {
+        self.entries.values().flat_map(|entry| {
+            entry
+                .prepared
+                .config
+                .allowed_ips
+                .iter()
+                .map(move |net| (*net, entry.lease().clone()))
+        })
+    }
+
+    pub(super) fn prepared(&self) -> std::io::Result<Vec<PreparedPeer>> {
+        let peers: Vec<_> = self
+            .entries
             .values()
             .map(|item| item.prepared.clone())
-            .collect()
+            .collect();
+        for meter in peers.iter().filter_map(|peer| peer.config.meter.as_ref()) {
+            meter
+                .reserve()
+                .map_err(|_| std::io::Error::other("WireGuard traffic capacity exhausted"))?;
+        }
+        Ok(peers)
     }
 }
 
@@ -188,6 +252,7 @@ pub(crate) enum Error {
     Conflict,
     Stale,
     Offline,
+    Capacity,
 }
 
 pub(super) struct Command {
@@ -228,6 +293,10 @@ impl Server {
         let listen = config.listen?;
         Some(Arc::new(Self {
             tag: inbound.name.clone(),
+            traffic: match config.traffic {
+                crate::config::wireguard::WireguardTraffic::TcpUdp => "tcp_udp",
+                crate::config::wireguard::WireguardTraffic::RawIp => "raw_ip",
+            },
             protocol: protocol(config),
             id: config.id.clone(),
             private: config.private_key.clone(),
@@ -245,7 +314,7 @@ impl Server {
         rx
     }
 
-    pub(super) fn current(&self) -> Arc<Snapshot> {
+    pub(crate) fn current(&self) -> Arc<Snapshot> {
         self.state.read().clone()
     }
 
@@ -297,9 +366,13 @@ impl Server {
         let mut delta = Delta {
             remove: HashSet::new(),
             add: Vec::new(),
+            publish: None,
             valid,
         };
         let entries = self.stage_entries(&base, upsert, revoke, &mut delta)?;
+        for meter in delta.add.iter().filter_map(|peer| peer.meter.as_ref()) {
+            meter.reserve()?;
+        }
         delta.retire_on_commit(&base);
         let revision = revision.checked_add(1).ok_or(Error::Conflict)?;
         let next = Arc::new(Snapshot { revision, entries });
@@ -336,19 +409,19 @@ impl Server {
         let identity = item.dimensions(self)?;
         let peer = item.peer;
         let key = peer.public_key.0;
-        if entries
-            .get(&key)
-            .is_some_and(|old| old.peer == peer && old.identity() == &identity)
-        {
+        let existing = entries.get(&key);
+        if existing.is_some_and(|old| old.matches(&peer, &identity)) {
             return Ok(());
         }
         let prepared = self.prepare_peer(&peer, identity)?;
         let settings = prepared.for_socket(Some(self.listen));
         delta.add.push(settings.map_err(|_| Error::Invalid)?);
-        if entries
-            .insert(key, Arc::new(Entry { peer, prepared }))
-            .is_some()
-        {
+        let entry = Entry {
+            from_file: false,
+            peer,
+            prepared,
+        };
+        if entries.insert(key, Arc::new(entry)).is_some() {
             delta.remove.insert(key);
         }
         Ok(())
@@ -363,7 +436,7 @@ impl Server {
         validate_peer_key(&secret, &PublicKey::from(&secret), &peer.public_key)
             .map_err(|_| Error::Invalid)?;
         let allowed_ips = peer_networks(peer)?;
-        let endpoint = peer_endpoint(peer)?;
+        let endpoint = peer_endpoint(peer, self.listen)?;
         Ok(PreparedPeer {
             config: PeerSettings {
                 meter: Some(PeerMeter::new(self.registry.clone(), identity)),
@@ -375,6 +448,23 @@ impl Server {
             },
             endpoints: endpoint.into_iter().collect(),
         })
+    }
+
+    pub(super) async fn execute_raw(
+        &self,
+        device: &mut Backend,
+        mut command: Command,
+        routes: Arc<crate::packet_router::Routes>,
+        port: blazecore_domain::packet_routing::Port,
+    ) {
+        match routes.stage(port, command.next.clone()).await {
+            Ok(publish) => command.delta.publish = Some(publish),
+            Err(error) => {
+                let _ = command.reply.send(Err(error));
+                return;
+            }
+        }
+        self.execute(device, command).await;
     }
 
     // One consumer per socket. Do the CAS again after queueing, immediately
@@ -393,67 +483,8 @@ impl Server {
     }
 }
 
-fn validate_batch(upsert: &[Upsert], revoke: &[WireguardKey]) -> Result<(), Error> {
-    let count = upsert.len() + revoke.len();
-    let touched: HashSet<_> = upsert
-        .iter()
-        .map(|item| item.peer.public_key.0)
-        .chain(revoke.iter().map(|key| key.0))
-        .collect();
-    if count == 0 || count > 8192 || touched.len() != count {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
-
-fn peer_networks(peer: &WireguardPeer) -> Result<Vec<IpNetwork>, Error> {
-    if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > 256 {
-        return Err(Error::Invalid);
-    }
-    peer.allowed_ips
-        .iter()
-        .map(|prefix| {
-            let net: IpNetwork = prefix.parse().map_err(|_| Error::Invalid)?;
-            if net.ip() != net.network() || net.ip().to_canonical() != net.ip() {
-                return Err(Error::Invalid);
-            }
-            Ok(net)
-        })
-        .collect()
-}
-
-fn peer_endpoint(peer: &WireguardPeer) -> Result<Option<SocketAddr>, Error> {
-    let endpoint = peer
-        .endpoint
-        .as_deref()
-        .map(str::parse::<SocketAddr>)
-        .transpose()
-        .map_err(|_| Error::Invalid)?;
-    if endpoint.is_some_and(|addr| addr.port() == 0 || !crate::address::is_unicast_ip(addr.ip())) {
-        return Err(Error::Invalid);
-    }
-    Ok(endpoint)
-}
-
-fn check_ranges(entries: &Entries, local: &[IpAddr]) -> Result<(), Error> {
-    let mut ranges = Vec::new();
-    for entry in entries.values() {
-        for net in &entry.prepared.config.allowed_ips {
-            if local.iter().any(|ip| net.contains(*ip)) {
-                return Err(Error::Conflict);
-            }
-            ranges.push((net.network(), net.broadcast()));
-        }
-    }
-    if ranges.len() > 65536 {
-        return Err(Error::Invalid);
-    }
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
-        return Err(Error::Conflict);
-    }
-    Ok(())
-}
+mod validation;
+use validation::{check_ranges, peer_endpoint, peer_networks, validate_batch};
 
 pub(super) async fn receive(receiver: &mut Option<mpsc::Receiver<Command>>) -> Option<Command> {
     match receiver {

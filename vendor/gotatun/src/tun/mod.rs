@@ -52,8 +52,11 @@ pub trait IpSend: Send + Sync + 'static {
     }
 }
 
-/// Packet and optional lifetime of the authenticated peer that originated the flow.
-pub type OutboundPacket = (Packet<Ip>, Option<tokio_util::sync::CancellationToken>);
+/// Preserve both authenticated source and selected recipient across buffering.
+pub type OutboundPacket = (Packet<Ip>, PacketLeases);
+
+/// Cancellation of either the sender or the selected recipient invalidates a queued packet.
+pub type PacketLeases = [Option<tokio_util::sync::CancellationToken>; 2];
 
 /// A type that let's you receive an IP packet.
 ///
@@ -75,7 +78,7 @@ pub trait IpRecv: Send + Sync + 'static {
     {
         async move {
             let packets = self.recv(pool).await?;
-            Ok(packets.map(|packet| (packet, None)))
+            Ok(packets.map(|packet| (packet, [None, None])))
         }
     }
 

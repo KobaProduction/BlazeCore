@@ -290,6 +290,16 @@ impl Tunn {
 
         {
             if self.handshake.is_expired() {
+                let interval = if !self.timers.timing_ranges.persistent_keepalive.is_zero() {
+                    self.timers.persistent_keepalive_next
+                } else {
+                    Duration::from_secs(persistent_keepalive as u64)
+                };
+                if !interval.is_zero()
+                    && now.saturating_sub(self.timers[TimePersistentKeepalive]) >= interval
+                {
+                    return self.format_handshake_initiation(dst, false);
+                }
                 return TunnResult::Err(WireGuardError::ConnectionExpired);
             }
 

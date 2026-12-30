@@ -79,7 +79,7 @@ const SUBJECT: &str = "963aad48-3783-43c0-947a-a30c81733cfc";
 const A: &str = "09099e39-6a7f-4ca6-9207-095bbbd17a09";
 const B: &str = "3204c50f-d825-4483-acda-1a58805ab310";
 
-fn bytes(row: &Value, field: &str) -> u64 {
+pub(super) fn bytes(row: &Value, field: &str) -> u64 {
     row[field].as_str().unwrap().parse().unwrap()
 }
 

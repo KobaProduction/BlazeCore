@@ -46,6 +46,7 @@ fn router() -> (Router, Vec<mpsc::Receiver<PacketBuffer>>) {
     }
     (
         Router {
+            routes: None,
             plan: plan(ports),
             egress,
             budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
@@ -67,6 +68,7 @@ fn authenticated_source_is_owned_by_ingress_and_link_local_is_port_scoped() {
 }
 fn assert_owner(router: &Router, header: Header) {
     let context = PacketContext {
+        view: None,
         router,
         ingress: Port(0),
         header,
@@ -82,6 +84,7 @@ fn assert_owner(router: &Router, header: Header) {
 }
 fn assert_wrong_port(router: &mut Router, header: Header) {
     let wrong = PacketContext {
+        view: None,
         router,
         ingress: Port(1),
         header,
@@ -91,12 +94,27 @@ fn assert_wrong_port(router: &mut Router, header: Header) {
         .sources
         .push("0.0.0.0/0".parse().unwrap());
     let broad_upstream = PacketContext {
+        view: None,
         router,
         ingress: Port(1),
         header,
     };
     assert!(!broad_upstream.authenticated_source());
 }
+fn overlapping_link_local() -> Table {
+    Table::new(vec![
+        (
+            Prefix::new("169.254.0.0".parse().unwrap(), 15).unwrap(),
+            Port(1),
+        ),
+        (
+            Prefix::new("10.2.0.0".parse().unwrap(), 24).unwrap(),
+            Port(1),
+        ),
+    ])
+    .unwrap()
+}
+
 fn assert_link_local(router: &mut Router, header: Header) {
     router.plan.ports[0]
         .sources
@@ -105,11 +123,14 @@ fn assert_link_local(router: &mut Router, header: Header) {
         source: "169.254.1.2".parse().unwrap(),
         ..header
     };
+    router.plan.table = overlapping_link_local();
     let scoped = PacketContext {
+        view: None,
         router,
         ingress: Port(0),
         header,
     };
+    assert!(scoped.authenticated_source());
     assert_eq!(application::decide(&scoped), Selection::Block);
 }
 

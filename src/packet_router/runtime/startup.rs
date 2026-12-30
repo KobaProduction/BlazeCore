@@ -8,6 +8,7 @@ impl Prepared {
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))] resolver: Arc<
             dyn crate::resolver::Resolver,
         >,
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))] previous: Option<&Self>,
     ) -> io::Result<Option<Self>> {
         let Some(mut plan) = validated.packet_plan.clone() else {
             return Ok(None);
@@ -15,7 +16,8 @@ impl Prepared {
         plan.exclude_synthetic(ranges)?;
         #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
         {
-            let providers = prepare_providers(&plan, validated, resolver, transport).await?;
+            let providers =
+                prepare_providers(&plan, validated, resolver, transport, previous).await?;
             Ok(Some(Self { plan, providers }))
         }
         #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
@@ -27,12 +29,37 @@ impl Prepared {
             ))
         }
     }
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    pub(crate) fn servers(&self) -> crate::wireguard::live::Directory {
+        self.providers
+            .iter()
+            .filter_map(|(_, provider)| Some((provider.id().to_owned(), provider.server.clone()?)))
+            .collect()
+    }
+
+    fn routes(&self) -> io::Result<Option<Arc<super::super::live::Routes>>> {
+        #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+        return super::super::live::Routes::initial(&self.plan, &self.providers);
+        #[cfg(not(any(feature = "wireguard", feature = "amneziawg")))]
+        Ok(None)
+    }
+
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    fn provider(&self, name: &str) -> Option<&crate::wireguard::packet_provider::Prepared> {
+        self.providers
+            .iter()
+            .map(|(_, p)| p)
+            .find(|p| p.id() == name)
+    }
+
     pub(crate) async fn start(&self) -> io::Result<Running> {
         let generation = Arc::new(());
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let drops = Arc::new(AtomicU64::default());
+        let routes = self.routes()?;
         let mut channels = Channels::new(&self.plan, &budget, &drops, &generation)?;
         let core = Arc::new(Router {
+            routes,
             plan: self.plan.clone(),
             egress: std::mem::take(&mut channels.egress),
             budget,
@@ -66,7 +93,11 @@ impl Prepared {
     ) -> io::Result<()> {
         for (port, provider) in &self.providers {
             let attachment = channels.take(*port, core);
-            match provider.start(attachment, running.cancel.clone()).await {
+            let routing = core.routes.clone().map(|routes| (routes, *port));
+            match provider
+                .start(attachment, routing, running.cancel.clone())
+                .await
+            {
                 Ok(provider) => running.providers.push(provider),
                 Err(error) => {
                     running.stop().await;
@@ -84,19 +115,25 @@ async fn prepare_providers(
     validated: &ValidatedConfigs,
     resolver: Arc<dyn crate::resolver::Resolver>,
     transport: &ClientTransportFactory<'_>,
+    previous: Option<&Prepared>,
 ) -> io::Result<Vec<(Port, crate::wireguard::packet_provider::Prepared)>> {
     let mut providers = Vec::new();
     for &(port, device_index) in &plan.devices {
-        providers.push((
-            port,
-            crate::wireguard::packet_provider::Prepared::new(
-                validated.wireguard_endpoints[device_index].clone(),
-                resolver.clone(),
-                transport,
-                validated,
-            )
-            .await?,
-        ));
+        let provider = crate::wireguard::packet_provider::Prepared::new(
+            validated.wireguard_endpoints[device_index].clone(),
+            resolver.clone(),
+            transport,
+            validated,
+            &plan.ports[port.0].local,
+            previous.and_then(|old| old.provider(&plan.ports[port.0].name)),
+        )
+        .await?;
+        providers.push((port, provider));
+    }
+    // Reject incompatible overlays before stopping the current generation.
+    // start() rebuilds against the latest snapshot after concurrent updates.
+    if previous.is_some() {
+        super::super::live::Routes::initial(plan, &providers)?;
     }
     Ok(providers)
 }

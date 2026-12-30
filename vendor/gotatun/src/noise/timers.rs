@@ -331,6 +331,12 @@ impl<R: rand::RngCore + Send> Tunn<R> {
 
         {
             if self.handshake.is_expired() {
+                // Retry only after a full configured interval, including after clearing timers.
+                if persistent_keepalive.is_some_and(|interval| {
+                    now.saturating_sub(self.timers[TimePersistentKeepalive]) >= interval
+                }) {
+                    return Ok(self.format_handshake_initiation(false).map(Into::into));
+                }
                 return Err(WireGuardError::ConnectionExpired);
             }
 

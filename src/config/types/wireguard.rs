@@ -25,11 +25,7 @@ pub(crate) use backend::backend_unavailable;
 use backend::resolve_backend_for;
 pub(crate) use backend::{backend_rejection_reason, resolve_backend};
 use validation::DeviceValidation;
-#[cfg(all(
-    any(unix, windows),
-    any(feature = "flow-stack", not(target_os = "linux")),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 pub(crate) use validation::validate_peer_key;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -428,7 +424,7 @@ pub(crate) fn flow_stack_unavailable() -> io::Error {
 }
 
 #[cfg(any(unix, windows))]
-fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
+pub(crate) fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
     listen.is_none_or(|listen| {
         let listen_ip = listen.ip().to_canonical();
         let endpoint_ip = endpoint.ip().to_canonical();

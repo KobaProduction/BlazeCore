@@ -41,15 +41,12 @@ fn gotatun_peer(settings: PeerSettings) -> Peer {
     peer
 }
 
-#[cfg(all(
-    any(unix, windows),
-    any(feature = "flow-stack", not(target_os = "linux")),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 pub(super) struct Delta {
     pub remove: std::collections::HashSet<[u8; 32]>,
     pub add: Vec<PeerSettings>,
     pub valid: Box<dyn FnOnce() -> bool + Send>,
+    pub publish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub(super) enum Backend {
@@ -178,11 +175,7 @@ impl Backend {
         Ok(())
     }
 
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "flow-stack", not(target_os = "linux")),
-        any(feature = "wireguard", feature = "amneziawg")
-    ))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     pub(super) async fn change_peers(&mut self, delta: Delta) -> Result<(), super::live::Error> {
         match self {
             #[cfg(feature = "wireguard")]
@@ -199,11 +192,7 @@ impl Backend {
         }
     }
 
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "flow-stack", not(target_os = "linux")),
-        feature = "wireguard"
-    ))]
+    #[cfg(all(any(unix, windows), feature = "wireguard"))]
     // The device write guard excludes packet processing. Remove
     // session indices as well as routes, even on a PSK change.
     async fn apply_wireguard_delta(
@@ -211,17 +200,17 @@ impl Backend {
         delta: Delta,
     ) -> Result<(), super::live::Error> {
         use super::live::Error;
-        let Delta { remove, add, valid } = delta;
+        let batch = device
+            .prepare_peers(delta.add.into_iter().map(gotatun_peer))
+            .await
+            .map_err(|_| Error::Offline)?;
         device
             .write(async move |device| {
-                if !valid() {
+                if !(delta.valid)() || !device.replace_peers(delta.remove, batch) {
                     return Err(Error::Stale);
                 }
-                for key in remove {
-                    device.remove_peer(&PublicKey::from(key)).await;
-                }
-                for peer in add {
-                    device.add_peer(gotatun_peer(peer));
+                if let Some(publish) = delta.publish {
+                    publish();
                 }
                 Ok(())
             })

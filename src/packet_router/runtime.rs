@@ -193,6 +193,7 @@ impl ControlLimit {
 }
 
 struct Router {
+    routes: Option<Arc<super::live::Routes>>,
     plan: Plan,
     egress: Vec<mpsc::Sender<PacketBuffer>>,
     budget: Arc<Semaphore>,
@@ -205,26 +206,42 @@ impl Router {
             self.drop_packet();
             return;
         };
+        let view = self.routes.as_ref().map(|routes| routes.read());
         let context = PacketContext {
+            view: view.as_deref(),
             router: self,
             ingress,
             header,
         };
+        self.dispatch(context, packet);
+    }
+
+    fn dispatch(&self, context: PacketContext<'_>, mut packet: PacketBuffer) {
+        let (ingress, header) = (context.ingress, context.header);
+        if packet.retired() || !context.accepts_peer(&packet) {
+            self.drop_packet();
+            return;
+        }
         match application::decide(&context) {
             Selection::Block => self.drop_packet(),
-            Selection::Local => {
-                self.local_reply(ingress, &packet, header);
-            }
+            Selection::Local => self.local_reply(ingress, &packet, header),
             Selection::Unreachable => {
                 self.error(ingress, &packet, header, icmp::Error::Unreachable)
             }
-            Selection::Forward(route) => self.forward(ingress, packet, header, route),
+            Selection::Forward(route) => {
+                if let Some(binding) = context.binding(route.port, header.destination) {
+                    packet.recipient = binding;
+                }
+                self.forward(ingress, packet, header, route);
+            }
         }
     }
-    fn local_reply(&self, ingress: Port, packet: &[u8], header: Header) {
+    fn local_reply(&self, ingress: Port, packet: &PacketBuffer, header: Header) {
         if self.control.lock().admit()
             && let Some(reply) = icmp::echo(packet, header, header.destination)
         {
+            let mut reply = reply;
+            reply.recipient = packet.peer.clone();
             self.output(ingress, reply);
         }
     }
@@ -256,7 +273,7 @@ impl Router {
             self.drop_packet();
         }
     }
-    fn error(&self, ingress: Port, bytes: &[u8], header: Header, kind: icmp::Error) {
+    fn error(&self, ingress: Port, bytes: &PacketBuffer, header: Header, kind: icmp::Error) {
         let source = self.plan.ports[ingress.0]
             .local
             .iter()
@@ -267,8 +284,9 @@ impl Router {
             });
         if let Some(source) = source
             && self.control.lock().admit()
-            && let Some(reply) = icmp::error(bytes, header, source, kind)
+            && let Some(mut reply) = icmp::error(bytes, header, source, kind)
         {
+            reply.recipient = bytes.peer.clone();
             self.output(ingress, reply);
         }
     }
@@ -278,11 +296,40 @@ impl Router {
 }
 
 struct PacketContext<'a> {
+    view: Option<&'a super::live::View>,
     router: &'a Router,
     ingress: Port,
     header: Header,
 }
 impl PacketContext<'_> {
+    fn table(&self) -> &super::Table {
+        self.view
+            .map_or(&self.router.plan.table, |view| &view.table)
+    }
+
+    fn binding(
+        &self,
+        port: Port,
+        addr: std::net::IpAddr,
+    ) -> Option<crate::ip_stack::packet::PeerBinding> {
+        self.view?.lookup(port, addr)
+    }
+
+    fn accepts_peer(&self, packet: &PacketBuffer) -> bool {
+        self.binding(self.ingress, self.header.source)
+            .is_none_or(|owner| owner.0.is_some() && owner.same_peer(&packet.peer))
+    }
+
+    fn destination_allowed(&self, port: Port) -> bool {
+        if let Some(binding) = self.binding(port, self.header.destination) {
+            return binding.0.is_some();
+        }
+        self.router.plan.ports[port.0]
+            .destinations
+            .iter()
+            .any(|prefix| prefix.contains(self.header.destination))
+    }
+
     fn action(&self) -> Action {
         match &self.router.plan.ports[self.ingress.0].rules {
             None => Action::Fib,
@@ -306,7 +353,12 @@ impl PacketContext<'_> {
         })
     }
     fn fib(&self) -> Selection {
-        let owned = self.router.plan.table.route(self.header.destination);
+        let owned = if packet::link_local(self.header.destination) {
+            self.destination_allowed(self.ingress)
+                .then_some(self.ingress)
+        } else {
+            self.table().route(self.header.destination)
+        };
         if owned.is_some_and(|port| {
             self.router.plan.ports[port.0].kind == blazecore_domain::packet_routing::Kind::Host
         }) {
@@ -332,15 +384,20 @@ impl PacketContext<'_> {
 }
 impl Context for PacketContext<'_> {
     fn authenticated_source(&self) -> bool {
-        self.router
-            .plan
-            .table
-            .route(self.header.source)
-            .is_none_or(|owner| owner == self.ingress)
-            && self.router.plan.ports[self.ingress.0]
-                .sources
-                .iter()
-                .any(|prefix| prefix.contains(self.header.source))
+        (packet::link_local(self.header.source)
+            || self
+                .table()
+                .route(self.header.source)
+                .is_none_or(|owner| owner == self.ingress))
+            && self.binding(self.ingress, self.header.source).map_or_else(
+                || {
+                    self.router.plan.ports[self.ingress.0]
+                        .sources
+                        .iter()
+                        .any(|prefix| prefix.contains(self.header.source))
+                },
+                |binding| binding.0.is_some(),
+            )
     }
     fn excluded_destination(&self) -> bool {
         self.router.plan.forbidden.iter().any(|range| {
@@ -367,11 +424,7 @@ impl Context for PacketContext<'_> {
                 .remote_sources
                 .iter()
                 .any(|prefix| prefix.contains(self.header.source));
-        source_allowed
-            && egress
-                .destinations
-                .iter()
-                .any(|prefix| prefix.contains(self.header.destination))
+        source_allowed && self.destination_allowed(route.port)
     }
 }
 

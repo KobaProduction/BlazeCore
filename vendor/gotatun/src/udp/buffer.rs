@@ -18,7 +18,26 @@ use tokio::{io, sync::mpsc};
 
 use crate::packet::{Packet, PacketBufPool};
 use crate::task::Task;
+use crate::tun::PacketLeases;
 use crate::udp::{UdpRecv, UdpSend};
+
+type Datagram = (Packet, SocketAddr, PacketLeases);
+
+async fn send_one(tx: &impl UdpSend, (packet, addr, leases): Datagram) {
+    // Recheck on dequeue and every time a blocked socket becomes writable.
+    let send = tx.send_to(packet, addr);
+    tokio::pin!(send);
+    let result = std::future::poll_fn(|cx| {
+        if leases.iter().flatten().any(|token| token.is_cancelled()) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::future::Future::poll(send.as_mut(), cx)
+    })
+    .await;
+    if let Err(e) = result {
+        tracing::trace!("send_to_err: {e:#}");
+    }
+}
 
 /// A [`UdpSend`] that wraps another [`UdpSend`] to provide buffering.
 ///
@@ -30,23 +49,24 @@ pub struct BufferedUdpSend {
     _send_task: Arc<Task>,
 
     /// Channel where IPv4 packets are sent to `_send_task`
-    send_tx_v4: mpsc::Sender<(Packet, SocketAddr)>,
+    send_tx_v4: mpsc::Sender<Datagram>,
 
     /// Channel where IPv6 packets are sent to `_send_task`
-    send_tx_v6: mpsc::Sender<(Packet, SocketAddr)>,
+    send_tx_v6: mpsc::Sender<Datagram>,
 }
 
 impl BufferedUdpSend {
     /// Wrap a [`UdpSend`] into a [`BufferedUdpSend`] with `capacity`.
     pub fn new(capacity: usize, udp_tx: impl UdpSend + 'static) -> Self {
-        let (send_tx_v4, mut send_rx_v4) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
-        let (send_tx_v6, mut send_rx_v6) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
+        let (send_tx_v4, mut send_rx_v4) = mpsc::channel::<Datagram>(capacity);
+        let (send_tx_v6, mut send_rx_v6) = mpsc::channel::<Datagram>(capacity);
 
         let send_task = Task::spawn("buffered UDP send", async move {
             let mut buf_v4 = vec![];
             let mut buf_v6 = vec![];
             let max_packet_count = udp_tx.max_number_of_packets_to_send();
             let mut send_many_buf = Default::default();
+            let mut batch = Vec::new();
 
             loop {
                 // use separate channels because we musn't call `send_many_to` with mixed IPv4/IPv6.
@@ -55,28 +75,22 @@ impl BufferedUdpSend {
                     n = send_rx_v4.recv_many(&mut buf_v4, max_packet_count).fuse() => (n, &mut buf_v4),
                     n = send_rx_v6.recv_many(&mut buf_v6, max_packet_count).fuse() => (n, &mut buf_v6),
                 };
-                match count {
-                    0 => break,
-                    1 => {
-                        let (packet, addr) =
-                            buf.pop().expect("recv_many received 1 packet into buf");
-                        let _ = udp_tx
-                            .send_to(packet, addr)
-                            .await
-                            .inspect_err(|e| tracing::trace!("send_to_err: {e:#}"));
+                if count == 0 {
+                    break;
+                }
+                if count == 1
+                    || buf
+                        .iter()
+                        .any(|(_, _, guards)| guards.iter().any(Option::is_some))
+                {
+                    for packet in buf.drain(..) {
+                        send_one(&udp_tx, packet).await;
                     }
-                    2.. => {
-                        // send all packets at once
-                        if let Err(e) = udp_tx.send_many_to(&mut send_many_buf, buf).await {
-                            tracing::trace!("send_to_many_err: {e:#}");
-                            if !buf.is_empty() {
-                                tracing::trace!(
-                                    "send_to_many dropping {} packets due to error.",
-                                    buf.len()
-                                );
-                                buf.clear(); // give up, drop the packets we meant to send
-                            }
-                        }
+                } else {
+                    batch.extend(buf.drain(..).map(|(packet, addr, _)| (packet, addr)));
+                    if let Err(e) = udp_tx.send_many_to(&mut send_many_buf, &mut batch).await {
+                        tracing::trace!("send_to_many_err: {e:#}");
+                        batch.clear();
                     }
                 }
             }
@@ -88,20 +102,30 @@ impl BufferedUdpSend {
             send_tx_v6,
         }
     }
+
+    pub(crate) async fn send_bound(
+        &self,
+        packet: Packet,
+        destination: SocketAddr,
+        leases: PacketLeases,
+    ) -> io::Result<()> {
+        let tx = match destination {
+            SocketAddr::V4(..) => &self.send_tx_v4,
+            SocketAddr::V6(..) => &self.send_tx_v6,
+        };
+        tx.send((packet, destination, leases))
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+        Ok(())
+    }
 }
 
 impl UdpSend for BufferedUdpSend {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
-        let tx = match destination {
-            SocketAddr::V4(..) => &self.send_tx_v4,
-            SocketAddr::V6(..) => &self.send_tx_v6,
-        };
-        tx.send((packet, destination))
+        self.send_bound(packet, destination, Default::default())
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-        Ok(())
     }
 
     fn max_number_of_packets_to_send(&self) -> usize {

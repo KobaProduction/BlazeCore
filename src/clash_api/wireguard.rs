@@ -33,6 +33,10 @@ fn failure(reason: Error) -> Response<Body> {
             "conflicting allowed IPs or unknown peer",
         ),
         Error::Invalid => error(StatusCode::BAD_REQUEST, "invalid WireGuard peer change"),
+        Error::Capacity => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WireGuard traffic capacity exhausted",
+        ),
         Error::Offline => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "WireGuard server unavailable",
@@ -40,11 +44,17 @@ fn failure(reason: Error) -> Response<Body> {
     }
 }
 
-fn snapshot(id: &str, epoch: &str, generation: u64, state: &Snapshot) -> Response<Body> {
+fn snapshot(
+    traffic: &str,
+    id: &str,
+    epoch: &str,
+    generation: u64,
+    state: &Snapshot,
+) -> Response<Body> {
     let peers = peer_list(state);
     json(
         StatusCode::OK,
-        &value!({ "server_id":id, "epoch":epoch, "generation":generation, "revision":state.revision, "peers":peers }),
+        &value!({ "server_id":id, "traffic":traffic, "epoch":epoch, "generation":generation, "revision":state.revision, "peers":peers }),
     )
 }
 
@@ -66,6 +76,17 @@ fn peer_list(state: &Snapshot) -> Vec<serde_json::Value> {
         .collect()
 }
 
+pub(super) fn raw_available(runtime: &ControlRuntime) -> bool {
+    runtime
+        .with_ready_generation(None, |active| {
+            active
+                .wireguard_servers
+                .values()
+                .any(|server| server.traffic == "raw_ip" && server.snapshot().is_ok())
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn available(runtime: &ControlRuntime) -> bool {
     runtime
         .with_ready_generation(None, |active| !active.wireguard_servers.is_empty())
@@ -79,15 +100,15 @@ pub(super) async fn route(
     epoch: &str,
     body: &[u8],
 ) -> Response<Body> {
-    let Ok((generation, servers)) =
-        runtime.with_ready_generation(None, |active| (active.id, active.wireguard_servers.clone()))
-    else {
+    let Some(id) = id else {
+        return directory(runtime, method, epoch);
+    };
+    let Ok((generation, server)) = runtime.with_ready_generation(None, |active| {
+        (active.id, active.wireguard_servers.get(id).cloned())
+    }) else {
         return failure(Error::Offline);
     };
-    let Some(id) = id else {
-        return list_servers(method, epoch, generation, &servers);
-    };
-    let Some(server) = servers.get(id) else {
+    let Some(server) = server else {
         return error(StatusCode::NOT_FOUND, "WireGuard server not found");
     };
     let version = ServerVersion {
@@ -95,7 +116,15 @@ pub(super) async fn route(
         epoch,
         generation,
     };
-    version.route(method, server, runtime, body).await
+    version.route(method, &server, runtime, body).await
+}
+
+fn directory(runtime: &ControlRuntime, method: &Method, epoch: &str) -> Response<Body> {
+    runtime
+        .with_ready_generation(None, |active| {
+            list_servers(method, epoch, active.id, &active.wireguard_servers)
+        })
+        .unwrap_or_else(|_| failure(Error::Offline))
 }
 
 fn list_servers(
@@ -111,7 +140,7 @@ fn list_servers(
         .iter()
         .map(|(id, server)| {
             value!({
-                "server_id": id, "tag":server.tag, "protocol":server.protocol,
+                "server_id": id, "tag":server.tag, "traffic":server.traffic, "protocol":server.protocol,
                 "revision":server.snapshot().ok().map(|state| state.revision)
             })
         })
@@ -137,7 +166,9 @@ impl ServerVersion<'_> {
         body: &[u8],
     ) -> Response<Body> {
         let result = match *method {
-            Method::GET => server.snapshot(),
+            Method::GET => runtime
+                .with_ready_generation(Some(self.generation), |_| server.snapshot())
+                .unwrap_or(Err(Error::Offline)),
             Method::POST => self
                 .apply(server, runtime, body)
                 .await
@@ -146,7 +177,7 @@ impl ServerVersion<'_> {
             _ => return error(StatusCode::METHOD_NOT_ALLOWED, "use GET or POST"),
         };
         match result {
-            Ok(state) => snapshot(self.id, self.epoch, self.generation, &state),
+            Ok(state) => snapshot(server.traffic, self.id, self.epoch, self.generation, &state),
             Err(reason) => failure(reason),
         }
     }

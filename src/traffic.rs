@@ -42,6 +42,7 @@ struct Index {
     by_key: HashMap<Arc<Dimensions>, usize>,
     rows: Vec<Series>,
     incomplete: bool,
+    reserved: HashMap<Dimensions, usize>,
 }
 
 impl Default for Registry {
@@ -55,7 +56,41 @@ impl Default for Registry {
     }
 }
 
+/// Held by staged and idle managed peers. A failed batch drops its claims
+/// without publishing rows. Rotations can share the same claim.
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+#[derive(Debug)]
+pub(crate) struct Reservation(Arc<Registry>, Dimensions);
+
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut index = self.0.index.write();
+        if let Some(count) = index.reserved.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                index.reserved.remove(&self.1);
+            }
+        }
+    }
+}
+
 impl Registry {
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    pub(crate) fn reserve(self: &Arc<Self>, key: &Dimensions) -> Result<Option<Reservation>, ()> {
+        let mut index = self.index.write();
+        if index.by_key.contains_key(key) {
+            return Ok(None);
+        }
+        if index.rows.len() + index.reserved.len() >= MAX_SERIES
+            && !index.reserved.contains_key(key)
+        {
+            return Err(());
+        }
+        *index.reserved.entry(key.clone()).or_default() += 1;
+        Ok(Some(Reservation(self.clone(), key.clone())))
+    }
+
     pub fn shared_subject(&self, generation: u64, tag: &str) -> Option<String> {
         let shared = self.shared.read();
         if shared.generation == generation {
@@ -81,19 +116,22 @@ impl Registry {
         }
     }
 
+    fn existing(&self, key: &Dimensions) -> Option<Arc<Counters>> {
+        let index = self.index.read();
+        index.by_key.get(key).map(|id| index.rows[*id].1.clone())
+    }
+
     pub(crate) fn counters(&self, key: Dimensions) -> Option<Arc<Counters>> {
-        {
-            let index = self.index.read();
-            if let Some(&id) = index.by_key.get(&key) {
-                return Some(index.rows[id].1.clone());
-            }
+        if let Some(row) = self.existing(&key) {
+            return Some(row);
         }
         let mut index = self.index.write();
         if let Some(&id) = index.by_key.get(&key) {
             return Some(index.rows[id].1.clone());
         }
         let id = index.rows.len();
-        if id == MAX_SERIES {
+        index.reserved.remove(&key);
+        if id + index.reserved.len() >= MAX_SERIES {
             index.incomplete = true;
             return None;
         }

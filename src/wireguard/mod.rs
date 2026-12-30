@@ -11,11 +11,7 @@ mod detour;
 mod flow;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 mod io;
-#[cfg(all(
-    any(unix, windows),
-    any(feature = "flow-stack", not(target_os = "linux")),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 pub(crate) mod live;
 #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
 pub(crate) mod packet_provider;
@@ -180,6 +176,18 @@ impl Prepared {
         Self::for_reload(validated, inherited, transport, None).await
     }
 
+    #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+    pub(crate) fn server_directory(&self) -> live::Directory {
+        #[cfg(any(feature = "flow-stack", not(target_os = "linux")))]
+        let mut servers = self.flow_servers();
+        #[cfg(all(target_os = "linux", not(feature = "flow-stack")))]
+        let mut servers = live::Directory::new();
+        if let Some(packet) = &self.packet {
+            servers.extend(packet.servers());
+        }
+        servers
+    }
+
     pub(crate) async fn for_reload(
         validated: &mut ValidatedConfigs,
         inherited: &[IpNetwork],
@@ -201,6 +209,8 @@ impl Prepared {
             transport,
             #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
             resolver,
+            #[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+            previous.and_then(|prepared| prepared.packet.as_ref()),
         )
         .await?;
         Ok(prepared)

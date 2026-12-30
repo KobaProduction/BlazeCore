@@ -82,7 +82,7 @@ pub(crate) fn send_batch(
         match attachment.output.try_recv() {
             Ok(mut packet) => {
                 progress = true;
-                if !device.send_stack(&mut packet, None)? {
+                if packet.retired() || !device.send_stack(&mut packet, None)? {
                     attachment.drops.fetch_add(1, Ordering::Relaxed);
                 }
             }

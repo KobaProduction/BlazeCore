@@ -21,6 +21,26 @@ pub(super) fn v4(payload: &[u8], fragment: u16, protocol: u8) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn every_fragment_retains_both_peer_lifetimes_across_address_reuse() {
+    use crate::ip_stack::packet::PeerLease;
+    use std::sync::Arc;
+    let mut buffer = PacketBuffer::copy_from_slice(&v4(&[7; 1200], 0, 253));
+    let source = Arc::new(PeerLease::default());
+    let destination = Arc::new(PeerLease::default());
+    buffer.peer.0 = Some(source.clone());
+    buffer.recipient.0 = Some(destination.clone());
+    let header = packet::parse(&buffer).unwrap();
+    let parts = packet::forward(buffer, header, 512, true).unwrap();
+    assert!(parts.len() > 1);
+    assert!(parts.iter().all(|p| !p.retired()));
+    destination.retired.cancel();
+    assert!(parts.iter().all(|p| p.recipient.retired()));
+    assert!(parts.iter().all(|p| !p.peer.retired()));
+    source.retired.cancel();
+    assert!(parts.iter().all(|p| p.peer.retired()));
+}
+
 fn v6(payload: &[u8], next: u8) -> Vec<u8> {
     let mut bytes = vec![0; 40];
     bytes[0] = 0x60;

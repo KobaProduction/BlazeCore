@@ -22,6 +22,8 @@ use tokio_util::task::AbortOnDropHandle;
 const SECRET: &str = "local-wireguard-peer-test-secret-only-for-fixtures";
 const ROOT: &str = "/v1/wireguard-peers";
 
+#[path = "raw_management.rs"]
+mod raw_management;
 #[path = "traffic.rs"]
 mod traffic;
 

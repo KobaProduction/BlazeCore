@@ -89,11 +89,7 @@ fn assemble(
         id,
         managed_inbounds,
         shared_inbounds,
-        #[cfg(all(
-            any(unix, windows),
-            any(feature = "flow-stack", not(target_os = "linux")),
-            any(feature = "wireguard", feature = "amneziawg")
-        ))]
+        #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
         wireguard_servers: parts.wireguard.server_directory(),
         catalog,
         rules,

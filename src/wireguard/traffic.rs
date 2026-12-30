@@ -9,7 +9,8 @@ pub(super) struct PeerMeter {
     registry: Arc<Registry>,
     pub key: Arc<crate::ip_stack::packet::PeerLease>,
     gate: SampleGate,
-    counters: OnceLock<Option<Arc<Counters>>>,
+    reservation: OnceLock<Option<crate::traffic::Reservation>>,
+    counters: OnceLock<Arc<Counters>>,
     trace: OnceLock<Arc<Context>>,
     samples: AtomicU64,
 }
@@ -27,14 +28,25 @@ impl PeerMeter {
             registry,
             key: Arc::new(crate::ip_stack::packet::PeerLease {
                 dimensions: key,
-                #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
                 retired: Default::default(),
             }),
             gate: SampleGate::default(),
+            reservation: OnceLock::new(),
             counters: OnceLock::new(),
             trace: OnceLock::new(),
             samples: AtomicU64::new(0),
         })
+    }
+
+    pub(super) fn reserve(&self) -> Result<(), super::live::Error> {
+        if self.reservation.get().is_none() {
+            let claim = self
+                .registry
+                .reserve(&self.key.dimensions)
+                .map_err(|_| super::live::Error::Capacity)?;
+            let _ = self.reservation.set(claim);
+        }
+        Ok(())
     }
 
     pub fn record(&self, rx: usize, tx: usize) {
@@ -42,15 +54,20 @@ impl PeerMeter {
             return;
         }
         // Lazy registration keeps rejected batches and unactivated candidates invisible.
-        let row = self
-            .counters
-            .get_or_init(|| self.registry.counters(self.key.dimensions.clone()));
-        if let Some(row) = row {
+        if let Some(row) = self.row() {
             row.record(rx, tx);
         }
         if self.registry.diagnostics.sampling() {
             self.sample(rx, tx);
         }
+    }
+
+    fn row(&self) -> Option<&Arc<Counters>> {
+        if let Some(row) = self.counters.get() {
+            return Some(row);
+        }
+        let row = self.registry.counters(self.key.dimensions.clone())?;
+        Some(self.counters.get_or_init(|| row))
     }
 
     fn context(&self) -> &Arc<Context> {

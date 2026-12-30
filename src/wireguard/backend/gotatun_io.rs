@@ -84,10 +84,8 @@ impl IpRecv for IpSource {
             .recv()
             .await
             .ok_or(io::ErrorKind::BrokenPipe)?;
-        #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
-        let retired = packet.peer.0.as_ref().map(|peer| peer.retired.clone());
-        #[cfg(not(any(test, feature = "flow-stack", not(target_os = "linux"))))]
-        let retired = None;
+        let retired = [&packet.peer, &packet.recipient]
+            .map(|binding| binding.0.as_ref().map(|peer| peer.retired.clone()));
         let packet = pool
             .get()
             .overwrite_with(&*packet)

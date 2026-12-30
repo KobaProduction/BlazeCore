@@ -110,7 +110,7 @@ async fn prepare_client(
     let resolver = crate::dns::wireguard_endpoint_resolver(&validated, &[], &transport)
         .await
         .unwrap();
-    packet_provider::Prepared::new(config, resolver, &transport, &validated)
+    packet_provider::Prepared::new(config, resolver, &transport, &validated, &[], None)
         .await
         .unwrap()
 }
@@ -152,7 +152,7 @@ impl Client {
             budget: Arc::new(tokio::sync::Semaphore::new(128)),
         };
         let running = prepared
-            .start(port, CancellationToken::new())
+            .start(port, None, CancellationToken::new())
             .await
             .unwrap();
         Self {

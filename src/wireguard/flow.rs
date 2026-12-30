@@ -205,7 +205,7 @@ pub(super) struct PreparedEndpoint {
 }
 
 impl Prepared {
-    pub(crate) fn server_directory(&self) -> live::Directory {
+    pub(super) fn flow_servers(&self) -> live::Directory {
         self.endpoints
             .iter()
             .filter_map(|endpoint| {

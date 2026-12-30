@@ -14,6 +14,7 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
     let mut devices = Vec::new();
     for (index, device) in validated.wireguard_endpoints.iter().enumerate() {
         if device.traffic == WireguardTraffic::RawIp {
+            check_management(device, validated)?;
             let port = Port(ports.len());
             names.insert(device.id.clone(), port);
             ports.push(tunnel(device)?);
@@ -25,6 +26,22 @@ pub(crate) fn compile(validated: &mut ValidatedConfigs) -> io::Result<Option<Pla
     add_tuns(validated, &mut ports, &names, &mut ownership)?;
     finish(ports, devices, ownership)
 }
+fn check_management(
+    device: &crate::config::wireguard::WireguardDeviceConfig,
+    validated: &ValidatedConfigs,
+) -> io::Result<()> {
+    if device.peers.is_empty()
+        && !validated
+            .control
+            .listeners
+            .iter()
+            .any(|listener| listener.management_api)
+    {
+        return Err(invalid("empty raw IP server requires the management API"));
+    }
+    Ok(())
+}
+
 fn tunnel(device: &crate::config::wireguard::WireguardDeviceConfig) -> io::Result<PortConfig> {
     let prefixes = tunnel_prefixes(device)?;
     Ok(PortConfig {
@@ -250,7 +267,7 @@ fn rule_addresses(ports: &[PortConfig], rules: &[Rule]) -> Vec<IpAddr> {
     local
 }
 
-fn add_owned(
+pub(super) fn add_owned(
     entries: &mut Vec<(Prefix, Port)>,
     port: Port,
     prefixes: &[IpNetwork],
@@ -259,7 +276,9 @@ fn add_owned(
         return Err(invalid("raw IP site prefix limit exceeded"));
     }
     for prefix in prefixes {
-        if super::packet::link_local(prefix.ip()) {
+        if super::packet::link_local(prefix.network())
+            && super::packet::link_local(prefix.broadcast())
+        {
             continue;
         }
         entries.push((

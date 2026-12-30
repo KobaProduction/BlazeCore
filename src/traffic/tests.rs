@@ -25,6 +25,45 @@ fn stream(subject: &str, tag: &str, server: Option<&str>) -> Dimensions {
     }
 }
 
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+#[test]
+fn abandoned_and_rotated_peer_claims_do_not_publish_or_duplicate_rows() {
+    let registry = Arc::new(Registry::default());
+    let key = stream("house", "wg", Some("edge"));
+    let first = registry.reserve(&key).unwrap();
+    let rotation = registry.reserve(&key).unwrap();
+    drop(first);
+    assert_eq!(registry.index.read().reserved.len(), 1);
+    drop(rotation);
+    assert!(registry.index.read().reserved.is_empty());
+    assert!(registry.index.read().rows.is_empty());
+    let claim = registry.reserve(&key).unwrap();
+    let row = registry.counters(key.clone()).unwrap();
+    drop(claim);
+    assert!(registry.index.read().reserved.is_empty());
+    assert!(registry.reserve(&key).unwrap().is_none());
+    assert!(Arc::ptr_eq(&row, &registry.counters(key).unwrap()));
+}
+
+#[cfg(any(feature = "wireguard", feature = "amneziawg"))]
+#[test]
+fn idle_binding_keeps_the_last_slot_until_its_first_packet() {
+    let registry = Arc::new(Registry::default());
+    let row = (
+        Arc::new(Dimensions::default()),
+        Arc::new(Counters::default()),
+    );
+    registry.index.write().rows.resize(MAX_SERIES - 1, row);
+    let idle = stream("idle", "flow", Some("edge"));
+    let pending = stream("pending", "raw", Some("edge"));
+    let _idle = registry.reserve(&idle).unwrap();
+    assert!(registry.reserve(&pending).is_err());
+    let row = registry.counters(idle.clone()).unwrap();
+    row.record(48, 24);
+    assert!(Arc::ptr_eq(&row, &registry.counters(idle).unwrap()));
+    assert!(!registry.index.read().incomplete);
+}
+
 fn mixed_registry() -> Registry {
     let registry = Registry::default();
     registry

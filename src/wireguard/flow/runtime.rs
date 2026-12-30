@@ -54,18 +54,19 @@ impl PreparedEndpoint {
             task,
         })
     }
-    fn restored_peers(&self) -> Option<Vec<PreparedPeer>> {
+    fn restored_peers(&self) -> stdio::Result<Option<Vec<PreparedPeer>>> {
         self.connector
             .server
             .as_ref()
             .map(|server| server.current().prepared())
+            .transpose()
     }
 
     fn open(&self, stack: &PacketStack) -> stdio::Result<(OuterUdp, ActiveEndpoint)> {
         let config = &self.config;
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
-        let restored = self.restored_peers();
+        let restored = self.restored_peers()?;
         let outer = OuterRoute {
             config,
             peers: restored.as_deref().unwrap_or(&self.peers),

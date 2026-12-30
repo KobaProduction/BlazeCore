@@ -21,11 +21,7 @@ pub(super) enum AccessEndpoint {
     Traffic,
     Shared(String),
     Inbound(Option<String>),
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "flow-stack", not(target_os = "linux")),
-        any(feature = "wireguard", feature = "amneziawg")
-    ))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     Wireguard(Option<String>),
 }
 
@@ -203,11 +199,7 @@ impl AccessEndpoint {
         match name {
             "traffic" if tail.is_empty() => Some(Self::Traffic),
             "inbound-access" => Some(Self::Inbound(tail.first().cloned())),
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
+            #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
             "wireguard-peers" => Some(Self::Wireguard(tail.first().cloned())),
             _ => None,
         }
@@ -217,11 +209,7 @@ impl AccessEndpoint {
         match self {
             Self::Traffic | Self::Shared(_) => false,
             Self::Inbound(_) => true,
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
+            #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
             Self::Wireguard(id) => id.is_some(),
         }
     }
@@ -240,11 +228,7 @@ impl AccessEndpoint {
             Self::Traffic => super::traffic::route(method, runtime, access, body).await,
             Self::Inbound(None) => super::inbound_access::route(method, access, body),
             Self::Inbound(Some(tag)) => scoped_route(method, &tag, runtime, body),
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
+            #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
             Self::Wireguard(id) => {
                 let epoch = access.epoch();
                 super::wireguard::route(method, id.as_deref(), runtime, epoch, body).await
@@ -279,13 +263,12 @@ fn runtime_capabilities(runtime: &crate::control::runtime::ControlRuntime) -> se
     {
         capabilities["scoped_inbound_access"] = value!(1);
     }
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "flow-stack", not(target_os = "linux")),
-        any(feature = "wireguard", feature = "amneziawg")
-    ))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     if super::wireguard::available(runtime) {
         capabilities["wireguard_peers"] = value!(1);
+        if super::wireguard::raw_available(runtime) {
+            capabilities["wireguard_peers_raw_ip"] = value!(1);
+        }
     }
     capabilities
 }

@@ -476,11 +476,16 @@ impl<T: DeviceTransports> DeviceState<T> {
         }
     }
 
-    fn add_peer(&mut self, peer_builder: Peer) {
-        let pub_key = peer_builder.public_key;
-        let allowed_ips = peer_builder.allowed_ips.clone();
-        let peer = self.create_peer(peer_builder);
-        let peer = Arc::new(Mutex::new(peer));
+    fn add_peer(&mut self, peer: Peer) {
+        self.install_peer(self.peer_factory().build(peer));
+    }
+
+    fn install_peer(&mut self, prepared: PreparedPeer) {
+        let PreparedPeer {
+            pub_key,
+            allowed_ips,
+            peer,
+        } = prepared;
 
         self.peers.insert(pub_key, Arc::clone(&peer));
 
@@ -493,24 +498,44 @@ impl<T: DeviceTransports> DeviceState<T> {
         tracing::info!("Peer added");
     }
 
-    fn create_peer(&mut self, peer_builder: Peer) -> PeerState {
-        let device_key_pair = self
-            .key_pair
-            .as_ref()
-            .expect("Private key must be set first");
-        let rate_limiter = self
-            .rate_limiter
-            .as_ref()
-            .expect("Setting private key creates rate limiter")
-            .clone();
+    fn peer_factory(&self) -> PeerFactory {
+        PeerFactory {
+            key: self
+                .key_pair
+                .as_ref()
+                .expect("Private key must be set first")
+                .0
+                .clone(),
+            limiter: self
+                .rate_limiter
+                .clone()
+                .expect("Setting private key creates rate limiter"),
+            index_table: self.index_table.clone(),
+        }
+    }
+}
 
+struct PreparedPeer {
+    pub_key: x25519::PublicKey,
+    allowed_ips: Vec<ipnetwork::IpNetwork>,
+    peer: Arc<Mutex<PeerState>>,
+}
+
+struct PeerFactory {
+    key: x25519::StaticSecret,
+    limiter: Arc<RateLimiter>,
+    index_table: IndexTable,
+}
+
+impl PeerFactory {
+    fn build(&self, peer_builder: Peer) -> PreparedPeer {
         let mut tunn = Tunn::new(
-            device_key_pair.0.clone(),
+            self.key.clone(),
             peer_builder.public_key,
             peer_builder.preshared_key,
             peer_builder.keepalive,
             self.index_table.clone(),
-            rate_limiter,
+            self.limiter.clone(),
         );
 
         tunn.traffic = peer_builder.traffic;
@@ -518,15 +543,22 @@ impl<T: DeviceTransports> DeviceState<T> {
             tunn.dangerously_set_timer_params(timer_params);
         }
 
-        PeerState::new(
+        let peer = PeerState::new(
             tunn,
             peer_builder.endpoint,
             peer_builder.allowed_ips.as_slice(),
             #[cfg(feature = "daita")]
             peer_builder.daita_settings,
-        )
+        );
+        PreparedPeer {
+            pub_key: peer_builder.public_key,
+            allowed_ips: peer_builder.allowed_ips,
+            peer: Arc::new(Mutex::new(peer)),
+        }
     }
+}
 
+impl<T: DeviceTransports> DeviceState<T> {
     fn set_port(&mut self, port: u16) -> Reconfigure {
         if self.port == port {
             Reconfigure::No
@@ -693,7 +725,7 @@ impl<T: DeviceTransports> DeviceState<T> {
     async fn handle_incoming(
         device: Weak<RwLock<Self>>,
         mut tun_tx: impl IpSend,
-        udp_tx: impl UdpSend,
+        udp_tx: BufferedUdpSend,
         mut udp_rx: impl UdpRecv,
         mut packet_pool: PacketBufPool,
     ) -> Result<(), Error> {
@@ -773,17 +805,20 @@ impl<T: DeviceTransports> DeviceState<T> {
                     Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
 
                     // TODO: does this end up with the packets being out-of-order?
-                    let packets =
-                        std::iter::once(packet).chain(tunnel.get_queued_packets(&mut tun_mtu));
+                    let packets = std::iter::once((packet, Default::default()))
+                        .chain(tunnel.queued_with_leases(&mut tun_mtu));
 
                     #[cfg(feature = "daita")]
-                    let packets = packets.filter_map(|p| match daita {
-                        Some(daita) => daita.on_tunnel_sent(p),
-                        None => Some(p),
+                    let packets = packets.filter_map(|(p, leases)| {
+                        let frame = match daita {
+                            Some(daita) => daita.on_tunnel_sent(p)?,
+                            None => p,
+                        };
+                        Some((frame, leases))
                     });
 
-                    for packet in packets {
-                        if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
+                    for (packet, leases) in packets {
+                        if let Err(_err) = udp_tx.send_bound(packet.into(), addr, leases).await {
                             tracing::trace!("udp.send_to failed");
                             break;
                         }
@@ -840,7 +875,7 @@ impl<T: DeviceTransports> DeviceState<T> {
     async fn handle_outgoing(
         device: Weak<RwLock<Self>>,
         mut tun_rx: impl IpRecv,
-        udp: impl UdpSend,
+        udp: BufferedUdpSend,
         mut packet_pool: PacketBufPool,
     ) -> Result<(), Error> {
         let mut tun_mtu = {
@@ -871,11 +906,6 @@ impl<T: DeviceTransports> DeviceState<T> {
                 };
 
                 let device_guard = device_arc.read().await;
-                // Checked under the same lock used to retire the binding and replace routes.
-                if retired.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    continue;
-                }
-
                 let Some(peer_arc) = device_guard.peers_by_ip.find(dst_addr).cloned() else {
                     if cfg!(debug_assertions) {
                         tracing::trace!("Dropping packet with no routable peer");
@@ -887,6 +917,10 @@ impl<T: DeviceTransports> DeviceState<T> {
                 };
 
                 let mut peer = peer_arc.lock().await;
+                // The sender may be revoked on a different device while this lock is contended.
+                if retired.iter().flatten().any(|token| token.is_cancelled()) {
+                    continue;
+                }
                 let Some(peer_addr) = peer.endpoint().addr else {
                     // TODO: Implement the following error handling from section 3 of the
                     // whitepaper: If [peer_addr] matches no peer, it is dropped, and the sender is
@@ -909,7 +943,9 @@ impl<T: DeviceTransports> DeviceState<T> {
                 #[cfg(not(feature = "daita"))]
                 let packet = packet.into();
 
-                let Some(packet) = tunnel.handle_outgoing_packet(packet, Some(&mut tun_mtu)) else {
+                let Some((packet, leases)) =
+                    tunnel.handle_bound_packet(packet, Some(&mut tun_mtu), retired)
+                else {
                     continue;
                 };
 
@@ -930,7 +966,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 drop(peer); // release lock
                 drop(device_guard);
 
-                if udp.send_to(packet, peer_addr).await.is_err() {
+                if udp.send_bound(packet, peer_addr, leases).await.is_err() {
                     break;
                 }
             }

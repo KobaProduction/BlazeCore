@@ -182,11 +182,7 @@ mod tests {
         Generation {
             id: 1,
             managed_inbounds: None,
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
+            #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
             wireguard_servers: Default::default(),
             shared_inbounds: Default::default(),
             leaf_udp_support: leaf_udp_support(&catalog),

@@ -17,11 +17,7 @@ use crate::config::{ControlConfig, ValidatedConfigs};
 
 pub struct Generation {
     pub(crate) shared_inbounds: std::collections::HashSet<String>,
-    #[cfg(all(
-        any(unix, windows),
-        any(feature = "flow-stack", not(target_os = "linux")),
-        any(feature = "wireguard", feature = "amneziawg")
-    ))]
+    #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
     pub(crate) wireguard_servers: crate::wireguard::live::Directory,
     pub id: u64,
     pub(crate) managed_inbounds: Option<Arc<crate::inbound_access::ScopedInboundAccess>>,
@@ -41,11 +37,7 @@ impl Generation {
         Arc::new(Self {
             id,
             managed_inbounds: None,
-            #[cfg(all(
-                any(unix, windows),
-                any(feature = "flow-stack", not(target_os = "linux")),
-                any(feature = "wireguard", feature = "amneziawg")
-            ))]
+            #[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
             wireguard_servers: Default::default(),
             catalog,
             rules: Vec::new(),

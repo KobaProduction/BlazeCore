@@ -189,13 +189,7 @@ impl Prepared {
         transport: &ClientTransportFactory<'_>,
         previous: Option<&Self>,
     ) -> stdio::Result<Self> {
-        let managed = !transport.egress().requires_protection()
-            && validated
-                .control
-                .listeners
-                .iter()
-                .any(|listener| listener.management_api);
-        let managed = managed.then(|| &transport.resources().inbound_access().traffic);
+        let managed = live::management(validated, transport);
         let (pending, connectors) =
             resolve_endpoints(validated, &resolver, previous, managed).await?;
         bind_clients(validated, &connectors)?;

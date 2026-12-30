@@ -21,11 +21,9 @@ pub(super) struct DeviceValidation<'a> {
 impl DeviceValidation<'_> {
     pub(super) fn validate_for(&self, traffic: Traffic) -> io::Result<WireguardBackendPlan> {
         if self.peers.is_empty()
-            && (self.listen.is_none() || self.role != Role::Server || traffic != Traffic::TcpUdp)
+            && (self.listen.is_none() || self.role != Role::Server || self.has_carrier)
         {
-            return Err(invalid(
-                "WireGuard requires peers except on direct flow servers",
-            ));
+            return Err(invalid("WireGuard requires peers except on direct servers"));
         }
         self.validate_traffic_limits(traffic)?;
         let backend = resolve_backend_for(

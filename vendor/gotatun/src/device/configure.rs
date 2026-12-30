@@ -19,6 +19,27 @@ use crate::device::Error;
 use crate::device::{Connection, Device, DeviceState, DeviceTransports, Peer, Reconfigure};
 use crate::noise::TimerParams;
 
+/// Fully constructed sessions bound to the device key epoch that created them.
+pub struct PreparedPeers {
+    limiter: Arc<super::RateLimiter>,
+    sessions: Vec<super::PreparedPeer>,
+}
+
+impl<T: DeviceTransports> Device<T> {
+    /// Build new sessions without holding the device lock during peer initialization.
+    pub async fn prepare_peers(
+        &self,
+        peers: impl Iterator<Item = Peer> + Send + 'static,
+    ) -> Result<PreparedPeers, tokio::task::JoinError> {
+        let factory = self.inner.read().await.peer_factory();
+        tokio::task::spawn_blocking(move || PreparedPeers {
+            sessions: peers.map(|peer| factory.build(peer)).collect(),
+            limiter: factory.limiter,
+        })
+        .await
+    }
+}
+
 /// Read-only view of a WireGuard device for inspection.
 ///
 /// Use [`Device::read`] to obtain this handle.
@@ -382,6 +403,45 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
         }
 
         true
+    }
+
+    /// Reject a stale batch or duplicate keys before changing any live index.
+    pub fn replace_peers(&mut self, keys: HashSet<[u8; 32]>, batch: PreparedPeers) -> bool {
+        let mut seen = HashSet::with_capacity(batch.sessions.len());
+        let current = self.device.rate_limiter.as_ref();
+        if !current.is_some_and(|limiter| Arc::ptr_eq(limiter, &batch.limiter))
+            || batch.sessions.iter().any(|peer| {
+                !seen.insert(peer.pub_key)
+                    || (!keys.contains(peer.pub_key.as_bytes())
+                        && self.device.peers.contains_key(&peer.pub_key))
+            })
+        {
+            return false;
+        }
+        self.remove_peers(keys);
+        for peer in batch.sessions {
+            self.device.install_peer(peer);
+        }
+        true
+    }
+
+    // Traverse each shared index only once under the device write lock.
+    fn remove_peers(&mut self, keys: HashSet<[u8; 32]>) {
+        if keys.is_empty() {
+            return;
+        }
+        let removed: HashSet<_> = keys
+            .into_iter()
+            .filter_map(|key| self.device.peers.remove(&PublicKey::from(key)))
+            .map(|peer| Arc::as_ptr(&peer))
+            .collect();
+        self.device
+            .peers_by_idx
+            .lock()
+            .retain(|_, peer| !removed.contains(&Arc::as_ptr(peer)));
+        self.device
+            .peers_by_ip
+            .remove(&|peer| removed.contains(&Arc::as_ptr(peer)));
     }
 
     /// Remove a single peer from this [`Device`].

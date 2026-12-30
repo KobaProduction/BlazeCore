@@ -7,11 +7,7 @@ pub(crate) mod probes;
 mod router;
 mod streams;
 mod traffic;
-#[cfg(all(
-    any(unix, windows),
-    any(feature = "flow-stack", not(target_os = "linux")),
-    any(feature = "wireguard", feature = "amneziawg")
-))]
+#[cfg(all(any(unix, windows), any(feature = "wireguard", feature = "amneziawg")))]
 mod wireguard;
 
 use std::io;

@@ -343,8 +343,12 @@ empty list rejects. `addresses` remains required. Routes for an address family
 without a local tunnel address fail closed. These settings do not install host
 routes. For multiple upstreams, configure separate clients or a group pool.
 
-A directly listening userspace TCP/UDP server can start with `protocol.peers: []`
+A directly listening userspace `tcp_udp` or managed `raw_ip` server can
+start with `protocol.peers: []`
 and receive [live peer changes through the local management API](/operations/management-api/#wireguard-and-amneziawg-peers-for-waylane-node).
+Raw IP sites share one forwarding table. Set distinct prefixes per site,
+including LANs behind the peer. The management API accepts literal socket
+addresses for live endpoints. Use static configuration for DNS endpoints.
 Other servers require a nonempty list. Each peer requires `public_key`
 and explicit nonempty `allowed_ips`. Optional fields are `pre_shared_key`,
 `endpoint: "host:port"`, and `persistent_keepalive` in seconds (zero disables it).

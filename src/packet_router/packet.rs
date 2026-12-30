@@ -187,7 +187,7 @@ fn decrement(packet: &mut [u8], family: Family) {
 }
 
 fn fragment_v4(
-    packet: &[u8],
+    packet: &PacketBuffer,
     header: usize,
     original: u16,
     mtu: usize,
@@ -231,7 +231,7 @@ fn fragment_size(mtu: usize, length: usize, remaining: usize) -> Result<usize, F
     }
     Ok(size)
 }
-fn build_fragment(packet: &[u8], options: &[u8], data: &[u8], flags: u16) -> PacketBuffer {
+fn build_fragment(packet: &PacketBuffer, options: &[u8], data: &[u8], flags: u16) -> PacketBuffer {
     let length = 20 + options.len();
     let size = data.len();
     let mut bytes = Vec::with_capacity(length + size);
@@ -242,7 +242,10 @@ fn build_fragment(packet: &[u8], options: &[u8], data: &[u8], flags: u16) -> Pac
     bytes[2..4].copy_from_slice(&((length + size) as u16).to_be_bytes());
     bytes[6..8].copy_from_slice(&flags.to_be_bytes());
     update_v4_checksum(&mut bytes[..length]);
-    PacketBuffer::copy_from_slice(&bytes)
+    let mut fragment = PacketBuffer::copy_from_slice(&bytes);
+    fragment.peer = packet.peer.clone();
+    fragment.recipient = packet.recipient.clone();
+    fragment
 }
 
 pub(super) fn update_v4_checksum(header: &mut [u8]) {

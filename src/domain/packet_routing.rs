@@ -41,14 +41,6 @@ impl Prefix {
     pub fn overlaps(self, other: Self) -> bool {
         self.contains(other.network) || other.contains(self.network)
     }
-
-    fn conflicts(self, other: Self) -> bool {
-        if self.bits == 0 || other.bits == 0 {
-            // A default is fallback ownership. Each family can have only one owner for it.
-            return self == other;
-        }
-        self.overlaps(other)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +49,60 @@ pub enum InvalidTable {
     AmbiguousOwnership,
 }
 
+/// Disjoint ownership with an optional fallback for each address family.
+/// A more specific prefix can repeat an owner without changing lookup.
+#[derive(Clone, Debug)]
+pub struct PrefixIndex<T> {
+    sites: Vec<(Prefix, T)>,
+    defaults: [Option<T>; 2],
+}
+
+impl<T: Copy + Eq> PrefixIndex<T> {
+    pub fn new(mut entries: Vec<(Prefix, T)>) -> Result<Self, InvalidTable> {
+        entries.sort_unstable_by_key(|(prefix, _)| (prefix.network, prefix.bits));
+        let mut index = Self {
+            sites: Vec::with_capacity(entries.len()),
+            defaults: [None; 2],
+        };
+        for (prefix, owner) in entries {
+            index.insert(prefix, owner)?;
+        }
+        Ok(index)
+    }
+
+    fn insert(&mut self, prefix: Prefix, owner: T) -> Result<(), InvalidTable> {
+        if prefix.bits == 0 {
+            let slot = &mut self.defaults[usize::from(prefix.network.is_ipv6())];
+            if slot.replace(owner).is_some_and(|old| old != owner) {
+                return Err(InvalidTable::AmbiguousOwnership);
+            }
+        } else if let Some((prev, other)) = self.sites.last()
+            && prev.overlaps(prefix)
+        {
+            if *other != owner {
+                return Err(InvalidTable::AmbiguousOwnership);
+            }
+        } else {
+            self.sites.push((prefix, owner));
+        }
+        Ok(())
+    }
+
+    pub fn route(&self, address: IpAddr) -> Option<T> {
+        let end = self
+            .sites
+            .partition_point(|(prefix, _)| prefix.network <= address);
+        self.sites[..end]
+            .last()
+            .filter(|(prefix, _)| prefix.contains(address))
+            .map(|(_, owner)| *owner)
+            .or(self.defaults[usize::from(address.is_ipv6())])
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Table {
-    entries: Vec<(Prefix, Port)>,
+    index: Option<PrefixIndex<Port>>,
 }
 
 impl Table {
@@ -67,23 +110,13 @@ impl Table {
         if entries.len() > MAX_PREFIXES || entries.iter().any(|(_, port)| port.0 >= MAX_PORTS) {
             return Err(InvalidTable::Capacity);
         }
-        for (index, (prefix, port)) in entries.iter().enumerate() {
-            if entries[..index]
-                .iter()
-                .any(|(other, owner)| owner != port && prefix.conflicts(*other))
-            {
-                return Err(InvalidTable::AmbiguousOwnership);
-            }
-        }
-        Ok(Self { entries })
+        Ok(Self {
+            index: Some(PrefixIndex::new(entries)?),
+        })
     }
 
     pub fn route(&self, destination: IpAddr) -> Option<Port> {
-        self.entries
-            .iter()
-            .filter(|(prefix, _)| prefix.contains(destination))
-            .max_by_key(|(prefix, _)| prefix.bits)
-            .map(|(_, port)| *port)
+        self.index.as_ref()?.route(destination)
     }
 }
 

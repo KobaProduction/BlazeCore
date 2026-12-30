@@ -9,18 +9,15 @@ const BUFFER_POOL_MAX_SIZE: usize = 64;
 const BUFFER_POOL_MAX_CAPACITY: usize = 65_535 + 16;
 static BUFFER_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeerBinding(pub Option<std::sync::Arc<PeerLease>>);
 
 #[derive(Debug, Default)]
 pub(crate) struct PeerLease {
     pub dimensions: crate::traffic::query::Dimensions,
-    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub retired: tokio_util::sync::CancellationToken,
 }
 
-#[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
 impl PeerBinding {
     pub(crate) fn retired(&self) -> bool {
         self.0
@@ -41,8 +38,8 @@ impl PeerBinding {
 /// Owns packet storage independently of the visible IP packet or UDP payload range.
 #[derive(Debug)]
 pub struct PacketBuffer {
-    #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
     pub(crate) peer: PeerBinding,
+    pub(crate) recipient: PeerBinding,
     storage: Vec<u8>,
     range: Range<usize>,
     pooled: bool,
@@ -50,6 +47,10 @@ pub struct PacketBuffer {
 }
 
 impl PacketBuffer {
+    pub(crate) fn retired(&self) -> bool {
+        self.peer.retired() || self.recipient.retired()
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         let mut storage = BUFFER_POOL
             .lock()
@@ -61,8 +62,8 @@ impl PacketBuffer {
             storage,
             range: 0..0,
             pooled: true,
-            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
             peer: PeerBinding::default(),
+            recipient: PeerBinding::default(),
             reservation: None,
         }
     }
@@ -72,8 +73,8 @@ impl PacketBuffer {
             storage: data.to_vec(),
             range: 0..data.len(),
             pooled: false,
-            #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
             peer: PeerBinding::default(),
+            recipient: PeerBinding::default(),
             reservation: None,
         }
     }

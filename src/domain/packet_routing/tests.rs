@@ -28,6 +28,29 @@ fn routes_preserve_family_and_canonical_prefix_ownership() {
 }
 
 #[test]
+fn large_table_resolves_exact_sites_and_nested_conflicts() {
+    let mut entries: Vec<_> = (0..MAX_PREFIXES - 2)
+        .map(|n| {
+            (
+                Prefix::new(IpAddr::from((n as u32 * 256).to_be_bytes()), 24).unwrap(),
+                Port(n % MAX_PORTS),
+            )
+        })
+        .collect();
+    entries.push((prefix("0.0.0.0", 25), Port(0)));
+    let table = Table::new(entries.clone()).unwrap();
+    for n in 0..MAX_PREFIXES - 2 {
+        let ip = IpAddr::from((n as u32 * 256 + 255).to_be_bytes());
+        assert_eq!(table.route(ip), Some(Port(n % MAX_PORTS)));
+    }
+    entries.push((prefix("0.0.0.128", 26), Port(1)));
+    assert_eq!(
+        Table::new(entries).unwrap_err(),
+        InvalidTable::AmbiguousOwnership
+    );
+}
+
+#[test]
 fn overlapping_sites_cannot_claim_different_ports() {
     assert_eq!(
         Table::new(vec![

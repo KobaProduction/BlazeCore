@@ -3,6 +3,7 @@
 use super::{
     backend::Backend,
     io::{IpSink, IpSource},
+    live::{self, Server},
     peer::{OuterRoute, OuterUdp, PreparedPeer, build_outer_chain},
     peer_refresh::{PeerRefresh, next_updates},
 };
@@ -25,6 +26,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Prepared {
+    pub(crate) server: Option<Arc<Server>>,
     config: WireguardDeviceConfig,
     backend: WireguardBackendPlan,
     peers: Vec<PreparedPeer>,
@@ -68,6 +70,19 @@ fn windows_bridge(
         .transpose()
         .map_err(io::Error::other)
 }
+// A managed endpoint must not bypass the native bridge route guards.
+fn direct(config: &WireguardDeviceConfig, _validated: &ValidatedConfigs) -> bool {
+    #[cfg(target_os = "linux")]
+    if system_routes(config) && _validated.linux_wireguard.is_some() {
+        return false;
+    }
+    #[cfg(windows)]
+    if system_routes(config) && _validated.windows_wireguard.is_some() {
+        return false;
+    }
+    config.peer_client_chain.is_none()
+}
+
 async fn resolve_peers(
     config: &WireguardDeviceConfig,
     resolver: &Arc<dyn Resolver>,
@@ -93,17 +108,53 @@ async fn resolve_peers(
     Ok(peers)
 }
 impl Prepared {
+    pub(crate) fn inbound(&self) -> bool {
+        self.config.inbound.is_some()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.config.id
+    }
+
+    fn managed(
+        config: &WireguardDeviceConfig,
+        peers: &[PreparedPeer],
+        validated: &ValidatedConfigs,
+        transport: &ClientTransportFactory<'_>,
+        local: &[std::net::IpAddr],
+        previous: Option<&Self>,
+    ) -> io::Result<Option<Arc<Server>>> {
+        let server = live::management(validated, transport)
+            .filter(|_| direct(config, validated))
+            .and_then(|registry| {
+                previous
+                    .filter(|old| live::equivalent(config, &old.config))
+                    .and_then(|old| old.server.clone())
+                    .or_else(|| Server::new(config, peers, local, registry.clone()))
+            });
+        if peers.is_empty() && server.is_none() {
+            return Err(io::Error::other(
+                "empty raw IP server requires direct management",
+            ));
+        }
+        Ok(server)
+    }
+
     pub(crate) async fn new(
         config: WireguardDeviceConfig,
         resolver: Arc<dyn Resolver>,
         transport: &ClientTransportFactory<'_>,
         validated: &ValidatedConfigs,
+        local: &[std::net::IpAddr],
+        previous: Option<&Self>,
     ) -> io::Result<Self> {
         let limits = validated.global_limits;
         let backend = config.prepare_raw_backend()?;
         build_outer_chain(&config, resolver.clone(), limits, transport)?;
         let peers = resolve_peers(&config, &resolver, validated).await?;
+        let server = Self::managed(&config, &peers, validated, transport, local, previous)?;
         Ok(Self {
+            server,
             #[cfg(windows)]
             windows_bridge: windows_bridge(&config, validated)?,
             config,
@@ -118,20 +169,27 @@ impl Prepared {
         })
     }
 
+    fn active_peers(&self) -> io::Result<std::borrow::Cow<'_, [PreparedPeer]>> {
+        let Some(server) = self.server.as_ref() else {
+            #[cfg(windows)]
+            return self.checked_windows_peers();
+            #[cfg(not(windows))]
+            return Ok(std::borrow::Cow::Borrowed(&self.peers));
+        };
+        Ok(std::borrow::Cow::Owned(
+            server.current().restored(&self.peers)?,
+        ))
+    }
+
     fn open(&self, drops: Arc<AtomicU64>) -> io::Result<OuterUdp> {
         let transport =
             ClientTransportFactory::new(&self.resources, self.workers, &self.clock, &self.egress);
         let carrier =
             build_outer_chain(&self.config, self.resolver.clone(), self.limits, &transport)?;
-        #[cfg(windows)]
-        let checked_peers = self.checked_windows_peers()?;
-        #[cfg(windows)]
-        let prepared_peers = checked_peers.as_ref();
-        #[cfg(not(windows))]
-        let prepared_peers = self.peers.as_slice();
+        let peers = self.active_peers()?;
         OuterRoute {
             config: &self.config,
-            peers: prepared_peers,
+            peers: &peers,
         }
         .open(carrier, self.resolver.clone(), &transport, drops)
     }
@@ -163,6 +221,7 @@ impl Prepared {
     pub(crate) async fn start(
         &self,
         port: Attachment,
+        routing: Option<Routing>,
         cancel: CancellationToken,
     ) -> io::Result<Running> {
         let outer = self.open(port.drops.clone())?;
@@ -173,6 +232,7 @@ impl Prepared {
         let device = Backend::start(provider, &self.config, outer.peers, outer.factory, ip).await?;
         let task = tokio::spawn(supervise(
             self.config.id.clone(),
+            Management::bind(self.server.clone().zip(routing)),
             device,
             outer.refresh,
             outer.released,
@@ -194,8 +254,34 @@ impl Prepared {
     }
 }
 
+type Routing = (
+    Arc<crate::packet_router::Routes>,
+    blazecore_domain::packet_routing::Port,
+);
+
+struct Management {
+    target: Option<(Arc<Server>, Routing)>,
+    commands: Option<tokio::sync::mpsc::Receiver<live::Command>>,
+}
+
+impl Management {
+    fn bind(target: Option<(Arc<Server>, Routing)>) -> Self {
+        let commands = target.as_ref().map(|(server, _)| server.bind());
+        Self { target, commands }
+    }
+
+    async fn execute(&self, device: &mut Backend, command: live::Command) {
+        if let Some((server, (routes, port))) = &self.target {
+            server
+                .execute_raw(device, command, routes.clone(), *port)
+                .await;
+        }
+    }
+}
+
 async fn supervise(
     name: String,
+    mut management: Management,
     mut device: Backend,
     mut refresh: Option<PeerRefresh>,
     released: oneshot::Receiver<()>,
@@ -205,8 +291,10 @@ async fn supervise(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
-            _ = device.wait() => {
-                log::error!("raw IP tunnel endpoint {name} stopped unexpectedly");
+            _ = device.wait() => log::error!("raw IP tunnel endpoint {name} stopped unexpectedly"),
+            Some(command) = live::receive(&mut management.commands) => {
+                management.execute(&mut device, command).await;
+                continue;
             }
             updates = next_updates(&mut refresh) => {
                 if apply_updates(&name, &mut device, updates).await {

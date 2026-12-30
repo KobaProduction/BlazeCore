@@ -84,7 +84,7 @@ pub struct Tunn<R: RngCore + Send = StdRng> {
     /// Used to find the next index in `sessions` with `session_counter % N_SESSIONS`.
     session_counter: usize,
     /// Queue to store blocked packets.
-    packet_queue: VecDeque<(Packet, usize)>,
+    packet_queue: VecDeque<(Packet, usize, crate::tun::PacketLeases)>,
     pub(crate) traffic: Option<Arc<dyn PeerTraffic>>,
 
     /// Keeps tabs on the expiring timers.
@@ -230,8 +230,18 @@ impl<R: RngCore + Send> Tunn<R> {
         packet: Packet,
         tun_mtu: Option<&mut MtuWatcher>,
     ) -> Option<WgKind> {
+        self.handle_bound_packet(packet, tun_mtu, Default::default())
+            .map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn handle_bound_packet(
+        &mut self,
+        packet: Packet,
+        tun_mtu: Option<&mut MtuWatcher>,
+        leases: crate::tun::PacketLeases,
+    ) -> Option<(WgKind, crate::tun::PacketLeases)> {
         let inner_len = packet.len();
-        self.send_inner(packet, inner_len, tun_mtu)
+        self.send_inner(packet, inner_len, tun_mtu, leases)
     }
 
     fn send_inner(
@@ -239,7 +249,8 @@ impl<R: RngCore + Send> Tunn<R> {
         mut packet: Packet,
         inner_len: usize,
         tun_mtu: Option<&mut MtuWatcher>,
-    ) -> Option<WgKind> {
+        leases: crate::tun::PacketLeases,
+    ) -> Option<(WgKind, crate::tun::PacketLeases)> {
         if let Some(tun_mtu) = tun_mtu {
             packet = pad_to_x16(packet, tun_mtu);
         }
@@ -247,13 +258,14 @@ impl<R: RngCore + Send> Tunn<R> {
         match self.encapsulate_with_session(packet) {
             Ok(encapsulated_packet) => {
                 self.record_inner(0, inner_len);
-                Some(encapsulated_packet.into())
+                Some((encapsulated_packet.into(), leases))
             }
             Err(packet) => {
                 // If there is no session, queue the packet for future retry
-                self.queue_packet(packet, inner_len);
+                self.queue_packet(packet, inner_len, leases);
                 // Initiate a new handshake if none is in progress
-                self.format_handshake_initiation(false).map(Into::into)
+                self.format_handshake_initiation(false)
+                    .map(|p| (p.into(), Default::default()))
             }
         }
     }
@@ -473,22 +485,40 @@ impl<R: RngCore + Send> Tunn<R> {
 
     /// Encapsulate and return all queued packets.
     pub fn get_queued_packets(&mut self, tun_mtu: &mut MtuWatcher) -> impl Iterator<Item = WgKind> {
+        self.queued_with_leases(tun_mtu).map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn queued_with_leases(
+        &mut self,
+        tun_mtu: &mut MtuWatcher,
+    ) -> impl Iterator<Item = (WgKind, crate::tun::PacketLeases)> {
         std::iter::from_fn(|| {
-            self.dequeue_packet()
-                .and_then(|(packet, len)| self.send_inner(packet, len, Some(tun_mtu)))
+            self.dequeue_packet().and_then(|(packet, len, leases)| {
+                self.send_inner(packet, len, Some(tun_mtu), leases)
+            })
         })
     }
 
     /// Push packet to the back of the queue.
-    fn queue_packet(&mut self, packet: Packet, inner_len: usize) {
+    fn queue_packet(&mut self, packet: Packet, inner_len: usize, leases: crate::tun::PacketLeases) {
+        if self.packet_queue.len() == MAX_QUEUE_DEPTH {
+            self.packet_queue.retain(|(_, _, leases)| {
+                !leases.iter().flatten().any(|token| token.is_cancelled())
+            });
+        }
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
             // Drop if too many are already in queue
-            self.packet_queue.push_back((packet, inner_len));
+            self.packet_queue.push_back((packet, inner_len, leases));
         }
     }
 
-    fn dequeue_packet(&mut self) -> Option<(Packet, usize)> {
-        self.packet_queue.pop_front()
+    fn dequeue_packet(&mut self) -> Option<(Packet, usize, crate::tun::PacketLeases)> {
+        while let Some(entry) = self.packet_queue.pop_front() {
+            if !entry.2.iter().flatten().any(|token| token.is_cancelled()) {
+                return Some(entry);
+            }
+        }
+        None
     }
 
     fn estimate_loss(&self) -> f32 {

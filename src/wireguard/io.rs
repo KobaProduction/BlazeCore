@@ -29,13 +29,8 @@ impl IpSink {
         bytes: &[u8],
         _meter: Option<&super::traffic::PeerMeter>,
     ) -> Option<PacketBuffer> {
-        let packet = PacketBuffer::copy_from_slice(bytes);
-        #[cfg(any(test, feature = "flow-stack", not(target_os = "linux")))]
-        let packet = {
-            let mut packet = packet;
-            packet.peer.0 = _meter.map(|meter| meter.key.clone());
-            packet
-        };
+        let mut packet = PacketBuffer::copy_from_slice(bytes);
+        packet.peer.0 = _meter.map(|meter| meter.key.clone());
         match &self.budget {
             Some(budget) => packet.reserve(budget),
             None => Some(packet),
