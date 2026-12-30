@@ -1,5 +1,39 @@
 use super::*;
 
+fn packet_cookie_profile(fixture: &mut Fixture, size: usize) {
+    fixture.post_bytes = size;
+    fixture.metadata = json!({
+        "seqKey": "chunk_id", "seqPlacement": "query", "sessionIDLength": "16-32",
+        "sessionIDPlacement": "cookie", "sessionIDTable": "Base62",
+        "uplinkChunkSize": "512-1024", "uplinkDataPlacement": "cookie", "uplinkHTTPMethod": "GET",
+        "xPaddingBytes": "50-200", "xPaddingKey": "hash", "xPaddingMethod": "tokenish",
+        "xPaddingObfsMode": true, "xPaddingPlacement": "query"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+}
+
+pub(super) async fn packet_get_cookie_query() -> fixture::Result {
+    let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
+    let mut fixture = Fixture::new().await?;
+    let targets = (tcp.local_addr(), udp.local_addr());
+    packet_cookie_profile(&mut fixture, 4096);
+    format_roles(&fixture, "h2", "packet-up", "GET cookie/query", targets).await?;
+    for size in [5120, 6144] {
+        packet_cookie_profile(&mut fixture, size);
+        // Allow for Base64, split cookies and H2 fields even if Xray reaches the limit.
+        fixture
+            .metadata
+            .insert("serverMaxHeaderBytes".into(), json!(16384));
+        let case = xray_case("h2", "packet-up", false);
+        let label = format!("Xray cookie packet size={size}");
+        format_role(&fixture, case, &label, targets).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn formats() -> fixture::Result {
     let tcp = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let udp = start_udp_echo_server_with_suffix("127.0.0.1", 0, b"").await?;
@@ -239,22 +273,31 @@ async fn format_roles(
     version: &str,
     mode: &str,
     case: &str,
-    (tcp, udp): (SocketAddr, SocketAddr),
+    targets: (SocketAddr, SocketAddr),
 ) -> fixture::Result {
     for blazecore_client in [true, false] {
-        let case = format!("{case}, blazecore_client={blazecore_client}");
-        let pair = fixture
-            .start(xray_case(version, mode, blazecore_client))
-            .await
-            .map_err(|error| format!("{case}: {error}"))?;
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            check_uplink_exchange(pair.socks, tcp, udp),
-        )
-        .await
-        .map_err(|error| format!("{case}: {error}"))?
-        .map_err(|error| format!("{case}: {error}"))?;
+        let label = format!("{case}, blazecore_client={blazecore_client}");
+        let peer = xray_case(version, mode, blazecore_client);
+        format_role(fixture, peer, &label, targets).await?;
     }
+    Ok(())
+}
+
+async fn format_role(
+    fixture: &Fixture,
+    case: fixture::Case<'_>,
+    label: &str,
+    (tcp, udp): (SocketAddr, SocketAddr),
+) -> fixture::Result {
+    let pair = fixture
+        .start(case)
+        .await
+        .map_err(|error| format!("{label}: {error}"))?;
+    let exchange = check_uplink_exchange(pair.socks, tcp, udp);
+    tokio::time::timeout(Duration::from_secs(12), exchange)
+        .await
+        .map_err(|error| format!("{label}: {error}"))?
+        .map_err(|error| format!("{label}: {error}"))?;
     Ok(())
 }
 

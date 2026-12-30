@@ -10,6 +10,78 @@ fn serve(tasks: &Tasks, state: Arc<State>, server: DuplexStream, version: XhttpV
         }
     });
 }
+#[tokio::test]
+async fn h2_cookie_upload_respects_inbound_header_limit() {
+    let chunks = (0..8)
+        .map(|index| format!("x_data_{index}={}", "_".repeat(1024)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let packet = Request::get("https://localhost/t/a/0")
+        .header("referer", format!("/?x_padding={}", "X".repeat(100)))
+        .header("cookie", chunks)
+        .body(())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let rejected = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
+        check_cookie_packet(packet.clone(), 8192, rejected).await;
+        check_cookie_packet(packet, 16384, StatusCode::OK).await;
+    })
+    .await
+    .unwrap();
+}
+
+fn cookie_server(limit: usize) -> Arc<State> {
+    let mut state = service_with_limits(XhttpLimits::default());
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.server_max_header_bytes = limit;
+    config.sc_max_each_post_bytes = crate::config::xhttp::XhttpRange::Number(6144);
+    config.uplink.uplink_data_placement = UplinkPlacement::Cookie;
+    config.uplink.uplink_http_method = Some("GET".into());
+    state
+}
+
+async fn check_cookie_packet(packet: Request<()>, limit: usize, expected: StatusCode) {
+    let state = cookie_server(limit);
+    let tasks = Tasks::new();
+    let (client, server) = tokio::io::duplex(32768);
+    serve(&tasks, state.clone(), server, XhttpVersion::H2);
+    let (mut sender, connection) = h2::client::handshake(client).await.unwrap();
+    tasks.spawn(async move {
+        let _ = connection.await;
+    });
+    let (response, _) = sender.send_request(packet, true).unwrap();
+    assert_eq!(response.await.unwrap().status(), expected);
+    if expected == StatusCode::OK {
+        let mut reader = attached_reader(&state, "a");
+        let mut bytes = vec![0; 6144];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, vec![0xff; 6144]);
+    } else {
+        assert!(state.sessions.lock().is_empty());
+        assert_eq!(state.memory.snapshot().peak, 0);
+    }
+}
+
+#[tokio::test]
+async fn h1_invalid_cookie_does_not_acknowledge_an_empty_packet() {
+    let state = cookie_server(8192);
+    let tasks = Tasks::new();
+    let (mut client, server) = tokio::io::duplex(4096);
+    serve(&tasks, state.clone(), server, XhttpVersion::H1);
+    let request = format!(
+        "GET /t/a/0 HTTP/1.1\r\nHost: localhost\r\nReferer: /?x_padding={}\r\nCookie: x_data_0=YWJj; locale=тест\r\nConnection: close\r\n\r\n",
+        "X".repeat(100)
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 400");
+    assert_eq!(state.memory.snapshot().peak, 0);
+}
+
 fn consume(tasks: &Tasks, mut reader: Reader) {
     tasks.spawn(async move {
         reader.read_exact(&mut [0; 5]).await.unwrap();

@@ -76,11 +76,22 @@ impl<P> XhttpServerRecord<P> {
         )
     }
 
-    fn validate_settings(&self, nested_xhttp: bool) -> io::Result<()> {
+    fn validate_wire(&self) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
         self.uplink.validate(self.mode)?;
         self.padding.validate()?;
-        self.session_ids.validate(self.session_id_placement)?;
+        cookies::validate_upload(
+            self.metadata(),
+            &self.padding,
+            self.mode,
+            &self.uplink,
+            None,
+        )?;
+        self.session_ids.validate(self.session_id_placement)
+    }
+
+    fn validate_settings(&self, nested_xhttp: bool) -> io::Result<()> {
+        self.validate_wire()?;
         if let Some(h2) = &self.h2_params {
             h2.validate()?;
         }

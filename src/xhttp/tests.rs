@@ -10,6 +10,8 @@ use crate::{
     tcp::{proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl},
 };
 
+mod routed_cookie;
+
 #[tokio::test]
 async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

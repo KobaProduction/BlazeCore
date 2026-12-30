@@ -102,21 +102,19 @@ pub(super) fn request(
     target: RequestTarget<'_>,
     secure: bool,
     transfer: Transfer<'_>,
+    data: Option<&[u8]>,
 ) -> io::Result<Request<()>> {
-    let Transfer {
-        session,
-        sequence,
-        upload,
-    } = transfer;
-    let method = if upload {
+    let method = if transfer.upload {
         config.uplink.method()?
     } else {
         Method::GET
     };
     let scheme = if secure { "https" } else { "http" };
-    let sequence_text = sequence.map(|sequence| sequence.to_string());
-    let mut request = target.build(scheme, method, session, sequence_text.as_deref())?;
-    if upload && sequence.is_none() && !config.no_grpc_header {
+    let seq = transfer.sequence.map(|n| n.to_string());
+    let metadata = metadata::Outgoing::new(target.metadata, transfer.session, seq.as_deref());
+    let payload = data.map(|bytes| (&config.uplink, bytes));
+    let mut request = target.build(scheme, method, metadata, payload)?;
+    if transfer.upload && seq.is_none() && !config.no_grpc_header {
         request.headers_mut().insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/grpc"),
@@ -129,10 +127,9 @@ impl RequestTarget<'_> {
         self,
         scheme: &str,
         method: Method,
-        session: &str,
-        sequence: Option<&str>,
+        metadata: metadata::Outgoing<'_>,
+        payload: Option<(&crate::config::xhttp::XhttpUplink, &[u8])>,
     ) -> io::Result<Request<()>> {
-        let metadata = metadata::Outgoing::new(self.metadata, session, sequence);
         let authority = self.authority;
         let uri = format!("{scheme}://{authority}{}", metadata.target(self.path));
         let mut request = Request::builder().method(method).uri(uri);
@@ -141,6 +138,9 @@ impl RequestTarget<'_> {
         }
         let base = percent_encoding::utf8_percent_encode(&self.path.base, PATH_ESCAPE);
         let mut request = request.body(()).map_err(io::Error::other)?;
+        if let Some((settings, bytes)) = payload {
+            uplink::write(settings, request.headers_mut(), bytes)?;
+        }
         padding::write(
             self.padding,
             self.padding_bytes,

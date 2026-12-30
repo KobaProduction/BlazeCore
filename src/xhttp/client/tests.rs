@@ -16,6 +16,32 @@ fn local_client(
     )
     .unwrap()
 }
+async fn upload_abc(client: &Client) -> http::Request<Body> {
+    let memory = Memory::new(Arc::new(Budget::new(None)), None);
+    let mut packet = memory.reserve_packet(3, 0).unwrap();
+    let chunk = packet.copy(b"abc").await.unwrap();
+    client.packet_request("abcd", 0, vec![chunk], 3).unwrap()
+}
+
+#[tokio::test]
+async fn packet_cookies_keep_custom_prefix_before_payload_padding_and_session() {
+    let config = crate::config::test_support::from_json(json!({
+        "protocol":{"type":"socks"}, "mode":"packet-up", "uplinkDataPlacement":"cookie",
+        "headers":{"cOoKiE":"route=blue"}, "uplinkHTTPMethod":"GET",
+        "sessionIDPlacement":"cookie", "seqPlacement":"cookie", "xPaddingBytes":8,
+        "xPaddingPlacement":"cookie", "xPaddingObfsMode":true
+    }))
+    .unwrap();
+    let client = local_client(config, XhttpVersion::H2, XhttpMode::PacketUp);
+    let req = upload_abc(&client).await;
+    let cookie = &req.headers()["cookie"];
+    assert_eq!(
+        cookie,
+        "route=blue; x_data_0=YWJj; x_padding=XXXXXXXX; x_session=abcd; x_seq=0"
+    );
+    assert!(cookie.is_sensitive());
+}
+
 fn override_client() -> Client {
     let config = crate::config::test_support::from_json(serde_json::json!({
             "path":"/x", "mode":"packet-up", "protocol":{"type":"socks"},

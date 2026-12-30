@@ -51,6 +51,24 @@ pub async fn start_servers(
     resolver: Arc<dyn Resolver>,
     resources: &Arc<crate::resources::ResourceScope>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
+    start_servers_with_internal(
+        config,
+        resolver,
+        resources,
+        &mut InternalInbounds::default(),
+        &mut TcpListeners::default(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn start_servers_with_internal(
+    config: ResolvedConfig,
+    resolver: Arc<dyn Resolver>,
+    resources: &Arc<crate::resources::ResourceScope>,
+    internal: &mut InternalInbounds,
+    listeners: &mut TcpListeners,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
     let security = crate::tcp::tcp_server_handler_factory::ServerSecurity::new(Arc::default());
     let factory = ClientTransportFactory::new(
         resources,
@@ -58,15 +76,18 @@ pub async fn start_servers(
         security.clock(),
         &crate::socket_util::EgressSockets::Standalone,
     );
-    start_servers_with_listeners(
-        config,
-        resolver,
-        &mut TcpListeners::default(),
-        &factory,
-        &security,
-        &mut InternalInbounds::default(),
-    )
-    .await
+    start_servers_with_listeners(config, resolver, listeners, &factory, &security, internal).await
+}
+
+#[cfg(test)]
+impl TcpListeners {
+    pub(crate) fn loopback() -> std::io::Result<(Self, u16)> {
+        let mut listeners = Self::default();
+        let listener = listeners.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+        let address = listener.local_addr()?;
+        listeners.sockets.insert(address, listener);
+        Ok((listeners, address.port()))
+    }
 }
 
 /// Socket ownership is independent of handlers and routing generations.

@@ -188,11 +188,22 @@ impl<P> XhttpClientRecord<P> {
         )
     }
 
-    fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
+    fn validate_wire(&self) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref(), self.metadata())?;
         self.uplink.validate(self.mode)?;
         self.padding.validate()?;
-        self.session_ids.validate(self.session_id_placement)?;
+        cookies::validate_upload(
+            self.metadata(),
+            &self.padding,
+            self.mode,
+            &self.uplink,
+            Some(&self.headers),
+        )?;
+        self.session_ids.validate(self.session_id_placement)
+    }
+
+    fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
+        self.validate_wire()?;
         if let Some(xmux) = &self.xmux {
             xmux.validate()?;
         }
@@ -275,6 +286,8 @@ impl<P> XhttpClientRecord<P> {
     fn validate_padding(&self, download: &XhttpDownloadSettings<P>) -> io::Result<()> {
         let (padding, bytes) = download.padding(self);
         padding.validate()?;
+        let cookie = cookies::header(&download.headers).or_else(|| cookies::header(&self.headers));
+        cookies::validate(download.metadata(self), padding, None, cookie)?;
         if let Some(xmux) = &download.xmux {
             xmux.validate()?;
         }

@@ -43,9 +43,15 @@ BlazeCore 也接受 Xray 字段名 `sessionIDPlacement`、`sessionIDKey`、`seqP
 
 在客户端设置 `uplink_http_method` 来选择上行 HTTP 方法，默认值为 `POST`。服务端接受对端使用的上行方法，也可以通过显式设置 `uplink_http_method` 加以限制。采用 `GET` 的上行必须使用 `packet-up` 并携带序号。下载请求使用 `GET`，不携带序号。请求没有 CORS 预检所用的方法请求头时，带有效填充的 `OPTIONS` 请求也可以承载上行数据。
 
-`uplink_data_placement` 可选择 `body`、`header`、`cookie` 或 `auto`。客户端在 `auto` 模式下通过请求体发送数据，服务端在 `auto` 模式下可从请求头、Cookie 和请求体接收数据。`header` 和 `cookie` 要求使用 `packet-up`。用请求头或 Cookie 承载数据时，两端的 `uplink_data_key` 必须一致，默认值为 `X-Data`。`uplink_chunk_size` 控制每个编码后的请求头或 Cookie 数据块的大小。BlazeCore 将每个请求用请求头或 Cookie 上传的原始数据限制在 4096 字节，以便在计入常规元数据后仍符合默认请求头容量上限。
+`uplink_data_placement` 可选择 `body`、`header`、`cookie` 或 `auto`。客户端在 `auto` 模式下通过请求体发送数据，服务端在 `auto` 模式下可从请求头、Cookie 和请求体接收数据。`header` 和 `cookie` 要求使用 `packet-up`。用请求头或 Cookie 承载数据时，两端的 `uplink_data_key` 必须一致。请求头默认使用 `X-Data`，显式指定 `cookie` 时默认使用 `x_data`。`uplink_chunk_size` 控制每个编码后的请求头或 Cookie 数据块的大小。BlazeCore 将每个请求用请求头或 Cookie 上传的原始数据限制在 4096 字节，以便在计入常规元数据后仍符合默认请求头容量上限。
 
-`x_padding_obfs_mode: true` 启用 `x_padding_placement`，可选择 `queryInHeader`、`query`、`header` 或 `cookie`。两端都需配置 `x_padding_key` 和 `x_padding_header`。`x_padding_method` 可选择 `repeat-x` 或 `tokenish`。`x_padding_bytes` 指定填充大小或范围。使用 `tokenish` 时，该范围表示 HPACK Huffman 编码后的长度。`session_id_table` 和 `session_id_length` 控制出站会话 ID，默认使用 UUID。BlazeCore 接受这些字段在 Xray 中使用的驼峰命名，并支持 `Base62`、`HEX` 等预定义字符表。入站 HTTP 字段上限也限制入站会话 ID。生成的 ID 不得超过 1 MiB，并且须符合对端的 HTTP 字段上限。packet-up 使用 Cookie 承载数据时，如果设置了 `uplink_data_placement: cookie` 且未指定 `uplink_data_key`，则采用 `x_data`。
+自定义的 `Cookie` 请求头须使用 ASCII 文本。客户端先写入自定义 Cookie，再写入带编号的数据分块，最后按顺序写入使用 Cookie 承载的填充、会话 ID 和序号。Cookie 名称区分大小写，各字段须使用不同的名称。服务端也会读取下载请求和流式请求中的会话 ID 和序号来判断请求类型。下载请求会继承配置的 Cookie，除非下载设置中的请求头覆盖了它。
+
+在 `packet-up` 和 `auto` 模式下，须为所配置的传输方式保留带编号的数据键。Cookie 键（例如 `x_data_0`）区分大小写。请求头名称（例如 `X-Data-0`）不区分大小写，且不得与会话 ID、序号、填充或自定义请求头重名。当 `uplink_data_placement` 为 `auto` 时，接收端默认同时检查请求头 `X-Data-0` 和 Cookie 键 `X-Data_0`。
+
+Xray 客户端通过 GET 和 Cookie 上传数据时，若 H2 服务端使用默认的 8192 字节请求头上限，建议将 `scMaxEachPostBytes` 设为 4096。若 Cookie 分块为 512–1024 字节、上传范围为 4096–6144 字节，请在接收端的 XHTTP 入站设置 `server_max_header_bytes: 16384`。6144 字节的原始数据经 Base64 编码后已占 8192 字节，另需预留 Cookie 名称、会话元数据、填充和 H2 字段开销。缩小分块会增加字段数量，无法减小有效载荷总量。
+
+`x_padding_obfs_mode: true` 启用 `x_padding_placement`，可选择 `queryInHeader`、`query`、`header` 或 `cookie`。两端都需配置 `x_padding_key` 和 `x_padding_header`。`x_padding_method` 可选择 `repeat-x` 或 `tokenish`。`x_padding_bytes` 指定填充大小或范围。使用 `tokenish` 时，该范围表示 HPACK Huffman 编码后的长度。`session_id_table` 和 `session_id_length` 控制出站会话 ID，默认使用 UUID。BlazeCore 接受这些字段在 Xray 中使用的驼峰命名，并支持 `Base62`、`HEX` 等预定义字符表。入站 HTTP 字段上限也限制入站会话 ID。生成的 ID 不得超过 1 MiB，并且须符合对端的 HTTP 字段上限。
 
 <a id="xmux-and-http2"></a>
 

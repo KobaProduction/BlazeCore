@@ -78,10 +78,32 @@ when the request lacks the CORS preflight method header.
 `uplink_data_placement` selects `body`, `header`, `cookie` or `auto`.
 The client sends body data in `auto`. The server accepts header, cookie and body
 data in `auto`. `header` and `cookie` require `packet-up`. Both peers must agree
-on `uplink_data_key` when using header or cookie data. It defaults to `X-Data`.
+on `uplink_data_key`. The default is `X-Data` for headers and `x_data` for explicit
+cookie placement.
 `uplink_chunk_size` controls the size of each encoded header or cookie chunk.
 BlazeCore limits raw header or cookie uploads to 4096 bytes per request so they
 fit within the default header budget with ordinary metadata.
+
+Use ASCII text for a configured `Cookie` header. The client places these cookies
+before the numbered payload chunks, followed by any cookie padding, session ID
+and sequence number. Cookie names are case-sensitive. Use distinct names for
+each field. The server reads session and sequence keys even on downloads and
+streams to determine the request type. A download inherits the configured
+Cookie unless its own headers replace it.
+
+In `packet-up` and `auto` modes, reserve the numbered keys for the configured
+payload placement. Cookie keys such as `x_data_0` are case-sensitive. Header
+names such as `X-Data-0` are case-insensitive and must be distinct from
+session, sequence, padding and custom headers. With `auto` placement, the
+receiver checks both `X-Data-0` and `X-Data_0` by default.
+
+For Xray clients, set `scMaxEachPostBytes` to 4096 when sending GET uploads in
+cookies to an H2 server with the default 8192-byte header limit. For a profile
+with 512–1024 byte cookie chunks and a 4096–6144 byte upload range, set
+`server_max_header_bytes: 16384` on the receiving XHTTP inbound. Base64 alone
+expands 6144 raw bytes to 8192 bytes. Cookie names, session metadata, padding
+and H2 field overhead also count. Reducing the chunk size adds more fields
+and does not reduce the total payload.
 
 `x_padding_obfs_mode: true` enables `x_padding_placement` with `queryInHeader`,
 `query`, `header` or `cookie`. Configure `x_padding_key` and `x_padding_header`
@@ -91,8 +113,7 @@ HPACK Huffman length. `session_id_table` and `session_id_length` control outboun
 session IDs. The default is a UUID. BlazeCore accepts Xray's camelCase names for
 these fields and supports its predefined tables such as `Base62` and `HEX`.
 The inbound HTTP field limit also bounds inbound session IDs. Generated IDs are
-capped at 1 MiB and must fit the peer's HTTP field limit. Packet-up cookie data
-uses `x_data` when `uplink_data_placement: cookie` omits `uplink_data_key`.
+capped at 1 MiB and must fit the peer's HTTP field limit.
 
 ## XMUX and HTTP/2
 

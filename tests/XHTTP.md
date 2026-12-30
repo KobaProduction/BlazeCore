@@ -25,6 +25,14 @@ A requested peer that is missing or the wrong version fails the test.
 - VLESS in both external-peer directions: cleartext H1/H2C, TLS H1/H2/H3,
   and REALITY/H2 where supported; all three explicit modes plus representative
   `auto` cases. Xray also covers Trojan. BlazeCore covers default HTTP selection.
+- H2 packet-up GET uses session and payload cookies with the sequence in the query.
+  Both Xray roles exchange TCP and UDP at a 4096-byte packet limit. Additional
+  Xray client runs set 5120- and 6144-byte upload limits against an inbound with a
+  16384-byte header limit. The actual fragment size depends on the client.
+- A library test sends the same H2 GET carrying exactly 6144 raw bytes to two
+  inbounds. It expects HTTP 431 and no delivery at 8192 header bytes, then HTTP
+  200 and byte-for-byte delivery at 16384. An H1 request with non-ASCII Cookie
+  bytes must fail with HTTP 400.
 - Fixed 32 KiB packet limits and offset/session-dependent binary payloads force
   fragmentation. Concurrent sessions, sequential reuse, and two UDP destinations
   check integrity and routing, not just successful handshakes. Dedicated UDP

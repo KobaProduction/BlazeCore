@@ -121,6 +121,17 @@ impl Client {
         upload: bool,
         body: Body,
     ) -> io::Result<Request<Body>> {
+        self.build_request(session, sequence, upload, body, None)
+    }
+
+    fn build_request(
+        &self,
+        session: &str,
+        sequence: Option<u64>,
+        upload: bool,
+        body: Body,
+        data: Option<&[u8]>,
+    ) -> io::Result<Request<Body>> {
         let download = self.download.as_ref().filter(|_| !upload);
         let target = self.target(download);
         let carrier = download.and_then(|download| download.carrier.as_ref());
@@ -132,7 +143,8 @@ impl Client {
             sequence,
             upload,
         };
-        let mut request = wire::request(&self.config, target, secure, transfer)?.map(|_| body);
+        let mut request =
+            wire::request(&self.config, target, secure, transfer, data)?.map(|_| body);
         if version == XhttpVersion::H1 && sequence.is_none() {
             request
                 .headers_mut()
@@ -178,13 +190,11 @@ impl Client {
     ) -> io::Result<Request<Body>> {
         let uplink = &self.config.uplink;
         if !uplink.uplink_data_placement.includes_body() {
-            let mut request = self.request(session, Some(sequence), true, Body::Empty)?;
             let mut data = Vec::with_capacity(size);
             for chunk in chunks {
                 data.extend_from_slice(&chunk.into_bytes());
             }
-            wire::uplink::write(uplink, request.headers_mut(), &data)?;
-            return Ok(request);
+            return self.build_request(session, Some(sequence), true, Body::Empty, Some(&data));
         }
         let mut request = self.request(
             session,

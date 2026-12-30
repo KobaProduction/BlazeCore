@@ -77,10 +77,9 @@ pub(super) fn append_cookie(headers: &mut HeaderMap, name: &str, value: &str) ->
         }
         _ => format!("{name}={value}"),
     };
-    headers.insert(
-        COOKIE,
-        HeaderValue::from_str(&cookie).map_err(io::Error::other)?,
-    );
+    let mut field = HeaderValue::from_str(&cookie).map_err(io::Error::other)?;
+    field.set_sensitive(true);
+    headers.insert(COOKIE, field);
     Ok(())
 }
 

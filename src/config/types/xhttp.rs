@@ -12,6 +12,7 @@ use super::{
 use crate::{address::NetLocation, option_util::OneOrSome};
 
 mod client;
+mod cookies;
 mod server;
 mod transport;
 

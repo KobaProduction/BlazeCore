@@ -30,6 +30,12 @@ async fn xray_xhttp_uplink_formats_in_both_directions() -> fixture::Result {
 
 #[cfg(feature = "optional-peer-tests")]
 #[tokio::test]
+async fn xray_xhttp_packet_get_cookie_query_in_both_directions() -> fixture::Result {
+    uplink::packet_get_cookie_query().await
+}
+
+#[cfg(feature = "optional-peer-tests")]
+#[tokio::test]
 async fn xray_xhttp_default_uplink_cookie_and_long_session_in_both_directions() -> fixture::Result {
     uplink::cookie().await
 }

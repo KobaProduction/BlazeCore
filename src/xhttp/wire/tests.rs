@@ -36,7 +36,7 @@ fn request(
         padding: &config.padding,
         padding_bytes: &config.x_padding_bytes,
     };
-    super::request(config, target, secure, transfer)
+    super::request(config, target, secure, transfer, None)
 }
 fn download(session: &str) -> Transfer<'_> {
     Transfer {
@@ -459,6 +459,23 @@ fn check_content_type(mut config: ResolvedXhttpClientConfig, path: Path) {
         );
     }
 }
+#[test]
+fn packet_up_reads_split_cookie_fields_with_session_after_payload() {
+    use crate::config::xhttp::{UplinkPlacement, XhttpUplink};
+
+    // Xray appends the session after the payload. H2 may split the fields.
+    let mut headers = HeaderMap::new();
+    for field in ["x_data_0=YW", "x_data_1=JjZA", "x_session=abcd"] {
+        headers.append("cookie", field.parse().unwrap());
+    }
+    let settings = XhttpUplink {
+        uplink_data_placement: UplinkPlacement::Cookie,
+        ..Default::default()
+    };
+    assert_eq!(metadata::cookie(&headers, "x_session"), Some("abcd"));
+    assert_eq!(uplink::read(&settings, &headers).unwrap(), b"abcd");
+}
+
 #[test]
 fn default_payload_concatenates_header_and_cookie() {
     let mut headers = HeaderMap::new();
