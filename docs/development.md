@@ -16,7 +16,9 @@ Secrets и пользовательская конфигурация наход�
 
 [initialize.ps1](../downstream/scripts/initialize.ps1) включает [pre-push](../.githooks/pre-push). При отправке [verify-push.ps1](../downstream/scripts/verify-push.ps1) использует только Git и PowerShell 7. Он проверяет пробельные ошибки рабочего дерева, индекса, новых файлов и всех исходящих коммитов. Ошибка останавливает отправку. Хук не запускает сборку, тесты, WSL или Docker и не создаёт копии репозитория.
 
-Для push в `master` и PR в эту ветку [verify.yml](../.github/workflows/verify.yml) запускает проверки Rust и сборку нативных артефактов Windows и Linux. [interop.yml](../.github/workflows/interop.yml) проверяет совместимость протоколов, [docs.yml](../.github/workflows/docs.yml) — документацию, [apple.yml](../.github/workflows/apple.yml) — цели Apple. После отправки в `master` [tun-kernel.yml](../.github/workflows/tun-kernel.yml) проверяет TUN, а [build.yml](../.github/workflows/build.yml) собирает релизные пакеты, вызывает [проверки Android и C-заголовка](../.github/workflows/mobile.yml) и [сборку и проверку контейнера](../.github/workflows/docker-publish.yml). При прямой отправке в другие ветки набор заданий зависит от условий запуска workflow.
+При push в `master` и в PR для этой ветки [docs.yml](../.github/workflows/docs.yml) проверяет документацию. Если изменились только файлы в `docs/` или Markdown, проверки Rust, Apple, TUN и совместимости протоколов пропускаются. Исключение — `THIRD_PARTY_NOTICES.md`, который `build.rs` встраивает в бинарник вместе с `LICENSE` и `licenses/`.
+
+[verify.yml](../.github/workflows/verify.yml) проверяет Rust и собирает нативные артефакты Windows и Linux. [interop.yml](../.github/workflows/interop.yml) проверяет совместимость протоколов, [apple.yml](../.github/workflows/apple.yml) — цели Apple, [tun-kernel.yml](../.github/workflows/tun-kernel.yml) — TUN. Для других веток условия заданы в соответствующих workflow.
 
 ## Ручная диагностика
 
@@ -160,6 +162,14 @@ Cargo использует нативный Linux-кеш из раздела н�
 [CI BlazeCore](../.github/workflows/verify.yml) вызывает тот же verify для Windows и Linux на amd64 и arm64. ExpectedHostTarget сверяет архитектуру с rustc. Успешные запуски на `master` сохраняют кеш скомпилированных зависимостей для каждой цели. Тесты собираются из текущих исходников, а последующая упаковка debug использует тот же `target`. [Проверка документации](../.github/workflows/docs.yml) собирает сайт и проверяет ссылки и примеры. Оба процесса используют `contents: read`.
 
 [Apple CI](../.github/workflows/apple.yml) выполняет [сборку для Apple](../downstream/README.md#сборка-для-apple) отдельно от выпуска. Скрипт проверяет экспортированные символы статических библиотек через LLVM, а CI сверяет файлы с `SHA256SUMS` перед упаковкой.
+
+### Условия выпуска
+
+[build.yml](../.github/workflows/build.yml) запускает автоматический выпуск при изменении исходников в `src/` или `vendor/`, манифеста и lock-файла Cargo, `build.rs`, `.cargo/`, закреплённой версии Rust или встроенных лицензий. Отдельные тестовые файлы и каталоги из списка исключений, примеры, сайт, настройки CI и скрипты упаковки сами по себе не выпускают версию. При смешанном push учитывается итоговый diff всего диапазона. Для принудительного запуска остаётся `workflow_dispatch`.
+
+Проверка [release_inputs.py](../scripts/release_inputs.py) повторно сравнивает деревья Git перед сборкой. Если во время сборки в `master` добавили документацию, публикация Nightly и обновление OCI-тега `:master` продолжаются для исходного SHA. Более новый коммит с изменениями исходников имеет приоритет. Для перевода в `stable` используйте точный коммит опубликованного Nightly, даже если вершина `master` уже содержит новые страницы документации.
+
+При добавлении входных файлов сборки обновите `on.push.paths` и `PATHS` в скрипте одновременно. Команда `python3 scripts/test-release.py` проверяет совпадение правил, сравнение коммитов и публикацию без записи в GitHub.
 
 [Выпуск BlazeCore](../.github/workflows/build.yml) собирает Linux CLI для amd64 и arm64 на Debian 12. Публикация архивов ждёт только сборки Windows, Linux и Android. Сбой публикации образа не блокирует Nightly.
 

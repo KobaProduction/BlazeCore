@@ -45,8 +45,14 @@ branch=master
 if [[ "$STABLE_RELEASE" == true ]]; then branch=stable; fi
 head_sha=$(gh api "$repo/branches/$branch" --jq .commit.sha)
 if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-    echo "$branch has moved. Skipping stale publication."
-    exit 0
+    current=false
+    if [[ "$branch" == master ]]; then
+        current=$(python3 scripts/release_inputs.py current "$GITHUB_SHA" "$head_sha")
+    fi
+    if [[ "$current" != true ]]; then
+        echo "$branch has moved. Skipping stale publication."
+        exit 0
+    fi
 fi
 
 if [[ "$STABLE_RELEASE" == true ]]; then

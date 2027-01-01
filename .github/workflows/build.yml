@@ -3,6 +3,29 @@ name: BlazeCore releases
 on:
   push:
     branches: [master, stable]
+    # Only inputs to shipped binaries. Keep in sync with scripts/release_inputs.py.
+    paths:
+      - 'src/**'
+      - 'vendor/**'
+      - '!**/tests.rs'
+      - '!**/tests/**'
+      - '!**/*_tests.rs'
+      - '!**/*_tests/**'
+      - '!**/test.rs'
+      - '!**/test/**'
+      - '!**/test_support.rs'
+      - '!src/ip_stack/test_gate.rs'
+      - '!src/h2mux/test_io.rs'
+      - '!src/**/*.md'
+      - '!vendor/**/*.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'licenses/**'
   workflow_dispatch:
 
 permissions:
@@ -17,8 +40,27 @@ defaults:
     shell: bash
 
 jobs:
+  inputs:
+    if: github.repository_id == '1454288900' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/stable')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ github.event_name == 'workflow_dispatch' || steps.diff.outputs.changed == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release inputs across the push
+        id: diff
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/release_inputs.py changed "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
   prepare:
-    if: github.repository_id == '1454288900' && github.ref == 'refs/heads/master'
+    needs: inputs
+    if: needs.inputs.outputs.release == 'true' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -221,7 +263,8 @@ jobs:
         run: bash scripts/publish-release.sh
 
   stable:
-    if: github.repository_id == '1454288900' && github.ref == 'refs/heads/stable'
+    needs: inputs
+    if: needs.inputs.outputs.release == 'true' && github.ref == 'refs/heads/stable'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

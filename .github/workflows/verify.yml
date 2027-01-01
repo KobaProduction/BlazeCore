@@ -3,8 +3,14 @@ name: BlazeCore verification
 on:
   push:
     branches: [master]
+    paths: &checks
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'THIRD_PARTY_NOTICES.md'
   pull_request:
     branches: [master]
+    paths: *checks
   workflow_dispatch:
 
 permissions:
@@ -43,6 +49,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test release triggers and publication policy
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: python3 -B scripts/test-release.py
       - name: Initialize pinned toolchain and hooks
         run: ./downstream/scripts/initialize.ps1 -InstallToolchain -ExpectedHostTarget '${{ matrix.target }}'
       - name: Cache compiled Rust dependencies

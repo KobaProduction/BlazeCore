@@ -16,6 +16,80 @@ ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 
 
+class ReleaseInputTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.source = self.commit("src/lib.rs")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+    def commit(self, *names):
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as stream:
+                stream.write("test\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "test")
+        return self.git("rev-parse", "HEAD")
+
+    def policy(self, mode, base, tip, checkout=None):
+        output = subprocess.check_output(
+            [sys.executable, ROOT / "scripts/release_inputs.py", mode, base, tip],
+            cwd=checkout or self.root, text=True,
+        )
+        return output.strip()
+
+    def test_workflow_uses_the_same_release_paths(self):
+        from release_inputs import PATHS
+
+        workflow = (ROOT / ".github/workflows/build.yml").read_text()
+        expected = "".join(f"      - '{path}'\n" for path in PATHS)
+        self.assertIn(f"    paths:\n{expected}  workflow_dispatch:", workflow)
+
+    def test_docs_ci_and_tests_do_not_release(self):
+        tip = self.commit(
+            "docs/src/content/docs/zh-cn/operations/management-api.md", "docs/package.json",
+            "README.md", "CHANGELOG.md", ".github/workflows/build.yml", "scripts/test-release.py",
+            "src/tests.rs", "src/foo/tests/a.rs", "src/foo/bar_tests.rs", "src/foo/bar_tests/a.rs",
+            "vendor/h2/README.md", "vendor/h2/tests/a.rs", "tests/integration.rs", "examples/a.json",
+        )
+        self.assertEqual(self.policy("changed", self.source, tip), "changed=false")
+
+    def test_runtime_changes_include_mixed_pushes_and_removals(self):
+        for path in [
+            "src/lib.rs", "src/xhttp/browser.html", "src/domain/Cargo.toml",
+            "vendor/h2/src/lib.rs", "Cargo.lock", "Cargo.toml", "build.rs",
+            ".cargo/config.toml", "rust-toolchain.toml", "THIRD_PARTY_NOTICES.md",
+        ]:
+            with self.subTest(path=path):
+                before = self.git("rev-parse", "HEAD")
+                tip = self.commit("docs/a.md", path)
+                self.assertEqual(self.policy("changed", before, tip), "changed=true")
+        self.git("mv", "src/lib.rs", "docs/removed.md")
+        self.assertEqual(self.policy("changed", tip, self.commit("README.md")), "changed=true")
+
+    def test_publication_survives_only_non_source_commits(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        checkout = Path(tmp.name) / "checkout"
+        self.git("clone", "-q", "--depth=1", self.root.as_uri(), str(checkout))
+        docs = self.commit("docs/a.md")
+        self.assertEqual(self.policy("current", self.source, docs, checkout), "true")
+        code = self.commit("src/lib.rs")
+        self.assertEqual(self.policy("current", self.source, code, checkout), "false")
+        self.git("revert", "--no-edit", "HEAD")
+        reverted = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.policy("current", self.source, reverted, checkout), "false")
+        self.assertEqual(self.policy("current", docs, self.source, checkout), "false")
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()

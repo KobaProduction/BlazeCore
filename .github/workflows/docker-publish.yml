@@ -370,12 +370,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check out publication policy
+        if: github.ref == 'refs/heads/master'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Advance master tag
         if: github.ref == 'refs/heads/master'
         run: |
           set -euo pipefail
           head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/master" --jq .commit.sha)"
-          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+          current=$(python3 scripts/release_inputs.py current "$GITHUB_SHA" "$head_sha")
+          if [ "$current" != true ]; then
             echo "Master is now ${head_sha}; leaving :master unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi

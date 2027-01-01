@@ -3,7 +3,13 @@ name: Kernel TUN
 on:
   push:
     branches: [master]
+    paths: &checks
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'THIRD_PARTY_NOTICES.md'
   pull_request:
+    paths: *checks
   workflow_dispatch:
 
 env:

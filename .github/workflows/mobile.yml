@@ -7,7 +7,12 @@ on:
         required: true
         type: string
   pull_request:
-    branches: [ master ]
+    branches: [master]
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'THIRD_PARTY_NOTICES.md'
   workflow_dispatch:
 
 env:
