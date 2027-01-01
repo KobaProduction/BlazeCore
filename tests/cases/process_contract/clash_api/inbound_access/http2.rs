@@ -77,9 +77,9 @@ async fn grant_naive(fixture: &Fixture) {
 
 async fn open_pair(carrier: &mut SendRequest<Bytes>, target: &str) -> (Tunnel, Tunnel) {
     let (mut send_first, mut first) =
-        naive_connect(carrier, target, "first:fixture-one", StatusCode::OK).await;
+        basic_connect(carrier, target, "first:fixture-one", StatusCode::OK).await;
     let (mut send_second, mut second) =
-        naive_connect(carrier, target, "second:fixture-two", StatusCode::OK).await;
+        basic_connect(carrier, target, "second:fixture-two", StatusCode::OK).await;
     send_first
         .send_data(Bytes::from_static(b"one"), false)
         .unwrap();
@@ -92,7 +92,7 @@ async fn open_pair(carrier: &mut SendRequest<Bytes>, target: &str) -> (Tunnel, T
 }
 
 async fn open_datagrams(carrier: &mut SendRequest<Bytes>, udp: std::net::SocketAddr) -> Tunnel {
-    let (mut send_udp, mut datagrams) = naive_connect(
+    let (mut send_udp, mut datagrams) = basic_connect(
         carrier,
         "sp.v2.udp-over-tcp.arpa:0",
         "first:fixture-one",
@@ -154,7 +154,7 @@ async fn check_ack(stream: &mut tokio::net::TcpStream) {
     assert_eq!(acknowledgement, [0, 0]);
 }
 
-async fn open_h2_client(
+pub(super) async fn open_h2_client(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
 ) -> (SendRequest<Bytes>, AbortOnDropHandle<()>) {
     let (request, connection) = timeout(Duration::from_secs(3), h2::client::handshake(stream))
@@ -203,7 +203,7 @@ fn send_payload(
     send.send_data(request.into(), false).unwrap();
 }
 
-async fn assert_h2_data(body: &mut h2::RecvStream, expected: &[u8]) {
+pub(super) async fn assert_h2_data(body: &mut h2::RecvStream, expected: &[u8]) {
     let data = timeout(Duration::from_secs(3), async {
         let mut data = Vec::new();
         while data.len() < expected.len() {
@@ -250,7 +250,7 @@ async fn open_naive_h2(
     open_h2_client(stream).await
 }
 
-async fn naive_connect(
+pub(super) async fn basic_connect(
     carrier: &mut SendRequest<Bytes>,
     destination: &str,
     credentials: &str,
@@ -274,7 +274,7 @@ async fn naive_connect(
 }
 
 async fn assert_naive_denied(carrier: &mut SendRequest<Bytes>, destination: &str) {
-    let (_send, mut body) = naive_connect(
+    let (_send, mut body) = basic_connect(
         carrier,
         destination,
         "first:fixture-one",

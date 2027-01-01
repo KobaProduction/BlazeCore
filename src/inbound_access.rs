@@ -19,9 +19,12 @@ use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::vmess::inbound_key::InboundKey;
 
 mod credentials;
+pub(crate) mod proxy;
 mod scoped;
 mod tuic;
-pub(crate) use credentials::{CredentialInput, GrantChange, GrantInput, PrepareError};
+#[cfg(test)]
+use credentials::CredentialInput;
+pub(crate) use credentials::{GrantChange, GrantInput, PrepareError};
 use scoped::AccessLimits;
 pub(crate) use scoped::ScopedInboundAccess;
 pub(crate) use tuic::TuicCredential;
@@ -46,6 +49,7 @@ pub(crate) struct PreparedChange {
 pub(crate) struct InboundAccess {
     pub(crate) traffic: Arc<crate::traffic::Registry>,
     epoch: Arc<str>,
+    pub(crate) scope_protocol: Option<&'static str>,
     state: Mutex<State>,
     limits: Arc<AccessLimits>,
     vmess_probes: Arc<Semaphore>,
@@ -68,6 +72,7 @@ struct Identity {
     subject_id: String,
     protocol: &'static str,
     device_id: Option<String>,
+    proxy_password: Option<Credential>,
 }
 
 struct Account {
@@ -86,8 +91,7 @@ struct Lease {
 
 pub struct AccessSession {
     accounting: Arc<Attribution>,
-    _permit: OwnedSemaphorePermit,
-    _subject_permit: OwnedSemaphorePermit,
+    _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 tokio::task_local! {
@@ -112,7 +116,13 @@ impl AccessSession {
         &self,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        let mut deadline = self.accounting.deadline.clone();
+        let Some(mut deadline) = self.accounting.deadline.clone() else {
+            return tokio::select! {
+                biased;
+                _ = self.accounting.revoked.cancelled() => Err(access_ended()),
+                result = work => result,
+            };
+        };
         tokio::pin!(work);
         loop {
             let current = *deadline.borrow_and_update();
@@ -178,6 +188,7 @@ impl Default for InboundAccess {
     fn default() -> Self {
         Self {
             epoch: crate::uuid_util::generate_uuid().into(),
+            scope_protocol: None,
             traffic: Arc::default(),
             state: Mutex::new(State::default()),
             limits: Arc::new(AccessLimits::default()),
@@ -199,6 +210,14 @@ impl InboundAccess {
     }
 
     pub(crate) fn login(&self, credential: Credential) -> Option<AccessSession> {
+        self.authenticate(credential, None)
+    }
+
+    fn authenticate(
+        &self,
+        credential: Credential,
+        proxy: Option<(Credential, &'static str)>,
+    ) -> Option<AccessSession> {
         let state = self.state.lock();
         let grant = state.directory.lookup(credential)?;
         let account = state.accounts.get(&grant.subject)?;
@@ -206,16 +225,9 @@ impl InboundAccess {
         if Instant::now() >= *lease.deadline.borrow() {
             return None;
         }
-        Some(AccessSession {
-            accounting: Arc::new(Attribution {
-                totals: account.accounting.clone(),
-                identity: account.identities.get(&credential).cloned(),
-                deadline: lease.deadline.subscribe(),
-                revoked: lease.revoked.clone(),
-            }),
-            _permit: account.permits.clone().try_acquire_owned().ok()?,
-            _subject_permit: account.subject_permits.clone().try_acquire_owned().ok()?,
-        })
+        let identity = account.identities.get(&credential).cloned();
+        let identity = proxy::verify(identity, proxy)?;
+        account.session(lease, identity)
     }
 
     pub(crate) fn apply(

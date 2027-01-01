@@ -388,7 +388,7 @@ fn vision_users(protocol: &Protocol, services: &HandlerServices) -> io::Result<V
     let users = crate::vless::vless_server_handler::VlessUsers::for_runtime(
         user_id.as_deref(),
         *managed_users,
-        || services.managed_vless(),
+        || services.managed_access(),
     )?;
     Ok((users, *udp_enabled, fallback.clone()))
 }

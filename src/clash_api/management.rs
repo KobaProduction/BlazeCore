@@ -249,6 +249,7 @@ fn config_capabilities() -> serde_json::Value {
 fn add_observation_capabilities(capabilities: &mut serde_json::Value) {
     capabilities["log_channels"] = value!(1);
     capabilities["traffic_stats"] = value!(1);
+    capabilities["proxy_users"] = value!(1);
     capabilities["shared_inbound_subject"] = value!(1);
     capabilities["traffic_max_series"] = value!(crate::traffic::MAX_SERIES);
     capabilities["traffic_max_page"] = value!(super::traffic::MAX_PAGE);

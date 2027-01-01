@@ -29,8 +29,7 @@ fn tls_target(name: &str) -> TlsServerConfig {
         client_fingerprints: NoneOrSome::None,
         vision: false,
         protocol: ServerProxyConfig::Http {
-            username: None,
-            password: None,
+            auth: Default::default(),
         },
         override_rules: NoneOrSome::None,
     }
@@ -58,8 +57,7 @@ fn websocket_target() -> WebsocketServerConfig {
         matching_path: Some("/ws".to_string()),
         matching_headers: None,
         protocol: ServerProxyConfig::Http {
-            username: None,
-            password: None,
+            auth: Default::default(),
         },
         ping_type: WebsocketPingType::PingFrame,
         override_rules: NoneOrSome::None,
@@ -84,8 +82,11 @@ fn create_test_server_config_http() -> ServerConfig {
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
             .into(),
         protocol: ServerProxyConfig::Http {
-            username: Some("user".to_string()),
-            password: Some("pass".to_string()),
+            auth: super::super::ProxyAuthConfig {
+                username: Some("user".to_string()),
+                password: Some("pass".to_string()),
+                ..Default::default()
+            },
         },
         transport: Transport::Tcp,
         tcp_settings: Some(ServerTcpConfig::default()),
@@ -102,8 +103,7 @@ fn create_test_server_config_socks() -> ServerConfig {
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1080)
             .into(),
         protocol: ServerProxyConfig::Socks {
-            username: None,
-            password: None,
+            auth: Default::default(),
             udp_enabled: false,
         },
         transport: Transport::Tcp,

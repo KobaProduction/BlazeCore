@@ -216,6 +216,50 @@ fn check_client_keys(config: ShadowsocksConfig, expected: bool) {
     assert_eq!(result.is_ok(), expected);
 }
 #[test]
+fn proxy_users_require_a_single_unambiguous_source() {
+    for kind in [
+        "socks",
+        "socks5",
+        "http",
+        "mixed",
+        "http+socks",
+        "socks+http",
+    ] {
+        let user = json!({"username":"alex","password":"one"});
+        let second = json!({"username":"sam","password":"two"});
+        assert!(server_auth(kind, json!({"users":[user,second]})).is_ok());
+        assert!(server_auth(kind, json!({"managed_users":true})).is_ok());
+        for fields in invalid_proxy_fields(&user) {
+            assert!(
+                server_auth(kind, fields.clone()).is_err(),
+                "{kind} {fields}"
+            );
+        }
+    }
+}
+
+fn invalid_proxy_fields(user: &serde_json::Value) -> Vec<serde_json::Value> {
+    vec![
+        json!({"users":[]}),
+        json!({"users":null}),
+        json!({"users":user}),
+        json!({"user":[user]}),
+        json!({"managed_user":true}),
+        json!({"username":null,"password":null}),
+        json!({"managed_users":false}),
+        json!({"users":[user], "username":"test","password":"one"}),
+        json!({"users":[user],"password":null}),
+        json!({"users":[user],"managed_users":true}),
+        json!({"users":[user,{"username":"alex","password":"changed"}]}),
+        json!({"users":[{"username":"alex"}]}),
+        json!({"users":[{"username":"","password":"a"}]}),
+        json!({"users":[{"username":"a","password":""}]}),
+        json!({"users":[{"username":"a","password":"a","extra":true}]}),
+        json!({"username":"user","password":"pass","managed_users":true}),
+    ]
+}
+
+#[test]
 fn optional_server_auth_preserves_no_auth_and_http_empty_username() {
     for protocol in ["http", "socks", "mixed"] {
         check_optional(protocol);
@@ -243,10 +287,14 @@ fn check_optional(protocol_type: &str) {
     }
 }
 fn check_pair(protocol_type: &str, username: Option<&str>, password: Option<&str>, expected: bool) {
-    let protocol = serde_json::from_value(json!({
-        "type": protocol_type, "username": username, "password": password
-    }))
-    .unwrap();
+    let mut fields = json!({"type":protocol_type});
+    if let Some(user) = username {
+        fields["username"] = json!(user);
+    }
+    if let Some(pass) = password {
+        fields["password"] = json!(pass);
+    }
+    let protocol = serde_json::from_value(fields).unwrap();
     assert_eq!(
         validate_server_auth(&protocol).is_ok(),
         expected,

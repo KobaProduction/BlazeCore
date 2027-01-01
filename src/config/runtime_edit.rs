@@ -37,7 +37,7 @@ impl Edit {
         };
         let keys = pointer(&path)?;
         let path: Vec<&str> = keys.iter().map(String::as_str).collect();
-        if !allowed(document, &path) {
+        if !allowed(document, &path) && !setting_proxy_users(document, &path, value.as_ref()) {
             return Err(invalid("configuration path is not editable"));
         }
         if value.is_some() && matches!(path.as_slice(), ["settings", "anti_dpi_profiles", _]) {
@@ -62,6 +62,17 @@ fn descend<'a>(document: &'a mut Value, parents: &[&str]) -> io::Result<&'a mut 
         }
         .ok_or_else(missing)
     })
+}
+
+fn setting_proxy_users(document: &Value, path: &[&str], value: Option<&Value>) -> bool {
+    let ["inbounds", tag, "protocol", "users"] = path else {
+        return false;
+    };
+    value.is_some_and(Value::is_array)
+        && matches!(
+            protocol(document, "inbounds", tag),
+            Some("http" | "socks" | "socks5" | "mixed" | "socks+http" | "http+socks")
+        )
 }
 
 fn editable_protocol(document: &Value, section: &str, name: &str, rest: &[&str]) -> bool {

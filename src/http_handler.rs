@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::inbound_access::proxy::ProxyAuth;
+use crate::inbound_access::{AccessSession, authenticated_setup};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use log::debug;
-use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 
 use crate::address::{Address, NetLocation, ResolvedLocation};
@@ -18,7 +19,7 @@ use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
 
-const PROXY_AUTH_HEADER_PREFIX: &str = "proxy-authorization: basic ";
+const PROXY_AUTH_HEADER_PREFIX: &str = "proxy-authorization";
 const CONNECTION_HEADER_PREFIX: &str = "connection: ";
 const PROXY_CONNECTION_HEADER_PREFIX: &str = "proxy-connection: ";
 
@@ -53,23 +54,36 @@ fn create_http_auth_token(username: &str, password: &str) -> String {
 
 #[derive(Debug)]
 pub struct HttpTcpServerHandler {
-    auth_token: Option<String>,
+    auth: Option<ProxyAuth>,
     ingress: crate::tcp::ingress::IngressCapability,
     resolver: Arc<dyn Resolver>,
     resources: Arc<crate::resources::ResourceScope>,
 }
 
 impl HttpTcpServerHandler {
+    #[cfg(test)]
     pub fn new(
         auth_credentials: Option<(String, String)>,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
         resources: &Arc<crate::resources::ResourceScope>,
     ) -> Self {
-        let auth_token = auth_credentials
-            .map(|(username, password)| create_http_auth_token(&username, &password));
+        Self::for_runtime(
+            ProxyAuth::fixture(auth_credentials),
+            proxy_selector,
+            resolver,
+            resources,
+        )
+    }
+
+    pub(crate) fn for_runtime(
+        auth: Option<ProxyAuth>,
+        proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        resources: &Arc<crate::resources::ResourceScope>,
+    ) -> Self {
         Self {
-            auth_token,
+            auth,
             ingress: proxy_selector.into(),
             resolver,
             resources: resources.clone(),
@@ -85,7 +99,7 @@ impl TcpServerHandler for HttpTcpServerHandler {
     ) -> std::io::Result<TcpServerSetupResult> {
         let stream_reader = StreamReader::new();
         setup_http_server_stream_inner(
-            self.auth_token.as_deref(),
+            self.auth.as_ref(),
             HttpInput::new(server_stream, stream_reader),
             self.ingress.clone(),
             self.resolver.clone(),
@@ -115,7 +129,7 @@ impl HttpInput {
 ///
 /// Takes ownership of `server_stream` and returns it in the result.
 pub(crate) async fn setup_http_server_stream_inner(
-    auth_token: Option<&str>,
+    auth_token: Option<&ProxyAuth>,
     mut input: HttpInput,
     ingress: crate::tcp::ingress::IngressCapability,
     resolver: Arc<dyn Resolver>,
@@ -123,7 +137,7 @@ pub(crate) async fn setup_http_server_stream_inner(
 ) -> std::io::Result<TcpServerSetupResult> {
     if is_http2_preface(&mut input.stream, &mut input.reader).await? {
         let stream = input.replay();
-        let auth = auth_token.map(str::to_owned);
+        let auth = auth_token.cloned();
         return Ok(TcpServerSetupResult::Session(Box::pin(async move {
             if let Err(error) =
                 crate::http2::server::serve(stream, auth, ingress, resolver, &resources).await
@@ -132,8 +146,8 @@ pub(crate) async fn setup_http_server_stream_inner(
             }
         })));
     }
-    let draft = input.request(auth_token).await?;
-    Ok(draft.forward(input.stream, ingress))
+    let (draft, session) = input.request(auth_token).await?;
+    authenticated_setup(session, async { Ok(draft.forward(input.stream, ingress)) }).await
 }
 impl HttpForwardDraft {
     fn forward(
@@ -170,23 +184,6 @@ async fn is_http2_preface(
         }
     }
     Ok(true)
-}
-async fn validate_http_auth_header(
-    stream: &mut Box<dyn AsyncStream>,
-    version: &str,
-    value: &[u8],
-    expected: &str,
-    message: &'static str,
-) -> std::io::Result<()> {
-    if !bool::from(value.ct_eq(expected.as_bytes())) {
-        debug!("Received incorrect HTTP proxy authentication");
-        authentication_challenge(stream, version).await?;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            message,
-        ));
-    }
-    Ok(())
 }
 
 pub struct HttpTcpClientHandler {

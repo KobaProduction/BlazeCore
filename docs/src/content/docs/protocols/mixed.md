@@ -9,6 +9,8 @@ The field sketches below contain placeholders, not runnable values. Use a comple
 
 ## Server
 
+Replace the single pair with a nonempty `users: [{"username":"alex","password":"replace-me"}]` list or `managed_users: true`. Choose one form. Duplicate usernames are rejected. Omitting all forms permits anonymous access. See [proxy users and accounting](/operations/management-api/#proxy-users-for-waylane-node).
+
 ```json
 {
   "protocol": {

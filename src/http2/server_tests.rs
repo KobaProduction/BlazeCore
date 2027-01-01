@@ -7,6 +7,12 @@ async fn serve_fixture(
     resolver: Arc<dyn Resolver>,
     resources: Arc<ResourceScope>,
 ) -> io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let auth = ProxyAuth::fixture(auth.map(|token| {
+        let pair = String::from_utf8(STANDARD.decode(token).unwrap()).unwrap();
+        let (user, pass) = pair.split_once(':').unwrap();
+        (user.into(), pass.into())
+    }));
     super::serve(stream, auth, capability, resolver, &resources).await
 }
 

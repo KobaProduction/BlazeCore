@@ -221,7 +221,7 @@ mod tests {
             connection_success_response,
             need_initial_flush,
             ..
-        } = result
+        } = result.into_setup()
         else {
             panic!("expected TCP forwarding")
         };

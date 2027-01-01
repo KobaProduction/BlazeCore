@@ -57,6 +57,14 @@ pub enum TcpServerSetupResult {
 }
 
 impl TcpServerSetupResult {
+    #[cfg(test)]
+    pub(crate) fn into_setup(self) -> Self {
+        match self {
+            Self::Authorized(pair) => pair.1,
+            result => result,
+        }
+    }
+
     pub fn set_need_initial_flush(&mut self, required: bool) {
         match self {
             Self::TcpForward {

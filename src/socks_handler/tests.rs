@@ -173,7 +173,7 @@ async fn server_flushes_each_negotiation_reply() {
 
         let TcpServerSetupResult::TcpForward {
             remote_location, ..
-        } = bounded(setup).await.unwrap().unwrap()
+        } = bounded(setup).await.unwrap().unwrap().into_setup()
         else {
             panic!("expected TCP forwarding");
         };
@@ -453,7 +453,7 @@ async fn acknowledge(handler: SocksTcpServerHandler, server_stream: DuplexStream
         stream: mut tunnel,
         connection_success_response: Some(response),
         ..
-    } = bounded(server).await.unwrap()
+    } = bounded(server).await.unwrap().into_setup()
     else {
         panic!("expected TCP forwarding with a deferred CONNECT reply");
     };

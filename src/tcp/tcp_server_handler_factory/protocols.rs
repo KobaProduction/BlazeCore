@@ -12,13 +12,13 @@ impl Routing<'_> {
     ) -> io::Result<Handler> {
         let services = &*scope.services;
         match protocol {
-            Http { username, password } => Ok(Box::new(HttpTcpServerHandler::new(
-                create_auth_credentials(username, password),
+            Http { auth } => Ok(Box::new(HttpTcpServerHandler::for_runtime(
+                services.proxy_auth(auth, "http")?,
                 self.selector.clone(),
                 self.resolver.clone(),
                 &services.resources,
             ))),
-            Socks { .. } | Mixed { .. } => Ok(self.socks(protocol, services)),
+            Socks { .. } | Mixed { .. } => self.socks(protocol, services),
             Shadowsocks {
                 config,
                 udp_enabled,
@@ -31,23 +31,26 @@ impl Routing<'_> {
         }
     }
 
-    fn socks(self, protocol: Protocol, services: &HandlerServices) -> Handler {
-        let mixed = matches!(protocol, Mixed { .. });
-        let (auth, udp) = socks_settings(protocol);
+    fn socks(self, protocol: Protocol, services: &HandlerServices) -> io::Result<Handler> {
+        let (config, udp, protocol) = match protocol {
+            Socks { auth, udp_enabled } => (auth, udp_enabled, "socks5"),
+            Mixed { auth, udp_enabled } => (auth, udp_enabled, "mixed"),
+            _ => unreachable!(),
+        };
+        let auth = services.proxy_auth(config, protocol)?;
         let ip = self
             .bind_ip
             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let routing = services.socks_routing(self.selector);
         let resolver = self.resolver.clone();
-        if mixed {
-            Box::new(MixedTcpServerHandler::for_runtime(
+        if protocol == "mixed" {
+            return Ok(Box::new(MixedTcpServerHandler::for_runtime(
                 auth, udp, ip, routing, resolver,
-            ))
-        } else {
-            Box::new(SocksTcpServerHandler::for_runtime(
-                auth, udp, ip, routing, resolver,
-            ))
+            )));
         }
+        Ok(Box::new(SocksTcpServerHandler::for_runtime(
+            auth, udp, ip, routing, resolver,
+        )))
     }
     fn udp_routes(
         self,
@@ -281,23 +284,6 @@ fn padding(padding_scheme: Option<Vec<String>>) -> io::Result<Arc<PaddingFactory
     Ok(padding)
 }
 
-type SocksCredentials = (String, String);
-
-fn socks_settings(protocol: Protocol) -> (Option<SocksCredentials>, bool) {
-    match protocol {
-        Socks {
-            username,
-            password,
-            udp_enabled,
-        }
-        | Mixed {
-            username,
-            password,
-            udp_enabled,
-        } => (create_auth_credentials(username, password), udp_enabled),
-        _ => unreachable!(),
-    }
-}
 type Fallback = Option<crate::address::NetLocation>;
 fn vless_settings(
     protocol: Protocol,
@@ -314,7 +300,7 @@ fn vless_settings(
         unreachable!()
     };
     let users = VlessUsers::for_runtime(user_id.as_deref(), managed_users, || {
-        services.managed_vless()
+        services.managed_access()
     })?;
     Ok((users, udp_enabled, fallback))
 }

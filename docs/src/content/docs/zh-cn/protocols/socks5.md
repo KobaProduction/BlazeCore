@@ -10,6 +10,8 @@ description: "blazecore socks5 配置。"
 <a id="server"></a>
 ## 服务端
 
+也可以用非空的 `users: [{"username":"alex","password":"replace-me"}]` 或 `managed_users: true` 替代单组用户名和密码。三种方式互斥。禁止重复用户名。全部省略才允许匿名访问。详见[用户管理和流量统计](/zh-cn/operations/management-api/#proxy-users-for-waylane-node)。
+
 ```json
 {
   "protocol": {

@@ -157,27 +157,30 @@ fn parse_url(url: &str, directive: &str, http_version: &str) -> io::Result<(NetL
 impl HttpInput {
     pub(super) async fn request(
         &mut self,
-        auth_token: Option<&str>,
-    ) -> io::Result<HttpForwardDraft> {
+        auth: Option<&ProxyAuth>,
+    ) -> io::Result<(HttpForwardDraft, Option<AccessSession>)> {
         let mut target = Target::parse(self.reader.read_line(&mut self.stream).await?)?;
-        let mut expected = auth_token;
+        let mut session = None;
         loop {
             let line = self.reader.read_line(&mut self.stream).await?;
             if line.is_empty() {
                 break;
             }
-            target.header(&mut self.stream, line, &mut expected).await?;
+            if !target.accept_header(line, auth, &mut session)? {
+                return self.rejected(&target, false).await;
+            }
         }
-        if expected.is_some() {
-            return self.missing(&target).await;
+        if auth.is_some() && session.is_none() {
+            return self.rejected(&target, true).await;
         }
-        Ok(target.finish(&mut self.reader))
+        Ok((target.finish(&mut self.reader), session))
     }
-    async fn missing(&mut self, target: &Target) -> io::Result<HttpForwardDraft> {
+    async fn rejected<T>(&mut self, target: &Target, missing: bool) -> io::Result<T> {
+        debug!("Rejected HTTP proxy authentication");
         authentication_challenge(&mut self.stream, &target.version).await?;
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            target.error(true),
+            target.error(missing),
         ))
     }
 }
@@ -186,30 +189,34 @@ fn connection_header(line: &str) -> bool {
     lower.starts_with(CONNECTION_HEADER_PREFIX) || lower.starts_with(PROXY_CONNECTION_HEADER_PREFIX)
 }
 impl Target {
-    async fn header(
+    fn accept_header(
         &mut self,
-        stream: &mut Box<dyn AsyncStream>,
         line: &str,
-        expected: &mut Option<&str>,
-    ) -> io::Result<()> {
-        let Some(token) = auth_value(line) else {
-            return self.append(line);
+        auth: Option<&ProxyAuth>,
+        session: &mut Option<AccessSession>,
+    ) -> io::Result<bool> {
+        let Some(value) = auth_value(line) else {
+            self.append(line)?;
+            return Ok(true);
         };
-        if let Some(secret) = expected.take() {
-            validate_http_auth_header(stream, &self.version, token, secret, self.error(false))
-                .await?;
+        let Some(auth) = auth else { return Ok(true) };
+        if session.is_some() {
+            return Ok(false);
         }
-        Ok(())
+        *session = auth.basic(value);
+        Ok(session.is_some())
     }
 }
+
 fn auth_value(line: &str) -> Option<&[u8]> {
-    let bytes = line.as_bytes();
-    let size = PROXY_AUTH_HEADER_PREFIX.len();
-    if bytes.len() > size + 1
-        && bytes[..size].eq_ignore_ascii_case(PROXY_AUTH_HEADER_PREFIX.as_bytes())
-    {
-        Some(&bytes[size..])
+    let (name, value) = line.split_once(':')?;
+    if !name.trim().eq_ignore_ascii_case(PROXY_AUTH_HEADER_PREFIX) {
+        return None;
+    }
+    let bytes = value.trim().as_bytes();
+    if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"Basic ") {
+        Some(&bytes[6..])
     } else {
-        None
+        Some(&[])
     }
 }

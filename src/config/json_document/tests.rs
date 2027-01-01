@@ -92,9 +92,7 @@ fn managed_inbound_tagging_requires_explicit_native_mode_and_exact_valid_name() 
         .unwrap()
         .unwrap();
     assert_eq!(
-        tags.iter()
-            .map(ValidatedInboundTag::as_str)
-            .collect::<Vec<_>>(),
+        tags.iter().map(|tag| tag.binding().0).collect::<Vec<_>>(),
         ["Exact.tag-A"]
     );
     assert!(compile_managed_inbound(Some("typo"), "name", protocol.clone()).is_err());
@@ -132,7 +130,7 @@ fn tagged_internal_xhttp_uses_child_identity_without_exposing_a_listener() {
     let configs = source.compile().unwrap();
     let tags = source.managed_access_tags(&configs).unwrap().unwrap();
     assert_eq!(tags.len(), 1);
-    assert_eq!(tags[0].as_str(), "managed-child");
+    assert_eq!(tags[0].binding(), ("managed-child", "vless"));
 }
 
 const CERTIFICATES: &str = r#"{

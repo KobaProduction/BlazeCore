@@ -116,31 +116,13 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 pub(super) fn validate_server_auth(protocol: &Proxy) -> io::Result<()> {
     match protocol {
-        Proxy::Http { username, password } if username.is_some() || password.is_some() => {
-            validate_nonempty_secret(password.as_deref().unwrap_or_default(), "HTTP")
-        }
-        Proxy::Socks {
-            username, password, ..
-        }
-        | Proxy::Mixed {
-            username, password, ..
-        } => validate_socks(username.as_deref(), password.as_deref()),
+        Proxy::Http { auth } => auth.validate("http"),
+        Proxy::Socks { auth, .. } => auth.validate("socks5"),
+        Proxy::Mixed { auth, .. } => auth.validate("mixed"),
         Proxy::Snell { password, .. } => validate_nonempty_secret(password, &protocol.to_string()),
         Proxy::Shadowsocks { config, .. } => validate_server_key(config),
         other => validate_managed_auth(other),
     }
-}
-fn validate_socks(username: Option<&str>, password: Option<&str>) -> io::Result<()> {
-    if username.is_none() && password.is_none() {
-        return Ok(());
-    }
-    let valid = |value: Option<&str>| (1..=255).contains(&value.unwrap_or_default().len());
-    if !valid(username) || !valid(password) {
-        return Err(invalid(
-            "SOCKS/mixed server authentication requires a username and password of 1-255 bytes each",
-        ));
-    }
-    Ok(())
 }
 fn validate_server_key(config: &ShadowsocksConfig) -> io::Result<()> {
     if let ShadowsocksConfig::Legacy { password, .. } = config {
@@ -252,6 +234,9 @@ pub(super) fn validate_managed_inbounds(
 
 pub(super) fn has_managed_users(protocol: &ServerProxyConfig) -> bool {
     match protocol {
+        ServerProxyConfig::Http { auth }
+        | ServerProxyConfig::Socks { auth, .. }
+        | ServerProxyConfig::Mixed { auth, .. } => auth.managed(),
         ServerProxyConfig::Vless { managed_users, .. }
         | ServerProxyConfig::Trojan { managed_users, .. }
         | ServerProxyConfig::Vmess { managed_users, .. }

@@ -22,7 +22,7 @@ pub(super) async fn send_rejection(
 /// * `server_stream` - The client stream.
 /// * `stream_reader` - Buffered input already received from the client.
 pub async fn setup_socks_server_stream_inner(
-    auth_info: Option<&(String, String)>,
+    auth_info: Option<&ProxyAuth>,
     udp_bind_ip: Option<IpAddr>,
     routing: &SocksRouting,
     resolver: &Arc<dyn Resolver>,
@@ -30,9 +30,23 @@ pub async fn setup_socks_server_stream_inner(
     mut stream_reader: StreamReader,
 ) -> std::io::Result<TcpServerSetupResult> {
     negotiate_socks_method(&mut server_stream, &mut stream_reader, auth_info.is_some()).await?;
-    if let Some((username, password)) = auth_info {
-        authenticate_socks_user(&mut server_stream, &mut stream_reader, username, password).await?;
-    }
+    let session = match auth_info {
+        Some(auth) => {
+            Some(authenticate_socks_user(&mut server_stream, &mut stream_reader, auth).await?)
+        }
+        None => None,
+    };
+    let setup = setup_command(udp_bind_ip, routing, resolver, server_stream, stream_reader);
+    authenticated_setup(session, setup).await
+}
+
+async fn setup_command(
+    udp_bind_ip: Option<IpAddr>,
+    routing: &SocksRouting,
+    resolver: &Arc<dyn Resolver>,
+    mut server_stream: Box<dyn AsyncStream>,
+    mut stream_reader: StreamReader,
+) -> std::io::Result<TcpServerSetupResult> {
     let (command, reserved) = read_socks_command(&mut server_stream, &mut stream_reader).await?;
     if command == CMD_UDP_ASSOCIATE {
         return setup_udp_associate(
@@ -144,23 +158,22 @@ async fn method_count(
 async fn authenticate_socks_user(
     server_stream: &mut Box<dyn AsyncStream>,
     stream_reader: &mut StreamReader,
-    target_username: &str,
-    target_password: &str,
-) -> std::io::Result<()> {
+    auth: &ProxyAuth,
+) -> std::io::Result<AccessSession> {
     check_auth_version(server_stream, stream_reader).await?;
     let (username_bytes, password) = read_credentials(server_stream, stream_reader).await?;
-    if !matches_credentials(&username_bytes, password, target_username, target_password) {
+    let Some(session) = auth.login(&username_bytes, password, "socks5") else {
         send_rejection(server_stream, &[VER_AUTH, RESULT_FAILURE]).await?;
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "SOCKS authentication failed",
         ));
-    }
+    };
 
     write_all(server_stream, &[VER_AUTH, RESULT_SUCCESS]).await?;
     server_stream.flush().await?;
 
-    Ok(())
+    Ok(session)
 }
 
 async fn read_credentials<'a>(
@@ -207,19 +220,6 @@ async fn credential<'a>(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
     }
     stream_reader.read_slice(server_stream, length).await
-}
-fn matches_credentials(
-    username_bytes: &[u8],
-    password: &[u8],
-    target_username: &str,
-    target_password: &str,
-) -> bool {
-    // Use constant-time comparison to prevent timing attacks.
-    // Both username and password are compared together to avoid leaking
-    // which one is incorrect.
-    let username_match = target_username.as_bytes().ct_eq(username_bytes);
-    let password_match = target_password.as_bytes().ct_eq(password);
-    (username_match & password_match).unwrap_u8() == 1
 }
 async fn read_socks_command(
     server_stream: &mut Box<dyn AsyncStream>,

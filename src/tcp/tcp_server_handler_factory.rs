@@ -85,7 +85,7 @@ pub(crate) struct HandlerServices {
     pub(super) pending: Arc<super::loopback::Pending>,
     security: ServerSecurity,
     resources: Arc<crate::resources::ResourceScope>,
-    managed_vless: Result<Option<Arc<crate::inbound_access::InboundAccess>>, Arc<std::io::Error>>,
+    managed_access: Result<Option<Arc<crate::inbound_access::InboundAccess>>, Arc<std::io::Error>>,
     workers: WorkerCount,
     egress: EgressSockets,
     unix_udp_control: bool,
@@ -116,7 +116,7 @@ impl HandlerServices {
             pending: Default::default(),
             security: security.clone(),
             resources: factory.resources().clone(),
-            managed_vless: Ok(None),
+            managed_access: Ok(None),
             workers: factory.workers(),
             egress: factory.egress().clone(),
             unix_udp_control: false,
@@ -132,15 +132,15 @@ impl HandlerServices {
         configured_name: Option<&str>,
     ) -> Self {
         let mut services = Self::for_workers(factory, security);
-        // Only managed VLESS consumes this binding; static authentication stays independent.
-        services.managed_vless = factory
+        // Resolve the access partition only for managed credentials.
+        services.managed_access = factory
             .managed_access_for(configured_name)
             .map_err(Arc::new);
         services
     }
 
-    fn managed_vless(&self) -> std::io::Result<Arc<crate::inbound_access::InboundAccess>> {
-        match &self.managed_vless {
+    fn managed_access(&self) -> std::io::Result<Arc<crate::inbound_access::InboundAccess>> {
+        match &self.managed_access {
             Ok(Some(access)) => Ok(Arc::clone(access)),
             Ok(None) => Ok(Arc::clone(self.resources.inbound_access())),
             Err(error) => Err(std::io::Error::new(error.kind(), Arc::clone(error))),
@@ -180,7 +180,7 @@ impl HandlerServices {
 
     fn nested_xhttp(&self) -> Self {
         let mut nested = Self::for_workers(&self.transport(), &self.security);
-        nested.managed_vless = self.managed_vless.clone();
+        nested.managed_access = self.managed_access.clone();
         nested.unix_udp_control = self.unix_udp_control;
         nested
     }
@@ -211,13 +211,15 @@ impl ServiceScope<'_> {
     }
 }
 
-fn create_auth_credentials(
-    username: Option<String>,
-    password: Option<String>,
-) -> Option<(String, String)> {
-    match (&username, &password) {
-        (None, None) => None,
-        _ => Some((username.unwrap_or_default(), password.unwrap_or_default())),
+impl HandlerServices {
+    fn proxy_auth(
+        &self,
+        config: crate::config::server::ProxyAuthConfig,
+        namespace: &'static str,
+    ) -> io::Result<Option<crate::inbound_access::proxy::ProxyAuth>> {
+        crate::inbound_access::proxy::ProxyAuth::build(config, namespace, &self.lifetime, || {
+            self.managed_access()
+        })
     }
 }
 

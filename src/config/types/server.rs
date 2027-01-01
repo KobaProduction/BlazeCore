@@ -73,6 +73,8 @@ impl serde::Serialize for NaiveFallbackConfig {
 // Forward declarations for client types (used in ShadowTlsRemoteHandshake)
 use super::client::ClientConfig;
 
+mod proxy_auth;
+pub use proxy_auth::ProxyAuthConfig;
 mod codec;
 mod decode;
 mod display;
@@ -287,25 +289,13 @@ pub enum ServerProxyConfig {
     #[serde(rename = "http_router")]
     HttpRouter(Box<crate::http_router::HttpConfig>),
     Http {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_proxy_password",
-            skip_serializing_if = "Option::is_none"
-        )]
-        password: Option<String>,
+        #[serde(flatten, deserialize_with = "proxy_auth::decode")]
+        auth: ProxyAuthConfig,
     },
     #[serde(alias = "socks5")]
     Socks {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_proxy_password",
-            skip_serializing_if = "Option::is_none"
-        )]
-        password: Option<String>,
+        #[serde(flatten, deserialize_with = "proxy_auth::decode")]
+        auth: ProxyAuthConfig,
         /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP).
         /// When false (default), UDP ASSOCIATE returns "command not supported".
         #[serde(default = "default_true")]
@@ -436,14 +426,8 @@ pub enum ServerProxyConfig {
     /// Similar to mihomo's mixed-port feature.
     #[serde(alias = "http+socks", alias = "socks+http")]
     Mixed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_proxy_password",
-            skip_serializing_if = "Option::is_none"
-        )]
-        password: Option<String>,
+        #[serde(flatten, deserialize_with = "proxy_auth::decode")]
+        auth: ProxyAuthConfig,
         /// Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
         #[serde(default = "default_true")]
         udp_enabled: bool,

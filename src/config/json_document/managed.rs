@@ -1,4 +1,4 @@
-//! Managed VLESS listener names and validation of tagged server protocols.
+//! Managed listener names and validation of tagged server protocols.
 use super::{Config, Source};
 use crate::config::ServerProxyConfig as Protocol;
 
@@ -12,7 +12,7 @@ pub(super) enum ManagedAccessMode {
 
 /// Only a validated configured server name may key a managed scope.
 #[derive(Clone, Debug)]
-pub(crate) struct ValidatedInboundTag(String);
+pub(crate) struct ValidatedInboundTag(String, &'static str);
 
 impl Source {
     pub(in crate::config) fn managed_access_tags(
@@ -36,10 +36,11 @@ impl Source {
         let mut tags = Vec::new();
         for config in configs {
             if let Config::Server(server) = config
-                && scoped_managed_vless(&server.protocol)?
+                && let Some(protocol) = scoped_managed_protocol(&server.protocol)?
             {
                 tags.push(ValidatedInboundTag::new(
                     server.name.as_deref().unwrap_or_default(),
+                    protocol,
                 )?);
             }
         }
@@ -60,10 +61,13 @@ fn require_management(configs: &[Config]) -> Result<(), String> {
     Ok(())
 }
 
-fn scoped_managed_vless(protocol: &Protocol) -> Result<bool, String> {
+fn scoped_managed_protocol(protocol: &Protocol) -> Result<Option<&'static str>, String> {
     use Protocol::*;
     match protocol {
-        Vless { managed_users, .. } => Ok(*managed_users),
+        Vless { managed_users, .. } => Ok(managed_users.then_some("vless")),
+        Socks { auth, .. } => Ok(auth.managed().then_some("socks5")),
+        Http { auth } => Ok(auth.managed().then_some("http")),
+        Mixed { auth, .. } => Ok(auth.managed().then_some("mixed")),
         Trojan { managed_users, .. }
         | Vmess { managed_users, .. }
         | Anytls { managed_users, .. }
@@ -71,37 +75,32 @@ fn scoped_managed_vless(protocol: &Protocol) -> Result<bool, String> {
         | TuicV5 { managed_users, .. }
         | Naiveproxy { managed_users, .. } => unsupported_managed(*managed_users),
         Tls { .. } | Websocket { .. } | SudokuMask(_) | Xhttp(_) => scoped_transport(protocol),
-        Wireguard(_)
-        | HttpRouter(_)
-        | Http { .. }
-        | Socks { .. }
-        | Shadowsocks { .. }
-        | Snell { .. }
-        | PortForward { .. }
-        | Mixed { .. } => Ok(false),
+        Wireguard(_) | HttpRouter(_) | Shadowsocks { .. } | Snell { .. } | PortForward { .. } => {
+            Ok(None)
+        }
     }
 }
 
-fn scoped_transport(protocol: &Protocol) -> Result<bool, String> {
+fn scoped_transport(protocol: &Protocol) -> Result<Option<&'static str>, String> {
     match protocol {
         Protocol::Websocket { targets } => {
             scoped_managed_children(targets.iter().map(|t| &t.protocol))
         }
-        Protocol::SudokuMask(config) => scoped_managed_vless(&config.protocol),
-        Protocol::Xhttp(config) => scoped_managed_vless(&config.protocol),
+        Protocol::SudokuMask(config) => scoped_managed_protocol(&config.protocol),
+        Protocol::Xhttp(config) => scoped_managed_protocol(&config.protocol),
         _ => scoped_tls(protocol),
     }
 }
 
-fn unsupported_managed(managed: bool) -> Result<bool, String> {
+fn unsupported_managed(managed: bool) -> Result<Option<&'static str>, String> {
     if managed {
         Err("unsupported_tagged_managed_protocol at /inbounds".into())
     } else {
-        Ok(false)
+        Ok(None)
     }
 }
 
-fn scoped_tls(protocol: &Protocol) -> Result<bool, String> {
+fn scoped_tls(protocol: &Protocol) -> Result<Option<&'static str>, String> {
     let Protocol::Tls {
         tls_targets,
         default_tls_target,
@@ -124,15 +123,19 @@ fn scoped_tls(protocol: &Protocol) -> Result<bool, String> {
 
 fn scoped_managed_children<'a>(
     mut children: impl Iterator<Item = &'a Protocol>,
-) -> Result<bool, String> {
-    // All branches must be checked, even after finding one managed VLESS leaf.
-    children.try_fold(false, |found, child| {
-        Ok(scoped_managed_vless(child)? || found)
+) -> Result<Option<&'static str>, String> {
+    // A tagged directory must never transfer grants to a different protocol.
+    children.try_fold(None, |found, child| {
+        let next = scoped_managed_protocol(child)?;
+        if found.is_some() && next.is_some() && found != next {
+            return Err("multiple_managed_protocols_at_one_tag at /inbounds".into());
+        }
+        Ok(found.or(next))
     })
 }
 
 impl ValidatedInboundTag {
-    fn new(name: &str) -> Result<Self, String> {
+    fn new(name: &str, protocol: &'static str) -> Result<Self, String> {
         if !(1..=64).contains(&name.len())
             || !name.as_bytes()[0].is_ascii_alphanumeric()
             || !name
@@ -141,10 +144,10 @@ impl ValidatedInboundTag {
         {
             return Err("invalid_managed_inbound_tag at /inbounds".into());
         }
-        Ok(Self(name.to_owned()))
+        Ok(Self(name.to_owned(), protocol))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    pub(crate) fn binding(&self) -> (&str, &'static str) {
+        (&self.0, self.1)
     }
 }

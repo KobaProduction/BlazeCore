@@ -54,7 +54,7 @@ fn assert_connect(result: TcpServerSetupResult) {
         connection_success_response,
         initial_remote_data,
         ..
-    } = result
+    } = result.into_setup()
     else {
         panic!("expected TCP forwarding");
     };
@@ -102,7 +102,7 @@ fn assert_forward(result: TcpServerSetupResult) {
         connection_success_response,
         initial_remote_data,
         ..
-    } = result
+    } = result.into_setup()
     else {
         panic!("expected TCP forwarding");
     };

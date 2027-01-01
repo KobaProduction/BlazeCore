@@ -90,8 +90,7 @@ async fn partial_tuic_startup_releases_earlier_listeners() {
 #[tokio::test]
 async fn partial_generic_quic_startup_releases_earlier_listeners() {
     assert_partial_startup_cleanup(ResolvedServerProxyConfig::Http {
-        username: None,
-        password: None,
+        auth: Default::default(),
     })
     .await;
 }

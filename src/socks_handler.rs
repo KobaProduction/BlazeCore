@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use crate::inbound_access::proxy::ProxyAuth;
+use crate::inbound_access::{AccessSession, authenticated_setup};
 use async_trait::async_trait;
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation, ResolvedLocation};
@@ -130,7 +131,7 @@ impl SocksRouting {
 
 #[derive(Debug)]
 pub struct SocksTcpServerHandler {
-    auth_info: Option<(String, String)>,
+    auth_info: Option<ProxyAuth>,
     /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP)
     udp_enabled: bool,
     /// IP address to bind UDP sockets on (same as TCP server)
@@ -167,7 +168,7 @@ impl SocksTcpServerHandler {
             &crate::socket_util::EgressSockets::Standalone,
         );
         Self::for_runtime(
-            auth_info,
+            ProxyAuth::fixture(auth_info),
             udp_bind_ip.is_some(),
             udp_bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
             routing,
@@ -176,7 +177,7 @@ impl SocksTcpServerHandler {
     }
 
     pub(crate) fn for_runtime(
-        auth_info: Option<(String, String)>,
+        auth_info: Option<ProxyAuth>,
         udp_enabled: bool,
         bind_ip: IpAddr,
         routing: SocksRouting,

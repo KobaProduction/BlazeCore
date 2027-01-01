@@ -133,8 +133,7 @@ fn server(servers: &[&str]) -> Config {
     let bind = NetLocationPortRange::new(ip, vec![1234]).unwrap();
     let dns = dns_settings(servers);
     let protocol = ServerProxyConfig::Http {
-        username: None,
-        password: None,
+        auth: Default::default(),
     };
     Config::Server(ServerConfig {
         name: None,

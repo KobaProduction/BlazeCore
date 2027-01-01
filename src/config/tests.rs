@@ -58,13 +58,26 @@ fn malformed_proxy_passwords_are_redacted_when_decoding_json() {
         (true, "http"),
     ] {
         assert_redaction(client, json!({"type":protocol,"password":MARKER}));
+        check_nullable_password(client, protocol);
         for valid in [
             json!({"type": protocol}),
-            json!({"type": protocol, "password": null}),
             json!({"type": protocol, "password": MARKER.to_string()}),
         ] {
             assert!(load_config_str(&test_document(client, valid).to_string()).is_ok());
         }
+    }
+}
+
+fn check_nullable_password(client: bool, protocol: &str) {
+    let null = json!({"type":protocol,"password":null});
+    if client {
+        assert!(load_config_str(&test_document(true, null).to_string()).is_ok());
+    } else {
+        assert_redaction(false, null);
+        assert_redaction(
+            false,
+            json!({"type":protocol,"users":[{"username":"fixture","password":MARKER}]}),
+        );
     }
 }
 

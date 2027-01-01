@@ -1,8 +1,8 @@
 use std::{io, sync::Arc, time::Duration};
 
+use crate::inbound_access::{AccessSession, proxy::ProxyAuth};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
-use subtle::ConstantTimeEq;
 use tokio::task::JoinSet;
 
 use crate::address::NetLocation;
@@ -22,7 +22,7 @@ mod tests;
 
 pub(crate) async fn serve(
     stream: Box<dyn AsyncStream>,
-    auth_token: Option<String>,
+    auth_token: Option<ProxyAuth>,
     capability: impl Into<IngressCapability> + Send,
     resolver: Arc<dyn Resolver>,
     resources: &Arc<ResourceScope>,
@@ -66,7 +66,7 @@ struct Session<'a> {
     service: IngressService,
     peer: Option<std::net::SocketAddr>,
     budget: Arc<Budget>,
-    auth_token: Option<String>,
+    auth_token: Option<ProxyAuth>,
     resources: &'a Arc<ResourceScope>,
     connection: Connection,
     tasks: JoinSet<()>,
@@ -116,12 +116,11 @@ impl Session<'_> {
         if let Some(peer) = self.peer {
             request.extensions_mut().insert(peer);
         }
-        if self.auth_failed {
-            let _ = reject(&mut respond, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-            return;
-        }
-        match validate(&request, self.auth_token.as_deref()) {
-            Ok(target) => self.spawn(request, respond, target),
+        let admission = self
+            .admit(&request)
+            .and_then(|session| validate(&request).map(|target| (target, session)));
+        match admission {
+            Ok((target, session)) => self.spawn(request, respond, target, session),
             Err(status) => {
                 let _ = reject(&mut respond, status);
                 if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
@@ -133,11 +132,19 @@ impl Session<'_> {
             }
         }
     }
+    fn admit<B>(&self, request: &Request<B>) -> Result<Option<AccessSession>, StatusCode> {
+        if self.auth_failed {
+            return Err(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        }
+        authenticate(request, self.auth_token.as_ref())
+    }
+
     fn spawn(
         &mut self,
         request: Request<h2::RecvStream>,
         mut respond: Responder,
         target: NetLocation,
+        session: Option<AccessSession>,
     ) {
         let (Some(local), Some(global)) = (self.budget.acquire(1), self.resources.try_stream())
         else {
@@ -147,7 +154,12 @@ impl Session<'_> {
         let service = self.service.clone();
         self.tasks.spawn(async move {
             let _permits = (local, global);
-            if let Err(error) = tunnel(request, respond, target, service).await {
+            let work = tunnel(request, respond, target, service);
+            let result = match session {
+                Some(session) => session.run(work).await,
+                None => work.await,
+            };
+            if let Err(error) = result {
                 log::debug!("HTTP/2 CONNECT stream ended: {error}");
             }
         });
@@ -162,10 +174,7 @@ impl Session<'_> {
     }
 }
 
-fn validate<B>(request: &Request<B>, auth_token: Option<&str>) -> Result<NetLocation, StatusCode> {
-    if let Some(token) = auth_token {
-        authenticate(request, token)?;
-    }
+fn validate<B>(request: &Request<B>) -> Result<NetLocation, StatusCode> {
     if request.method() != Method::CONNECT {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -177,21 +186,21 @@ fn validate<B>(request: &Request<B>, auth_token: Option<&str>) -> Result<NetLoca
     }
     parse_authority(request.uri().authority().ok_or(StatusCode::BAD_REQUEST)?)
 }
-fn authenticate<B>(request: &Request<B>, token: &str) -> Result<(), StatusCode> {
+fn authenticate<B>(
+    request: &Request<B>,
+    auth: Option<&ProxyAuth>,
+) -> Result<Option<AccessSession>, StatusCode> {
+    let Some(auth) = auth else { return Ok(None) };
+    let reject = StatusCode::PROXY_AUTHENTICATION_REQUIRED;
     let mut values = request
         .headers()
         .get_all(header::PROXY_AUTHORIZATION)
         .iter();
-    let valid = values.next().is_some_and(|value| {
-        let bytes = value.as_bytes();
-        bytes.len() >= 6
-            && bytes[..6].eq_ignore_ascii_case(b"Basic ")
-            && bool::from(bytes[6..].ct_eq(token.as_bytes()))
-    });
-    if !valid || values.next().is_some() {
-        return Err(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    let bytes = values.next().ok_or(reject)?.as_bytes();
+    if values.next().is_some() || bytes.len() < 6 || !bytes[..6].eq_ignore_ascii_case(b"Basic ") {
+        return Err(reject);
     }
-    Ok(())
+    auth.basic(&bytes[6..]).map(Some).ok_or(reject)
 }
 fn parse_authority(authority: &http::uri::Authority) -> Result<NetLocation, StatusCode> {
     if authority.as_str().contains('@')

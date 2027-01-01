@@ -10,7 +10,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::inbound_access::proxy::ProxyAuth;
 use async_trait::async_trait;
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use crate::async_stream::AsyncStream;
@@ -33,9 +35,7 @@ use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 #[derive(Debug)]
 pub struct MixedTcpServerHandler {
     /// Authentication for both HTTP and SOCKS5
-    auth_info: Option<(String, String)>,
-    /// Pre-computed HTTP auth token (base64 encoded)
-    http_auth_token: Option<String>,
+    auth_info: Option<ProxyAuth>,
     /// Bind address for SOCKS UDP, if enabled.
     udp_bind_ip: Option<IpAddr>,
     /// TCP capability and separate UDP routing dependency.
@@ -69,11 +69,16 @@ impl MixedTcpServerHandler {
             resources,
             &crate::socket_util::EgressSockets::Standalone,
         );
-        Self::build(auth_info, udp_bind_ip, routing, resolver)
+        Self::build(
+            ProxyAuth::fixture(auth_info),
+            udp_bind_ip,
+            routing,
+            resolver,
+        )
     }
 
     pub(crate) fn for_runtime(
-        auth_info: Option<(String, String)>,
+        auth_info: Option<ProxyAuth>,
         udp_enabled: bool,
         bind_ip: IpAddr,
         routing: SocksRouting,
@@ -82,18 +87,13 @@ impl MixedTcpServerHandler {
         Self::build(auth_info, udp_enabled.then_some(bind_ip), routing, resolver)
     }
     fn build(
-        auth_info: Option<(String, String)>,
+        auth_info: Option<ProxyAuth>,
         udp_bind_ip: Option<IpAddr>,
         routing: SocksRouting,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
-        let http_auth_token = auth_info
-            .as_ref()
-            .map(|(username, password)| BASE64.encode(format!("{username}:{password}")));
-
         Self {
             auth_info,
-            http_auth_token,
             udp_bind_ip,
             routing,
             resolver,
@@ -132,7 +132,7 @@ impl MixedTcpServerHandler {
         );
 
         setup_http_server_stream_inner(
-            self.http_auth_token.as_deref(),
+            self.auth_info.as_ref(),
             crate::http_handler::HttpInput::new(server_stream, stream_reader),
             self.routing.tcp(),
             self.resolver.clone(),
@@ -218,7 +218,7 @@ mod tests {
             remote_location,
             initial_remote_data,
             ..
-        } = result
+        } = result.into_setup()
         else {
             panic!("expected TCP forwarding");
         };

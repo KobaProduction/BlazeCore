@@ -51,6 +51,10 @@ pub(crate) enum CredentialInput {
         device_id: Option<String>,
         password: String,
     },
+    #[serde(alias = "socks5")]
+    Socks(ProxyInput),
+    Http(ProxyInput),
+    Mixed(ProxyInput),
     Naiveproxy {
         device_id: Option<String>,
         username: String,
@@ -67,9 +71,32 @@ pub(crate) enum CredentialInput {
     },
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProxyInput {
+    device_id: Option<String>,
+    username: String,
+    password: String,
+}
+
+impl ProxyInput {
+    fn key(&self, protocol: &str, subject: Uuid) -> Option<Credential> {
+        if uuid_v4(&self.username) == Some(subject) || uuid_v4(&self.password) == Some(subject) {
+            return None;
+        }
+        let valid = (protocol == "socks5" || !self.username.contains(':'))
+            && (1..=255).contains(&self.username.len())
+            && (1..=255).contains(&self.password.len());
+        valid.then(|| super::proxy::username_key(protocol, self.username.as_bytes()))
+    }
+}
+
 impl CredentialInput {
-    fn identity(&mut self, subject_id: &str) -> Option<Identity> {
-        let (protocol, device) = match self {
+    fn fields(&mut self) -> (&'static str, &mut Option<String>) {
+        match self {
+            Self::Socks(p) => ("socks5", &mut p.device_id),
+            Self::Http(p) => ("http", &mut p.device_id),
+            Self::Mixed(p) => ("mixed", &mut p.device_id),
             Self::Vless { device_id, .. } => ("vless", device_id),
             Self::Vmess { device_id, .. } => ("vmess", device_id),
             Self::Trojan { device_id, .. } => ("trojan", device_id),
@@ -77,13 +104,25 @@ impl CredentialInput {
             Self::Naiveproxy { device_id, .. } => ("naiveproxy", device_id),
             Self::Hysteria2 { device_id, .. } => ("hysteria2", device_id),
             Self::Tuic { device_id, .. } => ("tuic", device_id),
-        };
+        }
+    }
+
+    fn identity(&mut self, subject_id: &str) -> Option<Identity> {
+        let (protocol, device) = self.fields();
         let device_id = device.take();
+        let proxy_password = match self {
+            Self::Socks(p) | Self::Http(p) | Self::Mixed(p) => Some(super::proxy::password_key(
+                p.username.as_bytes(),
+                p.password.as_bytes(),
+            )),
+            _ => None,
+        };
         if !device_id.as_deref().is_none_or(crate::traffic::valid_id) {
             return None;
         }
         Some(Identity {
             subject_id: subject_id.into(),
+            proxy_password,
             protocol,
             device_id,
         })
@@ -101,6 +140,9 @@ impl CredentialInput {
                 username, password, ..
             } => matches(username) || matches(password),
             Self::Tuic { uuid, password, .. } => matches(uuid) || matches(password),
+            Self::Socks(p) | Self::Http(p) | Self::Mixed(p) => {
+                matches(&p.username) || matches(&p.password)
+            }
         }
     }
 
@@ -114,7 +156,7 @@ impl CredentialInput {
         {
             return None;
         }
-        let key = self.into_key(subject, keys)?;
+        let key = self.into_key(subject, keys, identity.protocol)?;
         keys.identities
             .entry(Subject(*subject.as_bytes()))
             .or_default()
@@ -122,7 +164,12 @@ impl CredentialInput {
         Some(key)
     }
 
-    fn into_key(self, subject: Uuid, keys: &mut ProtocolKeys) -> Option<Credential> {
+    fn into_key(
+        self,
+        subject: Uuid,
+        keys: &mut ProtocolKeys,
+        protocol: &str,
+    ) -> Option<Credential> {
         match self {
             Self::Vless { uuid, .. } => {
                 let credential = uuid_v4(&uuid)?;
@@ -138,6 +185,7 @@ impl CredentialInput {
             Self::Naiveproxy {
                 username, password, ..
             } => naive_credentials(&username, &password, subject),
+            Self::Socks(p) | Self::Http(p) | Self::Mixed(p) => p.key(protocol, subject),
             Self::Vmess { uuid, .. } => keys.add_vmess(&uuid, subject),
             Self::Tuic { uuid, password, .. } => keys.add_tuic(&uuid, password, subject),
         }
@@ -221,6 +269,21 @@ impl GrantInput {
             credentials,
             expires_at: self.expires_at,
         })
+    }
+}
+
+impl PreparedChange {
+    pub(crate) fn supports_scope(&self, protocol: Option<&str>) -> bool {
+        let Some(protocol) = protocol else {
+            return false;
+        };
+        !(protocol == "vless" && matches!(self.change, Change::Upsert(_)))
+            && self
+                .keys
+                .identities
+                .values()
+                .flat_map(|group| group.values())
+                .all(|id| id.protocol == protocol)
     }
 }
 

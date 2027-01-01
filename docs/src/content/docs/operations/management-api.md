@@ -312,6 +312,116 @@ requires separate proof that a device controls its own key. Issuing distinct
 credentials per device allows rotation, but a copied credential can open another
 session with the same authority.
 
+## Proxy users for WayLane Node
+
+Read `GET /v1/runtime/capabilities` over the authenticated management socket.
+Require `proxy_users: 1` before sending lists or proxy grants. Older cores may
+ignore fields. If the flag is missing, refuse deployment. Require
+`traffic_stats: 1` for accounting and `scoped_inbound_access: 1` for tagged
+directories. Protect HTTP Basic and SOCKS5 username/password exchanges with
+a trusted network or an encrypted transport.
+
+### Static configuration
+
+Example fragment for a single port serving both HTTP and SOCKS5
+
+```json
+{
+  "inbounds": {
+    "edge": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "mixed",
+        "users": [
+          {"username":"alex","password":"replace-with-secret-a"},
+          {"username":"sam","password":"replace-with-secret-b"}
+        ]
+      }
+    }
+  }
+}
+```
+
+Use `http` or `socks` (alias `socks5`) for a single protocol. Choose exactly
+one of a nonempty `users` list, a single `username` and `password` pair, or
+`managed_users: true`. Omitting all three retains anonymous operation.
+Nulls, empty passwords, duplicate case-sensitive login names, conflicting
+formats and empty list entries are rejected. Only legacy HTTP permits an
+empty or omitted username with a password. HTTP and Mixed names exclude
+`:`. SOCKS5 and Mixed fields are 1–255 UTF-8 bytes each. Mixed shares the
+same credentials across methods. HTTP challenges with 407 and checks each
+HTTP/2 CONNECT stream. SOCKS5 requires method 0x02, including UDP ASSOCIATE.
+
+Replace a top-level static list in the standalone process with
+`PATCH /v1/runtime/config`, using the current runtime epoch and generation.
+
+```json
+{
+  "epoch":"epoch-from-runtime",
+  "generation":4,
+  "changes":[{"op":"set","path":"/inbounds/edge/protocol/users",
+              "value":[{"username":"sam","password":"replace-with-secret-b"}]}]
+}
+```
+
+The response includes the new generation. Invalid edits (including removal
+of this field) return 422 and keep the old configuration. This operation
+reactivates the listener and can close existing sessions. Persist the desired
+configuration separately for restart. Use managed grants for selective
+revocation, including revocation of the final user.
+
+### Managed credentials
+
+Set `"managed_access":"tagged"` at the document root and configure
+`"protocol":{"type":"mixed","managed_users":true}` on `edge`. A new
+directory denies everyone. Read `GET /v1/inbound-access/edge` and copy
+`epoch`, `generation` and `revision` into `POST /v1/inbound-access/edge`.
+Compute `expires_at` on each write, for example server time plus 900 seconds.
+
+```json
+{
+  "epoch":"epoch-from-access","generation":4,"revision":0,
+  "change":{"op":"upsert","grant":{
+    "subject":"963aad48-3783-43c0-947a-a30c81733cfc",
+    "subject_id":"family","expires_at":1800000000,
+    "credentials":[{"protocol":"mixed","username":"alex",
+      "password":"replace-with-secret-a","device_id":"phone"}]
+  }}
+}
+```
+
+Example HTTP 200 response
+
+```json
+{"tag":"edge","epoch":"epoch-from-access","generation":4,"revision":1,"replay":false}
+```
+
+Match credential protocol to the listener (`mixed`, `http` or `socks5`).
+Managed names and passwords each accept 1–255 UTF-8 bytes. Keep login names
+unique within a protocol and directory. A mismatched protocol returns 400.
+Conflicting credentials or stale revisions return 409. Re-read state before
+reconciling. Without tagged mode, use `/v1/inbound-access` without `generation`
+and expect a shared directory across listeners of the same protocol.
+
+Assign a distinct UUIDv4 `subject` per independently revocable grant. For
+multiple devices on one subscription reuse `subject_id` and vary `device_id`.
+Renew or rotate using a complete upsert. Send
+`"change":{"op":"revoke","subject":"963aad48-3783-43c0-947a-a30c81733cfc"}`
+with current version fields to close this user's sessions, or
+`"change":{"op":"replace","grants":[]}` to deny all. Lease, expiry and
+idempotency rules above apply.
+
+Query `POST /v1/traffic` with
+`{"group_by":"detail","filter":{"inbound_tag":"edge"}}`.
+Mixed emits `protocol: "socks5"` or `"http"` per flow. For static users
+`subject_id` is `proxy-` followed by the first 32 lowercase hexadecimal
+digits of SHA-256 over `blazecore:inbound:v1:proxy-subject`, one zero byte
+and the exact UTF-8 username. This pseudonym is stable across password
+changes and shared by identical names. Include the inbound tag when matching
+it. Static users have no device ID. Prefer managed opaque labels for
+subscriptions. Use the traffic counter rules below. Never add grant totals
+to traffic totals or log credentials.
+
 ## Unified traffic statistics
 
 Use `GET /v1/runtime/capabilities` on the same protected management connection.

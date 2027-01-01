@@ -123,6 +123,7 @@ async fn reply(
         .await
         .expect("handshake stalled")
         .unwrap()
+        .into_setup()
     else {
         panic!("expected TCP forwarding with a deferred CONNECT reply");
     };

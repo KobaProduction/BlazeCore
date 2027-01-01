@@ -200,6 +200,61 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 
 协议凭据以主体的身份认证会话。注册设备需要另外证明设备持有自己的密钥。为每台设备分配独立的凭据可以分别轮换，但复制的凭据仍可用同等权限打开另一个会话。
 
+<a id="proxy-users-for-waylane-node"></a>
+## WayLane Node 代理用户
+
+部署前通过管理套接字查询 `GET /v1/runtime/capabilities`。必须有 `proxy_users: 1`，
+否则停止部署。统计需要 `traffic_stats: 1`，按入站管理还需 `scoped_inbound_access: 1`。
+请使用可信网络或加密传输保护 HTTP Basic 和 SOCKS5 凭据。
+
+```json
+{
+  "inbounds": {
+    "edge": {
+      "listen": "127.0.0.1:1080",
+      "protocol": {
+        "type": "mixed",
+        "users": [
+          {"username":"alex","password":"replace-with-secret-a"},
+          {"username":"sam","password":"replace-with-secret-b"}
+        ]
+      }
+    }
+  }
+}
+```
+
+协议可选 `socks`（别名 `socks5`）、`http` 或 `mixed`。非空用户列表、单组用户名密码、
+`managed_users: true` 三种形式互斥。全部省略才允许匿名访问。拒绝空值、重复用户名、
+空密码及列表中的空用户名。用户名区分大小写。HTTP 和 Mixed 用户名不能包含冒号。
+SOCKS5 和 Mixed 的每个字段为 1–255 个 UTF-8 字节。Mixed 在同一端口共享凭据。
+HTTP/2 逐流验证。通过 `PATCH /v1/runtime/config` 的 `set` 操作整体更新
+`/inbounds/edge/protocol/users`。删除该字段或传入空列表会返回 422。重新激活监听器可能断开会话。
+
+精确撤销时在根设置 `"managed_access":"tagged"`，在协议设置 `"managed_users":true`。
+空目录拒绝所有访问。先读取 `GET /v1/inbound-access/edge`，再向同一路径 POST 当前版本及变更。
+示例中的到期时间应替换为当前时间加 900 秒。
+
+```json
+{
+  "epoch":"epoch-from-access","generation":4,"revision":0,
+  "change":{"op":"upsert","grant":{
+    "subject":"963aad48-3783-43c0-947a-a30c81733cfc",
+    "subject_id":"family","expires_at":1800000000,
+    "credentials":[{"protocol":"mixed","username":"alex",
+      "password":"replace-with-secret-a","device_id":"phone"}]
+  }}
+}
+```
+
+凭据协议必须匹配入站。每个字段为 1–255 个 UTF-8 字节。同一目录内每个协议的用户名唯一。
+成功返回 `tag`、`epoch`、`generation`、`revision` 和 `replay`。使用 `upsert` 轮换密码，
+`revoke` 按主体撤销，`replace` 配合空授权列表撤销全部用户。各设备使用不同的主体 UUIDv4
+及 `device_id`，同一订阅共享 `subject_id`。通过 `POST /v1/traffic` 查询 `detail`。
+Mixed 按实际协议 `http` 或 `socks5` 统计。静态主体为 `proxy-` 加 SHA-256 的前 32 个小写十六进制字符。
+哈希输入依次为 `blazecore:inbound:v1:proxy-subject`、一个零字节和用户名的 UTF-8 字节。
+同名用户应结合入站标签区分。请勿将授权统计与流量统计相加。
+
 <a id="configuration-and-readiness"></a>
 ## 统一流量统计
 

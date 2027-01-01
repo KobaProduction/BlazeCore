@@ -115,13 +115,13 @@ pub(super) fn authority() {
         "[localhost]:443",
     ] {
         assert_eq!(
-            validate(&connect(target), None),
+            validate(&connect(target)),
             Err(StatusCode::BAD_REQUEST),
             "{target}"
         );
     }
     for target in ["localhost:443", "127.0.0.1:443", "[::1]:443"] {
-        assert!(validate(&connect(target), None).is_ok(), "{target}");
+        assert!(validate(&connect(target)).is_ok(), "{target}");
     }
     check_method();
 }
@@ -130,10 +130,10 @@ fn check_method() {
         .uri("https://example.com/")
         .body(())
         .unwrap();
-    assert_eq!(validate(&get, None), Err(StatusCode::METHOD_NOT_ALLOWED));
+    assert_eq!(validate(&get), Err(StatusCode::METHOD_NOT_ALLOWED));
     let mut extended = connect("example.com:443");
     extended
         .extensions_mut()
         .insert(h2::ext::Protocol::from_static("websocket"));
-    assert_eq!(validate(&extended, None), Err(StatusCode::BAD_REQUEST));
+    assert_eq!(validate(&extended), Err(StatusCode::BAD_REQUEST));
 }

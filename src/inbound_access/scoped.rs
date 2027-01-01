@@ -95,22 +95,33 @@ pub(crate) struct ScopedInboundAccess {
 
 impl ScopedInboundAccess {
     /// Build a candidate without mutating its predecessor. Unchanged tags keep their leases.
+    #[cfg(test)]
     pub(crate) fn stage<'a>(
         legacy: &InboundAccess,
         previous: Option<&Self>,
         tags: impl IntoIterator<Item = &'a str>,
     ) -> Self {
+        Self::stage_bindings(legacy, previous, tags.into_iter().map(|tag| (tag, "vless")))
+    }
+
+    pub(crate) fn stage_bindings<'a>(
+        legacy: &InboundAccess,
+        previous: Option<&Self>,
+        tags: impl IntoIterator<Item = (&'a str, &'static str)>,
+    ) -> Self {
         let tags = tags
             .into_iter()
-            .map(|tag| {
+            .map(|(tag, protocol)| {
                 let prior = previous
                     .and_then(|previous| previous.get(tag))
                     .filter(|prior| {
-                        Arc::ptr_eq(&legacy.limits, &prior.limits) && !prior.state.lock().retired
+                        prior.scope_protocol == Some(protocol)
+                            && Arc::ptr_eq(&legacy.limits, &prior.limits)
+                            && !prior.state.lock().retired
                     });
                 let access = prior
                     .cloned()
-                    .unwrap_or_else(|| Arc::new(legacy.partition()));
+                    .unwrap_or_else(|| Arc::new(legacy.partition(protocol)));
                 (tag.to_owned(), access)
             })
             .collect();
@@ -132,9 +143,10 @@ impl ScopedInboundAccess {
 }
 
 impl InboundAccess {
-    fn partition(&self) -> Self {
+    fn partition(&self, protocol: &'static str) -> Self {
         Self {
             epoch: self.epoch.clone(),
+            scope_protocol: Some(protocol),
             traffic: self.traffic.clone(),
             state: Mutex::new(State::default()),
             limits: self.limits.clone(),

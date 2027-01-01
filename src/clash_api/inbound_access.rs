@@ -6,8 +6,8 @@ use uuid::Uuid;
 use super::{Body, error, json};
 use crate::control::runtime::ControlRuntime;
 use crate::inbound_access::{
-    ApplyError, CredentialInput, GrantChange, GrantInput, InboundAccess, PrepareError,
-    PreparedChange, Receipt, Snapshot, SubjectSnapshot,
+    ApplyError, GrantChange, GrantInput, InboundAccess, PrepareError, PreparedChange, Receipt,
+    Snapshot, SubjectSnapshot,
 };
 
 pub(super) fn route(method: &Method, access: &InboundAccess, body: &[u8]) -> Response<Body> {
@@ -78,28 +78,30 @@ struct ScopedResponse<'a, T> {
 
 impl ScopedMutation {
     fn parse(body: &[u8]) -> Option<Self> {
-        serde_json::from_slice::<Self>(body)
-            .ok()
-            .filter(|input| scoped_change_supported(&input.change))
+        serde_json::from_slice::<Self>(body).ok()
     }
 }
 
 fn scoped_mutate(runtime: &ControlRuntime, tag: &str, body: &[u8]) -> Response<Body> {
     let Some(input) = ScopedMutation::parse(body) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid scoped VLESS access request",
-        );
+        return error(StatusCode::BAD_REQUEST, "invalid scoped access request");
     };
     let (change, fingerprint) = match prepare_change(input.change, body) {
         Ok(prepared) => prepared,
         Err(failure) => return preparation_error(failure),
     };
-    let expected = Some(input.generation);
-    with_scope(runtime, tag, expected, |generation, access| {
-        let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
-        scoped_receipt(tag, generation, receipt)
-    })
+    with_scope(
+        runtime,
+        tag,
+        Some(input.generation),
+        |generation, access| {
+            if !change.supports_scope(access.scope_protocol) {
+                return error(StatusCode::BAD_REQUEST, "wrong inbound protocol");
+            }
+            let receipt = access.apply(&input.epoch, input.revision, fingerprint, change);
+            scoped_receipt(tag, generation, receipt)
+        },
+    )
 }
 
 fn scoped_receipt(
@@ -117,19 +119,6 @@ fn scoped_receipt(
             },
         ),
         Err(failure) => apply_error(failure),
-    }
-}
-
-fn scoped_change_supported(change: &MutationKind) -> bool {
-    match change {
-        MutationKind::Revoke { .. } => true,
-        MutationKind::Replace { grants } => grants.iter().all(|grant| {
-            grant
-                .credentials
-                .iter()
-                .all(|item| matches!(item, CredentialInput::Vless { .. }))
-        }),
-        MutationKind::Upsert { .. } => false,
     }
 }
 
@@ -336,13 +325,15 @@ mod tests {
         let empty = wire(json!({"op":"replace", "grants":[]}));
         let mutation = serde_json::from_value::<ScopedMutation>(empty.clone()).unwrap();
         assert_eq!(mutation.generation, 2);
-        assert!(scoped_change_supported(&mutation.change));
+        let empty_change = GrantChange::from(mutation.change).prepare().unwrap();
+        assert!(empty_change.supports_scope(Some("vless")));
         let rejected = wire(json!({"op":"replace", "grants":[{
-            "subject":"fixture", "expires_at":10,
+            "subject":"963aad48-3783-43c0-947a-a30c81733cfc", "expires_at":10,
             "credentials":[{"protocol":"trojan","password":"synthetic"}]
         }]}));
         let rejected = serde_json::from_value::<ScopedMutation>(rejected).unwrap();
-        assert!(!scoped_change_supported(&rejected.change));
+        let trojan = GrantChange::from(rejected.change).prepare().unwrap();
+        assert!(!trojan.supports_scope(Some("vless")));
         assert_generation_required(empty);
     }
 

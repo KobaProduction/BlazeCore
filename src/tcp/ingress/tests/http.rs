@@ -76,11 +76,8 @@ fn example() -> crate::config::ResolvedServerConfig {
     };
     assert!(matches!(
         config.protocol,
-        ResolvedServerProxyConfig::Socks {
-            username: Some(_),
-            password: Some(_),
-            ..
-        }
+        ResolvedServerProxyConfig::Socks { ref auth, .. }
+            if auth.username.is_some() && auth.password.is_some()
     ));
     config
 }

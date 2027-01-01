@@ -363,6 +363,9 @@ mod quic;
 #[path = "inbound_access/http2.rs"]
 mod http2;
 
+#[path = "inbound_access/proxy.rs"]
+mod proxy;
+
 #[path = "inbound_access/directory.rs"]
 mod directory;
 

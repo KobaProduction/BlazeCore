@@ -10,16 +10,12 @@ pub enum ResolvedServerProxyConfig {
     #[serde(rename = "http_router")]
     HttpRouter(Box<crate::http_router::HttpConfig>),
     Http {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        password: Option<String>,
+        #[serde(flatten)]
+        auth: ProxyAuthConfig,
     },
     Socks {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        password: Option<String>,
+        #[serde(flatten)]
+        auth: ProxyAuthConfig,
         udp_enabled: bool,
     },
     #[serde(serialize_with = "serialize_shadowsocks_server")]
@@ -110,10 +106,8 @@ pub enum ResolvedServerProxyConfig {
         zero_rtt_handshake: bool,
     },
     Mixed {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        username: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        password: Option<String>,
+        #[serde(flatten)]
+        auth: ProxyAuthConfig,
         udp_enabled: bool,
     },
     Naiveproxy {

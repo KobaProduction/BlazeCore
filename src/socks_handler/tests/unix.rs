@@ -35,13 +35,11 @@ fn selector(
 fn protocols() -> [crate::config::ResolvedServerProxyConfig; 2] {
     [
         Socks {
-            username: None,
-            password: None,
+            auth: Default::default(),
             udp_enabled: true,
         },
         Mixed {
-            username: None,
-            password: None,
+            auth: Default::default(),
             udp_enabled: true,
         },
     ]

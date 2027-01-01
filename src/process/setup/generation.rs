@@ -26,10 +26,10 @@ pub(super) fn stage_access(
         ));
     }
     Ok(tags.map(|tags| {
-        Arc::new(ScopedInboundAccess::stage(
+        Arc::new(ScopedInboundAccess::stage_bindings(
             services.resources.inbound_access(),
             old,
-            tags.iter().map(ValidatedInboundTag::as_str),
+            tags.iter().map(ValidatedInboundTag::binding),
         ))
     }))
 }

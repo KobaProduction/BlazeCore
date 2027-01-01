@@ -41,8 +41,8 @@ pub(super) fn server_leaf(source: super::ServerProxyConfig) -> ResolvedServerPro
         source, Source => Proxy,
         [Source::Wireguard(_) | Source::SudokuMask(_) | Source::Xhttp(_) | Source::HttpRouter(_)
         | Source::Websocket { .. } | Source::Tls { .. }];
-        Http { username, password },
-        Socks { username, password, udp_enabled },
+        Http { auth },
+        Socks { auth, udp_enabled },
         Shadowsocks { config, udp_enabled },
         Snell { cipher, password, udp_enabled },
         Vless { user_id, managed_users, decryption, _invalid_encryption, vision, encryption_limits, udp_enabled, fallback },
@@ -52,7 +52,7 @@ pub(super) fn server_leaf(source: super::ServerProxyConfig) -> ResolvedServerPro
         PortForward { targets },
         Hysteria2 { password, managed_users, udp_enabled },
         TuicV5 { uuid, password, managed_users, zero_rtt_handshake },
-        Mixed { username, password, udp_enabled },
+        Mixed { auth, udp_enabled },
         Naiveproxy { users, managed_users, padding, fallback, udp_enabled },
     }
 }
