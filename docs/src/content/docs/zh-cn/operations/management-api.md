@@ -207,6 +207,11 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 否则停止部署。统计需要 `traffic_stats: 1`，按入站管理还需 `scoped_inbound_access: 1`。
 请使用可信网络或加密传输保护 HTTP Basic 和 SOCKS5 凭据。
 
+<a id="static-configuration"></a>
+### 静态配置
+
+以下示例在同一端口提供 HTTP 和 SOCKS5 服务。
+
 ```json
 {
   "inbounds": {
@@ -224,15 +229,38 @@ VMess 在身份验证时会用候选密钥检查 Auth ID，因此每个实例最
 }
 ```
 
-协议可选 `socks`（别名 `socks5`）、`http` 或 `mixed`。非空用户列表、单组用户名密码、
-`managed_users: true` 三种形式互斥。全部省略才允许匿名访问。拒绝空值、重复用户名、
-空密码及列表中的空用户名。用户名区分大小写。HTTP 和 Mixed 用户名不能包含冒号。
-SOCKS5 和 Mixed 的每个字段为 1–255 个 UTF-8 字节。Mixed 在同一端口共享凭据。
-HTTP/2 逐流验证。通过 `PATCH /v1/runtime/config` 的 `set` 操作整体更新
-`/inbounds/edge/protocol/users`。删除该字段或传入空列表会返回 422。重新激活监听器可能断开会话。
+协议可选 `socks`（别名 `socks5`）、`http` 或 `mixed`。非空 `users` 列表、
+单组 `username` 和 `password`、`managed_users: true` 三种形式互斥。全部省略才允许匿名访问。
+拒绝空值、重复用户名、空密码及列表中的空用户名。用户名区分大小写。
+仅旧版 HTTP 单组凭据允许在提供密码时省略用户名或使用空用户名。
+HTTP 和 Mixed 用户名不能包含冒号 `:`。SOCKS5 和 Mixed 的每个字段为 1–255 个 UTF-8 字节。
+Mixed 在同一端口共享凭据。HTTP 用 407 请求身份验证，并对每个 HTTP/2 CONNECT 流独立验证。
+SOCKS5 要求使用方法 0x02，包括 UDP ASSOCIATE。
 
-精确撤销时在根设置 `"managed_access":"tagged"`，在协议设置 `"managed_users":true`。
-空目录拒绝所有访问。先读取 `GET /v1/inbound-access/edge`，再向同一路径 POST 当前版本及变更。
+在独立进程中，通过 `PATCH /v1/runtime/config` 的 `set` 操作整体更新
+`/inbounds/edge/protocol/users`。请求需包含当前运行时的进程代和配置代。
+
+```json
+{
+  "epoch":"epoch-from-runtime",
+  "generation":4,
+  "changes":[{"op":"set","path":"/inbounds/edge/protocol/users",
+              "value":[{"username":"sam","password":"replace-with-secret-b"}]}]
+}
+```
+
+成功时返回新的配置代。删除该字段或传入空列表会返回 422，并保留原配置。
+重新激活监听器可能断开会话。重启前请另行保存配置。
+如需单独撤销用户或撤销最后一名用户，请使用受管授权。
+
+<a id="managed-credentials"></a>
+### 受管凭据
+
+在根设置 `"managed_access":"tagged"`，在入站 `edge` 设置
+`"protocol":{"type":"mixed","managed_users":true}`。
+空目录拒绝所有访问。先读取 `GET /v1/inbound-access/edge`，再将当前
+`epoch`、`generation` 和 `revision` 连同变更提交到 `POST /v1/inbound-access/edge`。
+每次写入时重新计算 `expires_at`。
 示例中的到期时间应替换为当前时间加 900 秒。
 
 ```json
@@ -247,11 +275,26 @@ HTTP/2 逐流验证。通过 `PATCH /v1/runtime/config` 的 `set` 操作整体�
 }
 ```
 
-凭据协议必须匹配入站。每个字段为 1–255 个 UTF-8 字节。同一目录内每个协议的用户名唯一。
-成功返回 `tag`、`epoch`、`generation`、`revision` 和 `replay`。使用 `upsert` 轮换密码，
-`revoke` 按主体撤销，`replace` 配合空授权列表撤销全部用户。各设备使用不同的主体 UUIDv4
-及 `device_id`，同一订阅共享 `subject_id`。通过 `POST /v1/traffic` 查询 `detail`。
-Mixed 按实际协议 `http` 或 `socks5` 统计。静态主体为 `proxy-` 加 SHA-256 的前 32 个小写十六进制字符。
+HTTP 200 响应示例
+
+```json
+{"tag":"edge","epoch":"epoch-from-access","generation":4,"revision":1,"replay":false}
+```
+
+凭据协议必须匹配入站（`mixed`、`http` 或 `socks5`）。受管用户名和密码各为 1–255 个 UTF-8 字节。
+同一目录内每个协议的用户名唯一。协议不匹配返回 400，凭据冲突或版本过期返回 409。
+请重新读取状态再进行同步。未启用标签模式时，使用 `/v1/inbound-access` 并省略
+`generation`，相同协议的监听器共享目录。
+
+每个可独立撤销的授权使用不同的 UUIDv4 作为 `subject`。同一订阅的多个设备共享
+`subject_id`，使用不同的 `device_id`。续期或轮换时提交完整的 `upsert`。
+将当前版本字段和 `"change":{"op":"revoke","subject":"963aad48-3783-43c0-947a-a30c81733cfc"}`
+一同提交即可关闭该用户的会话。使用 `"change":{"op":"replace","grants":[]}` 撤销全部用户。
+租期、到期和幂等规则同上。
+
+通过 `POST /v1/traffic` 提交 `{"group_by":"detail","filter":{"inbound_tag":"edge"}}`。
+Mixed 按实际协议 `protocol: "socks5"` 或 `"http"` 统计。静态用户的 `subject_id`
+为 `proxy-` 加 SHA-256 的前 32 个小写十六进制字符。
 哈希输入依次为 `blazecore:inbound:v1:proxy-subject`、一个零字节和用户名的 UTF-8 字节。
 同名用户应结合入站标签区分。请勿将授权统计与流量统计相加。
 
